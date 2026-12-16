@@ -718,6 +718,7 @@ impl Render for Session {
                 let layout = hik_gpui::layout::ShellLayout::for_theme(t.id);
                 root.child(
                     logo::mark(20.)
+                        .debug_selector(|| "mac-title-bar-mark".into())
                         .absolute()
                         .left(px(144.))
                         .top(px((layout.toolbar - 20.) / 2.)),

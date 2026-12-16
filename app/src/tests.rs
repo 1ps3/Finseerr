@@ -920,3 +920,42 @@ fn review_step(
     cx.notify();
     false
 }
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[gpui::test]
+fn mac_title_bar_mark_follows_appearance_and_window_size(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let draw = |cx: &mut VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    assert!(cx.debug_bounds("mac-title-bar-mark").is_none());
+    for enabled in [true, false] {
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+            });
+        });
+        draw(cx);
+        let tab = cx.debug_bounds("settings-cat-appearance").unwrap().center();
+        cx.simulate_click(tab, Default::default());
+        draw(cx);
+        let toggle = cx.debug_bounds("mac-title-bar-icon").unwrap().center();
+        cx.simulate_click(toggle, Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("mac-title-bar-mark").is_none());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.preferences.snapshot().mac_title_bar_icon),
+            enabled
+        );
+        for width in [719., 720., 1100.] {
+            cx.simulate_resize(gpui::size(px(width), px(760.)));
+            draw(cx);
+            assert_eq!(
+                cx.debug_bounds("mac-title-bar-mark").is_some(),
+                enabled && width >= 720.
+            );
+        }
+    }
+}

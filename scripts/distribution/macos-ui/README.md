@@ -1,8 +1,8 @@
 # FinSeerr on macOS · 16 December 2026
 
 This is the change and rollback record for the HIK update. Keep it with the source.
-All paths below start at the FinSeerr root. The Mac layout still needs a visual
-check on a Mac. No macOS build was signed or distributed in this pass.
+All paths below start at the FinSeerr root. The Apple Silicon test build was signed ad hoc for local use.
+It was neither notarized nor published.
 
 ## Mac title-bar icon · 16 December 2026
 
@@ -24,10 +24,44 @@ Mac switch in `preferences.rs`. Keep the field readable for saved profiles.
 Before reverting to a build without the field, turn it off and quit so the
 saved profile omits it.
 
-**Mac checks** Verify default visibility, toggle and relaunch, drag near
-the icon, resize through 720 points, switch themes including Glass, and
-enter and leave Compact and fullscreen. Check the traffic lights, sidebar
-button and navigation remain clear. Pending on-device verification.
+**Mac checks completed on Apple Silicon, macOS 27.2.1, SDK 27.2**
+
+- Launched the ad-hoc app from its mounted DMG with isolated profiles.
+  On the sign-in window, a fresh profile showed no toolbar mark. A saved
+  opt-in showed the mark clear of the traffic lights and right-side actions
+  in the default theme, Glass Light and Glass Dark. The sign-in logo stayed
+  visible in every case.
+- The new Mac GPUI test clicks the Appearance switch both ways, checks
+  modal suppression, then checks the rendered mark at 719, 720 and 1100
+  points after closing Settings. The debug selector has no visual effect.
+  Remove the selector and its test together if removing the feature.
+- 316 ordinary Rust tests passed. Four additional native tests passed
+  using the packaged libraries for video, intro audio with a null sink,
+  subtitles and episode resume. The latter two used loopback fixtures.
+  The two remaining ignored tests cover live trailers and Windows download.
+  Both bundled helpers started and reported their versions.
+- Manual checks still open include toolbar dragging, sidebar and navigation
+  clearance after sign-in, inactive tint, Compact and fullscreen transitions
+  with the mark enabled, and a second user account. The checklist below
+  covers broader acceptance.
+
+**Packaging and rollback** The Mac packager now builds under temporary
+staging, remaps Rust paths and rejects the build account's home path in the
+executable. Metal had embedded absolute shader paths. It restores readable
+permissions on all relocated dylibs, requires notices for bundled helpers
+unless explicitly waived locally and names the player notice
+`LIBMPV-LICENSE.txt`. These changes affect packaging only. To reproduce
+the previous packager for comparison, use the script from `c4e9b02` in a
+disposable checkout. Keep that output local because it can expose paths
+and leave the libraries unreadable to other accounts.
+
+The local package uses arm64 slices of GPL-enabled libmpv 0.41.0 and 43
+dependencies from IINA 1.5.2, yt-dlp 2026.12.12 and Deno 2.9.9.
+Before public distribution, review component notices and corresponding
+sources, select a compatible runtime, and arrange Developer ID signing
+and notarization. The ad-hoc signature passed strict verification. Both
+archives passed checksum verification and no local home path was found
+in the app bundle.
 
 ## 0.1.1 · General settings and GitHub Releases
 
@@ -48,7 +82,7 @@ settings windows. Confirm no install button appears. Mac checks are pending.
 ## What should stay the same
 
 - In Normal, the native traffic lights come first. The sidebar toggle follows
-  when available. There is no FinSeerr mark, title or empty icon space on the
+  when available. By default there is no mark, title or empty icon space on the
   Mac toolbar. Windows retains its app mark.
 - Finder and the Dock use the full-colour app icon. The Mac status item uses a
   separate resource. Its existence still depends on the resident window policy.

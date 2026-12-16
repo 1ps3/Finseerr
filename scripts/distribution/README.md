@@ -74,7 +74,7 @@ Verified against the current application source (`app/src/`):
 1. macOS host with Xcode or Command Line Tools (`xcrun`, `swift`, `codesign`, `lipo`, `otool`, `install_name_tool`, `sips`, `iconutil`, `plutil`, `ditto`, `hdiutil`/`diskutil`).
    - Per HIK consumer guidance (`kit/CONSUMER.md`), **macOS 26 SDK or later** is recommended for full Liquid Glass and toolbar symbol tinting (`--require-sdk-26` enforces this).
 2. Rust toolchain with locked offline Cargo dependencies and target(s) installed (`aarch64-apple-darwin` and/or `x86_64-apple-darwin`).
-3. Local `libmpv.2.dylib` matching the target architecture(s) and its license file (`LICENSE.LGPL`), plus optional local `yt-dlp` / `deno` binaries if bundling Cinema Mode helpers.
+3. Local `libmpv.2.dylib` matching the target architecture(s) and its matching license notices (copied as `LIBMPV-LICENSE.txt`), plus optional local `yt-dlp` / `deno` binaries if bundling Cinema Mode helpers. Supply notices for each bundled helper. Check the runtime build flags and transitive components before distribution. A GPL-enabled build must never be labelled LGPL.
 4. For signed distribution: an existing **`Developer ID Application`** certificate in your login keychain (do not create or modify keychains from the script).
 5. For notarization (optional, uses network): an existing `notarytool` keychain profile created once by the owner (`xcrun notarytool store-credentials <profile> ...`).
 

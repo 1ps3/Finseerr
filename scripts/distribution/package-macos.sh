@@ -70,7 +70,7 @@ Build / input options:
 
 Runtime helpers (offline local paths; no downloads):
   --libmpv <path>              Path to libmpv.2.dylib (bundled at Contents/MacOS/libmpv.2.dylib; required unless --allow-missing-libmpv)
-  --libmpv-license <path>      Path to libmpv license notice (copied to Contents/Resources/licenses/LICENSE.LGPL)
+  --libmpv-license <path>      Path to libmpv license notice (copied to Contents/Resources/licenses/LIBMPV-LICENSE.txt)
   --libmpv-search-dir <dir>    Extra directory to resolve @rpath dylibs (repeatable)
   --allow-missing-libmpv       Allow UI-only packaging without libmpv.2.dylib (playback will not work)
   --allow-missing-licenses     Allow omitting helper license notices for local non-distributed tests
@@ -234,9 +234,10 @@ trap cleanup EXIT
 build_slice() {
     local triple="$1"
     local dest="$2"
-    local cargo_target="$REPO_ROOT/target/distribution/macos/cargo"
+    # Metal embeds its absolute output directory independently of Rust's remapping.
+    local cargo_target="$WORK_DIR/cargo"
     echo "Building $EXE_NAME ($triple) offline and locked..."
-    cargo build \
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" cargo build \
         --manifest-path "$CARGO_MANIFEST" \
         --target-dir "$cargo_target" \
         --target "$triple" \
@@ -271,6 +272,9 @@ else
     fi
 fi
 chmod 0755 "$STAGED_BIN"
+if LC_ALL=C grep -aFq "$HOME/" "$STAGED_BIN"; then
+    die "Found a local home path in finseerr. Remap Rust paths and build with a neutral Cargo target directory for Metal."
+fi
 
 # Verify finseerr Mach-O architecture and ensure only Apple system frameworks are linked.
 /usr/bin/python3 -I - "$STAGED_BIN" "$EXPECTED_ARCHS" <<'PY'
@@ -451,7 +455,7 @@ if [[ -n "$LIBMPV" ]]; then
     /usr/bin/python3 -I "$RELOCATOR" "${relocate_args[@]}"
     if [[ -n "$LIBMPV_LICENSE" ]]; then
         [[ -f "$LIBMPV_LICENSE" ]] || die "Specified --libmpv-license not found: $LIBMPV_LICENSE"
-        cp "$LIBMPV_LICENSE" "$APP_STAGE/Contents/Resources/licenses/LICENSE.LGPL"
+        cp "$LIBMPV_LICENSE" "$APP_STAGE/Contents/Resources/licenses/LIBMPV-LICENSE.txt"
     fi
 else
     warn "Packaging without libmpv.2.dylib (--allow-missing-libmpv). Video playback will fail until Contents/MacOS/libmpv.2.dylib is present."
@@ -467,7 +471,7 @@ if [[ -n "$YTDLP" ]]; then
         [[ -f "$YTDLP_LICENSE" ]] || die "Specified --yt-dlp-license not found: $YTDLP_LICENSE"
         cp "$YTDLP_LICENSE" "$APP_STAGE/Contents/Resources/licenses/YT-DLP-LICENSE.txt"
     elif [[ "$ALLOW_MISSING_LICENSES" -eq 0 ]]; then
-        warn "No --yt-dlp-license supplied while bundling yt-dlp."
+        die "No --yt-dlp-license supplied while bundling yt-dlp."
     fi
 fi
 
@@ -480,12 +484,14 @@ if [[ -n "$DENO" ]]; then
         [[ -f "$DENO_LICENSE" ]] || die "Specified --deno-license not found: $DENO_LICENSE"
         cp "$DENO_LICENSE" "$APP_STAGE/Contents/Resources/licenses/DENO-LICENSE.txt"
     elif [[ "$ALLOW_MISSING_LICENSES" -eq 0 ]]; then
-        warn "No --deno-license supplied while bundling deno."
+        die "No --deno-license supplied while bundling deno."
     fi
 fi
 
 # Normalize permissions and strip extended attributes before code signing.
 find "$APP_STAGE" -type d -exec chmod 0755 {} +
+# install_name_tool can recreate relocated libraries under the private staging umask.
+find "$APP_STAGE/Contents" -type f -name "*.dylib" -exec chmod 0755 {} +
 find "$APP_STAGE/Contents/Resources" -type f -exec chmod 0644 {} +
 chmod 0644 "$APP_STAGE/Contents/Info.plist"
 /usr/bin/xattr -cr "$APP_STAGE"
