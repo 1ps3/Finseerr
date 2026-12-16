@@ -703,8 +703,26 @@ impl Render for Session {
             && !self.quitting
             && self.watch.has_lit_frame()
             && !self.shell.overlays().has_modal(cx);
+        let show_mac_mark = cfg!(target_os = "macos")
+            && !compact
+            && !self.quitting
+            && !platform::fullscreen(window)
+            && window.viewport_size().width >= px(720.)
+            && self.preferences.snapshot().mac_title_bar_icon
+            && !self.shell.overlays().has_modal(cx);
         self.shell
             .render(TITLE, content, window, cx)
+            .when(show_mac_mark, |root| {
+                // HIK's app_icon is Windows-only. Keep this decorative mark
+                // outside native controls and out of the toolbar's layout.
+                let layout = hik_gpui::layout::ShellLayout::for_theme(t.id);
+                root.child(
+                    logo::mark(20.)
+                        .absolute()
+                        .left(px(144.))
+                        .top(px((layout.toolbar - 20.) / 2.)),
+                )
+            })
             .child(self.alerts.host.clone())
             .when(self.page != PageId::Player, |el| {
                 el.on_key_down(cx.listener(|v, e, w, cx| {

@@ -87,6 +87,8 @@ impl CloseAction {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Choices {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mac_title_bar_icon: bool,
     pub theme: String,
     pub close_action: CloseAction,
     pub glow: Glow,
@@ -120,6 +122,7 @@ impl Default for Choices {
     fn default() -> Self {
         Self {
             theme: ThemeId::Obsidian.id_str().into(),
+            mac_title_bar_icon: false,
             close_action: CloseAction::default(),
             glow: Glow::default(),
             original_quality: false,
@@ -508,6 +511,32 @@ pub fn configure(
         cx.notify();
     })
     .detach();
+    let appearance =
+        SettingsCategory::new("appearance", "Appearance").row(theme_row(&shell, &choices, cx));
+    let appearance = if cfg!(target_os = "macos") {
+        let label = "Show FinSeerr icon in title bar";
+        let field = cx.new(|cx| {
+            HikSwitch::new(
+                "mac-title-bar-icon",
+                label,
+                SwitchState::new(choices.mac_title_bar_icon),
+                cx,
+            )
+        });
+        cx.subscribe(&field, |v, _, e: &SwitchChanged, cx| {
+            v.edit_preferences(|p| p.mac_title_bar_icon = e.on, cx);
+            cx.notify();
+        })
+        .detach();
+        appearance.row(
+            SettingsRow::new("mac-title-bar-icon", label, move |_, _, cx| {
+                SettingsControl::focusable(field.clone(), cx)
+            })
+            .description("Show the icon when there is room beside the window controls."),
+        )
+    } else {
+        appearance
+    };
     let plan = SettingsPlan::new([
         SettingsCategory::new("playback", "Playback")
             .row(row)
@@ -552,8 +581,7 @@ pub fn configure(
                 ),
             )
             .row(rating_row(&shell, &choices, cx)),
-        SettingsCategory::new("appearance", "Appearance")
-            .row(theme_row(&shell, &choices, cx))
+        appearance
             .row(
                 option(
                     "poster-wash",
@@ -648,6 +676,7 @@ fn playback_and_wide_sidebar_preferences_survive_restart() {
         let store = PreferenceStore::<Choices>::open(&path).unwrap();
         let initial = store.snapshot();
         assert!(!initial.play_hidden);
+        assert!(!initial.mac_title_bar_icon);
         assert!(!initial.subtitles_enabled);
         assert_eq!(initial.glow, Glow::Heavy);
         assert!(
@@ -665,6 +694,7 @@ fn playback_and_wide_sidebar_preferences_survive_restart() {
         store
             .save(Choices {
                 theme: ThemeId::Carbon.id_str().into(),
+                mac_title_bar_icon: true,
                 close_action: CloseAction::Minimize,
                 rotten_tomatoes: true,
                 disable_resume_rewind: true,
@@ -696,6 +726,7 @@ fn playback_and_wide_sidebar_preferences_survive_restart() {
         let store = PreferenceStore::<Choices>::open(&path).unwrap();
         let saved = store.snapshot();
         assert_eq!(saved.theme, "carbon");
+        assert!(saved.mac_title_bar_icon);
         assert!(saved.subtitles_enabled && saved.boxed_subtitles);
         assert_eq!(saved.subtitle_language, "fr");
         assert_eq!(saved.subtitle_position, Some([0.25, 0.6]));

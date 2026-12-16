@@ -4,6 +4,31 @@ This is the change and rollback record for the HIK update. Keep it with the sour
 All paths below start at the FinSeerr root. The Mac layout still needs a visual
 check on a Mac. No macOS build was signed or distributed in this pass.
 
+## Mac title-bar icon · 16 December 2026
+
+Previously HIK omitted the app mark on every Mac window. That remains the
+default for existing and new profiles. **Settings → Appearance → Show
+FinSeerr icon in title bar** opts in on macOS only. The switch in
+`app/src/preferences.rs` saves `mac_title_bar_icon` locally. The renderer
+in `app/src/main.rs` uses the existing FinSeerr artwork at 20 points, centred
+vertically in the HIK toolbar at x = 144 points. It reserves no layout space.
+The mark hides below 720 points, in Compact, in fullscreen, while quitting
+and under modal overlays. Close Settings to see the change.
+
+The window controls, drag surface, navigation, Glass materials, Dock icon,
+system menu-bar icon and Windows title bar are unchanged. No HIK edits.
+
+**Rollback** Turn the switch off and close Settings. To disable the feature
+in code, remove the `show_mac_mark` condition and child in `main.rs` and the
+Mac switch in `preferences.rs`. Keep the field readable for saved profiles.
+Before reverting to a build without the field, turn it off and quit so the
+saved profile omits it.
+
+**Mac checks** Verify default visibility, toggle and relaunch, drag near
+the icon, resize through 720 points, switch themes including Glass, and
+enter and leave Compact and fullscreen. Check the traffic lights, sidebar
+button and navigation remain clear. Pending on-device verification.
+
 ## 0.1.1 · General settings and GitHub Releases
 
 In `app/src/preferences/tools/updates.rs`, the existing General settings now
