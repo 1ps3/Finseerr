@@ -17,6 +17,7 @@ struct Slide {
     from: usize,
     at: Instant,
     initial: f32,
+    queued: Option<i32>,
 }
 #[derive(Default)]
 pub(super) struct Deck {
@@ -48,6 +49,11 @@ impl Deck {
         let fade = ((dt - RELEASE_MS) / SETTLE_MS).clamp(0., 1.);
         -0.063 * (self.pull / THRESHOLD).clamp(-1., 1.) * (1. - Curve::EaseOut.eval(fade))
     }
+    fn begin_gesture(&mut self) {
+        self.last = None;
+        self.latched = false;
+        self.pull = 0.;
+    }
     fn wheel(&mut self, pixels: f32, now: Instant, trackpad: bool) -> i32 {
         if pixels.abs() < 0.1 {
             return 0;
@@ -60,15 +66,31 @@ impl Deck {
             self.latched = false;
         }
         self.last = Some(now);
-        if self.motion(now).is_some() || self.latched && trackpad {
+        let sliding = self.motion(now).is_some();
+        if (trackpad && self.latched) || (!trackpad && sliding && !released) {
             return 0;
         }
         self.pull = (self.pull + pixels).clamp(-THRESHOLD, THRESHOLD);
         if self.pull.abs() >= THRESHOLD {
             self.latched = true;
-            return self.pull.signum() as i32;
+            let direction = self.pull.signum() as i32;
+            // A fresh swipe can finish before the previous slide settles.
+            // Retain just one intent, never a backlog of momentum events.
+            if sliding && let Some(slide) = &mut self.slide {
+                slide.queued = Some(direction);
+                self.pull = 0.;
+                return 0;
+            }
+            return direction;
         }
         0
+    }
+    fn take_queued(&mut self, now: Instant) -> Option<i32> {
+        if self.motion(now).is_none() {
+            self.slide.take()?.queued
+        } else {
+            None
+        }
     }
     fn step(&mut self, step: i32, now: Instant, reduced: bool) -> bool {
         let target = self
@@ -82,6 +104,7 @@ impl Deck {
             from: self.current,
             at: now,
             initial: self.nudge(now),
+            queued: None,
         });
         self.current = target;
         self.pull = 0.;
@@ -181,7 +204,19 @@ impl Session {
         {
             return;
         }
-        let delta = event.delta.pixel_delta(px(24.));
+        // AppKit can start a second gesture before momentum from the first
+        // has gone quiet. A new finger contact always re-arms the shelf.
+        if matches!(
+            event.touch_phase,
+            gpui::TouchPhase::Started | gpui::TouchPhase::Cancelled
+        ) {
+            self.discovery.deck.begin_gesture();
+        }
+        if event.touch_phase == gpui::TouchPhase::Cancelled {
+            return;
+        }
+        // One discrete wheel notch should also advance a shelf.
+        let delta = event.delta.pixel_delta(px(THRESHOLD));
         if delta.y.abs() <= delta.x.abs() {
             return;
         }
@@ -239,10 +274,22 @@ impl Session {
             .overflow_hidden()
             .text_color(gpui::white())
             .child(self.category_background(t, motion));
-        if motion.is_some() || nudge.abs() > 0.0001 {
+        if motion.is_some()
+            || nudge.abs() > 0.0001
+            || d.deck.slide.is_some_and(|s| s.queued.is_some())
+        {
             let owner = cx.weak_entity();
             w.on_next_frame(move |_, cx| {
-                let _ = owner.update(cx, |_, cx| cx.notify());
+                let _ = owner.update(cx, |v, cx| {
+                    if let Some(step) = v.discovery.deck.take_queued(Instant::now())
+                        && !v.reel.active()
+                        && v.discovery.showdown.is_none()
+                        && v.shell.overlays().top(cx).is_none()
+                    {
+                        v.change_shelf(step, cx);
+                    }
+                    cx.notify();
+                });
             });
         }
         let mut offset = nudge;
@@ -344,7 +391,10 @@ impl Session {
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(gpui::white().opacity(0.86))
-                        .child(meta(self, e)),
+                        .child({
+                            let (text, len) = meta(self, e);
+                            ratings::highlighted(text, len, false)
+                        }),
                 )
                 .child(
                     div()
@@ -449,6 +499,52 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn fresh_gestures_advance_twice_without_moving_the_pointer(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::discovery::tests::populated(cx);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        draw(cx);
+        draw(cx);
+        let position = cx.debug_bounds("browse-canvas").unwrap().center();
+        cx.simulate_mouse_move(position, None, Default::default());
+        let scroll = |cx: &mut gpui::VisualTestContext, phase, distance: f32| {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(gpui::point(px(0.), px(-distance))),
+                modifiers: Default::default(),
+                touch_phase: phase,
+                source: gpui::ScrollSource::Pointer,
+            });
+            draw(cx);
+        };
+        for current in [1, 2] {
+            scroll(cx, gpui::TouchPhase::Started, 0.);
+            scroll(cx, gpui::TouchPhase::Moved, 80.);
+            scroll(cx, gpui::TouchPhase::Ended, 0.);
+            scroll(cx, gpui::TouchPhase::Moved, 70.);
+            assert_eq!(view.read_with(cx, |v, _| v.discovery.deck.current), current);
+        }
+    }
+
+    #[test]
+    fn second_swipe_during_slide_advances_once_after_settling() {
+        let mut deck = Deck::default();
+        let now = Instant::now();
+        assert_eq!(deck.wheel(80., now, true), 1);
+        assert!(deck.step(1, now, false));
+        let mid = now + Duration::from_millis(100);
+        assert_eq!(deck.wheel(100., mid, true), 0);
+        assert!(deck.slide.unwrap().queued.is_none());
+        deck.begin_gesture();
+        assert_eq!(deck.wheel(90., mid, true), 0);
+        assert_eq!(deck.wheel(90., mid, true), 0);
+        assert_eq!(deck.take_queued(mid), None);
+        let settled = now + Duration::from_millis(320);
+        assert_eq!(deck.take_queued(settled), Some(1));
+        assert_eq!(deck.take_queued(settled), None);
+    }
+
     #[test]
     fn resistance_slide_reversal_and_reduced_motion() {
         let mut deck = Deck::default();

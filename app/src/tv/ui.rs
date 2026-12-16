@@ -356,7 +356,7 @@ impl Session {
         } else if narrow {
             112.
         } else {
-            198.
+            158.
         };
         let poster_h = poster_w * 1.5;
 
@@ -451,6 +451,7 @@ impl Session {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(14.5))
+                        .text_color(ratings::gold(false))
                         .child(rating),
                 )
             });
@@ -585,8 +586,8 @@ impl Session {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(if narrow { 14. } else { 24. }))
-            .pb(px(if compact { 18. } else { 30. }))
+            .gap(px(if narrow { 10. } else { 16. }))
+            .pb(px(if compact { 12. } else { 18. }))
             .child(
                 div()
                     .absolute()
@@ -616,6 +617,7 @@ impl Session {
                         .render(),
                     ),
             )
+            .debug_selector(|| "series-hero".into())
             .child(self.series_navigation(scene, cx))
             .child(
                 div()
@@ -760,9 +762,9 @@ impl Session {
             .flatten();
 
         let (horizontal, thumb_w, thumb_h, compact_thumb) = if !compact && width >= 720. {
-            (true, Some(224.), 126., false)
-        } else if !compact && width >= 520. {
             (true, Some(176.), 99., false)
+        } else if !compact && width >= 520. {
+            (true, Some(144.), 81., false)
         } else if compact && width >= 360. {
             (true, Some(120.), 68., true)
         } else {
@@ -787,12 +789,17 @@ impl Session {
             &ep.premiere
         });
         let meta = join_meta(&[&air_date, &ep.runtime, &ep.rating]);
+        let rating_len = if ep.score().is_some() || ep.critic_score.is_some() {
+            ep.rating.len()
+        } else {
+            0
+        };
 
         let status_pill = if ep.resume > 0.0 {
             Some(
                 HikStatusPill::new(
                     format!("ep-status-{generation}-{}", ep.id),
-                    format!("Resume {}", watch::time(ep.resume)),
+                    format!("{:.0}% watched", progress_pct.unwrap_or_default()),
                 )
                 .tone(StatusTone::Accent),
             )
@@ -862,7 +869,11 @@ impl Session {
             };
             HikButton::new(
                 format!("ep-reveal-{generation}-{}", ep.id),
-                if hidden { "Reveal" } else { "Hide" },
+                if hidden {
+                    "Reveal spoilers"
+                } else {
+                    "Hide spoilers"
+                },
             )
             .small(true)
             .aria_label(reveal_aria)
@@ -874,13 +885,7 @@ impl Session {
             .on_click(cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id, cx)))
         });
 
-        let summary_el = if hidden {
-            div()
-                .text_size(px(12.5))
-                .line_height(px(18.))
-                .text_color(t.text_muted)
-                .child("Summary hidden to avoid spoilers.")
-        } else if !ep.overview.trim().is_empty() {
+        let summary_el = if !ep.overview.trim().is_empty() {
             div()
                 .text_size(px(13.))
                 .line_height(px(19.5))
@@ -907,39 +912,11 @@ impl Session {
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(t.text_secondary)
-                        .child(meta),
+                        .child(ratings::highlighted(meta, rating_len, t.id.is_light())),
                 )
             });
 
-        if let Some(pct) = progress_pct {
-            details_col = details_col.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        HikProgressBar::new(
-                            format!("ep-progress-{generation}-{}", ep.id),
-                            format!("{code} {title} progress"),
-                        )
-                        .value(pct)
-                        .active(false),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .child(format!(
-                                "{} of {}  ·  {pct:.0}% watched",
-                                watch::time(ep.resume),
-                                watch::time(ep.duration),
-                            )),
-                    ),
-            );
-        }
-
-        details_col = details_col.child(summary_el).child(
+        details_col = details_col.when(!hidden, |el| el.child(summary_el)).child(
             div()
                 .w_full()
                 .pt(px(2.))
@@ -979,7 +956,13 @@ impl Session {
     }
 
     fn episodes_section(&self, scene: &SeriesScene, t: &HikTheme, cx: &Context<Self>) -> Div {
-        let mut section = div().w_full().flex().flex_col().gap(px(14.));
+        let mut section = div()
+            .debug_selector(|| "series-episodes".into())
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(12.));
 
         if scene.loading_series {
             return section.child(
@@ -1106,13 +1089,14 @@ impl Session {
 
         let body = div()
             .id("series")
+            .debug_selector(|| "series-page".into())
             .role(gpui::Role::Group)
             .aria_label(format!("{} episodes", scene.series.title))
             .relative()
-            .w_full()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(10.))
             .text_color(t.text_primary)
             .child(self.series_probe(scene, cx))
             .child(self.series_hero(scene, &t, w, cx))

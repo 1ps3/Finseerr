@@ -79,7 +79,7 @@ impl Preview<'_> {
                             .px(px(9.))
                             .py(px(4.))
                             .bg(gpui::black().opacity(0.84))
-                            .text_color(gpui::white())
+                            .text_color(crate::ratings::gold(false))
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(label)

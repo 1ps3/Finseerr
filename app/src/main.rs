@@ -7,6 +7,7 @@ mod catalog;
 mod cinema;
 mod connect;
 mod curtains;
+mod decimal_stepper;
 mod details;
 mod discovery;
 mod jellyfin;
@@ -518,7 +519,7 @@ impl Session {
     }
 
     fn warning(&self, cx: &Context<Self>) -> Option<HikBanner> {
-        if self.page == PageId::Sources {
+        if matches!(self.page, PageId::Sources | PageId::Request) {
             return None;
         }
         self.warning_banner(cx)
@@ -581,6 +582,9 @@ impl Render for Session {
         if self.page == PageId::Sources && !self.sources_open() && !self.quitting {
             self.close_sources(window, cx);
         }
+        if self.request_closed() && !self.quitting {
+            self.finish_request_review(window, cx);
+        }
         let displayed = self.displayed_page();
         self.refresh_ratings(displayed, window, cx);
         if displayed == PageId::Player
@@ -639,8 +643,7 @@ impl Render for Session {
                     .into_any_element(),
                 PageId::Details => self.details_screen(&t, window, cx).into_any_element(),
                 PageId::Series => self.series_screen(window, cx).into_any_element(),
-                PageId::Request => self.request_screen(&t, cx).into_any_element(),
-                PageId::Player | PageId::Sources => unreachable!(),
+                PageId::Request | PageId::Player | PageId::Sources => unreachable!(),
             };
             ShellContent::new(
                 div()
@@ -687,8 +690,7 @@ impl Render for Session {
                         content.sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
                     }
                 }
-                PageId::Request => ShellContent::new(self.request_screen(&t, cx))
-                    .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence)),
+                PageId::Request => unreachable!(),
                 PageId::Tickets => self
                     .ticket_screen(&t, window, cx)
                     .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))

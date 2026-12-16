@@ -100,7 +100,7 @@ const AUDIO_AND_SUBTITLES: &[ShortcutEntry] = &[
         keys: &["C"],
     },
     ShortcutEntry {
-        label: "Playback options",
+        label: "Playback speed",
         keys: &["P"],
     },
 ];
@@ -509,7 +509,7 @@ impl Session {
         cx.notify();
     }
 
-    fn set_speed_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+    pub(super) fn set_speed_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
         let speed = f64::from(percent) / 100.;
         if let Some(engine) = &self.watch.engine {
             engine.speed(speed);

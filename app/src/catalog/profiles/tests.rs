@@ -778,3 +778,95 @@ fn tv_request_preserves_season_confirmation_and_supports_sonarr_profiles(cx: &mu
         })
     );
 }
+
+#[gpui::test]
+fn request_dialog_keeps_details_mounted_and_dismisses_without_posting(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let server = MockServer::start(0, |line, _| {
+        if line.starts_with("GET /seerr/api/v1/movie/8 ") {
+            (200, "", json!({"id": 8, "title": "Film"}))
+        } else {
+            (404, "", json!({}))
+        }
+    });
+    attach(&view, cx, &server.url, "Server 0");
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|w, app| view.update(app, |v, cx| v.open_pick(8, false, None, w, cx)));
+    draw(cx);
+    for close in ["escape", "backdrop", "cancel"] {
+        let before = cx.debug_bounds("detail-request").expect("Request button");
+        click(cx, "detail-request");
+        assert!(
+            view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)
+                && v.displayed_page() == PageId::Details)
+        );
+        let card = cx.debug_bounds("review-request").unwrap();
+        assert!(card.size.width <= px(528.));
+        assert_eq!(cx.debug_bounds("detail-request"), Some(before));
+        if close == "cancel" {
+            cx.simulate_resize(COMPACT_SIZE);
+            draw(cx);
+            let panel = cx.debug_bounds("review-request").unwrap();
+            let confirm = cx.debug_bounds("request-confirm").unwrap();
+            assert!(panel.top() >= px(0.) && panel.bottom() <= COMPACT_SIZE.height);
+            assert!(confirm.right() <= COMPACT_SIZE.width && confirm.bottom() <= panel.bottom());
+            cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+            draw(cx);
+        }
+        match close {
+            "escape" => cx.simulate_keystrokes("escape"),
+            "backdrop" => cx.simulate_click(gpui::point(px(30.), px(96.)), Default::default()),
+            _ => click(cx, "request-cancel"),
+        }
+        draw(cx);
+        assert!(cx.debug_bounds("review-request").is_none());
+        assert_eq!(cx.debug_bounds("detail-request"), Some(before));
+        assert!(view.read_with(cx, |v, app| v.page == PageId::Details
+            && v.catalog.pending.is_none()
+            && !v.shell.overlays().has_modal(app)));
+    }
+    assert!(
+        server
+            .finish()
+            .iter()
+            .all(|(line, _)| !line.starts_with("POST /seerr/api/v1/request "))
+    );
+}
+
+#[gpui::test]
+fn request_failure_can_retry_in_place_and_success_restores_details(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let failed = AtomicBool::new(false);
+    let server = MockServer::start(0, move |line, _| {
+        if line.starts_with("GET /seerr/api/v1/movie/8 ") {
+            (200, "", json!({"id": 8, "title": "Film"}))
+        } else if line.starts_with("POST /seerr/api/v1/request ") {
+            if failed.swap(true, Ordering::Relaxed) {
+                (201, "", json!({"id": 500}))
+            } else {
+                (500, "", json!({}))
+            }
+        } else {
+            (404, "", json!({}))
+        }
+    });
+    attach(&view, cx, &server.url, "Server 0");
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|w, app| view.update(app, |v, cx| v.open_pick(8, false, None, w, cx)));
+    draw(cx);
+    click(cx, "detail-request");
+    click(cx, "request-confirm");
+    assert!(cx.debug_bounds("request-error").is_some());
+    assert!(
+        view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)
+            && v.catalog.sent.is_empty())
+    );
+    click(cx, "request-confirm");
+    assert!(cx.debug_bounds("review-request").is_none());
+    assert!(cx.debug_bounds("detail-status").is_some());
+    assert!(view.read_with(cx, |v, app| v.page == PageId::Details
+        && v.catalog.sent.contains_key(&(0, false, 8))
+        && !v.shell.overlays().has_modal(app)));
+    cx.update(|w, app| assert!(w.focused(app).is_some_and(|f| f.is_rendered(w))));
+    server.finish();
+}

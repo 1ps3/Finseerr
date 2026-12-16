@@ -184,3 +184,23 @@ fn genuine_scores_keep_their_source_and_scale() {
     assert_eq!(invalid.badge(false, None, Some(7.1)).unwrap(), "TMDB  7.1");
     assert_eq!(invalid.both("Community  7.1"), "Community  7.1");
 }
+
+/// Warm gold on dark artwork, darker ochre on light cards for legibility.
+pub(crate) fn gold(light: bool) -> gpui::Hsla {
+    gpui::rgb(if light { 0x815600 } else { 0xffd36b }).into()
+}
+
+pub(crate) fn highlighted(text: String, score_len: usize, light: bool) -> gpui::StyledText {
+    let end = text.len();
+    let highlight = (score_len > 0).then(|| {
+        (
+            end - score_len..end,
+            gpui::HighlightStyle {
+                color: Some(gold(light)),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )
+    });
+    gpui::StyledText::new(text).with_highlights(highlight)
+}

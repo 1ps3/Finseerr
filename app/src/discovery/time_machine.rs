@@ -224,7 +224,7 @@ mod tests {
         let (view, cx) = crate::tests::setup(cx);
         let prior = Filters {
             kind: "tv".into(),
-            rating: 75,
+            rating: Some(750),
             from: 1990,
             until: 2000,
             ..Default::default()

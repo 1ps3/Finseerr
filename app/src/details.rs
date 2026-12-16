@@ -369,7 +369,13 @@ impl Session {
         let Some(scene) = self.details.pages.last() else {
             return self.back_to_library(w, cx);
         };
-        let (offset, focus) = (scene.offset, scene.focus.clone());
+        // A successful movie request can replace its trigger with a status pill.
+        let focus = scene.focus.clone().filter(|handle| {
+            handle != &self.details.primary
+                || !matches!(scene.view.as_ref().map(|v| &v.action),
+                    Some(Action::Request(r)) if !r.tv && self.catalog.requested_everywhere(r))
+        });
+        let offset = scene.offset;
         self.go(PageId::Details, cx);
         self.restore_filters(cx);
         self.shell.canvas_scroll().set_offset(offset);

@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn surprise_uses_strict_grid_predicate_and_never_relaxes_a_filter() {
         let mut filters = Filters {
-            rating: 75,
+            rating: Some(750),
             ..Filters::default()
         };
         filters.genres[10] = genre::Choice::Must;

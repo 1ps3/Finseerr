@@ -112,11 +112,29 @@ impl Session {
             .flex()
             .flex_col();
         if let Some(scroll) = scroll {
+            let library = self.displayed_page() == PageId::Library;
+            let toolbar_height = if self.discovery.width < 730. {
+                81.
+            } else {
+                36.
+            } + if compact { 10. } else { 29. };
             let grid = HikScrollArea::new("browse-results", scroll)
                 .fade_bg(t.bg_canvas)
                 .corner_radius(px(layout.canvas_radius))
-                .padding_trbl(px(10.), px(inset), px(24.), px(inset))
+                .padding_trbl(
+                    px(10. + if library { toolbar_height } else { 0. }),
+                    px(inset),
+                    px(24.),
+                    px(inset),
+                )
                 .content(body);
+            if library {
+                return stage.child(
+                    surface
+                        .child(grid)
+                        .child(header.absolute().top_0().left_0().right_0()),
+                );
+            }
             stage = stage.child(
                 surface
                     .child(header)

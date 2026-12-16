@@ -582,7 +582,6 @@ impl Session {
                         if v.sync_watch_stats() {
                             cx.notify();
                         }
-                        let previous = v.watch.state.tracks.clone();
                         let playing = v.watch.tick(w, cx);
                         let watch = &v.watch;
                         let running = if watch.screening.pre_show() {
@@ -603,14 +602,6 @@ impl Session {
                         );
                         if playing && v.watch.restore_subtitles && v.watch.image.is_some() {
                             v.restore_captions(cx);
-                        }
-                        let current = &v.watch.state.tracks;
-                        if v.media.open()
-                            && !Arc::ptr_eq(&previous, current)
-                            && (previous.subtitles != current.subtitles
-                                || previous.audio != current.audio)
-                        {
-                            v.sync_track_fields(w, cx);
                         }
                         let state = &v.watch.state;
                         if !v.watch.screening.pre_show()
@@ -834,24 +825,31 @@ impl Session {
 
     fn player_footer(&self, compact: bool, w: &Window, cx: &Context<Self>) -> gpui::Div {
         let watch = &self.watch;
-        let stamp = div()
-            .text_size(px(12.))
-            .font_weight(FontWeight::MEDIUM)
-            .child(format!(
-                "{} / {}",
-                time(watch.state.position),
-                time(watch.state.duration)
-            ));
+        let stamp = || {
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!(
+                    "{} / {}",
+                    time(watch.state.position),
+                    time(watch.state.duration)
+                ))
+        };
         let volume = self.volume_control(compact, w, cx);
-        let scrub = div().flex_1().min_w_0().child(watch.seek.clone());
         let bar = div().w_full().flex().items_center();
         if compact {
-            return bar
-                .gap(px(10.))
-                .child(stamp)
-                .child(scrub)
-                .child(volume)
-                .child(self.playback_options_button(cx));
+            return div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .child(watch.seek.clone())
+                .child(
+                    bar.gap(px(6.))
+                        .child(stamp())
+                        .child(div().flex_1())
+                        .child(volume)
+                        .child(self.media_buttons(cx)),
+                );
         }
         let fullscreen = crate::platform::fullscreen(w);
         let expand = Transport::new(
@@ -874,6 +872,7 @@ impl Session {
         }));
         let prev = watch.chapter(false);
         let next = watch.chapter(true);
+        let narrow = w.viewport_size().width < px(760.);
         let mut buttons = bar.gap(px(4.)).child(watch.toggle_button("lower-play", cx));
         if !watch.chapters.is_empty() {
             buttons = buttons
@@ -904,9 +903,9 @@ impl Session {
                     .on_click(cx.listener(|v, _, _, cx| v.skip(30., cx))),
             )
             .child(volume)
-            .child(stamp.ml(px(10.)))
+            .when(!narrow, |row| row.child(stamp().ml(px(10.))))
             .child(div().flex_1().min_w_0())
-            .child(self.playback_options_button(cx))
+            .child(self.media_buttons(cx))
             .child(
                 Transport::new(
                     "stats-toggle",
@@ -925,7 +924,15 @@ impl Session {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(watch.seek.clone())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .when(narrow, |row| row.child(stamp()))
+                    .child(div().flex_1().min_w_0().child(watch.seek.clone())),
+            )
             .child(buttons)
     }
 
@@ -982,7 +989,8 @@ impl Session {
                 )
                 .into_any_element();
         }
-        let controls = watch.state.paused
+        let controls = self.media.open()
+            || watch.state.paused
             || watch.state.buffering
             || Instant::now() < watch.controls_until
             || watch.seek.read(cx).dragging()

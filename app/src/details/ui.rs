@@ -504,6 +504,7 @@ impl Session {
                 tile.acting.as_deref()
             }
             .unwrap_or("");
+            let mut score_len = 0;
             let info = if cast {
                 role.to_owned()
             } else {
@@ -526,6 +527,7 @@ impl Session {
                     _ => None,
                 };
                 if let Some(score) = score {
+                    score_len = score.len();
                     fields.push(score);
                 }
                 fields.join("  ·  ")
@@ -564,7 +566,18 @@ impl Session {
                         .truncate(),
                     )
                 })
-                .child(muted(info.clone(), t).truncate());
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(t.text_secondary)
+                        .truncate()
+                        .child(ratings::highlighted(
+                            info.clone(),
+                            score_len,
+                            t.id.is_light(),
+                        )),
+                );
             let target = tile.to.clone();
             let mut label = format!("{} {} {}", tile.name, info, if profile { role } else { "" });
             if !cast && tile.owned() {

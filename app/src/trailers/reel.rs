@@ -1026,7 +1026,7 @@ mod tests {
         let mock = MockSeerr::start(movies);
         let cancel = AtomicBool::new(false);
 
-        // Verification challenge stops immediately with a reel-only error.
+        // A challenge on one batch leaves the next candidates available.
         let err = select_reel(
             &mock.seerr,
             1989,
@@ -1046,7 +1046,7 @@ mod tests {
         .unwrap();
         assert!(err.contains("sign-in verification"));
         assert_reel_only_error(&err);
-        assert!(mock.movie_calls().len() <= 3);
+        assert_eq!(mock.movie_calls().len(), 6);
 
         // Cancellation mid-run returns an empty Ok without error.
         let cancelled = select_reel(

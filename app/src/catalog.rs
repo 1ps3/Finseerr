@@ -1,6 +1,11 @@
-//! Independent Seerr connections. A request is only posted from its confirmation page.
+//! Independent Seerr connections. A request is only posted from its confirmation dialog.
 use super::*;
 use crate::seerr::Seerr;
+use gpui::ScrollHandle;
+use hik_gpui::foundation::{
+    focus::FocusTrap,
+    overlay::{Layer, OverlayKind, Panel},
+};
 use hik_gpui::settings::{SettingsCategory, SettingsControl, SettingsRow};
 use std::collections::HashMap;
 mod profiles;
@@ -42,6 +47,15 @@ pub struct Request {
     pub tv: bool,
 }
 
+struct ReviewDialog {
+    scroll: ScrollHandle,
+    refresh: FocusHandle,
+    retry: FocusHandle,
+    cancel: FocusHandle,
+    confirm: FocusHandle,
+    sending: FocusHandle,
+}
+
 pub struct Catalog {
     pub connections: Vec<Connection>,
     pub active: usize,
@@ -58,6 +72,7 @@ pub struct Catalog {
     changed: bool,
     pending: Option<Request>,
     from_series: bool,
+    dialog: std::rc::Weak<ReviewDialog>,
     seasons: Option<SeasonPicker>,
     profiles: ProfileControls,
     sent: HashMap<(usize, bool, u64), Vec<u32>>,
@@ -95,6 +110,10 @@ impl Catalog {
         });
         cx.subscribe_in(&destination, window, |v, _, _: &SelectChanged, w, cx| {
             if v.page == PageId::Request {
+                v.error = None;
+                if let Some(dialog) = v.catalog.dialog.upgrade() {
+                    dialog.scroll.set_offset(Default::default());
+                }
                 v.refresh_seasons(w, cx);
                 v.refresh_profiles(w, cx);
             }
@@ -124,6 +143,7 @@ impl Catalog {
             changed: false,
             pending: None,
             from_series: false,
+            dialog: Default::default(),
             seasons: None,
             profiles: ProfileControls::new(shell, cx),
             sent: HashMap::new(),
@@ -194,6 +214,7 @@ impl Catalog {
     pub fn clear_review(&mut self) {
         self.pending = None;
         self.from_series = false;
+        self.dialog = Default::default();
         self.seasons = None;
         self.profiles.reset();
     }
@@ -203,6 +224,7 @@ impl Session {
     pub fn review_request(&mut self, r: Request, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || !(self.page == PageId::Details || (self.page == PageId::Series && r.tv))
+            || self.shell.overlays().has_modal(cx)
             || self.catalog.connections.is_empty()
         {
             return;
@@ -233,12 +255,56 @@ impl Session {
         } else {
             self.remember_scene(w, cx);
         }
-        self.go(PageId::Request, cx);
-        w.focus(&self.catalog.destination.focus_handle(cx), cx);
+        let dialog = Rc::new(ReviewDialog {
+            scroll: ScrollHandle::new(),
+            refresh: cx.focus_handle().tab_stop(true),
+            retry: cx.focus_handle().tab_stop(true),
+            cancel: cx.focus_handle().tab_stop(true),
+            confirm: cx.focus_handle().tab_stop(true),
+            sending: cx.focus_handle(),
+        });
+        self.catalog.dialog = Rc::downgrade(&dialog);
+        self.shell.overlays().clone().present(
+            Layer::new(
+                OverlayKind::Dialog,
+                self.catalog.destination.focus_handle(cx),
+                w.focused(cx),
+            ),
+            w,
+            cx,
+            move |v, _, w, cx| v.request_panel(&dialog, w, cx),
+        );
+        if self.catalog.dialog.strong_count() == 0 {
+            self.catalog.clear_review();
+            return;
+        }
+        // The parent stays mounted. Invalidate stale work without resetting its scroll.
+        self.epoch += 1;
+        self.page = PageId::Request;
+        self.error = None;
         self.refresh_seasons(w, cx);
         self.refresh_profiles(w, cx);
     }
+    pub(super) fn request_origin(&self) -> PageId {
+        if self.catalog.from_series && self.tv.is_open() {
+            PageId::Series
+        } else if self.details.is_open() {
+            PageId::Details
+        } else {
+            PageId::Library
+        }
+    }
+
+    pub(super) fn request_closed(&self) -> bool {
+        self.page == PageId::Request && self.catalog.dialog.strong_count() == 0
+    }
+
     pub(crate) fn finish_request_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog.dialog.strong_count() > 0
+            && self.shell.overlays().is_open(cx.entity_id(), cx)
+        {
+            self.shell.overlays().dismiss(w, cx);
+        }
         let series = self.catalog.from_series;
         self.catalog.clear_review();
         if series && self.tv.is_open() {
@@ -289,6 +355,9 @@ impl Session {
             s.set_disabled(true, w, cx);
         });
         self.catalog.profiles.set_busy(true, w, cx);
+        if let Some(dialog) = self.catalog.dialog.upgrade() {
+            w.focus(&dialog.sending, cx);
+        }
         self.run(
             w,
             cx,
@@ -311,6 +380,10 @@ impl Session {
                     if let Some(picker) = &v.catalog.seasons {
                         picker.set_busy(false, cx);
                     }
+                    if let Some(dialog) = v.catalog.dialog.upgrade() {
+                        dialog.scroll.set_offset(Default::default());
+                    }
+                    w.focus(&v.catalog.destination.focus_handle(cx), cx);
                     v.fail(error, cx);
                     return;
                 }
@@ -322,7 +395,13 @@ impl Session {
         );
     }
 
-    pub fn request_screen(&self, t: &HikTheme, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn request_panel(&self, dialog: &ReviewDialog, w: &Window, cx: &Context<Self>) -> Panel {
+        let t = &HikUiState::snapshot(cx).theme;
+        let bg = if t.id.is_glass() {
+            t.bg_canvas
+        } else {
+            t.bg_card
+        };
         let r = self
             .catalog
             .pending
@@ -363,15 +442,44 @@ impl Session {
         } else {
             None
         };
+        let blocked = self.busy
+            || (r.tv && count == 0)
+            || (!r.tv
+                && destination_index
+                    .is_none_or(|i| self.catalog.sent.contains_key(&(i, false, r.id))));
+        let mut order = vec![];
+        if sending {
+            order.push(dialog.sending.clone());
+        } else {
+            order.push(self.catalog.destination.focus_handle(cx));
+            if r.tv && !self.busy {
+                order.push(dialog.refresh.clone());
+                if let Some(picker) = &self.catalog.seasons {
+                    picker.append_focus(&mut order, cx);
+                }
+            }
+            self.catalog
+                .profiles
+                .append_focus(&mut order, &dialog.retry, cx);
+            order.push(dialog.cancel.clone());
+            if !blocked {
+                order.push(dialog.confirm.clone());
+            }
+        }
         let review = div()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .max_w(px(500.))
+            .w_full()
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|msg| HikBanner::new("request-error", msg.clone()).tone(BannerTone::Warn)),
+            )
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(22.))
+                    .text_size(px(18.))
                     .child(r.title.clone()),
             )
             .child(
@@ -386,16 +494,71 @@ impl Session {
                     })
                     .child(self.catalog.destination.clone()),
             )
-            .when(r.tv, |el| el.child(self.season_choices(t, cx)))
-            .children(self.profile_choices(t, cx))
+            .when(r.tv, |el| {
+                el.child(self.season_choices(t, &dialog.refresh, cx))
+            })
+            .children(self.profile_choices(t, &dialog.retry, cx))
             .when_some(summary, |el, summary| {
                 el.child(div().font_weight(FontWeight::MEDIUM).child(summary))
+            });
+        let card = div()
+            .id("review-request")
+            .debug_selector(|| "review-request".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Review request")
+            .w_full()
+            .max_w(px(528.))
+            .flex()
+            .flex_col()
+            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(bg)
+            .text_color(t.text_primary)
+            .shadow(t.float_shadows())
+            .when(sending, |el| {
+                // A submitted POST cannot be cancelled by dismissing its dialog.
+                el.track_focus(&dialog.sending)
+                    .capture_key_down(|e, _, cx| {
+                        if e.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_mouse_down_out(|_, _, cx| cx.stop_propagation())
             })
-            .children(self.warning(cx))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child("Review request"),
+            )
+            .child(
+                HikScrollArea::new("request-body", &dialog.scroll)
+                    .max_height(px(
+                        (w.viewport_size().height.as_f32() - 150.).clamp(80., 510.)
+                    ))
+                    .padding_trbl(px(14.), px(18.), px(14.), px(18.))
+                    .fade_bg(bg)
+                    .consume_boundary_scroll(true)
+                    .content(review),
+            )
             .child(
                 Page::row()
+                    .flex_none()
+                    .justify_end()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(t.border)
                     .child(
                         HikButton::new("request-cancel", "Cancel")
+                            .track_focus(&dialog.cancel)
                             .disabled(sending)
                             .on_click(cx.listener(|v, _, w, cx| v.detail_back(w, cx))),
                     )
@@ -413,22 +576,11 @@ impl Session {
                             },
                         )
                         .variant(ButtonVariant::PrimaryCta)
-                        .disabled(
-                            self.busy
-                                || (r.tv && count == 0)
-                                || (!r.tv
-                                    && destination_index.is_none_or(|i| {
-                                        self.catalog.sent.contains_key(&(i, false, r.id))
-                                    })),
-                        )
+                        .track_focus(&dialog.confirm)
+                        .disabled(blocked)
                         .on_click(cx.listener(|v, _, w, cx| v.send_request(w, cx))),
                     ),
             );
-        Page::new(
-            "review-request",
-            "Review request",
-            PageHeader::new("Review request"),
-        )
-        .content(review, t)
+        Panel::new(card, FocusTrap::new(order))
     }
 }

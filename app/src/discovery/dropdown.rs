@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn genre_and_nested_select_actions_keep_the_panel_open(cx: &mut TestAppContext) {
+    fn genre_and_decimal_stepper_actions_keep_the_panel_open(cx: &mut TestAppContext) {
         let (view, cx) = setup(cx);
         let p = cx.debug_bounds("genre-10").unwrap().center();
         cx.simulate_mouse_down(p, MouseButton::Right, Default::default());
@@ -272,11 +272,24 @@ mod tests {
             view.read_with(cx, |v, _| v.discovery.local_controls.genres[10]),
             genre::Choice::Exclude
         );
-        click(cx, "discover-rating");
-        wait(cx);
-        click(cx, "select-item-1");
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.discovery.local_controls.rating.set("6.25", cx)
+            })
+        });
+        click(cx, "discover-rating-plus");
         assert!(view.read_with(cx, |v, app| v.filters_open()
-            && v.discovery.local_controls.read(app).unwrap().rating == 5));
+            && v.discovery.local_controls.read(app).unwrap().rating == Some(725)));
+        click(cx, "discover-rating-minus");
+        assert_eq!(
+            view.read_with(cx, |v, app| v
+                .discovery
+                .local_controls
+                .read(app)
+                .unwrap()
+                .rating),
+            Some(625)
+        );
         cx.simulate_keystrokes("escape");
         draw(cx);
         cx.update(|w, app| {

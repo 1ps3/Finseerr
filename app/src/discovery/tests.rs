@@ -227,7 +227,7 @@ fn library_and_discovery_keep_independent_choices(cx: &mut gpui::TestAppContext)
         assert!(!bounds.matches_movie(&film));
         bounds.min=90;
         assert!(bounds.matches_movie(&film));
-        bounds.rating=81;
+        bounds.rating=Some(810);
         assert!(!bounds.matches_movie(&film));
     }));
 }
@@ -269,9 +269,7 @@ impl Session {
             }
             53 => {
                 self.set_genre(10, genre::Choice::Must, cx);
-                self.discovery.controls.selectors[3]
-                    .1
-                    .update(cx, |s, cx| s.set_by_value("75", cx));
+                self.discovery.controls.rating.set("7.5", cx);
                 self.apply_filters(false, w, cx);
             }
             54 => {
@@ -305,7 +303,7 @@ impl Session {
             }
             57 => {
                 assert!(self.page == PageId::Discovery);
-                assert_eq!(self.discovery.applied.rating, 75);
+                assert_eq!(self.discovery.applied.rating, Some(750));
                 self.discovery_play((0, 0), w, cx);
             }
             58 => {

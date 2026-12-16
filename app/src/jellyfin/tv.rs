@@ -59,6 +59,30 @@ pub(super) fn episode_display_name(v: &Value, episode: &Movie) -> String {
     }
 }
 
+impl Movie {
+    pub(crate) fn merge_series_details(&mut self, details: Movie) {
+        // A sparse item response should not replace useful library metadata.
+        self.has_poster |= details.has_poster;
+        self.score = details.score.or(self.score);
+        self.critic_score = details.critic_score.or(self.critic_score);
+        if !details.year.is_empty() {
+            self.year = details.year;
+        }
+        if !details.overview.trim().is_empty() {
+            self.overview = details.overview;
+        }
+    }
+}
+
+fn episode_belongs(item: &Value, series_id: &str) -> bool {
+    let parent = field(item, "SeriesId");
+    matches!(field(item, "Type"), "" | "Episode")
+        && !field(item, "LocationType").eq_ignore_ascii_case("Virtual")
+        && item["IsVirtualItem"] != true
+        && item["IsMissing"] != true
+        && (parent.is_empty() || id_matches(parent, series_id))
+}
+
 impl Server {
     pub fn seasons(&self, series_id: &str) -> Result<Vec<Season>, String> {
         if !valid_id(series_id) {
@@ -112,6 +136,56 @@ impl Server {
                 number,
             });
         }
+        // A series can have playable files even when every season container
+        // is virtual. Recover the season index from the user's real episodes.
+        if seasons.is_empty() {
+            let reply = data(
+                self.api
+                    .request(Method::GET, &format!("Shows/{series_id}/Episodes"))
+                    .query(&[
+                        ("UserId", self.user.as_str()),
+                        ("IsMissing", "false"),
+                        ("EnableImages", "false"),
+                        ("EnableUserData", "false"),
+                    ]),
+            )?;
+            let mut numbers = HashSet::new();
+            for item in reply["Items"].as_array().ok_or(INVALID)? {
+                if !episode_belongs(item, series_id) || !valid_id(field(item, "Id")) {
+                    continue;
+                }
+                let season_id = field(item, "SeasonId");
+                let number = item["ParentIndexNumber"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok());
+                if number.is_none() && !valid_id(season_id) {
+                    continue;
+                }
+                let n = number.unwrap_or_default();
+                if number.is_some() && !numbers.insert(n) {
+                    continue;
+                }
+                // ':' is outside the Jellyfin ID alphabet. Never send a local key as a server ID.
+                let id = if valid_id(season_id) {
+                    season_id.to_owned()
+                } else {
+                    format!("number:{n}")
+                };
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let name = match field(item, "SeasonName") {
+                    "" if n == 0 => "Specials".into(),
+                    "" => format!("Season {n}"),
+                    label => label.to_owned(),
+                };
+                seasons.push(Season {
+                    id,
+                    number: n,
+                    name,
+                });
+            }
+        }
         // Keep regular seasons (1, 2, ...) ahead of Specials (0) while preserving
         // server order within equal season numbers.
         seasons.sort_by_key(|season| (season.number == 0, season.number));
@@ -119,15 +193,23 @@ impl Server {
     }
 
     pub fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Movie>, String> {
-        if !valid_id(series_id) || !valid_id(season_id) {
+        let number = season_id
+            .strip_prefix("number:")
+            .and_then(|n| n.parse::<u32>().ok());
+        if !valid_id(series_id) || (!valid_id(season_id) && number.is_none()) {
             return Err(INVALID.into());
         }
+        let filter = if let Some(n) = number {
+            ("Season", n.to_string())
+        } else {
+            ("SeasonId", season_id.to_owned())
+        };
         let reply = data(
             self.api
                 .request(Method::GET, &format!("Shows/{series_id}/Episodes"))
                 .query(&[
                     ("UserId", self.user.as_str()),
-                    ("SeasonId", season_id),
+                    (filter.0, filter.1.as_str()),
                     ("Fields", MOVIE_FIELDS),
                     ("EnableUserData", "true"),
                     ("IsMissing", "false"),
@@ -137,17 +219,9 @@ impl Server {
         let mut seen = HashSet::new();
         let mut episodes = Vec::new();
         for item in items {
-            let kind = field(item, "Type");
-            if !kind.is_empty() && kind != "Episode" {
-                continue;
-            }
-            if field(item, "LocationType").eq_ignore_ascii_case("Virtual")
-                || item["IsVirtualItem"] == true
+            if !episode_belongs(item, series_id)
+                || number.is_some_and(|n| item["ParentIndexNumber"].as_u64() != Some(n as u64))
             {
-                continue;
-            }
-            let dto_series = field(item, "SeriesId");
-            if !dto_series.is_empty() && !id_matches(dto_series, series_id) {
                 continue;
             }
             let Ok(episode) = Movie::parse_episode(item, &self.id, Some(series_id)) else {
@@ -522,6 +596,36 @@ mod tests {
         let (path, params) = request_parts(&requests[2].0);
         assert_eq!(path, "/base/UserItems/Resume");
         assert_eq!(param(&params, "IncludeItemTypes"), "Movie,Episode");
+    }
+
+    #[test]
+    fn virtual_season_containers_recover_from_real_episodes_only() {
+        let episodes = json!({"Items":[
+            {"Id":"e3","SeriesId":"show","ParentIndexNumber":2,"SeasonId":"s2"},
+            {"Id":"e1","SeriesId":"show","ParentIndexNumber":1,"Name":"Pilot"},
+            {"Id":"e2","SeriesId":"show","ParentIndexNumber":1},
+            {"Id":"missing","ParentIndexNumber":3,"IsMissing":true},
+            {"Id":"virtual","ParentIndexNumber":4,"LocationType":"Virtual"},
+            {"Id":"wrong","SeriesId":"other","ParentIndexNumber":5}
+        ]});
+        let (server, worker) = connect(vec![
+            (
+                200,
+                json!({"Items":[{"Id":"s1","IndexNumber":1,"LocationType":"Virtual"}]}),
+            ),
+            (200, episodes.clone()),
+            (200, episodes),
+        ]);
+        let seasons = server.seasons("show").unwrap();
+        assert_eq!(seasons.len(), 2);
+        assert_eq!(seasons[0].name, "Season 1");
+        assert_eq!(seasons[1].id, "s2");
+        let eps = server.episodes("show", &seasons[0].id).unwrap();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].title, "Pilot");
+        let requests = worker.join().unwrap();
+        let (_, params) = request_parts(&requests[4].0);
+        assert_eq!(param(&params, "Season"), "1");
     }
 
     #[test]

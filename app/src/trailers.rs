@@ -58,9 +58,8 @@ struct Screening<'a> {
 
 impl Screening<'_> {
     fn stopped(&self) -> bool {
-        self.verification_required.load(Ordering::Relaxed)
-            || self.cancel.load(Ordering::Relaxed)
-            || Instant::now() >= self.deadline
+        // A challenge rejects that upload only. Keep other candidates and workers alive.
+        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 
     fn candidate(&self, raw: &Value) -> Option<Film> {
@@ -247,7 +246,7 @@ fn select(
     }
     if results.is_empty() {
         return Err(if screening.verification_required.load(Ordering::Relaxed) {
-            "YouTube asked for sign-in verification. Skipping trailers and starting the film."
+            "No playable trailer found after trying alternatives. YouTube requested sign-in."
         } else if tried == 0 {
             "No suitable regional trailers for this screening."
         } else {

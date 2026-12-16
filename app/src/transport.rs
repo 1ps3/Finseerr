@@ -46,6 +46,8 @@ pub struct Transport {
     icon: &'static [u8],
     position: Position,
     focus: Option<FocusHandle>,
+    anchor: Option<Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
+    active: bool,
     disabled: bool,
     action: Option<Activate>,
 }
@@ -61,6 +63,8 @@ impl Transport {
             icon,
             position: Position::Footer,
             focus: None,
+            anchor: None,
+            active: false,
             disabled: false,
             action: None,
         }
@@ -81,6 +85,16 @@ impl Transport {
         self
     }
 
+    pub fn popup(
+        mut self,
+        anchor: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+        active: bool,
+    ) -> Self {
+        self.anchor = Some(anchor);
+        self.active = active;
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -97,7 +111,7 @@ impl Transport {
 
 impl RenderOnce for Transport {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Use a monochrome video palette in both themes. The footer sits on
+        // Preserve neutral ink on video except for active options. The footer sits on
         // the player's gradient, while central controls need their own fill.
         let (diameter, mark, rest, hover, ink) = match self.position {
             Position::Centre { compact } => (
@@ -126,7 +140,14 @@ impl RenderOnce for Transport {
         } else {
             clear
         };
-        let ink = rgba(ink).into();
+        let ink = if self.active {
+            // Light themes can supply dark ink, but the player gradient is always dark.
+            let mut accent = ui.theme.slider_accent;
+            accent.l = accent.l.max(0.68);
+            accent
+        } else {
+            rgba(ink).into()
+        };
         let (appearance, pressed) = state.update(cx, |s, _| {
             let sample = s.motion.sample(
                 rgba(rest).into(),
@@ -193,7 +214,15 @@ impl RenderOnce for Transport {
             .flex_none()
             .relative()
             .block_mouse_except_scroll()
-            .child(face);
+            .child(face)
+            .when_some(self.anchor, |el, anchor| {
+                el.child(
+                    canvas(move |b, _, _| anchor.set(b), |_, _, _, _| ())
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                )
+            });
 
         if disabled {
             return button.opacity(0.45);

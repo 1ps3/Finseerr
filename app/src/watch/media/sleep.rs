@@ -50,6 +50,7 @@ pub(super) fn format_remaining(remaining: Duration) -> String {
 }
 
 struct ActiveTimer {
+    minutes: u32,
     screening_id: u64,
     token: u64,
     deadline: Instant,
@@ -85,12 +86,14 @@ impl SleepTimer {
         &mut self,
         screening_id: u64,
         token: u64,
+        minutes: u32,
         deadline: Instant,
         now: Instant,
         task: gpui::Task<()>,
     ) {
         let remaining = deadline.saturating_duration_since(now);
         self.active = Some(ActiveTimer {
+            minutes,
             screening_id,
             token,
             deadline,
@@ -156,10 +159,7 @@ impl Session {
         });
         self.media
             .sleep
-            .arm(screening_id, token, deadline, now, task);
-        self.media
-            .sleep_select
-            .update(cx, |s, cx| s.set_by_value(&minutes.to_string(), cx));
+            .arm(screening_id, token, minutes, deadline, now, task);
         cx.notify();
     }
 
@@ -195,9 +195,6 @@ impl Session {
 
     pub(super) fn clear_sleep_timer(&mut self, cx: &mut Context<Self>) {
         self.media.sleep.cancel();
-        self.media
-            .sleep_select
-            .update(cx, |s, cx| s.set_by_value(OFF_VALUE, cx));
         cx.notify();
     }
 
@@ -214,16 +211,19 @@ impl Session {
         self.media.sleep.is_active_for(self.watch.screening_id)
     }
 
-    pub(super) fn sync_sleep_timer_on_open(&mut self, cx: &mut Context<Self>) {
-        if !self
-            .media
+    pub(super) fn sync_sleep_timer_on_open(&mut self) {
+        self.media
             .sleep
-            .refresh_remaining(self.watch.screening_id, Instant::now())
-        {
-            self.media
-                .sleep_select
-                .update(cx, |s, cx| s.set_by_value(OFF_VALUE, cx));
-        }
+            .refresh_remaining(self.watch.screening_id, Instant::now());
+    }
+
+    pub(super) fn selected_timer(&self) -> String {
+        self.media
+            .sleep
+            .active
+            .as_ref()
+            .filter(|timer| timer.screening_id == self.watch.screening_id)
+            .map_or_else(|| OFF_VALUE.to_owned(), |timer| timer.minutes.to_string())
     }
 
     pub(super) fn sleep_timer_remaining_label(&self) -> Option<String> {
@@ -308,28 +308,26 @@ mod tests {
         };
         cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
         draw(cx);
-        cx.update(|w, app| view.update(app, |v, cx| v.show_media_panel(w, cx)));
+        cx.update(|w, app| view.update(app, |v, cx| v.show_media_panel(Menu::Timer, w, cx)));
         draw(cx);
 
         assert!(!view.read_with(cx, |v, _| v.sleep_timer_active()));
-        assert!(cx.debug_bounds("sleep-timer-cancel").is_none());
 
-        click(cx, "media-sleep-timer");
-        click(cx, "select-item-1");
+        click(cx, "timer-15");
         assert!(view.read_with(cx, |v, _| v.sleep_timer_active()));
         assert_eq!(
             view.read_with(cx, |v, _| v.sleep_timer_remaining_label()),
             Some("Pauses in 15 min".into())
         );
         assert!(cx.debug_bounds("sleep-timer-remaining").is_some());
-        assert!(cx.debug_bounds("sleep-timer-cancel").is_some());
+        assert!(cx.debug_bounds("timer-off").is_some());
 
         // Close, simulate 5 minutes passing, and reopen to confirm remaining updates on open.
         click(cx, "media-done");
         cx.update(|w, app| {
             view.update(app, |v, cx| {
                 v.media.sleep.rewind_deadline(Duration::from_secs(5 * 60));
-                v.show_media_panel(w, cx);
+                v.show_media_panel(Menu::Timer, w, cx);
             });
         });
         draw(cx);
@@ -342,18 +340,10 @@ mod tests {
             assert!(tree.contains("Pauses in 10 min"));
         });
 
-        // Cancel button clears the timer and resets the select to Off.
-        click(cx, "sleep-timer-cancel");
+        // Off clears the timer and resets the highlighted preset.
+        click(cx, "timer-off");
         assert!(!view.read_with(cx, |v, _| v.sleep_timer_active()));
-        assert!(cx.debug_bounds("sleep-timer-cancel").is_none());
-        let selected = view.read_with(cx, |v, app| {
-            v.media
-                .sleep_select
-                .read(app)
-                .selected()
-                .map(|item| item.value.to_string())
-        });
-        assert_eq!(selected.as_deref(), Some(OFF_VALUE));
+        assert_eq!(view.read_with(cx, |v, _| v.selected_timer()), OFF_VALUE);
 
         // Re-arm, advance screening_id, and confirm stale timer does not affect the new screening.
         cx.update(|_, app| {
@@ -382,14 +372,7 @@ mod tests {
             .advance_clock(Duration::from_secs(15 * 60 + 1));
         cx.run_until_parked();
         assert!(!view.read_with(cx, |v, _| v.sleep_timer_active()));
-        let selected = view.read_with(cx, |v, app| {
-            v.media
-                .sleep_select
-                .read(app)
-                .selected()
-                .map(|item| item.value.to_string())
-        });
-        assert_eq!(selected.as_deref(), Some(OFF_VALUE));
+        assert_eq!(view.read_with(cx, |v, _| v.selected_timer()), OFF_VALUE);
     }
 
     #[cfg(debug_assertions)]
@@ -401,7 +384,7 @@ mod tests {
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
         cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
         draw(cx);
-        cx.update(|w, app| view.update(app, |v, cx| v.show_media_panel(w, cx)));
+        cx.update(|w, app| view.update(app, |v, cx| v.show_media_panel(Menu::Audio, w, cx)));
         draw(cx);
 
         assert!(cx.debug_bounds("media-audio-delay").is_some());
@@ -454,7 +437,7 @@ mod tests {
         cx.update(|w, app| {
             view.update(app, |v, cx| {
                 v.arm_sleep_timer(45, cx);
-                v.show_media_panel(w, cx);
+                v.show_media_panel(Menu::Timer, w, cx);
             });
         });
         draw(cx);
@@ -463,7 +446,7 @@ mod tests {
         assert!(panel.size.width <= COMPACT_SIZE.width);
         assert!(panel.size.height <= COMPACT_SIZE.height);
         assert!(cx.debug_bounds("media-done").is_some());
-        assert!(cx.debug_bounds("media-sleep-timer").is_some());
-        assert!(cx.debug_bounds("sleep-timer-cancel").is_some());
+        assert!(cx.debug_bounds("timer-15").is_some());
+        assert!(cx.debug_bounds("timer-off").is_some());
     }
 }

@@ -1471,7 +1471,9 @@ fn library_kind_filter_and_spoiler_free_continue_watching_preserve_context(
     });
     draw(cx);
     assert!(cx.debug_bounds("library-kind").is_some());
-    assert!(cx.debug_bounds("library-kind-bar").is_some());
+    let kinds = cx.debug_bounds("library-kind-bar").unwrap();
+    let filters = cx.debug_bounds("library-filters").unwrap();
+    assert!(kinds.right() <= filters.left() && kinds.center().y == filters.center().y);
     assert!(cx.debug_bounds("open-series").is_some());
     cx.update(|w, _| {
         let tree = w.debug_a11y_tree_json().unwrap();
@@ -1485,7 +1487,7 @@ fn library_kind_filter_and_spoiler_free_continue_watching_preserve_context(
     // Switching All -> TV preserves active search text, local filters, and cached series names.
     let kind_filter = cx.update(|_, app| {
         session.update(app, |v, cx| {
-            v.discovery.local_filters.rating = 75;
+            v.discovery.local_filters.rating = Some(750);
             v.library
                 .search
                 .update(cx, |s, cx| s.set_text("Severance", cx));
@@ -1506,8 +1508,8 @@ fn library_kind_filter_and_spoiler_free_continue_watching_preserve_context(
         assert_eq!(v.library.feed.kind, LibraryKind::Tv);
         assert_eq!(v.library.search.read(app).text(), "Severance");
         assert_eq!(v.library.query, "Severance");
-        assert_eq!(v.discovery.local_filters.rating, 75);
-        assert_eq!(v.library.feed.filters.rating, 75);
+        assert_eq!(v.discovery.local_filters.rating, Some(750));
+        assert_eq!(v.library.feed.filters.rating, Some(750));
         assert_eq!(v.library.series_title_for(0, &ep), Some("Severance"));
     });
 }

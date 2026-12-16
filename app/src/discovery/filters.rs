@@ -18,7 +18,8 @@ pub(crate) struct Filters {
     pub availability: String,
     pub sort: String,
     pub language: String,
-    pub rating: u32,
+    /// Exclusive minimum in hundredths of a point.
+    pub rating: Option<u32>,
     pub from: u32,
     pub until: u32,
     pub min: u32,
@@ -64,8 +65,8 @@ impl Filters {
                 parts.push(label.into());
             }
         }
-        if self.rating > 0 {
-            parts.push(format!("Above {:.1}", self.rating as f64 / 10.));
+        if let Some(rating) = self.rating {
+            parts.push(format!("Above {}", rating as f64 / 100.));
         }
         if !self.language.is_empty() {
             parts.push(self.language.to_uppercase());
@@ -88,7 +89,9 @@ impl Filters {
         let year = m.year.parse::<u32>().ok();
         if self.from > 0 && year.is_none_or(|y| y < self.from)
             || self.until > 0 && year.is_none_or(|y| y > self.until)
-            || self.rating > 0 && m.score().is_none_or(|s| s <= self.rating as f64 / 10.)
+            || self
+                .rating
+                .is_some_and(|min| m.score().is_none_or(|s| s <= min as f64 / 100.))
             || self.min > 0 && m.duration < self.min as f64 * 60.
             || self.max > 0 && (m.duration <= 0. || m.duration > self.max as f64 * 60.)
         {
@@ -133,9 +136,9 @@ impl Filters {
         let year = c.date.get(..4).and_then(|s| s.parse::<u32>().ok());
         (self.kind.is_empty() || (self.kind == "tv") == c.tv)
             && (self.language.is_empty() || self.language == item.language)
-            && (self.rating == 0
-                || c.score
-                    .is_some_and(|score| score > self.rating as f64 / 10.))
+            && (self
+                .rating
+                .is_none_or(|min| c.score.is_some_and(|score| score > min as f64 / 100.)))
             && (self.from == 0 || year.is_some_and(|y| y >= self.from))
             && (self.until == 0 || year.is_some_and(|y| y <= self.until))
             && self.matches_genres(&item.genres, c.tv)
@@ -185,7 +188,7 @@ impl Filters {
             },
             min_minutes: self.min,
             max_minutes: self.max,
-            min_score: self.rating as f64 / 10.,
+            min_score: self.rating.unwrap_or_default() as f64 / 100.,
             ..Query::default()
         })
     }
@@ -193,6 +196,7 @@ impl Filters {
 
 pub(super) struct Controls {
     pub genres: [Choice; 24],
+    pub rating: crate::decimal_stepper::DecimalStepper,
     pub selectors: Vec<(&'static str, Entity<HikSelect>)>,
     pub bounds: Vec<(&'static str, Entity<HikTextInput>)>,
 }
@@ -237,13 +241,6 @@ impl Controls {
                 ("release_date.asc", "Oldest first"),
             ]),
         );
-        let mut ratings = vec![SelectItem::new("any", "Any rating")];
-        ratings.extend(
-            (1..=19).map(|n| {
-                SelectItem::new((5 * n).to_string(), format!("Above {:.1}", n as f32 / 2.))
-            }),
-        );
-        add("discover-rating", "Rating", ratings);
         add(
             "discover-language",
             "Original language",
@@ -287,6 +284,12 @@ impl Controls {
         .collect();
         Self {
             genres: [Choice::Off; 24],
+            rating: crate::decimal_stepper::DecimalStepper::new(
+                "discover-rating",
+                "Rating above",
+                1000,
+                cx,
+            ),
             selectors,
             bounds,
         }
@@ -329,8 +332,8 @@ impl Controls {
             kind: value(0),
             availability: value(1),
             sort: value(2),
-            rating: value(3).parse().unwrap_or(0),
-            language: value(4),
+            rating: self.rating.read(cx)?,
+            language: value(3),
             from,
             until,
             min,
@@ -357,6 +360,7 @@ impl Controls {
     }
     pub fn reset(&mut self, cx: &mut Context<Session>) {
         self.genres.fill(Choice::Off);
+        self.rating.set("", cx);
         for (_, s) in &self.selectors {
             s.update(cx, |s, cx| s.set_by_value("any", cx));
         }
@@ -388,9 +392,16 @@ impl Session {
         for (label, control) in controls
             .selectors
             .iter()
-            .filter(|(label, _)| !local || *label == "Rating")
+            .filter(|_| !local)
             .filter(|(label, _)| !time || *label != "Media")
             .map(|(l, s)| (l, s.clone().into_any_element()))
+            .chain(std::iter::once((
+                &"Rating above",
+                controls
+                    .rating
+                    .field("discover-rating", "rating", cx)
+                    .into_any_element(),
+            )))
             .chain(
                 controls
                     .bounds

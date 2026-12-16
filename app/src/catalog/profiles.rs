@@ -188,6 +188,21 @@ impl ProfileControls {
         }
     }
 
+    pub(super) fn append_focus(&self, order: &mut Vec<FocusHandle>, retry: &FocusHandle, cx: &App) {
+        match &self.state {
+            ProfileState::Ready { server, tv, .. } => {
+                if !server.english_quality_profiles.is_empty() {
+                    order.push(self.quality.focus_handle(cx));
+                }
+                if *tv && !server.english_language_profiles.is_empty() {
+                    order.push(self.language.focus_handle(cx));
+                }
+            }
+            ProfileState::Unavailable { .. } => order.push(retry.clone()),
+            _ => {}
+        }
+    }
+
     pub fn reset(&mut self) {
         self.epoch += 1;
         self.state = ProfileState::Idle;
@@ -468,7 +483,12 @@ impl Session {
         .detach();
     }
 
-    pub(super) fn profile_choices(&self, t: &HikTheme, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn profile_choices(
+        &self,
+        t: &HikTheme,
+        retry: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
         if !self.preferences.snapshot().prefer_english_downloads {
             return None;
         }
@@ -569,7 +589,7 @@ impl Session {
                             "Couldn’t load {service} profiles. You can still submit with Seerr’s default settings, or retry. Audio language follows server settings and isn’t guaranteed."
                         ))
                         .action(
-                            HikButton::new("retry-profiles", "Retry")
+                            HikButton::new("retry-profiles", "Retry").track_focus(retry)
                                 .small(true)
                                 .disabled(sending)
                                 .on_click(cx.listener(|v, _, w, cx| v.refresh_profiles(w, cx))),

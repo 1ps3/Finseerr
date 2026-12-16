@@ -6,8 +6,7 @@ pub(crate) use backdrop::{Backdrop, Scrim, canvas_inner_radius};
 
 use super::*;
 use gpui::{
-    Bounds, BoxShadow, DevicePixels, Div, Hsla, ObjectFit, Pixels, RenderImage, Rgba, Size,
-    SvgRenderer,
+    Bounds, BoxShadow, DevicePixels, Div, Hsla, Pixels, RenderImage, Rgba, Size, SvgRenderer,
 };
 use hik_gpui::motion::{MotionFrame, MotionSpec, Tween};
 use std::time::Instant;
@@ -73,42 +72,11 @@ impl Artwork {
         // HIK's pre-fitted image cache is keyed by the target dimensions.
         // Paint the same decoded texture into its media slot during a resize,
         // applying slight hover zoom driven by HIK's `media_zoom` motion token.
-        let image = self.image.clone();
-        CardMedia::element(
-            gpui::canvas(
-                move |bounds, window, cx| {
-                    let ui = HikUiState::snapshot(cx);
-                    let spec = ui.motion.media_zoom;
-                    let state =
-                        window.use_keyed_state(POSTER_ZOOM_KEY, cx, |_, _| HoverMotion::new(spec));
-                    let active = window.is_window_active();
-                    let now = Instant::now();
-                    let (scale, running) = state.update(cx, |s, _| {
-                        if !active {
-                            s.cancel();
-                        }
-                        s.zoom_scale(spec, ui.reduced_motion, now)
-                    });
-                    let visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
-                    let mut frame = MotionFrame::new();
-                    frame.track(visible && running);
-                    frame.finish(window);
-                    scale
-                },
-                move |bounds, scale, w, _| {
-                    let fitted = cover_bounds(bounds, image.size(0), anchor, scale);
-                    let _ = w.paint_image(
-                        bounds,
-                        fitted,
-                        gpui::Corners::all(px(9.)),
-                        image.clone(),
-                        0,
-                        false,
-                    );
-                },
-            )
-            .size_full(),
-        )
+        CardMedia::element(ZoomPoster {
+            image: self.image.clone(),
+            anchor,
+            radius: px(9.),
+        })
     }
 
     /// Fit the frame to the visible poster, including non-standard ratios.
@@ -119,16 +87,16 @@ impl Artwork {
             (width, height)
         };
         let radius = px(12.);
-        let panel = div().relative().w(px(w)).h(px(h)).rounded(radius).child(
-            img(self.image.clone())
-                .size_full()
-                .rounded(radius)
-                .object_fit(if contain {
-                    ObjectFit::Contain
-                } else {
-                    ObjectFit::Cover
-                }),
-        );
+        let panel = div()
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .rounded(radius)
+            .child(ZoomPoster {
+                image: self.image.clone(),
+                anchor: 0.5,
+                radius,
+            });
         div()
             .w(px(width))
             .h(px(height))
@@ -202,26 +170,60 @@ impl HoverMotion {
     }
 }
 
-/// Transparent full-card hover observer placed inside Lift's card face so both
-/// poster and footer hover drive `Artwork::fitted`'s keyed zoom state.
+// Keep the observer and image in one keyed subtree. HIK can mount the
+// media and overlay under different element paths.
 #[derive(gpui::IntoElement)]
-struct CardHoverBridge;
-
-impl RenderOnce for CardHoverBridge {
+struct ZoomPoster {
+    image: Arc<RenderImage>,
+    anchor: f32,
+    radius: Pixels,
+}
+impl RenderOnce for ZoomPoster {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let spec = HikUiState::snapshot(cx).motion.media_zoom;
+        let ui = HikUiState::snapshot(cx);
+        let spec = ui.motion.media_zoom;
         let state = window.use_keyed_state(POSTER_ZOOM_KEY, cx, |_, _| HoverMotion::new(spec));
+        let active = window.is_window_active();
+        let (scale, running) = state.update(cx, |s, _| {
+            if !active {
+                s.cancel();
+            }
+            s.zoom_scale(spec, ui.reduced_motion, Instant::now())
+        });
         div()
             .id("finseerr-poster-hover")
-            .absolute()
-            .inset_0()
-            .on_hover(move |hovered, _, cx| {
-                state.update(cx, |s, cx| {
-                    if s.set_hovered(*hovered) {
-                        cx.notify();
-                    }
-                });
+            .size_full()
+            .when(cfg!(test) && scale > 1., |el| {
+                el.debug_selector(|| "poster-zoomed".into())
             })
+            .on_hover(move |hovered, w, cx| {
+                if state.update(cx, |s, _| s.set_hovered(*hovered)) {
+                    w.refresh();
+                }
+            })
+            .child(
+                gpui::canvas(
+                    move |bounds, w, _| {
+                        let mut frame = MotionFrame::new();
+                        frame.track(
+                            running && !bounds.intersect(&w.content_mask().bounds).is_empty(),
+                        );
+                        frame.finish(w);
+                    },
+                    move |bounds, _, w, _| {
+                        let fitted = cover_bounds(bounds, self.image.size(0), self.anchor, scale);
+                        let _ = w.paint_image(
+                            bounds,
+                            fitted,
+                            gpui::Corners::all(self.radius),
+                            self.image,
+                            0,
+                            false,
+                        );
+                    },
+                )
+                .size_full(),
+            )
     }
 }
 
@@ -269,12 +271,11 @@ impl RenderOnce for SidebarPoster {
             .when_some(self.accent, |el, tone| {
                 el.shadow(sidebar_halo_shadows(tone, self.light, hover_t))
             })
-            .child(
-                img(self.image)
-                    .size_full()
-                    .rounded(radius)
-                    .object_fit(ObjectFit::Contain),
-            )
+            .child(ZoomPoster {
+                image: self.image,
+                anchor: 0.5,
+                radius,
+            })
             .when_some(self.accent, |el, tone| {
                 el.child(
                     div()
@@ -426,9 +427,7 @@ pub(crate) fn finish_card(
                 .child(pill),
         );
     }
-    card.overlay(CardHoverBridge)
-        .tint(CardTint::Off)
-        .aria_label(label)
+    card.tint(CardTint::Off).aria_label(label)
 }
 
 #[cfg(test)]
@@ -452,6 +451,41 @@ mod tests {
         for (position, duration) in [(0., 60.), (60., 60.), (10., 0.), (1., f64::INFINITY)] {
             assert_eq!(progress(position, duration), None);
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn hovering_a_mounted_lift_poster_zooms_its_media(cx: &mut gpui::TestAppContext) {
+        struct Poster(Artwork);
+        impl Render for Poster {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    HikInteractiveCard::new("sample-card", px(160.))
+                        .height(px(296.))
+                        .media(self.0.media().height(px(240.)))
+                        .footer(div().child("Sample")),
+                )
+            }
+        }
+        cx.update(|app| hik_gpui::init(app, Default::default()));
+        let (_, cx) = cx.add_window_view(|_, _| {
+            Poster(Artwork {
+                image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                    image::RgbaImage::new(160, 240)
+                )])),
+                accent: None,
+                lower: None,
+            })
+        });
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        draw(cx);
+        assert!(cx.debug_bounds("poster-zoomed").is_none());
+        cx.simulate_mouse_move(point(px(80.), px(110.)), None, Default::default());
+        draw(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("poster-zoomed").is_some());
     }
 
     #[test]

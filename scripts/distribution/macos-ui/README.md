@@ -218,3 +218,41 @@ bundle on an actual desktop before accepting the change.
    separately. Launch a second copy and confirm only one player remains.
 6. Verify codesigning and launch from a second local account after mounting
    the DMG. Repeat the affected checks after any rollback.
+
+## Library, Discovery and playback iteration after d4019f1
+
+- Posters zoom about 4.5% inside a fixed frame. Check repeated entry and exit
+  and reduced motion. In Discovery, scroll twice without moving the pointer,
+  including during a card transition. Momentum should not advance extra cards.
+- Library scope floats beside Filters at the upper right. Check narrow windows
+  and confirm cards fade at the rounded edges. In Library and Discovery,
+  type 6.25, step up to 7.25 and back down, then clear for Any. The filter
+  excludes equal scores. Check gold ratings in light and dark appearances.
+- Open a series with virtual season containers. When the season list yields
+  nothing usable, FinSeerr groups real episodes by season. Check the smaller
+  header, resume action, spoiler controls, season selection and empty states.
+  Request review opens over the current page. Check Cancel, Escape and focus
+  return on movie and series pages without submitting a real request.
+- Check the compact source list, green recommendation and amber conversion
+  labels. Open captions, audio, speed and sleep popups in normal and Compact
+  windows. Check active tint, dismissal and keyboard access. A YouTube
+  verification challenge allows other trailer candidates within the existing
+  deadline. Check Skip and cancellation while the movie prepares.
+
+Local checks on Apple Silicon included Rust tests, strict Clippy, formatting,
+mock Jellyfin tests and native captures of Library and series recovery. A
+synthetic series with virtual seasons showed five seasons and 17 episodes
+in the first. Physical trackpad gestures, live YouTube and the reported
+Underbelly library still need real-world confirmation.
+
+For rollback, quit the test app and reopen the previous local build. To
+rebuild the prior UI, use a separate clean checkout of d4019f1 with its
+pinned HIK dependency and the existing packaging instructions. Keep the
+stepper, menu modules and their callers at the same revision. No settings
+migration or framework changes are needed. Keep the ad-hoc bundle local
+pending verification of redistribution rights and corresponding source.
+
+The local DMG passed checksum and signature checks. The packaged app opened
+with the title icon hidden by default and visible when enabled. Four native
+tests using the bundled libraries passed for audio, streaming, episode
+resume and advancement, and subtitle selection.

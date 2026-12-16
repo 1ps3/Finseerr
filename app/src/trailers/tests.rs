@@ -247,3 +247,54 @@ fn fresh_films_precede_repeats_even_with_a_small_pool() {
     ids.sort();
     assert_eq!(ids, [1, 2, 3, 4, 5]);
 }
+
+#[test]
+fn verification_on_one_candidate_still_plays_the_next_trailer() {
+    // Keep the randomized candidates in the loopback server’s response order.
+    RECENT.lock().unwrap().push_front((40, vec![42]));
+    let mut alternate = meta(42, "2024-03-14");
+    alternate["relatedVideos"][0]["key"] = json!("abcdefghijk");
+    let (address, worker) = crate::seerr::tests::mock(vec![
+        (200, "", json!({"initialized":true})),
+        (
+            200,
+            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
+            json!({"id":1}),
+        ),
+        (200, "", json!({"id":1})),
+        (200, "", meta(40, "2024-02-15")),
+        (
+            200,
+            "",
+            json!({"results":[{"id":41,"title":"First"},{"id":42,"title":"Next"}]}),
+        ),
+        (200, "", meta(41, "2024-03-10")),
+        (200, "", alternate),
+    ]);
+    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+    let clips = select(
+        &seerr,
+        40,
+        "AU",
+        1,
+        &AtomicBool::new(false),
+        |screen, film| {
+            if !screen.verification_required.swap(true, Ordering::Relaxed) {
+                return None;
+            }
+            assert!(!screen.stopped());
+            Some((
+                (2, 0),
+                Trailer {
+                    title: film.title.clone(),
+                    url: "fixture".into(),
+                    audio: None,
+                    user_agent: None,
+                },
+            ))
+        },
+    )
+    .unwrap();
+    assert_eq!(clips[0].title, "Film 42");
+    assert_eq!(worker.join().unwrap().len(), 7);
+}

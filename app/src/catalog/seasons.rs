@@ -100,6 +100,13 @@ impl SeasonPicker {
             .collect()
     }
 
+    pub(super) fn append_focus(&self, order: &mut Vec<FocusHandle>, cx: &App) {
+        if self.available().next().is_some() {
+            order.push(self.all.focus_handle(cx));
+            order.extend(self.available().map(|(_, check)| check.focus_handle(cx)));
+        }
+    }
+
     pub fn set_busy(&self, busy: bool, cx: &mut Context<Session>) {
         self.all.update(cx, |all, cx| all.set_disabled(busy, cx));
         for (_, row) in self.available() {
@@ -127,7 +134,8 @@ impl Session {
 
         // Advance the page epoch to discard any delayed response from a prior destination.
         self.catalog.seasons = None;
-        self.go(PageId::Request, cx);
+        self.epoch += 1;
+        self.busy = false;
         self.run(
             w,
             cx,
@@ -145,12 +153,18 @@ impl Session {
         );
     }
 
-    pub(super) fn season_choices(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn season_choices(
+        &self,
+        t: &HikTheme,
+        refresh: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
         let section = div().w_full().flex().flex_col().gap(px(10.));
         if self.busy && self.catalog.needs_seasons() {
             return section.child("Checking seasons…");
         }
         let refresh = HikButton::new("refresh-seasons", "Refresh")
+            .track_focus(refresh)
             .small(true)
             .disabled(self.busy)
             .on_click(cx.listener(|v, _, w, cx| v.refresh_seasons(w, cx)));

@@ -185,7 +185,7 @@ fn runtime_is_found_next_to_the_packaged_helper() {
 }
 
 #[test]
-fn only_explicit_verification_challenges_end_lookup() {
+fn only_explicit_verification_challenges_set_the_status() {
     assert!(verification_required(
         "ERROR: Sign in to confirm you’re not a bot.".as_bytes()
     ));

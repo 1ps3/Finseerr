@@ -19,7 +19,7 @@ pub(super) fn icon(
         .icon(data)
         .tooltip(HikTooltip::new(label))
 }
-pub(super) fn meta(view: &Session, e: &Entry) -> String {
+pub(super) fn meta(view: &Session, e: &Entry) -> (String, usize) {
     let c = &e.item.credit;
     let mut parts = vec![if c.tv {
         "TV".to_string()
@@ -29,14 +29,14 @@ pub(super) fn meta(view: &Session, e: &Entry) -> String {
     if let Some(year) = c.date.get(..4) {
         parts.push(year.into())
     }
-    if let Some(score) = view.rating_badge(
+    let score = view.rating_badge(
         (!c.tv).then_some(c.tmdb),
         e.owned.as_ref().map(|(_, m)| m.as_ref()),
         c.score,
-    ) {
-        parts.push(score)
-    }
-    parts.join("  ·  ")
+    );
+    let len = score.as_ref().map_or(0, String::len);
+    parts.extend(score);
+    (parts.join("  ·  "), len)
 }
 fn badge(e: &Entry) -> Option<String> {
     if e.item
@@ -71,14 +71,7 @@ impl Session {
         }
         let multiple = !library && self.catalog.connections.len() > 1;
         let width = d.width;
-        let stack = width
-            < if multiple {
-                730.
-            } else if library {
-                550.
-            } else {
-                610.
-            };
+        let stack = width < if multiple || library { 730. } else { 610. };
         let narrow = width < 805.;
         let filters = if library {
             &d.local_filters
@@ -173,6 +166,14 @@ impl Session {
         } else {
             d.search.clone()
         };
+        if library {
+            right = right.child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "library-kind-bar".into())
+                    .child(self.library.kind_filter.clone()),
+            );
+        }
         right = right.child(self.filter_trigger(trigger, t, w, cx)).child(
             div()
                 .min_w_0()
@@ -252,6 +253,7 @@ impl Session {
                     .child(logo::mark(42.)),
             ),
         };
+        let (metadata, score_len) = meta(self, e);
         let footer = div()
             .w_full()
             .flex()
@@ -272,7 +274,11 @@ impl Session {
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(t.text_secondary)
-                    .child(meta(self, e)),
+                    .child(ratings::highlighted(
+                        metadata.clone(),
+                        score_len,
+                        t.id.is_light(),
+                    )),
             );
         let card = HikInteractiveCard::new(id.clone(), px(width))
             .height(px(height + 56.))
@@ -287,7 +293,7 @@ impl Session {
             format!(
                 "{} · {} · {}",
                 c.title,
-                meta(self, e),
+                metadata,
                 badge(e).unwrap_or_default()
             ),
             e.owned

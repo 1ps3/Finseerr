@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn pool_respects_filters_excludes_tv_and_requires_verified_owned_when_playable_only() {
         let mut filters = Filters {
-            rating: 75,
+            rating: Some(750),
             ..Filters::default()
         };
         filters.genres[10] = super::super::genre::Choice::Must;

@@ -343,6 +343,31 @@ impl ThroughputTracker {
         ProbeState::Unknown
     }
 
+    /// Highlight one measured connection with a source inside its safe budget.
+    /// Keep the caller's order and indices stable while speed probes finish.
+    pub(crate) fn recommended_source<'a>(
+        &self,
+        copies: impl Iterator<Item = (usize, &'a str, &'a [Source])>,
+        now: Instant,
+    ) -> Option<(usize, usize)> {
+        copies
+            .filter_map(|(copy, server, sources)| {
+                let ProbeState::Measured(estimate) = self.state(server, now) else {
+                    return None;
+                };
+                let budget = estimate.safe_bitrate_bps();
+                let (bps, version) = sources
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, source)| Some((source.bitrate_bps?, i)))
+                    .filter(|&(bps, _)| bps > 0 && bps <= budget)
+                    .max_by_key(|&(bps, _)| bps)?;
+                Some(((budget, bps), (copy, version)))
+            })
+            .max_by_key(|&(rank, _)| rank)
+            .map(|(_, choice)| choice)
+    }
+
     pub fn estimate(&self, server_id: &str, now: Instant) -> Option<ThroughputEstimate> {
         let entry = self.servers.get(server_id)?;
         if entry.last_error == Some(ProbeError::Offline) {
@@ -463,6 +488,7 @@ pub fn lower_bitrate_alternative(
 fn edition_tags(name: &str) -> Vec<&'static str> {
     const MARKERS: &[(&str, &str)] = &[
         ("director", "director"),
+        ("directors", "director"),
         ("extended", "extended"),
         ("unrated", "unrated"),
         ("theatrical", "theatrical"),
@@ -489,6 +515,35 @@ fn edition_tags(name: &str) -> Vec<&'static str> {
         }
     }
     tags
+}
+
+impl Source {
+    /// Keep the edition, resolution and codecs without repeating a release filename.
+    /// The picker exposes the full server-provided name on the Play action.
+    pub(crate) fn picker_quality(&self) -> String {
+        let Some(detail) = self
+            .quality
+            .strip_prefix(&self.name)
+            .and_then(|s| s.strip_prefix("  ·  "))
+        else {
+            return self.quality.clone();
+        };
+        let edition = edition_tags(&self.name)
+            .into_iter()
+            .map(|tag| match tag {
+                "director" => "Director’s cut".into(),
+                "imax" => "IMAX".into(),
+                "3d" => "3D".into(),
+                _ => format!("{}{}", tag[..1].to_ascii_uppercase(), &tag[1..]),
+            })
+            .collect::<Vec<String>>()
+            .join(" ");
+        if edition.is_empty() {
+            detail.to_owned()
+        } else {
+            format!("{edition} · {detail}")
+        }
+    }
 }
 
 fn same_edition(a: &str, b: &str) -> bool {
@@ -713,6 +768,45 @@ mod tests {
             bps: mbps * 1_000_000.0,
             recorded_at: at,
         }
+    }
+
+    #[test]
+    fn picker_keeps_edition_and_stream_details_without_the_release_name() {
+        let mut film = source("a", "Some.Film.2022.Directors.Cut.UHD.mkv", None);
+        film.quality = format!("{}  ·  2160p · HDR · HEVC", film.name);
+        assert_eq!(film.picker_quality(), "Director’s cut · 2160p · HDR · HEVC");
+        let fallback = source("b", "Festival version", None);
+        assert_eq!(fallback.picker_quality(), "Festival version");
+    }
+
+    #[test]
+    fn recommendation_requires_a_measured_connection_and_a_known_fitting_version() {
+        let now = Instant::now();
+        let mut tracker = ThroughputTracker::default();
+        for (id, speed) in [("fast", 100.), ("slow", 50.)] {
+            tracker.begin_measure(id, false);
+            tracker.finish_measure(id, Ok(vec![sample(6 * 1024 * 1024, 1000, speed, now)]), now);
+        }
+        let fast = [
+            source("1", "Original", Some(90_000_000)),
+            source("2", "Low", Some(8_000_000)),
+            source("3", "HD", Some(50_000_000)),
+        ];
+        let slow = [source("4", "HD", Some(30_000_000))];
+        let unknown = [source("5", "Unknown", None)];
+        let choose = |t: &ThroughputTracker, versions: &[Source]| {
+            t.recommended_source(
+                [(0, "slow", &slow[..]), (1, "fast", versions)].into_iter(),
+                now,
+            )
+        };
+        assert_eq!(choose(&tracker, &fast), Some((1, 2)));
+        assert_eq!(choose(&tracker, &fast[..1]), Some((0, 0)));
+        assert_eq!(choose(&tracker, &unknown), Some((0, 0)));
+        tracker.begin_measure("slow", false);
+        assert_eq!(choose(&tracker, &unknown), None);
+        tracker.finish_measure("slow", Err(ProbeError::Offline), now);
+        assert_eq!(choose(&tracker, &fast[..1]), None);
     }
 
     #[test]

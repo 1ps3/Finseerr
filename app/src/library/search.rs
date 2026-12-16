@@ -311,7 +311,7 @@ mod tests {
     fn sparse_search_keeps_scanning_until_the_first_filtered_match() {
         let mut results = Results::default();
         results.feed.reset(2, Some(0), 0);
-        results.feed.filters.rating = 75;
+        results.feed.filters.rating = Some(750);
         let limit = jellyfin::PAGE_SIZE;
         for start in [0, limit] {
             let rows = (start..start + limit).map(|n| movie(n, 7.5)).collect();

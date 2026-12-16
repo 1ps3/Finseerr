@@ -58,7 +58,7 @@ impl Session {
                 }
                 assert_eq!(count, expected);
                 if stage < 64 {
-                    self.discovery.local_filters.rating = if stage == 62 { 75 } else { 85 };
+                    self.discovery.local_filters.rating = Some(if stage == 62 { 750 } else { 850 });
                     self.load(0, w, cx);
                 } else {
                     assert_eq!(
@@ -1343,6 +1343,8 @@ impl Session {
     pub(super) fn displayed_page(&self) -> PageId {
         if self.page == PageId::Sources {
             self.library.source_origin
+        } else if self.page == PageId::Request {
+            self.request_origin()
         } else {
             self.page
         }
@@ -2352,18 +2354,14 @@ impl Session {
     fn library_body(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
         let library = &self.library;
         let kind = library.selected_kind(cx);
-        let mut header = Page::row()
-            .justify_between()
-            .debug_selector(|| "library-kind-bar".into())
-            .child(library.kind_filter.clone());
-        if !library.query.is_empty() && !library.feed.grid.is_empty() {
-            header = header.child(hik_eyebrow("SEARCH RESULTS", t));
-        }
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(header)
+            .when(
+                !library.query.is_empty() && !library.feed.grid.is_empty(),
+                |el| el.child(hik_eyebrow("SEARCH RESULTS", t)),
+            )
             .children(self.warning(cx));
         if self.busy && self.page != PageId::Sources {
             return body.child(HikSpinner::new("loading", kind.loading_label()));
@@ -2465,15 +2463,9 @@ impl Session {
                         if !self.busy {
                             order.extend(handles[..btn_count].iter().cloned());
                         }
-                        let desc = if has_alt {
-                            format!(
-                                "This {chosen_bitrate} version exceeds the ≈ {cap_label} Auto budget on this ≈ {estimated_mbps:.1} Mbps connection. Play a lower-bitrate copy on this server for Direct Play, transcode to fit, or play the original file anyway."
-                            )
-                        } else {
-                            format!(
-                                "This {chosen_bitrate} version exceeds the ≈ {cap_label} Auto budget on this ≈ {estimated_mbps:.1} Mbps connection. Choose whether to transcode within the safe budget or play the original file anyway."
-                            )
-                        };
+                        let desc = format!(
+                            "{chosen_bitrate} file · {estimated_mbps:.1} Mbps connection. Auto targets {cap_label} or less to avoid buffering."
+                        );
                         let mut row = Page::row().flex_wrap().child(
                             HikButton::new("quality-back", "Back")
                                 .track_focus(&handles[0])
@@ -2563,7 +2555,7 @@ impl Session {
                             .unwrap_or_else(|| "selected".into());
                         let cap_label = jellyfin::format_mbps_from_bps(budget_bps);
                         let desc = format!(
-                            "This {chosen_bitrate} copy exceeds the ≈ {cap_label} safe headroom on this ≈ {estimated_mbps:.1} Mbps connection. Original Quality overrides FinSeerr’s bitrate cap, so playback is likely to buffer."
+                            "{chosen_bitrate} file · {estimated_mbps:.1} Mbps connection. Auto can limit playback to about {cap_label}."
                         );
                         body = body
                             .child(
@@ -2790,35 +2782,51 @@ impl Session {
                                 .on_click(cx.listener(|v, _, _, cx| v.measure(true, cx))),
                         ),
                 );
+                let recommended = self.library.throughput.recommended_source(
+                    title
+                        .copies
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (account, movie))| {
+                            let server = self.library.accounts.get(*account)?;
+                            Some((i, server.id.as_str(), movie.sources.as_slice()))
+                        }),
+                    now,
+                );
                 for (ci, (account, movie)) in title.copies.iter().enumerate() {
                     let Some(server) = self.library.accounts.get(*account) else {
                         continue;
                     };
-                    let probe_state = self.library.throughput.state(&server.id, now);
-                    let estimate = self.library.throughput.estimate(&server.id, now);
-                    let speed = match probe_state {
-                        jellyfin::ProbeState::Measuring => "Measuring connection…".to_string(),
-                        jellyfin::ProbeState::Measured(est) => est.format_dated(now),
-                        jellyfin::ProbeState::Unknown => "Speed unknown".to_string(),
-                        jellyfin::ProbeState::Offline => "Server offline".to_string(),
+                    let probe = self.library.throughput.state(&server.id, now);
+                    let estimate = match probe {
+                        jellyfin::ProbeState::Measured(est) => Some(est),
+                        _ => None,
                     };
-                    let recommended: HashSet<usize> = movie
-                        .sources
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, _)| {
-                            match jellyfin::assess_source(mode, &movie.sources, i, estimate) {
-                                jellyfin::SourceAdvice::AutoPreferLowerCopy {
-                                    alternative_index,
-                                    ..
-                                } => Some(alternative_index),
-                                _ => None,
-                            }
-                        })
-                        .collect();
+                    let preferred = recommended.is_some_and(|(copy, _)| copy == ci);
+                    let (speed, tone) = match probe {
+                        jellyfin::ProbeState::Measuring => {
+                            ("Measuring…".into(), StatusTone::Accent)
+                        }
+                        jellyfin::ProbeState::Measured(est) => (
+                            format!("≈ {:.1} Mbps", est.mbps()),
+                            if preferred {
+                                StatusTone::Ok
+                            } else {
+                                StatusTone::Neutral
+                            },
+                        ),
+                        jellyfin::ProbeState::Unknown => {
+                            ("Speed unknown".into(), StatusTone::Neutral)
+                        }
+                        jellyfin::ProbeState::Offline => ("Offline".into(), StatusTone::Danger),
+                    };
+                    let mut badge = HikStatusPill::new(format!("speed-{ci}"), speed).tone(tone);
+                    if let jellyfin::ProbeState::Measured(est) = probe {
+                        badge = badge.aria_label(est.format_dated(now));
+                    }
                     let mut card = HikCard::new(format!("source-{ci}"))
                         .title(server.name.clone())
-                        .subtitle(speed);
+                        .trailing(badge);
                     if movie.sources.is_empty() {
                         card = card.description("No playable versions found on this server.");
                     }
@@ -2841,47 +2849,40 @@ impl Session {
                         } else {
                             "Play".into()
                         };
+                        let best = recommended == Some((ci, si));
                         let note = match jellyfin::assess_source(mode, &movie.sources, si, estimate)
                         {
-                            jellyfin::SourceAdvice::DirectPlayReady
-                                if recommended.contains(&si) =>
-                            {
-                                Some((
-                                    StatusTone::Ok,
-                                    "Recommended for this connection · Direct Play".to_string(),
-                                ))
+                            jellyfin::SourceAdvice::DirectPlayReady if best => {
+                                Some((StatusTone::Ok, "Recommended"))
                             }
-                            jellyfin::SourceAdvice::AutoPreferLowerCopy { budget_bps, .. } => {
-                                Some((
-                                    StatusTone::Warn,
-                                    format!(
-                                        "Exceeds ≈ {} Auto budget · Lower-bitrate copy available",
-                                        jellyfin::format_mbps_from_bps(budget_bps)
-                                    ),
-                                ))
+                            jellyfin::SourceAdvice::AutoPreferLowerCopy { .. } => {
+                                Some((StatusTone::Warn, "Lower bitrate available"))
                             }
-                            jellyfin::SourceAdvice::AutoNeedsTranscode { budget_bps } => Some((
-                                StatusTone::Warn,
-                                format!(
-                                    "Exceeds ≈ {} Auto budget · Will need transcode",
-                                    jellyfin::format_mbps_from_bps(budget_bps)
-                                ),
-                            )),
-                            jellyfin::SourceAdvice::OriginalLikelyToBuffer { budget_bps } => {
-                                Some((
-                                    StatusTone::Warn,
-                                    format!(
-                                        "Likely to buffer in Original Quality (safe ≈ {})",
-                                        jellyfin::format_mbps_from_bps(budget_bps)
-                                    ),
-                                ))
+                            jellyfin::SourceAdvice::AutoNeedsTranscode { .. } => {
+                                Some((StatusTone::Warn, "Conversion needed"))
                             }
-                            jellyfin::SourceAdvice::DirectPlayReady
-                            | jellyfin::SourceAdvice::UnverifiedDirectPlay => None,
+                            jellyfin::SourceAdvice::OriginalLikelyToBuffer { .. } => {
+                                Some((StatusTone::Warn, "May buffer"))
+                            }
+                            _ => None,
                         };
+                        let quality = source.picker_quality();
+                        let summary = if movie.sources.len() > 1 {
+                            format!("{} · {quality}", si + 1)
+                        } else {
+                            quality
+                        };
+                        let bitrate = if source.bitrate_bps.is_some() {
+                            source.bitrate.as_str()
+                        } else {
+                            "Bitrate unknown"
+                        };
+                        let action =
+                            format!("{label} · {} · {} · {bitrate}", server.name, source.quality);
                         card = card.child(
                             Page::row()
                                 .justify_between()
+                                .items_center()
                                 .child(
                                     div()
                                         .flex_1()
@@ -2889,39 +2890,33 @@ impl Session {
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.))
-                                        .child(source.quality.clone())
                                         .child(
                                             div()
-                                                .text_color(t.text_secondary)
-                                                .text_size(px(13.))
-                                                .child(format!(
-                                                    "Source bitrate · {}",
-                                                    source.bitrate
-                                                )),
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(summary),
                                         )
-                                        .when_some(note, |col, (tone, text)| {
-                                            col.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.))
-                                                    .child(HikStatusDot::new(tone))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_size(px(12.))
-                                                            .text_color(t.text_secondary)
-                                                            .child(text),
-                                                    ),
-                                            )
-                                        }),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .text_size(px(12.))
+                                                .text_color(t.text_secondary)
+                                                .gap(px(6.))
+                                                .child(bitrate.to_owned())
+                                                .when_some(note, |row, (tone, text)| {
+                                                    row.child(HikStatusDot::new(tone)).child(text)
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     HikButton::new(format!("start-{ci}-{si}"), label)
+                                        .aria_label(action)
+                                        .tooltip(HikTooltip::new(source.quality.clone()))
                                         .track_focus(&focus)
                                         .disabled(self.busy)
-                                        .variant(ButtonVariant::PrimaryCta)
+                                        .when(best, |b| b.variant(ButtonVariant::Ok))
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             v.choose_source(ci, si, w, cx)
                                         })),

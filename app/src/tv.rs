@@ -123,7 +123,6 @@ impl SeriesScene {
 }
 
 struct InitialSeriesLoad {
-    info: Option<jellyfin::MovieInfo>,
     seasons: Vec<SeasonEntry>,
     initial_season: Option<String>,
     episodes: HashMap<String, Vec<Movie>>,
@@ -532,17 +531,46 @@ impl Session {
         let generation = self.tv.generation;
         let server_account = server.id.clone();
         let series_id = scene.series_id.clone();
-        let series_movie = scene.series.clone();
         let target_series = series_id.clone();
-
+        // The optional details endpoint can be slow or unavailable. Show the
+        // library metadata immediately and load seasons independently.
+        if fetch_details {
+            let series_movie = scene.series.clone();
+            let client = server.clone();
+            let details = cx
+                .background_executor()
+                .spawn(async move { client.movie_details(&series_movie).ok() });
+            cx.spawn(async move |this, cx| {
+                let Some(info) = details.await else { return };
+                let _ = this.update(cx, |v, cx| {
+                    if v.tv.generation != generation {
+                        return;
+                    }
+                    let Some(scene) = v.tv.active.as_mut() else {
+                        return;
+                    };
+                    if info.movie.account() != scene.server_account
+                        || info.movie.id != scene.series_id
+                    {
+                        return;
+                    }
+                    scene.series.merge_series_details(info.movie);
+                    if !info.genres.is_empty() {
+                        scene.genres = info.genres;
+                    }
+                    scene.certification = info.certification;
+                    scene.directors = info.directors;
+                    scene.has_backdrop = info.has_backdrop;
+                    v.load_series_art(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.load_series_art(cx);
         let task = cx.background_executor().spawn(async move {
             let raw_seasons = server.seasons(&series_id)?;
             let seasons = model::sort_seasons(raw_seasons);
-            let info = if fetch_details {
-                server.movie_details(&series_movie).ok()
-            } else {
-                None
-            };
             let mut episodes: HashMap<String, Vec<Movie>> = HashMap::new();
             let mut initial_season: Option<String> = None;
             let mut season_error: Option<String> = None;
@@ -587,8 +615,9 @@ impl Session {
                                 .filter(|ep| ep.account() == server.id)
                                 .collect();
                             let sorted = model::sort_episodes(scoped);
-                            let advance =
-                                season.number > 0 && model::should_auto_advance_season(&sorted);
+                            let advance = season.number > 0
+                                && (sorted.is_empty()
+                                    || model::should_auto_advance_season(&sorted));
                             episodes.insert(season.id.clone(), sorted);
                             if !advance {
                                 all_regular_watched = false;
@@ -609,12 +638,15 @@ impl Session {
                 // If every regular season is completely watched with no active resume,
                 // start calmly on the first regular season while keeping all fetched seasons cached.
                 if saw_regular && all_regular_watched {
-                    initial_season = seasons.first().map(|s| s.id.clone());
+                    initial_season = seasons
+                        .iter()
+                        .find(|s| episodes.get(&s.id).is_some_and(|eps| !eps.is_empty()))
+                        .or(seasons.first())
+                        .map(|s| s.id.clone());
                 }
             }
 
             Ok::<InitialSeriesLoad, String>(InitialSeriesLoad {
-                info,
                 seasons,
                 initial_season,
                 episodes,
@@ -641,17 +673,6 @@ impl Session {
                     scene.loading_series = false;
                     match result {
                         Ok(loaded) => {
-                            if let Some(info) = loaded.info
-                                && info.movie.account() == server_account
-                            {
-                                let had_poster = scene.series.has_poster;
-                                scene.series = info.movie;
-                                scene.series.has_poster = scene.series.has_poster || had_poster;
-                                scene.genres = info.genres;
-                                scene.certification = info.certification;
-                                scene.directors = info.directors;
-                                scene.has_backdrop = info.has_backdrop;
-                            }
                             scene.seasons = loaded.seasons;
                             scene.selected_season = loaded.initial_season;
                             scene.episodes = loaded.episodes;
