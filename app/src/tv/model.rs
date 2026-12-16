@@ -26,7 +26,7 @@ impl From<Season> for SeasonEntry {
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(super) enum ArtKey {
     SeriesPoster(String),
-    SeriesBackdrop(String),
+    SeriesBackdrop(String, &'static str),
     EpisodeThumb(String),
 }
 

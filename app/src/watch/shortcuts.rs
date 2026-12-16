@@ -453,6 +453,11 @@ impl Session {
             && (self.watch.engine.is_some() || self.watch.image.is_some())
     }
 
+    fn media_active(&self) -> bool {
+        self.feature_active()
+            || (self.page == PageId::Player && self.watch.screening.preview_engine().is_some())
+    }
+
     fn shortcut_toast(
         &mut self,
         key: &'static str,
@@ -481,23 +486,28 @@ impl Session {
     }
 
     fn cycle_audio(&mut self, cx: &mut Context<Self>) {
-        let Some(next_idx) = next_audio_index(&self.watch.state.tracks.audio) else {
+        let Some(next_idx) = next_audio_index(&self.watch.active_tracks().audio) else {
             self.shortcut_toast("shortcut-audio", "No audio tracks available.", cx);
             self.watch.show();
             cx.notify();
             return;
         };
-        let tracks = &mut Arc::make_mut(&mut self.watch.state.tracks).audio;
-        let target_id = tracks[next_idx].id;
-        let label = tracks[next_idx].label.clone();
-        let already_only = tracks.len() == 1 && tracks[0].selected;
-        if !already_only {
-            if let Some(engine) = &self.watch.engine {
-                engine.select_audio(target_id);
+        let (target_id, label, already_only) = {
+            let tracks = &mut Arc::make_mut(self.watch.active_tracks_mut()).audio;
+            let target_id = tracks[next_idx].id;
+            let label = tracks[next_idx].label.clone();
+            let already_only = tracks.len() == 1 && tracks[0].selected;
+            if !already_only {
+                for (index, track) in tracks.iter_mut().enumerate() {
+                    track.selected = index == next_idx;
+                }
             }
-            for (index, track) in tracks.iter_mut().enumerate() {
-                track.selected = index == next_idx;
-            }
+            (target_id, label, already_only)
+        };
+        if !already_only
+            && let Some(engine) = self.watch.active_engine()
+        {
+            engine.select_audio(target_id);
         }
         let message = if already_only {
             format!("Audio: {label} (only track)")
@@ -511,17 +521,17 @@ impl Session {
 
     pub(super) fn set_speed_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
         let speed = f64::from(percent) / 100.;
-        if let Some(engine) = &self.watch.engine {
+        if let Some(engine) = self.watch.active_engine() {
             engine.speed(speed);
         }
-        Arc::make_mut(&mut self.watch.state.tracks).speed = speed;
+        Arc::make_mut(self.watch.active_tracks_mut()).speed = speed;
         self.shortcut_toast("shortcut-speed", speed_toast_label(percent), cx);
         self.watch.show();
         cx.notify();
     }
 
     fn step_speed(&mut self, delta: i8, cx: &mut Context<Self>) {
-        let percent = next_speed_percent(self.watch.state.tracks.speed, delta);
+        let percent = next_speed_percent(self.watch.active_tracks().speed, delta);
         self.set_speed_percent(percent, cx);
     }
 
@@ -787,44 +797,47 @@ impl Session {
             PlayerShortcut::SeekBy(delta) => self.skip(delta, cx),
             PlayerShortcut::VolumeBy(delta) => self.adjust_volume(delta, cx),
             PlayerShortcut::CycleAudio => {
-                if !self.feature_active() {
+                if !self.media_active() {
                     return false;
                 }
                 self.cycle_audio(cx);
             }
             PlayerShortcut::StepSpeed(delta) => {
-                if !self.feature_active() {
+                if !self.media_active() {
                     return false;
                 }
                 self.step_speed(delta, cx);
             }
             PlayerShortcut::ResetSpeed => {
-                if !self.feature_active() {
+                if !self.media_active() {
                     return false;
                 }
                 self.set_speed_percent(100, cx);
             }
             PlayerShortcut::FrameStep(forward) => {
-                if !self.feature_active()
-                    || !self.watch.state.paused
-                    || (!forward && !self.watch.state.seekable)
-                {
+                let paused = self
+                    .watch
+                    .screening
+                    .preview_paused()
+                    .unwrap_or(self.watch.state.paused);
+                if !self.media_active() || !paused || (!forward && !self.watch.can_seek()) {
                     return false;
                 }
-                if let Some(engine) = &self.watch.engine {
+                if let Some(engine) = self.watch.active_engine() {
                     engine.frame_step(forward);
                 }
                 self.watch.show();
                 cx.notify();
             }
             PlayerShortcut::SeekTenth(digit) => {
-                let Some(target) = tenth_seek_target(digit, self.watch.state.duration) else {
+                let (_, duration) = self.watch.active_position_duration();
+                let Some(target) = tenth_seek_target(digit, duration) else {
                     return false;
                 };
                 if !self.watch.can_seek() {
                     return false;
                 }
-                self.watch.seek_to(target);
+                self.seek_player_or_trailer(target, cx);
                 cx.notify();
             }
         }

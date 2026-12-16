@@ -39,7 +39,16 @@ impl Art {
                 return image.tinted_mark(*tint);
             }
         };
-        artwork::Artwork::decode(bytes, renderer)
+        let backdrop = match self {
+            Self::Jellyfin(_, _, kind, width) => *kind != "Primary" || *width >= 780,
+            Self::Seerr(_, width) => *width >= 780,
+            Self::Network(_, _) => false,
+        };
+        if backdrop {
+            artwork::Artwork::decode_backdrop(bytes, renderer)
+        } else {
+            artwork::Artwork::decode(bytes, renderer)
+        }
     }
 }
 
@@ -117,7 +126,13 @@ fn join(parts: &[&str]) -> String {
         .join("   ·   ")
 }
 
-fn local(i: usize, movie: &Movie, server: &Server) -> Result<View, String> {
+fn local(
+    i: usize,
+    movie: &Movie,
+    server: &Server,
+    remote_backdrop: Option<&str>,
+    catalog: Option<&Seerr>,
+) -> Result<View, String> {
     let info = server.movie_details(movie)?;
     let m = info.movie;
     let mut note = None;
@@ -140,6 +155,20 @@ fn local(i: usize, movie: &Movie, server: &Server) -> Result<View, String> {
     .flatten()
     .collect::<Vec<_>>()
     .join("   ·   ");
+    let background = info
+        .landscape
+        .map(|(id, kind)| Art::Jellyfin(i, id, kind, 1920))
+        .or_else(|| remote_backdrop.and_then(|path| Art::remote(path, 1600)))
+        .or_else(|| {
+            let client = catalog?;
+            let tmdb = m.tmdb()?;
+            let remote = if m.series {
+                client.series(tmdb).ok()?
+            } else {
+                client.movie(tmdb).ok()?
+            };
+            Art::remote(&remote.backdrop, 1600)
+        });
     Ok(View {
         title: m.title.clone(),
         subtitle: join(&[
@@ -156,9 +185,7 @@ fn local(i: usize, movie: &Movie, server: &Server) -> Result<View, String> {
             format!("Directed by {}", info.directors.join(", "))
         },
         photo: Art::photo(i, &m.id, m.has_poster || movie.has_poster, 500),
-        background: info
-            .has_backdrop
-            .then(|| Art::Jellyfin(i, m.id.clone(), "Backdrop", 1920)),
+        background,
         action: if m.series {
             Action::Status("In your Jellyfin library".into())
         } else {
@@ -200,7 +227,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
             match server.by_tmdb(id, &m.title) {
                 Ok(matches) => {
                     if let Some(found) = matches.first() {
-                        return local(i, found, server);
+                        return local(i, found, server, Some(info.backdrop.as_str()), Some(client));
                     }
                 }
                 Err(_) => incomplete = true,
@@ -440,7 +467,7 @@ fn profile(
 impl Target {
     pub fn load(&self, servers: &[Server], catalog: Option<&Seerr>) -> Result<View, String> {
         match self {
-            Self::Film(i, movie) => local(*i, movie, &servers[*i]),
+            Self::Film(i, movie) => local(*i, movie, &servers[*i], None, catalog),
             Self::Person(i, id) => profile(Some((*i, id)), None, servers, catalog),
             Self::Star(id) => profile(None, Some(*id), servers, catalog),
             Self::Title(id, tv) => online(

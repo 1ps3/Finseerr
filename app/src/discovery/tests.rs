@@ -198,6 +198,37 @@ fn showdown_respects_scope_undo_and_only_opens_details_on_command(cx: &mut gpui:
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn search_stays_in_deck_and_grid_button_toggles_between_deck_and_grid(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = populated(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.discovery.query = "Sample".into();
+            cx.notify();
+        })
+    });
+    draw(cx);
+    // Search stays in the fancy Discovery Deck by default.
+    assert!(view.read_with(cx, |v, _| !v.discovery.grid()));
+    assert!(cx.debug_bounds("shelf-0").is_some());
+    // Clicking "Show Grid" beside Movie Showdown switches to Grid mode and back.
+    let grid_btn = cx.debug_bounds("discovery-grid").unwrap().center();
+    cx.simulate_click(grid_btn, Default::default());
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.discovery.grid()));
+    let deck_btn = cx.debug_bounds("discovery-grid").unwrap().center();
+    cx.simulate_click(deck_btn, Default::default());
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| !v.discovery.grid()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn library_and_discovery_keep_independent_choices(cx: &mut gpui::TestAppContext) {
     let (view, cx) = crate::tests::setup(cx);
     cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
@@ -368,7 +399,7 @@ impl Session {
                     return false;
                 }
                 assert_eq!(self.discovery.query, "Glass");
-                assert!(self.discovery.grid());
+                assert!(!self.discovery.grid());
                 assert_eq!(self.discovery.rows[0].entries.len(), 1);
                 assert!(self.discovery.search.focus_handle(cx).is_focused(w));
                 self.discovery.search.update(cx, |s, cx| {

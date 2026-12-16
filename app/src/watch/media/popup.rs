@@ -10,6 +10,7 @@ pub(super) enum Menu {
     Audio,
     Speed,
     Timer,
+    Quality,
 }
 impl Menu {
     fn info(self) -> (&'static str, &'static str, &'static [u8], f32) {
@@ -28,6 +29,12 @@ impl Menu {
                 include_bytes!("../../../../artwork/phosphor/clock.svg"),
                 244.,
             ),
+            Self::Quality => (
+                "player-quality",
+                "Quality",
+                include_bytes!("../../../../artwork/phosphor/gauge.svg"),
+                292.,
+            ),
         }
     }
 }
@@ -43,14 +50,31 @@ struct Popup {
 
 impl Session {
     pub(in crate::watch) fn media_buttons(&self, cx: &Context<Self>) -> Div {
-        let tracks = &self.watch.state.tracks;
+        let tracks = self
+            .watch
+            .screening
+            .preview_tracks()
+            .unwrap_or(&self.watch.state.tracks);
+        let in_trailer = self.watch.screening.preview_engine().is_some();
+        let menus: &[Menu] = if in_trailer {
+            &[Menu::Captions, Menu::Audio, Menu::Speed, Menu::Timer]
+        } else {
+            &[
+                Menu::Captions,
+                Menu::Audio,
+                Menu::Quality,
+                Menu::Speed,
+                Menu::Timer,
+            ]
+        };
         div().flex().gap(px(2.)).flex_none().children(
-            [Menu::Captions, Menu::Audio, Menu::Speed, Menu::Timer].map(|menu| {
+            menus.iter().copied().map(|menu| {
                 let (id, title, icon, _) = menu.info();
                 let active = (self.media.open() && self.media.current == Some(menu))
                     || match menu {
                         Menu::Captions => tracks.subtitles.iter().any(|track| track.selected),
                         Menu::Audio => self.media.audio_delay_seconds != 0.,
+                        Menu::Quality => self.media.quality_tier != QualityTier::Auto,
                         Menu::Speed => tracks.speed > 0. && (tracks.speed - 1.).abs() > 0.001,
                         Menu::Timer => self.sleep_timer_active(),
                     };
@@ -76,7 +100,7 @@ impl Session {
             return;
         }
         self.watch.show();
-        let tracks = &self.watch.state.tracks;
+        let tracks = self.watch.active_tracks();
         self.media
             .timing
             .update(cx, |s, cx| s.set_value(tracks.delay, cx));
@@ -165,7 +189,8 @@ impl Popup {
                 row
             };
         let m = &v.media;
-        let tracks = &v.watch.state.tracks;
+        let in_trailer = v.watch.screening.preview_engine().is_some();
+        let tracks = v.watch.active_tracks();
         match self.menu {
             Menu::Speed => {
                 let speed = format!("{:.0}", tracks.speed * 100.);
@@ -219,14 +244,13 @@ impl Popup {
                     &selected,
                     &mut order,
                     |v, value, _, _| {
-                        if let Some(p) = &v.watch.engine
-                            && let Ok(id) = value.parse()
+                        if let Ok(id) = value.parse()
                             && v.watch
-                                .state
-                                .tracks
+                                .active_tracks()
                                 .audio
                                 .iter()
                                 .any(|track| track.id == id)
+                            && let Some(p) = v.watch.active_engine()
                         {
                             p.select_audio(id);
                         }
@@ -247,11 +271,14 @@ impl Popup {
                         .tone(BannerTone::Warn),
                     );
                 }
-                let external = v
-                    .watch
-                    .external
-                    .as_ref()
-                    .map_or(&[][..], |s| s.external_subtitles.as_slice());
+                let external = if in_trailer {
+                    &[][..]
+                } else {
+                    v.watch
+                        .external
+                        .as_ref()
+                        .map_or(&[][..], |s| s.external_subtitles.as_slice())
+                };
                 let (items, selected) = track_choices(&tracks.subtitles, external, true);
                 body = body.child(choices(
                     "captions",
@@ -306,16 +333,108 @@ impl Popup {
                         .or_insert_with(|| cx.focus_handle().tab_stop(true))
                         .clone();
                     order.push(reset.clone());
+                    let mut swatches = div().flex().items_center().flex_wrap().gap(px(8.));
+                    for (hex, name) in SUBTITLE_COLOR_PRESETS {
+                        if let Some(color) = caption::parse_hex_color(hex) {
+                            let hex_owned = hex.to_owned();
+                            let sw_handle = self
+                                .handles
+                                .borrow_mut()
+                                .entry(format!("sub-swatch-{hex}"))
+                                .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                                .clone();
+                            order.push(sw_handle.clone());
+                            swatches = swatches.child(
+                                HikSwatch::new(format!("sub-color-{hex}"), name, color)
+                                    .track_focus(&sw_handle)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        let h = hex_owned.clone();
+                                        v.edit_preferences(|p| p.subtitle_color = h.clone(), cx);
+                                        v.media.color.update(cx, |picker, cx| {
+                                            picker.set_hex(&h, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                    }
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_secondary)
+                                        .child("Subtitle colour"),
+                                )
+                                .child(swatches),
+                        )
+                        .child(
+                            HikButton::new("reset-caption", "Reset subtitle position")
+                                .small(true)
+                                .track_focus(&reset)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.watch.caption.reset();
+                                    v.edit_preferences(|p| p.subtitle_position = None, cx);
+                                    cx.notify();
+                                })),
+                        );
+                }
+            }
+            Menu::Quality => {
+                if m.switching_quality {
                     body = body.child(
-                        HikButton::new("reset-caption", "Reset subtitle position")
-                            .small(true)
-                            .track_focus(&reset)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.watch.caption.reset();
-                                v.edit_preferences(|p| p.subtitle_position = None, cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .py(px(6.))
+                            .child(HikProgressBar::new("quality-switch", "Switching quality").indeterminate(true)),
                     );
+                }
+                let tier_items: Vec<SelectItem> = QualityTier::ALL
+                    .into_iter()
+                    .map(|tier| SelectItem::new(tier.value(), tier.label()))
+                    .collect();
+                body = body.child(choices(
+                    "quality-tier",
+                    tier_items,
+                    m.quality_tier.value(),
+                    &mut order,
+                    |v, value, w, cx| {
+                        if let Some(tier) = QualityTier::from_value(value) {
+                            v.shell.overlays().dismiss(w, cx);
+                            v.switch_quality(tier, None, w, cx);
+                        }
+                    },
+                ));
+                if let Some((_, movie, current_source, _)) = v.watch.retry.active_target()
+                    && movie.sources.len() > 1
+                {
+                    let version_items: Vec<SelectItem> = movie
+                        .sources
+                        .iter()
+                        .map(|s| SelectItem::new(s.id.clone(), s.quality.clone()))
+                        .collect();
+                    body = body
+                        .child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .child("Source file"),
+                        )
+                        .child(choices(
+                            "quality-source",
+                            version_items,
+                            &current_source.id,
+                            &mut order,
+                            |v, value, w, cx| {
+                                let tier = v.media.quality_tier;
+                                v.shell.overlays().dismiss(w, cx);
+                                v.switch_quality(tier, Some(value.to_owned()), w, cx);
+                            },
+                        ));
                 }
             }
         }

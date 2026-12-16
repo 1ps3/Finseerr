@@ -92,11 +92,14 @@ impl Deck {
             None
         }
     }
-    fn step(&mut self, step: i32, now: Instant, reduced: bool) -> bool {
+    fn step(&mut self, step: i32, row_count: usize, now: Instant, reduced: bool) -> bool {
+        if row_count == 0 {
+            return false;
+        }
         let target = self
             .current
             .saturating_add_signed(step as isize)
-            .min(ROWS.len() - 1);
+            .min(row_count - 1);
         if target == self.current || self.motion(now).is_some() {
             return false;
         }
@@ -181,12 +184,14 @@ impl Session {
         if self.discovery.grid()
             || self.discovery.editing
             || self.page != PageId::Discovery
-            || self.discovery.rows.len() != ROWS.len()
+            || self.discovery.rows.len() <= 1
         {
             return;
         }
+        let row_count = self.discovery.rows.len();
         if self.discovery.deck.step(
             step,
+            row_count,
             Instant::now(),
             HikUiState::snapshot(cx).reduced_motion || self.preferences.snapshot().instant_shelves,
         ) {
@@ -323,7 +328,7 @@ impl Session {
         let image = |i| {
             d.hero_position(i)
                 .and_then(|pos| d.entry(pos))
-                .and_then(|e| d.image(e.banner()).or_else(|| d.image(e.poster())))
+                .and_then(|e| d.image(e.banner()))
         };
         let previous = motion.and_then(|(from, _, _)| image(from));
         let opacity = if previous.is_some() {
@@ -353,8 +358,10 @@ impl Session {
     fn category_panel(&self, index: usize, offset: f32, t: &HikTheme, cx: &Context<Self>) -> Div {
         let d = &self.discovery;
         let inset = if d.width < 610. { 16. } else { 24. };
-        let short = d.height < 535.;
-        let tiny = d.height < 365.;
+        let stacked_bar = d.width < if self.catalog.connections.len() > 1 { 830. } else { 710. };
+        let effective_height = d.height - if stacked_bar { 44. } else { 0. };
+        let short = effective_height < 535.;
+        let tiny = effective_height < 365.;
         let panel = div()
             .absolute()
             .size_full()
@@ -410,13 +417,13 @@ impl Session {
                         .truncate()
                         .child(credit.title.clone()),
                 );
-            if d.height > 600. && !credit.overview.is_empty() {
+            if effective_height > 600. && !credit.overview.is_empty() {
                 copy = copy.child(
                     div()
                         .max_w(px(590.))
                         .text_size(px(14.))
                         .line_height(px(20.))
-                        .line_clamp(if d.height > 705. { 3 } else { 2 })
+                        .line_clamp(if effective_height > 705. { 3 } else { 2 })
                         .child(credit.overview.clone()),
                 );
             }
@@ -484,13 +491,17 @@ impl Session {
         )
     }
     pub(super) fn shelf_arrows(&self, index: usize, cx: &Context<Self>) -> Div {
+        let total = self.discovery.rows.len();
+        if total <= 1 {
+            return div();
+        }
         let prev = icon(format!("up-{index}"), "Previous category · Page Up", UP)
             .small(true)
             .disabled(index == 0)
             .on_click(cx.listener(|v, _, _, cx| v.change_shelf(-1, cx)));
         let next = icon(format!("down-{index}"), "Next category · Page Down", DOWN)
             .small(true)
-            .disabled(index + 1 == ROWS.len())
+            .disabled(index + 1 >= total)
             .on_click(cx.listener(|v, _, _, cx| v.change_shelf(1, cx)));
         div().flex().gap(px(5.)).child(prev).child(next)
     }
@@ -532,7 +543,7 @@ mod tests {
         let mut deck = Deck::default();
         let now = Instant::now();
         assert_eq!(deck.wheel(80., now, true), 1);
-        assert!(deck.step(1, now, false));
+        assert!(deck.step(1, ROWS.len(), now, false));
         let mid = now + Duration::from_millis(100);
         assert_eq!(deck.wheel(100., mid, true), 0);
         assert!(deck.slide.unwrap().queued.is_none());
@@ -552,7 +563,7 @@ mod tests {
         assert_eq!(deck.wheel(24., now, true), 0);
         assert!(deck.nudge(now) < 0.);
         assert_eq!(deck.wheel(50., now, true), 1);
-        assert!(deck.step(1, now, false));
+        assert!(deck.step(1, ROWS.len(), now, false));
         let middle = now + Duration::from_millis(155);
         let (_, outgoing, incoming) = deck.motion(middle).unwrap();
         assert!(outgoing < 0. && incoming > 0.);
@@ -560,8 +571,8 @@ mod tests {
         let settled = now + Duration::from_millis(600);
         assert!(deck.motion(settled).is_none());
         assert_eq!(deck.wheel(-90., settled, true), -1);
-        assert!(deck.step(-1, settled, true));
+        assert!(deck.step(-1, ROWS.len(), settled, true));
         assert!(deck.motion(settled).is_none());
-        assert!(!deck.step(-1, settled, true));
+        assert!(!deck.step(-1, ROWS.len(), settled, true));
     }
 }

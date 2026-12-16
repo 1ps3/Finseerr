@@ -312,6 +312,7 @@ impl Session {
             PageId::Details if self.details.is_open() => "Back to Details",
             PageId::Discovery => "Back to Discovery",
             PageId::Tickets => "Back to Ticket Book",
+            PageId::Requests => "Back to Requests",
             _ => "Back to Library",
         };
         let mut back = icon_button("series-back", back_label, BACK)
@@ -355,21 +356,39 @@ impl Session {
         let poster_art = scene
             .images
             .get(&ArtKey::SeriesPoster(scene.series_id.clone()));
+        let backdrop_key = scene
+            .backdrop_source
+            .as_ref()
+            .map(|(id, kind)| ArtKey::SeriesBackdrop(id.clone(), kind))
+            .unwrap_or_else(|| ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"));
         let backdrop_art = scene
             .images
-            .get(&ArtKey::SeriesBackdrop(scene.series_id.clone()))
-            .or(poster_art)
+            .get(&backdrop_key)
+            .or_else(|| {
+                let season_id = scene.selected_season.as_deref()?;
+                let eps = scene.episodes.get(season_id)?;
+                eps.iter()
+                    .find(|ep| ep.played || scene.revealed.contains(&ep.id))
+                    .and_then(|ep| scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone())))
+            })
             .map(|art| art.image.clone());
 
         let layout = ShellLayout::for_theme(t.id);
-        let bleed = if compact { 16. } else { 48. };
-        let top_bleed = if !compact && layout.glass {
-            layout.toolbar + 24.
+        let inset = detail_inset(compact, self.discovery.width);
+        let top_bleed = if compact {
+            4.
+        } else if layout.glass {
+            layout.toolbar + 15.
         } else {
-            bleed
+            15.
         };
         let poster_top = top_bleed + 32. + if narrow { 10. } else { 16. };
         let viewport = w.viewport_size().height.as_f32();
+        let canvas_h = if compact || layout.glass {
+            viewport
+        } else {
+            (viewport - layout.toolbar).max(200.)
+        };
 
         let poster = match poster_art {
             Some(photo) => photo.portrait(poster_w, poster_h, true, t),
@@ -583,10 +602,10 @@ impl Session {
                 div()
                     .absolute()
                     .top(px(-top_bleed))
-                    .left(px(-bleed))
-                    .right(px(-bleed))
+                    .left(px(-inset))
+                    .right(px(-inset))
                     .bottom_0()
-                    .min_h(px(viewport))
+                    .min_h(px(canvas_h))
                     .child(
                         artwork::Backdrop::new(
                             rgba(0x171920ff),
@@ -805,9 +824,7 @@ impl Session {
             .then(|| scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone())))
             .flatten();
 
-        let (horizontal, thumb_w, thumb_h, compact_thumb) = if hidden && !compact && width >= 520. {
-            (true, Some(176.), 99., false)
-        } else if !compact && width >= 720. {
+        let (horizontal, thumb_w, thumb_h, compact_thumb) = if !compact && width >= 720. {
             (
                 true,
                 Some((width * 0.35).min(300.)),
@@ -815,7 +832,7 @@ impl Session {
                 false,
             )
         } else if !compact && width >= 520. {
-            (true, Some(144.), 81., false)
+            (true, Some(176.), 99., false)
         } else if compact && width >= 360. {
             (true, Some(120.), 68., true)
         } else {
@@ -922,21 +939,33 @@ impl Session {
             .on_click(toggle)
         });
 
-        let summary_el = || {
-            if !ep.overview.trim().is_empty() {
+        let summary_h = if compact { 39. } else { 58.5 };
+        let summary_slot = div()
+            .w_full()
+            .h(px(summary_h))
+            .flex_none()
+            .overflow_hidden()
+            .child(if hidden {
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(19.5))
+                    .text_color(t.text_muted)
+                    .child("Summary hidden to avoid spoilers.")
+            } else if !ep.overview.trim().is_empty() {
                 div()
                     .text_size(px(13.))
                     .line_height(px(19.5))
                     .text_color(t.text_secondary)
+                    .line_clamp(if compact { 2 } else { 3 })
+                    .text_ellipsis()
                     .child(ep.overview.trim().to_owned())
             } else {
                 div()
                     .text_size(px(12.5))
-                    .line_height(px(18.))
+                    .line_height(px(19.5))
                     .text_color(t.text_muted)
                     .child("No episode summary available.")
-            }
-        };
+            });
 
         let mut details_col = div()
             .flex_1()
@@ -955,25 +984,23 @@ impl Session {
                 )
             });
 
-        details_col = details_col
-            .when(!hidden, |el| el.child(summary_el()))
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(2.))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(play_button)
-                    .children(reveal_button),
-            );
+        details_col = details_col.child(summary_slot).child(
+            div()
+                .w_full()
+                .pt(px(2.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(play_button)
+                .children(reveal_button),
+        );
 
         let body = if horizontal {
             div()
                 .w_full()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(if compact { 12. } else { 16. }))
                 .child(thumb)
                 .child(details_col)

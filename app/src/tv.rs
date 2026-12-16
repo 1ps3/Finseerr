@@ -40,6 +40,7 @@ struct SeriesScene {
     certification: String,
     directors: Vec<String>,
     has_backdrop: bool,
+    backdrop_source: Option<(String, &'static str)>,
     origin: PageId,
     library_offset: Option<Point<Pixels>>,
     scroll_offset: Rc<Cell<Point<Pixels>>>,
@@ -73,6 +74,10 @@ impl SeriesScene {
         width: f32,
     ) -> Self {
         let genres = series.genres.clone();
+        let backdrop_source = series
+            .landscape_art()
+            .map(|(id, kind)| (id.to_owned(), kind));
+        let has_backdrop = backdrop_source.is_some();
         Self {
             server_account,
             server_name,
@@ -81,7 +86,8 @@ impl SeriesScene {
             genres,
             certification: String::new(),
             directors: Vec::new(),
-            has_backdrop: false,
+            has_backdrop,
+            backdrop_source,
             origin,
             library_offset,
             scroll_offset: Rc::default(),
@@ -268,7 +274,7 @@ impl Session {
                 self.fail("This episode does not identify its parent series.", cx);
                 return;
             };
-            (sid, movie.season_number, false)
+            (sid, movie.season_number, true)
         } else {
             if movie.id.trim().is_empty() {
                 self.fail("This series has an invalid item identifier.", cx);
@@ -351,6 +357,10 @@ impl Session {
         if origin == PageId::Tickets || self.discovery.nav.read(cx).selected() == "tickets" {
             self.go(PageId::Tickets, cx);
             w.focus(&self.shell.focus_handle(cx), cx);
+            return;
+        }
+        if origin == PageId::Requests || self.discovery.nav.read(cx).selected() == "requests" {
+            self.open_requests(w, cx);
             return;
         }
         self.go(PageId::Library, cx);
@@ -535,7 +545,9 @@ impl Session {
         // The optional details endpoint can be slow or unavailable. Show the
         // library metadata immediately and load seasons independently.
         if fetch_details {
-            let series_movie = scene.series.clone();
+            let mut series_movie = scene.series.clone();
+            series_movie.id = series_id.clone();
+            series_movie.series = true;
             let client = server.clone();
             let details = cx
                 .background_executor()
@@ -561,6 +573,7 @@ impl Session {
                     scene.certification = info.certification;
                     scene.directors = info.directors;
                     scene.has_backdrop = info.has_backdrop;
+                    scene.backdrop_source = info.landscape;
                     v.load_series_art(cx);
                     cx.notify();
                 });
@@ -1024,8 +1037,10 @@ impl Session {
             if scene.series.has_poster {
                 enqueue(ArtKey::SeriesPoster(scene.series_id.clone()));
             }
-            if scene.has_backdrop {
-                enqueue(ArtKey::SeriesBackdrop(scene.series_id.clone()));
+            if let Some((id, kind)) = &scene.backdrop_source {
+                enqueue(ArtKey::SeriesBackdrop(id.clone(), kind));
+            } else if scene.has_backdrop {
+                enqueue(ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"));
             }
             if let Some(season_id) = scene.selected_season.as_deref()
                 && let Some(eps) = scene.episodes.get(season_id)
@@ -1094,18 +1109,22 @@ impl Session {
                     let worker_renderer = renderer.clone();
                     let decoded = executor
                         .spawn(async move {
-                            let bytes = match &worker_key {
+                            let (bytes, is_backdrop) = match &worker_key {
                                 ArtKey::SeriesPoster(id) => {
-                                    worker_client.art(id, "Primary", 500).ok()?
+                                    (worker_client.art(id, "Primary", 500).ok()?, false)
                                 }
-                                ArtKey::SeriesBackdrop(id) => {
-                                    worker_client.art(id, "Backdrop", 1920).ok()?
+                                ArtKey::SeriesBackdrop(id, kind) => {
+                                    (worker_client.art(id, kind, 1920).ok()?, true)
                                 }
                                 ArtKey::EpisodeThumb(id) => {
-                                    worker_client.art(id, "Primary", 640).ok()?
+                                    (worker_client.art(id, "Primary", 640).ok()?, false)
                                 }
                             };
-                            artwork::Artwork::decode(bytes, worker_renderer)
+                            if is_backdrop {
+                                artwork::Artwork::decode_backdrop(bytes, worker_renderer)
+                            } else {
+                                artwork::Artwork::decode(bytes, worker_renderer)
+                            }
                         })
                         .await;
                     let _ = this.update(cx, |v, cx| {

@@ -20,7 +20,8 @@ fn range(count: usize, cols: usize, top: usize, rows: usize) -> std::ops::Range<
 }
 impl Discovery {
     pub(super) fn result_range(&self) -> std::ops::Range<usize> {
-        let count = self.rows.first().map_or(0, |r| r.entries.len());
+        let row = self.active_grid_row();
+        let count = self.rows.get(row).map_or(0, |r| r.entries.len());
         range(
             count,
             self.card_layout().0,
@@ -30,11 +31,12 @@ impl Discovery {
     }
 }
 impl Session {
-    fn more_results(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn more_results(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let row_index = self.discovery.active_grid_row();
         if self.page != PageId::Discovery
-            || !self.discovery.grid()
+            || !self.discovery.single_feed()
             || self.discovery.results.fetching
-            || !self.discovery.rows.first().is_some_and(|r| r.more)
+            || !self.discovery.rows.get(row_index).is_some_and(|r| r.more)
         {
             return;
         }
@@ -58,13 +60,17 @@ impl Session {
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
                     let d = &mut v.discovery;
-                    if v.epoch != epoch || !d.results.fetching || !d.grid() {
+                    if v.epoch != epoch
+                        || !d.results.fetching
+                        || !d.single_feed()
+                        || row_index >= d.rows.len()
+                    {
                         return;
                     }
                     d.results.fetching = false;
                     match result {
                         Ok((mut next, last)) => {
-                            let row = &mut d.rows[0];
+                            let row = &mut d.rows[row_index];
                             let mut seen: HashSet<_> = row.entries.iter().map(Entry::key).collect();
                             next.entries.retain(|e| seen.insert(e.key()));
                             d.results.paused = next.entries.is_empty();
@@ -74,7 +80,7 @@ impl Session {
                                 row.note = next.note;
                             }
                             d.page = last;
-                            v.mount_discovery_row(0, w, cx);
+                            v.mount_discovery_row(row_index, w, cx);
                         }
                         Err(e) => d.results.error = Some(e),
                     }
@@ -84,7 +90,13 @@ impl Session {
         })
         .detach();
     }
-    pub(super) fn discovery_results(&self, row: &Shelf, t: &HikTheme, cx: &Context<Self>) -> Div {
+    pub(super) fn discovery_results(
+        &self,
+        row_index: usize,
+        row: &Shelf,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Div {
         let d = &self.discovery;
         let mut body = div()
             .flex()
@@ -92,8 +104,8 @@ impl Session {
             .w_full()
             .gap(px(10.))
             .text_color(t.text_secondary);
-        if d.loading.contains(&0) {
-            return body.child(HikSpinner::new("search-loading", "Loading titles"));
+        if d.loading.contains(&row_index) {
+            return body.child(browse::loading_bar("search-loading", "Loading titles", t));
         }
         let (cols, width) = d.card_layout();
         let count = row.entries.len();
@@ -127,7 +139,7 @@ impl Session {
                             if current != (top, rows) {
                                 v.discovery.results.top = top;
                                 v.discovery.results.rows = rows;
-                                v.mount_discovery_row(0, w, cx);
+                                v.mount_discovery_row(row_index, w, cx);
                                 cx.notify();
                             }
                             if near_end {
@@ -168,7 +180,7 @@ impl Session {
                         .flex()
                         .gap(px(14.))
                         .children(chunk.iter().enumerate().map(|(col, e)| {
-                            self.discovery_card((0, r * cols + col), e, width, t, cx)
+                            self.discovery_card((row_index, r * cols + col), e, width, t, cx)
                         })),
                 );
         }

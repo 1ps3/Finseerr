@@ -38,10 +38,13 @@ impl Entry {
         }
     }
     pub fn banner(&self) -> Option<Art> {
-        if self.item.backdrop.is_empty() {
-            self.poster()
+        if !self.item.backdrop.is_empty() {
+            Some(Art::Seerr(self.item.backdrop.clone(), 1600))
         } else {
-            Some(Art::Seerr(self.item.backdrop.clone(), 1280))
+            self.owned.as_ref().and_then(|(i, m)| {
+                let (id, kind) = m.landscape_art()?;
+                Some(Art::Jellyfin(*i, id.to_owned(), kind, 1920))
+            })
         }
     }
     pub fn available(&self, mode: &str) -> bool {
@@ -78,8 +81,18 @@ impl Shelf {
 fn library_row(accounts: &Accounts) -> Shelf {
     let mut row = Shelf::empty(ROWS[7]);
     let mut seen = HashSet::new();
-    for (i, server, _) in accounts {
-        let Ok(movies) = server.discovery_movies() else {
+    let batches: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = accounts
+            .iter()
+            .map(|(i, server, _)| scope.spawn(move || (*i, server.discovery_movies())))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+    for (i, result) in batches {
+        let Ok(movies) = result else {
             row.note = Some("Some libraries couldn’t load.".into());
             continue;
         };
@@ -112,7 +125,7 @@ fn library_row(accounts: &Accounts) -> Shelf {
             };
             row.entries.push(Entry {
                 item,
-                owned: Some((*i, Arc::new(movie))),
+                owned: Some((i, Arc::new(movie))),
                 checked: true,
             });
         }
@@ -129,26 +142,16 @@ fn library_row(accounts: &Accounts) -> Shelf {
     row
 }
 
-fn enrich(row: &mut Shelf, items: Vec<Item>, accounts: &Accounts, f: &Filters) {
-    let mut seen = HashSet::new();
-    let mut entries: Vec<_> = items
-        .into_iter()
-        .filter(|item| f.accepts(item) && seen.insert((item.credit.tmdb, item.credit.tv)))
-        .map(|item| Entry {
-            item,
-            owned: None,
-            checked: true,
-        })
-        .collect();
-    let ids: Vec<_> = entries.iter().map(Entry::key).collect();
-    if ids.is_empty() {
-        return;
+pub(super) fn apply_cached_ownership(row: &mut Shelf, accounts: &Accounts) -> bool {
+    if accounts.is_empty() || row.entries.is_empty() {
+        return false;
     }
+    let ids: Vec<_> = row.entries.iter().map(Entry::key).collect();
     let mut known = HashMap::new();
     let mut complete = true;
     for (index, server, cache) in accounts {
-        match server.discovery_matches(cache, &ids) {
-            Ok(movies) => {
+        match server.discovery_matches_if_ready(cache, &ids) {
+            Some(Ok(movies)) => {
                 for movie in movies {
                     if let Some(id) = movie.tmdb() {
                         known
@@ -157,7 +160,94 @@ fn enrich(row: &mut Shelf, items: Vec<Item>, accounts: &Accounts, f: &Filters) {
                     }
                 }
             }
-            Err(_) => complete = false,
+            Some(Err(_)) => complete = false,
+            None => return false,
+        }
+    }
+    let mut changed = false;
+    for entry in &mut row.entries {
+        let next_owned = known.remove(&entry.key());
+        let next_checked = complete || next_owned.is_some();
+        let owned_changed = match (&entry.owned, &next_owned) {
+            (Some((ai, am)), Some((bi, bm))) => ai != bi || am.id != bm.id,
+            (None, None) => false,
+            _ => true,
+        };
+        if owned_changed || entry.checked != next_checked {
+            entry.owned = next_owned;
+            entry.checked = next_checked;
+            changed = true;
+        }
+    }
+    if !complete && row.note.is_none() {
+        row.note = Some("Some library matches couldn’t be checked.".into());
+        changed = true;
+    }
+    changed
+}
+
+fn enrich(row: &mut Shelf, items: Vec<Item>, accounts: &Accounts, f: &Filters) {
+    let mut seen = HashSet::new();
+    let mut entries: Vec<_> = items
+        .into_iter()
+        .filter(|item| f.accepts(item) && seen.insert((item.credit.tmdb, item.credit.tv)))
+        .map(|item| Entry {
+            item,
+            owned: None,
+            checked: false,
+        })
+        .collect();
+    let ids: Vec<_> = entries.iter().map(Entry::key).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let needs_ownership = matches!(f.availability.as_str(), "owned" | "missing");
+    let mut known = HashMap::new();
+    let mut complete = true;
+    let mut pending = false;
+    if needs_ownership {
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = accounts
+                .iter()
+                .map(|(index, server, cache)| {
+                    let ids = &ids;
+                    scope.spawn(move || (*index, server.discovery_matches(cache, ids)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for (index, outcome) in outcomes {
+            match outcome {
+                Ok(movies) => {
+                    for movie in movies {
+                        if let Some(id) = movie.tmdb() {
+                            known
+                                .entry((id, movie.series))
+                                .or_insert_with(|| (index, Arc::new(movie)));
+                        }
+                    }
+                }
+                Err(_) => complete = false,
+            }
+        }
+    } else {
+        for (index, server, cache) in accounts {
+            match server.discovery_matches_if_ready(cache, &ids) {
+                Some(Ok(movies)) => {
+                    for movie in movies {
+                        if let Some(id) = movie.tmdb() {
+                            known
+                                .entry((id, movie.series))
+                                .or_insert_with(|| (*index, Arc::new(movie)));
+                        }
+                    }
+                }
+                Some(Err(_)) => complete = false,
+                None => pending = true,
+            }
         }
     }
     if !complete {
@@ -165,7 +255,11 @@ fn enrich(row: &mut Shelf, items: Vec<Item>, accounts: &Accounts, f: &Filters) {
     }
     for mut entry in entries.drain(..) {
         entry.owned = known.remove(&entry.key());
-        entry.checked = complete || entry.owned.is_some();
+        entry.checked = if pending {
+            entry.owned.is_some()
+        } else {
+            complete || entry.owned.is_some()
+        };
         if entry.available(&f.availability) {
             row.entries.push(entry);
         }
@@ -224,22 +318,63 @@ pub(super) fn search(
     let mut row = Shelf::empty("Search results");
     row.more = results.more;
     if let Some(network) = f.network {
+        let candidates: Vec<_> = results
+            .items
+            .into_iter()
+            .filter(|item| item.credit.tv && f.accepts(item))
+            .collect();
+        let checked: Vec<Result<Option<Item>, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .into_iter()
+                .map(|item| {
+                    scope.spawn(move || {
+                        if seerr.on_network(item.credit.tmdb, network)? {
+                            Ok(Some(item))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
         let mut matches = Vec::new();
-        for item in results.items {
-            if item.credit.tv && f.accepts(&item) && seerr.on_network(item.credit.tmdb, network)? {
+        for outcome in checked {
+            if let Some(item) = outcome? {
                 matches.push(item);
             }
         }
         results.items = matches;
     }
     if f.min > 0 || f.max > 0 {
-        results.items.retain(|item| {
-            f.accepts(item)
-                && seerr
-                    .runtime_minutes(item.credit.tmdb, item.credit.tv)
-                    .is_some_and(|minutes| {
-                        minutes >= u64::from(f.min) && (f.max == 0 || minutes <= u64::from(f.max))
+        let candidates: Vec<_> = results
+            .items
+            .into_iter()
+            .filter(|item| f.accepts(item))
+            .collect();
+        let min = u64::from(f.min);
+        let max = u64::from(f.max);
+        results.items = std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .into_iter()
+                .map(|item| {
+                    scope.spawn(move || {
+                        let ok = seerr
+                            .runtime_minutes(item.credit.tmdb, item.credit.tv)
+                            .is_some_and(|minutes| {
+                                minutes >= min && (max == 0 || minutes <= max)
+                            });
+                        ok.then_some(item)
                     })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
         });
     }
     if !f.sort.is_empty() {
@@ -263,11 +398,26 @@ pub(super) fn fetch(
     let mut items = vec![];
     if f.active() {
         let mut errors = vec![];
-        for tv in [false, true] {
-            let Some(query) = f.query(tv, page) else {
-                continue;
-            };
-            match seerr.discover(if tv { Feed::Tv } else { Feed::Movies }, &query) {
+        let queries: Vec<_> = [false, true]
+            .into_iter()
+            .filter_map(|tv| Some((tv, f.query(tv, page)?)))
+            .collect();
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = queries
+                .into_iter()
+                .map(|(tv, query)| {
+                    scope.spawn(move || {
+                        seerr.discover(if tv { Feed::Tv } else { Feed::Movies }, &query)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for outcome in outcomes {
+            match outcome {
                 Ok(result) => {
                     row.more |= result.more;
                     items.extend(result.items);
@@ -305,10 +455,16 @@ pub(super) fn fetch(
                 Feed::Movies
             }
             6 => {
-                let last = accounts
-                    .iter()
-                    .filter_map(|(_, s, _)| s.last_watched_movie().ok().flatten())
-                    .max_by(|a, b| a.last_played.cmp(&b.last_played));
+                let last = std::thread::scope(|scope| {
+                    let handles: Vec<_> = accounts
+                        .iter()
+                        .map(|(_, s, _)| scope.spawn(move || s.last_watched_movie().ok().flatten()))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok().flatten())
+                        .max_by(|a, b| a.last_played.cmp(&b.last_played))
+                });
                 let Some((movie, id)) = last.and_then(|m| m.tmdb().map(|id| (m, id))) else {
                     row.note =
                         Some("Finish a movie in Jellyfin for personalised recommendations.".into());

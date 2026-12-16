@@ -1,8 +1,37 @@
 //! Keep the browsing controls in the HIK canvas, outside the scrolling grid.
 //! The shell still owns the title bar, navigation, sidebar and overlay host.
 use super::*;
-use gpui::{Div, ScrollHandle};
+use gpui::{Div, ScrollHandle, SharedString};
 use hik_gpui::layout::ShellLayout;
+
+pub(crate) fn loading_bar(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &HikTheme,
+) -> Div {
+    let label = label.into();
+    div()
+        .w_full()
+        .min_h(px(160.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.))
+        .py(px(32.))
+        .child(
+            div()
+                .w(px(240.))
+                .max_w_full()
+                .child(HikProgressBar::new(id, label.clone()).indeterminate(true)),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(t.text_secondary)
+                .child(label),
+        )
+}
 
 impl Session {
     pub(super) fn browse_frame(
@@ -112,23 +141,44 @@ impl Session {
             .flex()
             .flex_col();
         if let Some(scroll) = scroll {
-            let library = self.displayed_page() == PageId::Library;
-            let toolbar_height = if self.discovery.width < 730. {
+            let page = self.displayed_page();
+            let floating = matches!(page, PageId::Library | PageId::Discovery);
+            let stack_at = if page == PageId::Discovery {
+                if self.discovery.showdown_active() {
+                    555.
+                } else if self.catalog.connections.len() > 1 {
+                    830.
+                } else {
+                    710.
+                }
+            } else {
+                730.
+            };
+            let extra_row = if page == PageId::Discovery
+                && !self.discovery.showdown_active()
+                && self.discovery.machine_active()
+            {
+                44.
+            } else {
+                0.
+            };
+            let toolbar_height = if self.discovery.width < stack_at {
                 81.
             } else {
                 36.
-            } + if compact { 10. } else { 29. };
+            } + extra_row
+                + if compact { 10. } else { 29. };
             let grid = HikScrollArea::new("browse-results", scroll)
                 .fade_bg(t.bg_canvas)
                 .corner_radius(px(layout.canvas_radius))
                 .padding_trbl(
-                    px(10. + if library { toolbar_height } else { 0. }),
+                    px(10. + if floating { toolbar_height } else { 0. }),
                     px(inset),
                     px(24.),
                     px(inset),
                 )
                 .content(body);
-            if library {
+            if floating {
                 return stage.child(
                     surface
                         .child(grid)

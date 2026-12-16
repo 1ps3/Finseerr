@@ -1,8 +1,8 @@
 use super::viewport::RowWindow;
 use std::collections::{HashMap, HashSet};
 
-pub(super) const MAX_POSTER_WORKERS: usize = 2;
-pub(super) const MAX_CACHED_POSTERS: usize = 72;
+pub(super) const MAX_POSTER_WORKERS: usize = 6;
+pub(super) const MAX_CACHED_POSTERS: usize = 120;
 
 #[derive(Debug, Default)]
 pub(super) struct PosterPlan {

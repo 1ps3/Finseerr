@@ -177,7 +177,7 @@ fn sidebar_keeps_actions_fixed_and_resumes_visible_across_browsing(cx: &mut Test
         let button = cx.debug_bounds("rail-primary").unwrap();
         let overview = cx.debug_bounds("rail-synopsis").unwrap();
         let list = cx.debug_bounds("rail-continuing").unwrap();
-        assert_eq!(overview.size.height, px(80.));
+        assert_eq!(overview.size.height, px(60.));
         let bounds = (button.top(), overview.top(), list.top());
         assert_eq!(bounds, *initial.get_or_insert(bounds));
     }

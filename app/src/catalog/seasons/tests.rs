@@ -44,6 +44,8 @@ fn review_resets_per_destination_and_posts_only_explicit_seasons(cx: &mut TestAp
                 v.catalog.connections.push(Connection {
                     client,
                     label: format!("Server {i}"),
+                    username: "tester".into(),
+                    nickname: String::new(),
                 });
             })
         });

@@ -319,31 +319,35 @@ impl Session {
             .gap(px(if narrow { 16. } else { 24. }))
             .pb(px(if profile { 10. } else { 32. }));
         if !profile {
-            let background = scene
-                .image(&view.background)
-                .or(image)
-                .map(|p| p.image.clone());
-            // Extend the artwork under the canvas gutters and paint against
-            // the shell's live clip so rounded canvas corners stay crisp.
+            let background = scene.image(&view.background).map(|p| p.image.clone());
+            // Align the hero backdrop to the exact shell canvas origin and size
+            // so Details matches Discovery's backdrop framing without overscan jumps.
             let compact = self.shell.is_compact();
             let layout = ShellLayout::for_theme(t.id);
-            let bleed = if compact { 16. } else { 48. };
-            let top_bleed = if !compact && layout.glass {
-                layout.toolbar + 24.
+            let inset = layout::detail_inset(compact, self.discovery.width);
+            let top_bleed = if compact {
+                4.
+            } else if layout.glass {
+                layout.toolbar + 15.
             } else {
-                bleed
+                15.
             };
             let poster_top = top_bleed + 32. + if narrow { 16. } else { 24. };
             let viewport = w.viewport_size().height.as_f32();
+            let canvas_h = if compact || layout.glass {
+                viewport
+            } else {
+                (viewport - layout.toolbar).max(200.)
+            };
 
             header = header.child(
                 div()
                     .absolute()
                     .top(px(-top_bleed))
-                    .left(px(-bleed))
-                    .right(px(-bleed))
+                    .left(px(-inset))
+                    .right(px(-inset))
                     .bottom_0()
-                    .min_h(px(viewport))
+                    .min_h(px(canvas_h))
                     .child(
                         artwork::Backdrop::new(
                             rgba(0x171920ff),
@@ -577,8 +581,8 @@ impl Session {
             }
             let photo = scene.image(&tile.image);
             let media = match photo {
-                Some(p) if cast => p.cast_media(),
-                Some(p) => p.media(),
+                Some(p) if cast => p.cast_media_for(id.clone()),
+                Some(p) => p.media_for(id.clone()),
                 None => CardMedia::element(initials(&tile.name, t)),
             };
             let progress = match &target {
@@ -607,7 +611,16 @@ impl Session {
             } else {
                 card
             };
-            grid = grid.child(card);
+            let hover_id = id.clone();
+            grid = grid.child(
+                div()
+                    .id(format!("hover-{id}"))
+                    .flex_none()
+                    .on_hover(move |hovered, w, cx| {
+                        artwork::set_card_hovered(&hover_id, *hovered, w, cx);
+                    })
+                    .child(card),
+            );
         }
         grid
     }

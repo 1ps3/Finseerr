@@ -17,6 +17,7 @@ pub(super) struct Form {
     pub(super) address: Entity<HikTextInput>,
     pub(super) username: Entity<HikTextInput>,
     pub(super) password: Entity<PasswordField>,
+    pub(super) nickname: Entity<HikTextInput>,
     stay_signed_in: PersistControl,
     pub pair: Option<Pairing>,
     approve: FocusHandle,
@@ -33,7 +34,11 @@ impl Form {
             )
             .disabled(!platform_vault_supported())
         }));
-        let form = Self::fields(["address", "username", "password"], stay_signed_in, cx);
+        let form = Self::fields(
+            ["address", "username", "password", "nickname"],
+            stay_signed_in,
+            cx,
+        );
         window.focus(&form.address.focus_handle(cx), cx);
         form
     }
@@ -48,14 +53,19 @@ impl Form {
             cx.new(|cx| HikSwitch::new("jf-stay-signed-in", "Stay signed in", state, cx)),
         );
         Self::fields(
-            ["jellyfin-address", "jellyfin-user", "jellyfin-password"],
+            [
+                "jellyfin-address",
+                "jellyfin-user",
+                "jellyfin-password",
+                "jellyfin-nickname",
+            ],
             stay_signed_in,
             cx,
         )
     }
 
     fn fields(
-        [url, user, secret]: [&'static str; 3],
+        [url, user, secret, nick]: [&'static str; 4],
         stay_signed_in: PersistControl,
         cx: &mut Context<Session>,
     ) -> Self {
@@ -71,10 +81,14 @@ impl Form {
         let username =
             cx.new(|cx| HikTextInput::new(user, "Username", "", "Jellyfin username", cx));
         let password = cx.new(|cx| PasswordField::new(secret, cx));
+        let nickname = cx.new(|cx| {
+            HikTextInput::new(nick, "Nickname", "", "Optional nickname (e.g. Living Room)", cx)
+        });
         Self {
             address,
             username,
             password,
+            nickname,
             stay_signed_in,
             pair: None,
             approve: cx.focus_handle().tab_stop(true),
@@ -152,7 +166,7 @@ impl Form {
         self.pair = None;
         self.reset_stay_signed_in(cx);
         self.erase_password(cx);
-        for input in [&self.address, &self.username] {
+        for input in [&self.address, &self.username, &self.nickname] {
             input.update(cx, |field, cx| field.set_text("", cx));
         }
     }
@@ -161,7 +175,7 @@ impl Form {
         self.pair = None;
         self.reset_stay_signed_in(cx);
         self.erase_password(cx);
-        for input in [&self.address, &self.username] {
+        for input in [&self.address, &self.username, &self.nickname] {
             input.update(cx, |field, cx| field.set_text("", cx));
         }
         window.focus(&self.address.focus_handle(cx), cx);
@@ -553,6 +567,19 @@ impl Session {
                             ))
                         }
                     };
+                    let typed_nick = if from_settings {
+                        view.catalog.jellyfin.nickname.read(cx).text().trim().to_owned()
+                    } else {
+                        view.form.nickname.read(cx).text().trim().to_owned()
+                    };
+                    let mut server = server;
+                    if !typed_nick.is_empty() {
+                        if let Ok(clean) = view.auth.store.set_nickname(&server.id, &typed_nick) {
+                            server.apply_nickname(&clean);
+                        }
+                    } else if let Some(saved_nick) = view.auth.store.nickname_for(&server.id) {
+                        server.apply_nickname(saved_nick);
+                    }
                     if from_settings {
                         view.settings.update(cx, |sheet, cx| sheet.close(window, cx));
                         view.catalog.jellyfin.clear_settings_fields(cx);
@@ -676,9 +703,12 @@ impl Session {
                     }
                     let notice = format_restore_notice(&batch);
                     let mut restored = Vec::new();
-                    for server in batch.connected {
+                    for mut server in batch.connected {
                         if view.library.servers().iter().any(|s| s.id == server.id) {
                             continue;
+                        }
+                        if let Some(nick) = view.auth.store.nickname_for(&server.id) {
+                            server.apply_nickname(nick);
                         }
                         view.auth.store.refresh_restored(&server);
                         restored.push(server);

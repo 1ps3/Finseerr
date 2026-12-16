@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::{
     cmp::Reverse,
     collections::HashSet,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -33,6 +34,7 @@ pub struct Trailer {
     pub url: String,
     pub audio: Option<String>,
     pub user_agent: Option<String>,
+    pub local_path: Option<PathBuf>,
 }
 
 struct Cut {
@@ -153,7 +155,7 @@ fn select(
     cancel: &AtomicBool,
     resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
 ) -> Result<Vec<Trailer>, String> {
-    let deadline = Instant::now() + Duration::from_secs(32);
+    let deadline = Instant::now() + Duration::from_secs(75);
     let feature = client.cinema_movie(id)?;
     let opening = dates::theatrical(&feature, region)
         .ok_or("No original theatrical date for the selected region.")?;

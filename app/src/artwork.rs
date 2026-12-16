@@ -6,23 +6,34 @@ pub(crate) use backdrop::{Backdrop, Scrim, canvas_inner_radius};
 
 use super::*;
 use gpui::{
-    Bounds, BoxShadow, DevicePixels, Div, Hsla, Pixels, RenderImage, Rgba, Size, SvgRenderer,
+    Bounds, DevicePixels, Div, Hsla, Pixels, RenderImage, Rgba, SharedString, Size, SvgRenderer,
 };
+#[cfg(test)]
+use gpui::BoxShadow;
 use hik_gpui::motion::{MotionFrame, MotionSpec, Tween};
 use std::time::Instant;
 
 const POSTER_ZOOM_KEY: &str = "finseerr-poster-zoom";
 const POSTER_HOVER_SCALE: f32 = 1.045;
-const SIDEBAR_HALO_KEY: &str = "finseerr-sidebar-halo";
+#[cfg(test)]
 const SIDEBAR_STAGE_HEIGHT: f32 = 254.;
+#[cfg(test)]
 const SIDEBAR_PAD_TOP: f32 = 14.;
+#[cfg(test)]
 const SIDEBAR_PAD_BOTTOM: f32 = 8.;
+#[cfg(test)]
 const SIDEBAR_POSTER_WIDTH: f32 = 162.;
+#[cfg(test)]
 const SIDEBAR_POSTER_HEIGHT: f32 = 232.;
+#[cfg(test)]
 const SIDEBAR_INNER_BLUR: f32 = 3.5;
+#[cfg(test)]
 const SIDEBAR_INNER_SPREAD: f32 = 1.;
+#[cfg(test)]
 const SIDEBAR_OUTER_OFFSET_Y: f32 = 2.;
+#[cfg(test)]
 const SIDEBAR_OUTER_BLUR: f32 = 6.;
+#[cfg(test)]
 const SIDEBAR_OUTER_SPREAD: f32 = 0.5;
 
 #[derive(Clone)]
@@ -39,15 +50,7 @@ impl Artwork {
 
     /// Run only on the existing background artwork workers.
     pub fn decode(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Self> {
-        let kind = match image::guess_format(&bytes).ok()? {
-            image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-            image::ImageFormat::Png => ImageFormat::Png,
-            image::ImageFormat::WebP => ImageFormat::Webp,
-            _ => return None,
-        };
-        let image = Image::from_bytes(kind, bytes)
-            .to_image_data(renderer)
-            .ok()?;
+        let image = Self::decode_image(bytes, renderer)?;
         let bytes = image.as_bytes(0)?;
         let accent = average(bytes);
         let size = image.size(0);
@@ -58,6 +61,25 @@ impl Artwork {
             accent,
             lower,
         })
+    }
+
+    /// Skip full-frame color averaging for large backdrops that never tint cards.
+    pub fn decode_backdrop(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Self> {
+        Some(Self {
+            image: Self::decode_image(bytes, renderer)?,
+            accent: None,
+            lower: None,
+        })
+    }
+
+    fn decode_image(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
+        let kind = match image::guess_format(&bytes).ok()? {
+            image::ImageFormat::Jpeg => ImageFormat::Jpeg,
+            image::ImageFormat::Png => ImageFormat::Png,
+            image::ImageFormat::WebP => ImageFormat::Webp,
+            _ => return None,
+        };
+        Image::from_bytes(kind, bytes).to_image_data(renderer).ok()
     }
 
     /// Use the transparent network wordmark as a mask in HIK's button ink.
@@ -84,15 +106,20 @@ impl Artwork {
         Some(self)
     }
 
+    #[cfg(test)]
     pub fn media(&self) -> CardMedia {
-        self.fitted(0.5)
+        self.fitted(0.5, None)
     }
 
-    pub fn cast_media(&self) -> CardMedia {
-        self.fitted(0.24)
+    pub fn media_for(&self, card_id: impl Into<SharedString>) -> CardMedia {
+        self.fitted(0.5, Some(card_id.into()))
     }
 
-    fn fitted(&self, anchor: f32) -> CardMedia {
+    pub fn cast_media_for(&self, card_id: impl Into<SharedString>) -> CardMedia {
+        self.fitted(0.24, Some(card_id.into()))
+    }
+
+    fn fitted(&self, anchor: f32, card_key: Option<SharedString>) -> CardMedia {
         // HIK's pre-fitted image cache is keyed by the target dimensions.
         // Paint the same decoded texture into its media slot during a resize,
         // applying slight hover zoom driven by HIK's `media_zoom` motion token.
@@ -100,6 +127,7 @@ impl Artwork {
             image: self.image.clone(),
             anchor,
             radius: px(9.),
+            card_key,
         })
     }
 
@@ -120,6 +148,7 @@ impl Artwork {
                 image: self.image.clone(),
                 anchor: 0.5,
                 radius,
+                card_key: None,
             });
         div()
             .w(px(width))
@@ -130,28 +159,34 @@ impl Artwork {
             .justify_center()
             .child(panel)
     }
+}
 
-    pub fn sidebar(&self, t: &HikTheme) -> Div {
-        div()
-            .w_full()
-            .h(px(SIDEBAR_STAGE_HEIGHT))
-            .flex_none()
-            .pt(px(SIDEBAR_PAD_TOP))
-            .pb(px(SIDEBAR_PAD_BOTTOM))
-            .flex()
-            .justify_center()
-            .child(SidebarPoster {
-                image: self.image.clone(),
-                accent: self.accent,
-                width: SIDEBAR_POSTER_WIDTH,
-                height: SIDEBAR_POSTER_HEIGHT,
-                light: t.id.is_light(),
-            })
+#[derive(Default)]
+struct CardHoverRegistry(std::collections::HashSet<SharedString>);
+impl gpui::Global for CardHoverRegistry {}
+
+pub(crate) fn set_card_hovered(card_id: &str, hovered: bool, w: &mut Window, cx: &mut App) {
+    let changed = {
+        let registry = cx.default_global::<CardHoverRegistry>();
+        if hovered {
+            registry.0.insert(SharedString::from(card_id.to_owned()))
+        } else {
+            registry.0.remove(card_id)
+        }
+    };
+    if changed {
+        w.refresh();
     }
+}
+
+fn is_card_hovered(card_id: &str, cx: &App) -> bool {
+    cx.try_global::<CardHoverRegistry>()
+        .is_some_and(|registry| registry.0.contains(card_id))
 }
 
 struct HoverMotion {
     hovered: bool,
+    direct: bool,
     progress: Tween<f32>,
 }
 
@@ -159,6 +194,7 @@ impl HoverMotion {
     fn new(spec: MotionSpec) -> Self {
         Self {
             hovered: false,
+            direct: false,
             progress: Tween::settled_spec(0., spec),
         }
     }
@@ -171,12 +207,21 @@ impl HoverMotion {
         true
     }
 
+    fn set_direct(&mut self, hovered: bool) -> bool {
+        if self.direct == hovered {
+            return false;
+        }
+        self.direct = hovered;
+        true
+    }
+
     fn cancel(&mut self) {
         self.hovered = false;
+        self.direct = false;
     }
 
     fn sample(&mut self, spec: MotionSpec, reduced_motion: bool, now: Instant) -> (f32, bool) {
-        let target = if self.hovered { 1. } else { 0. };
+        let target = if self.hovered || self.direct { 1. } else { 0. };
         self.progress
             .retarget_spec(target, spec, reduced_motion, now);
         let value = self.progress.sample(now).clamp(0., 1.);
@@ -201,6 +246,7 @@ struct ZoomPoster {
     image: Arc<RenderImage>,
     anchor: f32,
     radius: Pixels,
+    card_key: Option<SharedString>,
 }
 impl RenderOnce for ZoomPoster {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -208,9 +254,15 @@ impl RenderOnce for ZoomPoster {
         let spec = ui.motion.media_zoom;
         let state = window.use_keyed_state(POSTER_ZOOM_KEY, cx, |_, _| HoverMotion::new(spec));
         let active = window.is_window_active();
+        let card_hovered = self
+            .card_key
+            .as_deref()
+            .is_some_and(|key| is_card_hovered(key, cx));
         let (scale, running) = state.update(cx, |s, _| {
             if !active {
                 s.cancel();
+            } else {
+                s.set_hovered(card_hovered);
             }
             s.zoom_scale(spec, ui.reduced_motion, Instant::now())
         });
@@ -221,7 +273,7 @@ impl RenderOnce for ZoomPoster {
                 el.debug_selector(|| "poster-zoomed".into())
             })
             .on_hover(move |hovered, w, cx| {
-                if state.update(cx, |s, _| s.set_hovered(*hovered)) {
+                if state.update(cx, |s, _| s.set_direct(*hovered)) {
                     w.refresh();
                 }
             })
@@ -248,76 +300,6 @@ impl RenderOnce for ZoomPoster {
                 )
                 .size_full(),
             )
-    }
-}
-
-#[derive(gpui::IntoElement)]
-struct SidebarPoster {
-    image: Arc<RenderImage>,
-    accent: Option<Hsla>,
-    width: f32,
-    height: f32,
-    light: bool,
-}
-
-impl RenderOnce for SidebarPoster {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let ui = HikUiState::snapshot(cx);
-        let spec = ui.motion.card_shadow;
-        let state = window.use_keyed_state(SIDEBAR_HALO_KEY, cx, |_, _| HoverMotion::new(spec));
-        let active = window.is_window_active();
-        let now = Instant::now();
-        let (hover_t, running) = state.update(cx, |s, _| {
-            if !active {
-                s.cancel();
-            }
-            s.sample(spec, ui.reduced_motion, now)
-        });
-        let mut frame = MotionFrame::new();
-        frame.track(running);
-        frame.finish(window);
-
-        let (w, h) = contained_size(self.image.size(0), self.width, self.height);
-        let radius = px(12.);
-        let panel = div()
-            .id("sidebar-edge")
-            .relative()
-            .w(px(w))
-            .h(px(h))
-            .rounded(radius)
-            .on_hover(move |hovered, _, cx| {
-                state.update(cx, |s, cx| {
-                    if s.set_hovered(*hovered) {
-                        cx.notify();
-                    }
-                });
-            })
-            .when_some(self.accent, |el, tone| {
-                el.shadow(sidebar_halo_shadows(tone, self.light, hover_t))
-            })
-            .child(ZoomPoster {
-                image: self.image,
-                anchor: 0.5,
-                radius,
-            })
-            .when_some(self.accent, |el, tone| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(radius)
-                        .border_1()
-                        .border_color(sidebar_rim_color(tone, self.light, hover_t)),
-                )
-            });
-        div()
-            .w(px(self.width))
-            .h(px(self.height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(panel)
     }
 }
 
@@ -351,10 +333,12 @@ pub(crate) fn contained_size(
     )
 }
 
+#[cfg(test)]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0., 1.)
 }
 
+#[cfg(test)]
 fn sidebar_halo_shadows(tone: Hsla, light: bool, hover_t: f32) -> Vec<BoxShadow> {
     let (inner_alpha, outer_alpha) = if light {
         (lerp(0.22, 0.38, hover_t), lerp(0.16, 0.28, hover_t))
@@ -373,15 +357,6 @@ fn sidebar_halo_shadows(tone: Hsla, light: bool, hover_t: f32) -> Vec<BoxShadow>
         .blur_radius(px(SIDEBAR_OUTER_BLUR))
         .spread_radius(px(SIDEBAR_OUTER_SPREAD)),
     ]
-}
-
-fn sidebar_rim_color(tone: Hsla, light: bool, hover_t: f32) -> Hsla {
-    let alpha = if light {
-        lerp(0.22, 0.38, hover_t)
-    } else {
-        lerp(0.26, 0.46, hover_t)
-    };
-    tone.opacity(alpha)
 }
 
 /// RenderImage stores straight-alpha BGRA. Keep the hue of the whole poster

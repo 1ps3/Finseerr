@@ -21,6 +21,7 @@ mod player;
 mod portable;
 mod preferences;
 mod ratings;
+mod requests;
 mod seerr;
 mod spotlight;
 #[cfg(test)]
@@ -42,7 +43,7 @@ use hik_gpui::{
     app::{HikApp, HikAppShell, ShellAction, ShellContent, ShellHost, TitleBarIcon, WindowSpec},
     backend::lifecycle::{ExitRequest, Lifecycle},
     identity::AppIdentity,
-    layout::{Page, PageHeader},
+    layout::Page,
     tokens::HikTheme,
     widgets::*,
 };
@@ -89,6 +90,7 @@ enum PageId {
     Connect,
     Library,
     Discovery,
+    Requests,
     Tickets,
     Details,
     Series,
@@ -122,6 +124,7 @@ struct Session {
     pub(crate) reel: watch::reel::Reel,
     media: watch::MediaControls,
     tickets: tickets::Book,
+    requests: requests::Requests,
     ratings: ratings::Cache,
     _close: Entity<HikCloseActionDialog>,
     aspect: platform::AspectLock,
@@ -328,6 +331,9 @@ impl Session {
         let discovery = discovery::Discovery::new(&shell, window, cx);
         let watch = watch::Playback::new(preferences.snapshot().glow, cx);
         let spotlight = Self::make_spotlight(&shell, window, cx);
+        let mut tickets = tickets::Book::new();
+        tickets.init_controls(window, cx);
+        let requests = requests::Requests::new(cx);
         let mut session = Self {
             shell,
             spotlight,
@@ -348,7 +354,8 @@ impl Session {
             watch,
             reel: Default::default(),
             media,
-            tickets: tickets::Book::new(),
+            tickets,
+            requests,
             ratings: Default::default(),
             _close: close,
             aspect: Default::default(),
@@ -574,6 +581,10 @@ impl Session {
             window.focus(&self.shell.focus_handle(cx), cx);
             return;
         }
+        if self.discovery.nav.read(cx).selected() == "requests" {
+            self.open_requests(window, cx);
+            return;
+        }
         self.go(PageId::Library, cx);
         if let Some(offset) = position {
             self.library.scroll.set_offset(offset);
@@ -635,16 +646,23 @@ impl Render for Session {
             )
         } else if opacity.is_none() {
             ShellContent::new(
-                Page::row()
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
                     .justify_center()
-                    .child(HikSpinner::new("opening-library", "Loading your library"))
-                    .child("Loading your library…"),
+                    .child(browse::loading_bar(
+                        "opening-library",
+                        "Loading your library",
+                        &t,
+                    )),
             )
         } else if compact && displayed != PageId::Player {
             // Compact has no canvas. Keep its controls clear of the scrollable task.
             let body = match displayed {
                 PageId::Connect => self.connect_screen(&t, window, cx).into_any_element(),
                 PageId::Discovery => self.discovery_body(&t, window, cx).into_any_element(),
+                PageId::Requests => self.requests_body(&t, cx).into_any_element(),
                 PageId::Tickets => self.ticket_body(&t, cx).into_any_element(),
                 PageId::Library => self
                     .compact_library(&t, window, cx)
@@ -702,6 +720,10 @@ impl Render for Session {
                 PageId::Request => unreachable!(),
                 PageId::Tickets => self
                     .ticket_screen(&t, window, cx)
+                    .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
+                    .navigation(&self.discovery.nav),
+                PageId::Requests => self
+                    .requests_screen(&t, window, cx)
                     .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
                     .navigation(&self.discovery.nav),
                 PageId::Sources => unreachable!(),

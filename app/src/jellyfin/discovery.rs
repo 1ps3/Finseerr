@@ -19,7 +19,7 @@ impl Server {
             ("Fields", DISCOVERY_FIELDS),
             ("EnableUserData", "true"),
             ("EnableImages", "true"),
-            ("EnableImageTypes", "Primary"),
+            ("EnableImageTypes", "Primary,Backdrop,Thumb"),
             ("ImageTypeLimit", "1"),
         ]);
         data(request.query(params))
@@ -44,11 +44,11 @@ impl Server {
                 ("EnableTotalRecordCount", "true"),
                 ("SortBy", "SortName"),
                 ("StartIndex", &offset.to_string()),
-                ("Limit", "400"),
+                ("Limit", "1000"),
             ]))?;
             let items = raw["Items"].as_array().ok_or(INVALID)?;
             let total = raw["TotalRecordCount"].as_u64().ok_or(INVALID)?;
-            if items.len() > 400 || (items.is_empty() && offset < total) {
+            if items.len() > 1000 || (items.is_empty() && offset < total) {
                 return Err(INVALID.into());
             }
             let before = seen.len();
@@ -78,6 +78,36 @@ impl Server {
         }
         Err("Jellyfin could not verify the full list of library IDs.".into())
     }
+    pub fn warm_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
+        index
+            .0
+            .get_or_init(|| self.discovery_ids())
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
+    }
+
+    pub fn discovery_matches_if_ready(
+        &self,
+        index: &DiscoveryIndex,
+        ids: &[(u64, bool)],
+    ) -> Option<Result<Vec<Movie>, String>> {
+        let cached = index.0.get()?;
+        Some(match cached {
+            Ok(map) => ids
+                .iter()
+                .filter_map(|&(tmdb, tv)| {
+                    let id = map.get(&(tmdb, tv))?;
+                    Some(Movie::parse(
+                        &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
+                        &self.id,
+                    ))
+                })
+                .collect(),
+            Err(err) => Err(err.clone()),
+        })
+    }
+
     pub fn discovery_matches(
         &self,
         index: &DiscoveryIndex,
@@ -392,7 +422,7 @@ mod tests {
         assert_eq!(param(&params, "Fields"), DISCOVERY_FIELDS);
         assert_eq!(param(&params, "EnableUserData"), "true");
         assert_eq!(param(&params, "EnableImages"), "true");
-        assert_eq!(param(&params, "EnableImageTypes"), "Primary");
+        assert_eq!(param(&params, "EnableImageTypes"), "Primary,Backdrop,Thumb");
         assert_eq!(param(&params, "ImageTypeLimit"), "1");
         assert_eq!(param(&params, "EnableTotalRecordCount"), "false");
         assert_eq!(param(&params, "Limit"), "24");

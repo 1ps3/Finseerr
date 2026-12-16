@@ -606,6 +606,8 @@ fn play(
     let api = Api::load()?;
     let subtitles = tracks::SubtitleStore::default();
     let mut trailer = None;
+    let is_trailer = matches!(media, Media::Trailer(_));
+    let mut trailer_local = false;
     let source = match media {
         Media::Movie {
             url,
@@ -659,24 +661,30 @@ fn play(
     }
     if let Some(t) = trailer {
         // A preview core never registers the private Jellyfin stream callback.
-        target = CString::new(t.url).map_err(|_| INIT)?;
-        // mpv's audio-files option is a platform-delimited path list, even for URLs.
-        let audio = t.audio.map(|s| {
-            if cfg!(windows) {
-                s.replace(';', r"\;")
-            } else {
-                s.replace(':', r"\:")
-            }
-        });
-        for (name, value) in [
-            (c"audio-files", audio),
-            (c"user-agent", t.user_agent),
-            (c"network-timeout", Some("12".into())),
-        ] {
-            if let Some(value) = value {
-                let value = CString::new(value).map_err(|_| INIT)?;
-                if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
-                    return Err(INIT);
+        if let Some(local) = t.local_path.filter(|p| p.is_file()) {
+            target = CString::new(local.to_string_lossy().into_owned()).map_err(|_| INIT)?;
+            trailer_local = true;
+        } else {
+            target = CString::new(t.url).map_err(|_| INIT)?;
+            // mpv's audio-files option is a platform-delimited path list, even for URLs.
+            let audio = t.audio.map(|s| {
+                if cfg!(windows) {
+                    s.replace(';', r"\;")
+                } else {
+                    s.replace(':', r"\:")
+                }
+            });
+            for (name, value) in [
+                (c"audio-files", audio),
+                (c"user-agent", t.user_agent),
+                (c"network-timeout", Some("20".into())),
+            ] {
+                if let Some(value) = value {
+                    let value = CString::new(value).map_err(|_| INIT)?;
+                    if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0
+                    {
+                        return Err(INIT);
+                    }
                 }
             }
         }
@@ -719,6 +727,8 @@ fn play(
             commands,
             state,
             source.as_ref(),
+            is_trailer,
+            trailer_local,
             &subtitles,
             &target,
             surface,
@@ -745,6 +755,8 @@ fn control(
     commands: mpsc::Receiver<Command>,
     state: &Mutex<Snapshot>,
     source: Option<&Source>,
+    is_trailer: bool,
+    trailer_local: bool,
     subtitles: &tracks::SubtitleStore,
     target_url: &CStr,
     surface: &Surface,
@@ -769,6 +781,11 @@ fn control(
         let mut target = None;
         let mut speed_target = None;
         let mut delay_target = None;
+        let can_seek = if is_trailer {
+            trailer_local || core.flag(c"seekable")
+        } else {
+            offset == 0. && source.is_some_and(Source::seekable)
+        };
         for command in commands.try_iter() {
             match command {
                 Command::Stop => return Ok(()),
@@ -782,7 +799,7 @@ fn control(
                     core.command(&[c"set", c"pause", c"no"]);
                 }
                 Command::FrameStep(forward) => {
-                    if core.flag(c"pause") && (forward || source.is_some_and(Source::seekable)) {
+                    if core.flag(c"pause") && (forward || can_seek) {
                         core.command(&[if forward {
                             c"frame-step"
                         } else {
@@ -822,8 +839,7 @@ fn control(
             tracker.set_delay(core, seconds);
         }
         if let Some(s) = target
-            && offset == 0.
-            && source.is_some_and(Source::seekable)
+            && can_seek
         {
             core.command(&[
                 c"seek",
@@ -929,7 +945,11 @@ fn control(
         let tracks_update = tracker.refresh(core);
         {
             let mut s = state.lock().unwrap();
-            s.seekable = offset == 0. && source.is_some_and(Source::seekable);
+            s.seekable = if is_trailer {
+                trailer_local || core.flag(c"seekable")
+            } else {
+                offset == 0. && source.is_some_and(Source::seekable)
+            };
             if let Some(p) = position {
                 s.position = p + offset;
             }
@@ -1532,6 +1552,7 @@ mod tests {
             title: "Sample".into(),
             audio: None,
             user_agent: Some("FinSeerr test".into()),
+            local_path: None,
         });
         wait(&trailer, |s| s.frame.is_some() && s.position >= 0.2);
         drop(trailer);

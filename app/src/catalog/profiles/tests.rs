@@ -169,7 +169,12 @@ fn attach(view: &Entity<Session>, cx: &mut VisualTestContext, url: &str, label: 
     let label = label.to_owned();
     cx.update(|_, app| {
         view.update(app, |v, _| {
-            v.catalog.connections.push(Connection { client, label });
+            v.catalog.connections.push(Connection {
+                client,
+                label,
+                username: "tester".into(),
+                nickname: String::new(),
+            });
         })
     });
 }

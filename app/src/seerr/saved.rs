@@ -12,6 +12,8 @@ struct Saved {
     user_id: u64,
     username: String,
     sid: String,
+    #[serde(default)]
+    nickname: String,
 }
 
 fn parse(raw: &str) -> io::Result<Vec<Saved>> {
@@ -44,10 +46,23 @@ fn load(vault: &dyn Vault) -> io::Result<Vec<Saved>> {
 // Account changes are serialized by the Seerr settings panel. Keep the most
 // recently saved account first, retaining offline accounts across restarts.
 pub(crate) fn update(vault: &dyn Vault, client: &Seerr, save: Option<&str>) -> io::Result<()> {
+    update_with_nickname(vault, client, save.map(|u| (u, "")))
+}
+
+pub(crate) fn update_with_nickname(
+    vault: &dyn Vault,
+    client: &Seerr,
+    save: Option<(&str, &str)>,
+) -> io::Result<()> {
     let mut records = load(vault)?;
     let before = records.len();
+    let existing_nick = records
+        .iter()
+        .find(|r| r.address == client.name && r.user_id == client.user_id)
+        .map(|r| r.nickname.clone())
+        .unwrap_or_default();
     records.retain(|r| r.address != client.name || r.user_id != client.user_id);
-    if let Some(username) = save {
+    if let Some((username, nick)) = save {
         let sid = client
             .cookie
             .to_str()
@@ -55,6 +70,11 @@ pub(crate) fn update(vault: &dyn Vault, client: &Seerr, save: Option<&str>) -> i
             .and_then(|s| s.strip_prefix("connect.sid="))
             .and_then(|s| s.split(';').next())
             .ok_or(io::ErrorKind::InvalidData)?;
+        let nickname = if nick.trim().is_empty() {
+            existing_nick
+        } else {
+            nick.trim().chars().filter(|c| !c.is_control()).take(80).collect()
+        };
         records.insert(
             0,
             Saved {
@@ -62,12 +82,31 @@ pub(crate) fn update(vault: &dyn Vault, client: &Seerr, save: Option<&str>) -> i
                 user_id: client.user_id,
                 username: username.into(),
                 sid: sid.into(),
+                nickname,
             },
         );
     } else if records.len() == before {
         return Ok(());
     }
     write(vault, &records)
+}
+
+pub(crate) fn set_nickname(vault: &dyn Vault, client: &Seerr, nickname: &str) -> io::Result<()> {
+    let mut records = load(vault)?;
+    let clean: String = nickname
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    if let Some(entry) = records
+        .iter_mut()
+        .find(|r| r.address == client.name && r.user_id == client.user_id)
+    {
+        entry.nickname = clean;
+        write(vault, &records)?;
+    }
+    Ok(())
 }
 
 fn write(vault: &dyn Vault, records: &[Saved]) -> io::Result<()> {
@@ -93,7 +132,7 @@ pub(crate) fn forget_unavailable(
 
 #[derive(Default)]
 pub(crate) struct Restored {
-    pub accounts: Vec<(Seerr, String)>,
+    pub accounts: Vec<(Seerr, String, String)>,
     pub unavailable: Vec<(String, u64)>,
     pub vault_error: bool,
 }
@@ -104,14 +143,31 @@ pub(crate) fn restore(vault: &dyn Vault) -> Restored {
         result.vault_error = true;
         return result;
     };
-    for record in records {
-        let auth = SignIn::Resume {
-            sid: &record.sid,
-            user_id: record.user_id,
-        };
-        match Seerr::connect(&record.address, auth) {
-            Ok(client) => result.accounts.push((client, record.username)),
-            Err(_) => result.unavailable.push((record.address, record.user_id)),
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = records
+            .into_iter()
+            .map(|record| {
+                scope.spawn(move || {
+                    let auth = SignIn::Resume {
+                        sid: &record.sid,
+                        user_id: record.user_id,
+                    };
+                    match Seerr::connect(&record.address, auth) {
+                        Ok(client) => Ok((client, record.username, record.nickname)),
+                        Err(_) => Err((record.address, record.user_id)),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+    for outcome in outcomes {
+        match outcome {
+            Ok(entry) => result.accounts.push(entry),
+            Err(failed) => result.unavailable.push(failed),
         }
     }
     result

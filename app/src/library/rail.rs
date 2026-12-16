@@ -31,109 +31,156 @@ pub(crate) struct Preview<'a> {
     pub title: &'a str,
     pub date: &'a str,
     pub runtime: &'a str,
+    pub media_tag: Option<&'static str>,
     pub score: Option<String>,
     pub status: Option<String>,
     pub action: HikButton,
     pub synopsis: &'a str,
+    pub width: f32,
 }
 
 impl Preview<'_> {
     pub(crate) fn render(self, t: &HikTheme) -> Div {
         let date = release_date(self.date);
-        let date = [date.as_str(), self.runtime]
+        let subtitle = [date.as_str(), self.runtime]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("  ·  ");
-        let image = div()
-            .w_full()
-            .h(px(254.))
-            .flex_none()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(match self.poster {
-                Some(p) => p.sidebar(t),
-                None => div()
-                    .w(px(166.))
-                    .h(px(238.))
-                    .rounded(px(12.))
+        let card_h = 128.;
+        let media = match self.poster {
+            Some(p) => CardMedia::image(p.image.clone())
+                .height(px(card_h))
+                .inset(px(0.))
+                .radius(px(10.))
+                .fade(0.45),
+            None => CardMedia::element(
+                div()
+                    .size_full()
+                    .rounded(px(10.))
                     .bg(t.bg_well)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(logo::mark(46.)),
-            })
-            .child(
+                    .child(logo::mark(38.)),
+            )
+            .height(px(card_h))
+            .inset(px(0.))
+            .radius(px(10.)),
+        };
+        let mut card = HikInteractiveCard::new("rail-cinema-card", px(self.width))
+            .height(px(card_h))
+            .radius(px(10.))
+            .media(media)
+            .tint(CardTint::Off)
+            .aria_label(self.title.to_owned())
+            .overlay(
                 div()
                     .absolute()
-                    .bottom(px(16.))
-                    .w(px(150.))
+                    .inset_0()
+                    .rounded(px(10.))
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::black().opacity(0.08), 0.0),
+                        gpui::linear_color_stop(gpui::black().opacity(0.88), 1.0),
+                    ))
+                    .px(px(10.))
+                    .pb(px(9.))
+                    .pt(px(34.))
                     .flex()
-                    .items_center()
+                    .items_end()
                     .justify_between()
-                    .child(div().children(self.score.map(|label| {
+                    .gap(px(8.))
+                    .child(
                         div()
-                            .rounded_full()
-                            .px(px(9.))
-                            .py(px(4.))
-                            .bg(gpui::black().opacity(0.84))
-                            .text_color(crate::ratings::gold(false))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::ratings::score_text(label, false))
-                    })))
-                    .children(self.status.as_deref().map(crate::availability::badge)),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .line_height(px(17.))
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(self.title.to_owned()),
+                            )
+                            .when(!subtitle.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .line_height(px(14.))
+                                        .text_size(px(11.))
+                                        .truncate()
+                                        .text_color(gpui::white().opacity(0.78))
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "rail-primary".into())
+                            .child(self.action),
+                    ),
             );
+        if let Some(accent) = self.poster.and_then(|p| p.accent) {
+            card = card.glow_accent(accent);
+        }
+        if let Some(label) = self.score {
+            card = card.top_left_badge(
+                div()
+                    .rounded_full()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .bg(gpui::black().opacity(0.78))
+                    .border_1()
+                    .border_color(gpui::white().opacity(0.14))
+                    .text_color(crate::ratings::gold(false))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(crate::ratings::score_text(label, false)),
+            );
+        }
+        if let Some(status) = self.status.as_deref() {
+            card = card.top_right_badge(crate::availability::badge(status));
+        } else if let Some(tag) = self.media_tag {
+            card = card.top_right_badge(
+                div()
+                    .rounded(px(6.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .bg(gpui::black().opacity(0.76))
+                    .border_1()
+                    .border_color(gpui::white().opacity(0.14))
+                    .text_color(gpui::white().opacity(0.92))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tag),
+            );
+        }
         div()
             .w_full()
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
             .text_color(t.text_primary)
-            .child(image)
-            .child(
-                div()
-                    .w_full()
-                    .h(px(46.))
-                    .flex_none()
-                    .line_height(px(23.))
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .child(self.title.to_owned()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(18.))
-                    .flex_none()
-                    .line_height(px(18.))
-                    .text_size(px(13.))
-                    .truncate()
-                    .text_color(t.text_secondary)
-                    .child(date),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .debug_selector(|| "rail-primary".into())
-                    .child(self.action.full_width(true)),
-            )
+            .child(card)
             .child(
                 div()
                     .debug_selector(|| "rail-synopsis".into())
                     .w_full()
-                    .h(px(80.))
+                    .h(px(60.))
                     .flex_none()
                     .line_height(px(20.))
-                    .text_size(px(13.))
+                    .text_size(px(12.5))
                     .text_color(t.text_secondary)
-                    .line_clamp(4)
+                    .line_clamp(3)
                     .text_ellipsis()
                     .child(
                         self.synopsis

@@ -17,6 +17,35 @@ pub mod settings;
 pub struct Connection {
     pub client: Seerr,
     pub label: String,
+    pub username: String,
+    pub nickname: String,
+}
+impl Connection {
+    pub fn format_label(url: &str, username: &str, nickname: &str) -> String {
+        let nick = nickname.trim();
+        let user = username.trim();
+        let host = if !nick.is_empty() { nick } else { url };
+        if user.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{host}  ·  {user}")
+        }
+    }
+
+    pub fn new(client: Seerr, username: String, nickname: String) -> Self {
+        let label = Self::format_label(&client.name, &username, &nickname);
+        Self {
+            client,
+            label,
+            username,
+            nickname,
+        }
+    }
+
+    pub fn apply_nickname(&mut self, nickname: String) {
+        self.nickname = nickname.trim().to_owned();
+        self.label = Self::format_label(&self.client.name, &self.username, &self.nickname);
+    }
 }
 #[cfg(all(test, debug_assertions))]
 impl Connection {
@@ -35,6 +64,8 @@ impl Connection {
         Self {
             client,
             label: "Fixture".into(),
+            username: "tester".into(),
+            nickname: String::new(),
         }
     }
 }
@@ -60,6 +91,11 @@ pub struct Catalog {
     pub address: Entity<HikTextInput>,
     pub user: Entity<HikTextInput>,
     pub password: Entity<PasswordField>,
+    pub nickname: Entity<HikTextInput>,
+    jf_rename_id: Option<String>,
+    jf_rename_input: Entity<HikTextInput>,
+    seerr_rename_idx: Option<usize>,
+    seerr_rename_input: Entity<HikTextInput>,
     auth: Entity<HikSelect>,
     stay: Entity<HikSwitch>,
     restoring: bool,
@@ -169,6 +205,31 @@ impl Catalog {
                 )
             }),
             password: cx.new(|cx| PasswordField::new("seerr-password", cx)),
+            nickname: cx.new(|cx| {
+                HikTextInput::new(
+                    "seerr-nickname",
+                    "Nickname",
+                    "",
+                    "Optional nickname (e.g. Home Seerr)",
+                    cx,
+                )
+            }),
+            jf_rename_id: None,
+            jf_rename_input: cx.new(|cx| {
+                HikTextInput::new("jf-rename-input", "Server nickname", "", "Nickname", cx)
+                    .compact(true)
+            }),
+            seerr_rename_idx: None,
+            seerr_rename_input: cx.new(|cx| {
+                HikTextInput::new(
+                    "seerr-rename-input",
+                    "Seerr account nickname",
+                    "",
+                    "Nickname",
+                    cx,
+                )
+                .compact(true)
+            }),
             auth,
             stay: cx.new(|cx| {
                 let state = SwitchState::new(false);

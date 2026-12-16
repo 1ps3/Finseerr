@@ -16,6 +16,7 @@ pub struct Options {
     pub ambience: bool,
     pub breaks: bool,
     pub threshold: u32,
+    pub fallback_percent: u8,
     pub warning: bool,
     pub minutes: u32,
     pub background: String,
@@ -33,6 +34,7 @@ impl Default for Options {
             ambience: true,
             breaks: true,
             threshold: 120,
+            fallback_percent: 50,
             warning: true,
             minutes: 0,
             background: "curtains".into(),
@@ -182,12 +184,26 @@ pub fn break_settings(
     o: &Options,
     cx: &mut Context<Session>,
 ) -> SettingsCategory {
+    let fallback_stepper = cx.new(|cx| {
+        HikStepper::new(
+            "break-fallback-pct",
+            "Fallback time (%)",
+            StepperState::new(i32::from(o.fallback_percent.clamp(10, 90)), 10, 90, 5),
+            cx,
+        )
+    });
+    cx.subscribe(&fallback_stepper, |v, _, e: &StepperChanged, cx| {
+        let pct = e.value.clamp(10, 90) as u8;
+        v.edit_preferences(|s| s.cinema.fallback_percent = pct, cx);
+        cx.notify();
+    })
+    .detach();
     SettingsCategory::new("breaks", "Ice Cream Break")
         .row(
             switch("ice-cream", "Ice Cream Break", o, |s| &mut s.breaks, cx)
                 .initial_focus()
                 .description(
-                    "Pause at a suitable Jellyfin chapter near halfway, even outside Cinema Mode.",
+                    "Pause at a suitable Jellyfin chapter near halfway, or at the fallback percentage if no chapter fits.",
                 ),
         )
         .row(select(
@@ -210,6 +226,12 @@ pub fn break_settings(
             |s, v| s.threshold = v.parse().unwrap_or(120),
             cx,
         ))
+        .row(
+            SettingsRow::new("break-fallback-pct", "Fallback time (%)", move |_, _, cx| {
+                SettingsControl::focusable(fallback_stepper.clone(), cx)
+            })
+            .description("Percentage of movie runtime used when no chapter is near halfway."),
+        )
         .row(
             switch(
                 "break-alert",
@@ -262,23 +284,24 @@ pub fn intermission(
     if !o.breaks || !duration.is_finite() || duration <= f64::from(o.threshold) * 60. {
         return None;
     }
-    let mid = duration / 2.;
+    let fallback = duration * (f64::from(o.fallback_percent.clamp(10, 90)) / 100.);
     let score = |(t, name): &(f64, String)| {
         let named = name.to_lowercase().contains("intermission");
-        (if named { 0. } else { duration }) + (t - mid).abs()
+        (if named { 0. } else { duration }) + (t - fallback).abs()
     };
     chapters
         .iter()
-        .filter(|(t, _)| (*t - mid).abs() <= duration * 0.15)
+        .filter(|(t, _)| (*t - fallback).abs() <= duration * 0.15)
         .min_by(|a, b| score(a).total_cmp(&score(b)))
         .map(|(t, _)| *t)
+        .or(Some(fallback))
         .filter(|t| *t > resume)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn breaks_follow_chapters_and_skip_past_or_short_films() {
+    fn breaks_follow_chapters_and_fallback_when_missing() {
         let o = Options {
             enabled: false,
             ..Default::default()
@@ -291,7 +314,15 @@ mod tests {
         assert_eq!(intermission(&marks, 8000., 0., &o), Some(4300.));
         assert_eq!(intermission(&marks, 7200., 0., &o), None);
         assert_eq!(intermission(&marks, 8000., 4300., &o), None);
-        assert_eq!(intermission(&marks[..1], 8000., 0., &o), None);
+        // No suitable chapter falls back to configured fallback_percent (default 50%).
+        assert_eq!(intermission(&marks[..1], 8000., 0., &o), Some(4000.));
+        assert_eq!(intermission(&[], 8000., 0., &o), Some(4000.));
+        assert_eq!(intermission(&[], 8000., 4500., &o), None);
         assert_eq!(intermission(&marks[..2], 8000., 0., &o), Some(4000.));
+        let custom = Options {
+            fallback_percent: 60,
+            ..o
+        };
+        assert_eq!(intermission(&[], 8000., 0., &custom), Some(4800.));
     }
 }

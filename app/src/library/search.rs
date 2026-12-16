@@ -46,16 +46,36 @@ pub(super) fn fetch_batch(
     query: &str,
     kind: &str,
 ) -> Vec<BatchOutcome> {
-    requests
-        .into_iter()
-        .filter_map(|(i, offset)| {
-            let server = servers.get(i)?;
-            let result = server
-                .library_titles(offset, query, kind)
-                .map_err(|err| format!("{} · {err}", server.name));
-            Some(BatchOutcome { server: i, result })
-        })
-        .collect()
+    if requests.len() <= 1 {
+        return requests
+            .into_iter()
+            .filter_map(|(i, offset)| {
+                let server = servers.get(i)?;
+                let result = server
+                    .library_titles(offset, query, kind)
+                    .map_err(|err| format!("{} · {err}", server.name));
+                Some(BatchOutcome { server: i, result })
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = requests
+            .into_iter()
+            .filter_map(|(i, offset)| {
+                let server = servers.get(i)?;
+                Some(scope.spawn(move || {
+                    let result = server
+                        .library_titles(offset, query, kind)
+                        .map_err(|err| format!("{} · {err}", server.name));
+                    BatchOutcome { server: i, result }
+                }))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    })
 }
 
 impl Results {

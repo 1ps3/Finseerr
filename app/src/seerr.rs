@@ -194,6 +194,9 @@ impl Seerr {
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(7))
             .timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(8)
             .build()
             .map_err(|_| "Couldn’t initialise the Seerr connection.")?;
         let https = base.scheme() == "https";
@@ -282,7 +285,151 @@ impl Seerr {
     pub(crate) fn same_account(&self, other: &Self) -> bool {
         self.base == other.base && self.user_id == other.user_id
     }
+}
 
+#[derive(Clone, Debug)]
+pub struct DownloadItem {
+    pub size: f64,
+    pub size_left: f64,
+    pub time_left: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestEntry {
+    pub id: u64,
+    pub tmdb_id: u64,
+    pub tv: bool,
+    pub is_4k: bool,
+    pub status: u8,
+    pub media_status: u8,
+    pub created_at: String,
+    pub requested_by: String,
+    pub seasons: Vec<u32>,
+    pub downloads: Vec<DownloadItem>,
+}
+
+impl RequestEntry {
+    pub fn download_progress(&self) -> Option<(f64, String, usize)> {
+        let mut total_size = 0.0f64;
+        let mut total_left = 0.0f64;
+        let mut active = 0usize;
+        let mut eta = String::new();
+        for dl in &self.downloads {
+            if dl.size.is_finite() && dl.size > 0.0 {
+                let left = if dl.size_left.is_finite() && dl.size_left >= 0.0 {
+                    dl.size_left.min(dl.size)
+                } else {
+                    0.0
+                };
+                total_size += dl.size;
+                total_left += left;
+                active += 1;
+                if eta.is_empty() && !dl.time_left.is_empty() {
+                    eta = dl.time_left.clone();
+                }
+            }
+        }
+        if active == 0 || total_size <= 0.0 {
+            return None;
+        }
+        let pct = ((total_size - total_left) / total_size * 100.0).clamp(0.0, 100.0);
+        Some((pct, eta, active))
+    }
+}
+
+fn parse_downloads(raw: &Value) -> Vec<DownloadItem> {
+    raw.as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| DownloadItem {
+            size: item["size"].as_f64().unwrap_or(0.0),
+            size_left: item["sizeLeft"].as_f64().unwrap_or(0.0),
+            time_left: field(item, "timeLeft").to_owned(),
+        })
+        .collect()
+}
+
+pub(crate) fn parse_request_entries(response: &Value) -> Option<Vec<RequestEntry>> {
+    let results = response["results"].as_array()?;
+    let mut out = Vec::with_capacity(results.len());
+    for item in results {
+        let id = item["id"].as_u64().filter(|&v| v > 0)?;
+        let media = &item["media"];
+        let Some(tmdb_id) = media["tmdbId"].as_u64().filter(|&v| v > 0) else {
+            continue;
+        };
+        let tv = field(item, "type") == "tv" || field(media, "mediaType") == "tv";
+        let is_4k = item["is4k"].as_bool().unwrap_or(false);
+        let status = item["status"].as_u64().unwrap_or(0).min(255) as u8;
+        let media_status = media[if is_4k { "status4k" } else { "status" }]
+            .as_u64()
+            .unwrap_or(0)
+            .min(255) as u8;
+        let created_at = field(item, "createdAt").to_owned();
+        let req_by = &item["requestedBy"];
+        let requested_by = [
+            field(req_by, "displayName"),
+            field(req_by, "username"),
+            field(req_by, "jellyfinUsername"),
+            field(req_by, "email"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned();
+        let seasons = item["seasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["seasonNumber"].as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect();
+        let downloads = parse_downloads(&media[if is_4k {
+            "downloadStatus4k"
+        } else {
+            "downloadStatus"
+        }]);
+        out.push(RequestEntry {
+            id,
+            tmdb_id,
+            tv,
+            is_4k,
+            status,
+            media_status,
+            created_at,
+            requested_by,
+            seasons,
+            downloads,
+        });
+    }
+    Some(out)
+}
+
+impl Seerr {
+    pub(crate) fn requests_page(&self, take: usize, skip: usize) -> Result<Vec<RequestEntry>, String> {
+        let mut url = endpoint(&self.base, "api/v1/request");
+        let can_view_all = (self.permissions & (2 | 16 | 16_384)) != 0;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("take", &take.min(50).to_string())
+                .append_pair("skip", &skip.to_string())
+                .append_pair("sort", "added")
+                .append_pair("sortDirection", "desc");
+            if !can_view_all && self.user_id > 0 {
+                pairs.append_pair("requestedBy", &self.user_id.to_string());
+            }
+        }
+        let response = data(send(
+            self.client
+                .get(url)
+                .header(COOKIE, &self.cookie)
+                .timeout(Duration::from_secs(10)),
+        )?)?;
+        parse_request_entries(&response).ok_or_else(|| INVALID.into())
+    }
+}
+
+impl Seerr {
     pub(crate) fn recent_requests(&self) -> Result<Vec<(u64, u8)>, String> {
         let mut url = endpoint(&self.base, "api/v1/request");
         url.query_pairs_mut()
@@ -532,7 +679,8 @@ fn art_path(path: &str, width: u32) -> Option<String> {
         186..=342 => "w342",
         343..=500 => "w500",
         501..=780 => "w780",
-        _ => "w1280",
+        781..=1599 => "w1280",
+        _ => "original",
     };
     Some(format!("t/p/{size}{path}"))
 }

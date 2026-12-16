@@ -517,6 +517,46 @@ impl Library {
         w.focus(&focus, cx);
     }
 
+    pub(crate) fn refresh_server_selector(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Session>,
+        reset_to_all: bool,
+    ) {
+        let mut items = vec![SelectItem::new("all", "All Servers")];
+        for (idx, server) in self.accounts.iter().enumerate() {
+            items.push(SelectItem::new(idx.to_string(), server.name.clone()));
+        }
+        let previous = self
+            .selector
+            .read(cx)
+            .selected()
+            .map(|s| s.value)
+            .unwrap_or_else(|| "all".into());
+        self.selector.update(cx, |s, cx| {
+            s.replace_items(items, w, cx)
+                .expect("Unique account indices");
+            if reset_to_all {
+                s.set_by_value("all", cx);
+            } else {
+                s.set_by_value(&previous, cx);
+            }
+        });
+    }
+
+    pub(crate) fn rename_account(&mut self, account_id: &str, nickname: &str) -> bool {
+        let Some(server) = self.accounts.iter_mut().find(|s| s.id == account_id) else {
+            return false;
+        };
+        server.apply_nickname(nickname);
+        true
+    }
+
+    pub(crate) fn remove_account(&mut self, account_id: &str) -> Option<Server> {
+        let pos = self.accounts.iter().position(|s| s.id == account_id)?;
+        Some(self.accounts.remove(pos))
+    }
+
     fn active(&self) -> Option<&Title> {
         self.titles.get(self.selected)
     }
@@ -778,17 +818,7 @@ impl Session {
                 library.accounts.push(server);
             }
         }
-        let mut items = vec![SelectItem::new("all", "All Servers")];
-        for (idx, server) in library.accounts.iter().enumerate() {
-            items.push(SelectItem::new(idx.to_string(), server.name.clone()));
-        }
-        library.selector.update(cx, |s, cx| {
-            s.replace_items(items, w, cx)
-                .expect("Unique account indices");
-            if !recovery {
-                s.set_by_value("all", cx);
-            }
-        });
+        library.refresh_server_selector(w, cx, !recovery);
         if recovery {
             // Retry must stay explicit. Preserve the selected library, filters,
             // episode context and exact resume point across reauthentication.
@@ -810,22 +840,26 @@ impl Session {
             .update(cx, |nav, cx| nav.set_selected("library", cx));
         self.discovery.invalidate_connections(cx);
         self.go(PageId::Library, cx);
-        if !reconnect.is_empty() {
-            self.library.initial_offset = 0;
-            self.library.initial_pending = true;
+        if reconnect.is_empty() {
+            self.load(0, w, cx);
+        } else {
             self.run(
                 w,
                 cx,
                 move || {
-                    for server in reconnect {
-                        server.sync_pending_progress();
-                    }
+                    std::thread::scope(|scope| {
+                        for server in &reconnect {
+                            scope.spawn(move || server.sync_pending_progress());
+                        }
+                    });
                     Ok(())
                 },
-                |view, (), w, cx| view.load(0, w, cx),
+                |view, (), w, cx| {
+                    if view.page == PageId::Library {
+                        view.load(0, w, cx);
+                    }
+                },
             );
-        } else {
-            self.load(0, w, cx);
         }
     }
 
@@ -892,33 +926,64 @@ impl Session {
             w,
             cx,
             move || {
-                let mut outcomes = Vec::with_capacity(requests.len());
+                let per_server: Vec<_> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = requests
+                        .into_iter()
+                        .filter_map(|(i, start_offset)| {
+                            let server = servers.get(i)?;
+                            let query = query.as_str();
+                            Some(scope.spawn(move || {
+                                let titles_res =
+                                    server.library_titles(start_offset, query, kind_str);
+                                match titles_res {
+                                    Ok(list) => {
+                                        let in_progress = if fetch_resumes {
+                                            server
+                                                .resume_movies()
+                                                .ok()
+                                                .unwrap_or_else(|| {
+                                                    list.iter()
+                                                        .filter(|movie| {
+                                                            movie.resume > 0. && !movie.is_series()
+                                                        })
+                                                        .cloned()
+                                                        .collect()
+                                                })
+                                                .into_iter()
+                                                .map(|m| (i, m))
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        (
+                                            BatchOutcome {
+                                                server: i,
+                                                result: Ok(list),
+                                            },
+                                            in_progress,
+                                        )
+                                    }
+                                    Err(err) => (
+                                        BatchOutcome {
+                                            server: i,
+                                            result: Err(format!("{} · {err}", server.name)),
+                                        },
+                                        Vec::new(),
+                                    ),
+                                }
+                            }))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+                let mut outcomes = Vec::with_capacity(per_server.len());
                 let mut resumes = Vec::new();
-                for (i, start_offset) in requests {
-                    let Some(server) = servers.get(i) else {
-                        continue;
-                    };
-                    match server.library_titles(start_offset, &query, kind_str) {
-                        Ok(list) => {
-                            if fetch_resumes {
-                                let in_progress = server.resume_movies().unwrap_or_else(|_| {
-                                    list.iter()
-                                        .filter(|movie| movie.resume > 0. && !movie.is_series())
-                                        .cloned()
-                                        .collect()
-                                });
-                                resumes.extend(in_progress.into_iter().map(|m| (i, m)));
-                            }
-                            outcomes.push(BatchOutcome {
-                                server: i,
-                                result: Ok(list),
-                            });
-                        }
-                        Err(err) => outcomes.push(BatchOutcome {
-                            server: i,
-                            result: Err(format!("{} · {err}", server.name)),
-                        }),
-                    }
+                for (outcome, server_resumes) in per_server {
+                    outcomes.push(outcome);
+                    resumes.extend(server_resumes);
                 }
                 Ok((generation, outcomes, resumes))
             },
@@ -1450,7 +1515,7 @@ impl Session {
             PageId::Series => self.resume_series_after_sources(w, cx),
             PageId::Player => w.focus(&self.shell.focus_handle(cx), cx),
             PageId::Discovery => self.return_discovery(w, cx),
-            PageId::Tickets | PageId::Request => {}
+            PageId::Tickets | PageId::Requests | PageId::Request => {}
             _ => self.library_return(w, cx),
         }
         cx.notify();
@@ -1472,6 +1537,7 @@ impl Session {
                 | PageId::Details
                 | PageId::Series
                 | PageId::Discovery
+                | PageId::Requests
                 | PageId::Tickets
                 | PageId::Request
         ) || self.page == PageId::Player && self.watch.retry.is_active())
@@ -1862,6 +1928,10 @@ impl Session {
     }
 
     pub(super) fn sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
+        const PLAY_ICON: &[u8] = include_bytes!("../../artwork/phosphor/play-fill.svg");
+        const TV_ICON: &[u8] = include_bytes!("../../artwork/phosphor/television.svg");
+        let layout = ShellLayout::for_theme(t.id);
+        let width = (layout.sidebar - if layout.glass { 24. } else { 19. }).max(140.);
         let mut rail = div()
             .w_full()
             .flex()
@@ -1902,9 +1972,12 @@ impl Session {
                             &movie.premiere
                         },
                         runtime: "TV series",
+                        media_tag: Some("TV"),
                         score: self.rating_badge(None, Some(movie), None),
                         status: None,
                         action: HikButton::new("open-series", "View series")
+                            .icon(TV_ICON)
+                            .tooltip(HikTooltip::new("View series"))
                             .variant(ButtonVariant::PrimaryCta)
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 if let Some(movie) = v
@@ -1918,6 +1991,7 @@ impl Session {
                                 }
                             })),
                         synopsis: &movie.overview,
+                        width,
                     }
                     .render(t),
                 );
@@ -1937,27 +2011,30 @@ impl Session {
                     .library
                     .series_overview_for(*account, movie)
                     .unwrap_or("");
+                let label = if resume { "Resume" } else { "Play now" };
                 rail = rail.child(
                     rail::Preview {
                         poster: self.library.poster_for(preview_index),
                         title: &ep_title,
                         date: "",
                         runtime: &meta,
+                        media_tag: Some("TV"),
                         score: None,
                         status: None,
-                        action: HikButton::new(
-                            "play-now",
-                            if resume { "Resume" } else { "Play now" },
-                        )
-                        .variant(ButtonVariant::PrimaryCta)
-                        .on_click(
-                            cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
-                        ),
+                        action: HikButton::new("play-now", label)
+                            .icon(PLAY_ICON)
+                            .tooltip(HikTooltip::new(label))
+                            .variant(ButtonVariant::PrimaryCta)
+                            .on_click(
+                                cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
+                            ),
                         synopsis,
+                        width,
                     }
                     .render(t),
                 );
             } else {
+                let label = if resume { "Resume" } else { "Play now" };
                 rail = rail.child(
                     rail::Preview {
                         poster: self.library.poster_for(preview_index),
@@ -1968,17 +2045,18 @@ impl Session {
                             &movie.premiere
                         },
                         runtime: &movie.runtime,
+                        media_tag: Some("MOVIE"),
                         score: self.rating_badge(movie.tmdb(), Some(movie), None),
                         status: None,
-                        action: HikButton::new(
-                            "play-now",
-                            if resume { "Resume" } else { "Play now" },
-                        )
-                        .variant(ButtonVariant::PrimaryCta)
-                        .on_click(
-                            cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
-                        ),
+                        action: HikButton::new("play-now", label)
+                            .icon(PLAY_ICON)
+                            .tooltip(HikTooltip::new(label))
+                            .variant(ButtonVariant::PrimaryCta)
+                            .on_click(
+                                cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
+                            ),
                         synopsis: &movie.overview,
+                        width,
                     }
                     .render(t),
                 );
@@ -1992,9 +2070,12 @@ impl Session {
         t: &HikTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        let layout = ShellLayout::for_theme(t.id);
+        let width = (layout.sidebar - if layout.glass { 24. } else { 19. }).max(140.);
+        if let Some(ticket) = self.sidebar_ticket_section(width, t, cx) {
+            rail = rail.child(ticket);
+        }
         if !self.library.continuing.is_empty() {
-            let layout = ShellLayout::for_theme(t.id);
-            let width = (layout.sidebar - if layout.glass { 24. } else { 19. }).max(140.);
             let mut list = div().w_full().flex().flex_col().gap(px(8.));
             for &(index, copy) in &self.library.continuing {
                 if let Some(card) = self.continue_card(index, copy, width, t, cx) {
@@ -2165,9 +2246,10 @@ impl Session {
         let title = &self.library.titles[index];
         let movie = &title.copies[0].1;
         let is_series = movie.is_series();
+        let id = format!("movie-{}-{index}", self.library.generation);
         let poster = self.library.poster_for(index);
         let media = match poster {
-            Some(p) => p.media(),
+            Some(p) => p.media_for(id.clone()),
             None => CardMedia::element(
                 div()
                     .size_full()
@@ -2230,7 +2312,6 @@ impl Session {
                             .child(ratings::score_text(score, t.id.is_light()))
                     })),
             );
-        let id = format!("movie-{}-{index}", self.library.generation);
         let card = HikInteractiveCard::new(id.clone(), px(card_width))
             .height(px(card_height))
             .media(media.height(px(poster_height)))
@@ -2272,11 +2353,13 @@ impl Session {
         if let Some(focus) = self.library.card_focus.get(&index) {
             card = card.track_focus(&focus.handle);
         }
+        let hover_id = id.clone();
         div()
             .id(("tile", index))
             .debug_selector(move || format!("library-card-{index}"))
             .flex_none()
             .on_hover(cx.listener(move |v, hovered: &bool, w, cx| {
+                artwork::set_card_hovered(&hover_id, *hovered, w, cx);
                 if *hovered {
                     v.highlight(index, w, cx);
                 }
@@ -2377,7 +2460,7 @@ impl Session {
             )
             .children(self.warning(cx));
         if self.busy && self.page != PageId::Sources {
-            return body.child(HikSpinner::new("loading", kind.loading_label()));
+            return body.child(browse::loading_bar("loading", kind.loading_label(), t));
         }
         if !library.feed.grid.is_empty() {
             body = body.child(self.movie_grid(t, cx));
@@ -2386,7 +2469,7 @@ impl Session {
                 body = body.child(self.return_probe(cx));
             }
             if library.initial_pending {
-                body = body.child(HikSpinner::new("loading", kind.loading_label()));
+                body = body.child(browse::loading_bar("loading", kind.loading_label(), t));
             } else if self.error.is_none() && !library.is_loading_more(self.epoch) {
                 body = body.child(
                     HikEmptyState::new("empty", kind.empty_title())

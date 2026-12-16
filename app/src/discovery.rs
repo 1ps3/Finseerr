@@ -44,6 +44,7 @@ pub struct Discovery {
     editing: bool,
     rows: Vec<Shelf>,
     loading: HashSet<usize>,
+    show_grid: bool,
     scope: Vec<String>,
     indexes: HashMap<String, Arc<jellyfin::DiscoveryIndex>>,
     page: u32,
@@ -72,6 +73,7 @@ impl Discovery {
                 [
                     ("library", "Library"),
                     ("discovery", "Discovery"),
+                    ("requests", "Requests"),
                     ("tickets", "Ticket Book"),
                     ("player", "Player"),
                 ]
@@ -96,6 +98,7 @@ impl Discovery {
                 (
                     PageId::Library
                     | PageId::Discovery
+                    | PageId::Requests
                     | PageId::Details
                     | PageId::Series
                     | PageId::Tickets,
@@ -109,6 +112,7 @@ impl Discovery {
                 }
                 (
                     PageId::Library
+                    | PageId::Requests
                     | PageId::Details
                     | PageId::Series
                     | PageId::Tickets
@@ -120,6 +124,7 @@ impl Discovery {
                 }
                 (
                     PageId::Discovery
+                    | PageId::Requests
                     | PageId::Details
                     | PageId::Series
                     | PageId::Tickets
@@ -136,6 +141,7 @@ impl Discovery {
                 (
                     PageId::Discovery
                     | PageId::Library
+                    | PageId::Requests
                     | PageId::Details
                     | PageId::Series
                     | PageId::Player,
@@ -147,6 +153,17 @@ impl Discovery {
                     v.details.clear(cx);
                     v.go(PageId::Tickets, cx);
                     w.focus(&v.shell.focus_handle(cx), cx);
+                }
+                (
+                    PageId::Discovery
+                    | PageId::Library
+                    | PageId::Tickets
+                    | PageId::Details
+                    | PageId::Series
+                    | PageId::Player,
+                    "requests",
+                ) => {
+                    v.open_requests(w, cx);
                 }
                 _ => {}
             }
@@ -211,6 +228,7 @@ impl Discovery {
             local_editing: false,
             rows: vec![],
             loading: HashSet::new(),
+            show_grid: false,
             scope: vec![],
             indexes: HashMap::new(),
             page: 1,
@@ -240,8 +258,24 @@ impl Discovery {
         self.indexes.clear();
         self.invalidate(cx);
     }
-    fn grid(&self) -> bool {
+    pub(crate) fn machine_active(&self) -> bool {
+        self.machine.active()
+    }
+    pub(crate) fn showdown_active(&self) -> bool {
+        self.showdown.is_some()
+    }
+    pub(super) fn single_feed(&self) -> bool {
         self.applied.active() || !self.query.is_empty()
+    }
+    pub(super) fn grid(&self) -> bool {
+        self.show_grid
+    }
+    pub(super) fn active_grid_row(&self) -> usize {
+        if self.rows.is_empty() || self.single_feed() {
+            0
+        } else {
+            self.deck.current.min(self.rows.len() - 1)
+        }
     }
     pub fn invalidate(&mut self, cx: &mut App) {
         self.showdown = None;
@@ -332,12 +366,16 @@ impl Session {
             self.discovery.scope = scope;
         }
         self.discovery.spun = None;
-        if self.discovery.rows.is_empty() || !self.discovery.loading.is_empty() {
+        if self.discovery.rows.is_empty() {
             self.fetch_discovery(1, false, w, cx);
         } else {
             self.discovery.scroll.set_offset(self.discovery.offset);
             self.discovery.hovering = false;
             self.discovery.reset_jobs();
+            if !self.discovery.loading.is_empty() {
+                let missing: Vec<usize> = self.discovery.loading.iter().copied().collect();
+                self.fetch_discovery_rows(missing, self.discovery.page, false, w, cx);
+            }
             self.discovery_art(cx);
             self.rotate_feature(w, cx);
         }
@@ -390,27 +428,103 @@ impl Session {
     fn fetch_discovery(&mut self, page: u32, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.go(PageId::Discovery, cx);
         self.discovery.invalidate(cx);
-        let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
+        if self.catalog.current().is_none() {
             return;
-        };
+        }
         self.discovery.page = page;
         let epoch = self.epoch;
         let accounts = self.discovery_accounts(cx);
-        let filters = self.discovery.applied.clone();
         self.discovery.query = self.discovery.search.read(cx).text().trim().to_owned();
-        let n = if self.discovery.grid() { 1 } else { ROWS.len() };
+        let n = if self.discovery.single_feed() {
+            1
+        } else {
+            ROWS.len()
+        };
         self.discovery.rows = ROWS.iter().take(n).map(|name| Shelf::empty(name)).collect();
         self.discovery.loading = (0..n).collect();
         self.rotate_feature(w, cx);
-        // Two request lanes keep the first rows usable while the rest arrive.
-        for lane in 0..n.min(2) {
-            let query = self.discovery.query.clone();
+        self.warm_discovery_indexes(accounts, epoch, w, cx);
+        self.fetch_discovery_rows((0..n).collect(), page, spin, w, cx);
+    }
+
+    fn warm_discovery_indexes(
+        &self,
+        accounts: data::Accounts,
+        epoch: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if accounts.is_empty() {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let warmed = executor
+                .spawn(async move {
+                    std::thread::scope(|scope| {
+                        for (_, server, index) in &accounts {
+                            scope.spawn(move || {
+                                let _ = server.warm_discovery_index(index);
+                            });
+                        }
+                    });
+                    accounts
+                })
+                .await;
+            let _ = cx.update(|_, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if v.epoch != epoch {
+                        return;
+                    }
+                    let mut changed = false;
+                    for row in &mut v.discovery.rows {
+                        changed |= data::apply_cached_ownership(row, &warmed);
+                    }
+                    if changed {
+                        v.discovery_art(cx);
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn fetch_discovery_rows(
+        &mut self,
+        mut indices: Vec<usize>,
+        page: u32,
+        spin: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            return;
+        }
+        let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
+            return;
+        };
+        let epoch = self.epoch;
+        let accounts = self.discovery_accounts(cx);
+        let filters = self.discovery.applied.clone();
+        let query = self.discovery.query.clone();
+        let lanes = indices.len().min(4);
+        for lane in 0..lanes {
+            let lane_indices: Vec<usize> = indices
+                .iter()
+                .copied()
+                .skip(lane)
+                .step_by(lanes)
+                .collect();
+            let query = query.clone();
             let accounts = accounts.clone();
             let client = client.clone();
             let filters = filters.clone();
             let executor = cx.background_executor().clone();
             cx.spawn_in(w, async move |this, cx| {
-                for index in (lane..n).step_by(2) {
+                for index in lane_indices {
                     let query = query.clone();
                     let accounts = accounts.clone();
                     let client = client.clone();
@@ -432,14 +546,16 @@ impl Session {
                                     return false;
                                 }
                                 v.discovery.loading.remove(&index);
-                                match result {
-                                    Ok((row, last)) => {
-                                        v.discovery.rows[index] = row;
-                                        v.discovery.page = last;
+                                if index < v.discovery.rows.len() {
+                                    match result {
+                                        Ok((row, last)) => {
+                                            v.discovery.rows[index] = row;
+                                            v.discovery.page = last;
+                                        }
+                                        Err(e) => v.discovery.rows[index].note = Some(e),
                                     }
-                                    Err(e) => v.discovery.rows[index].note = Some(e),
+                                    v.mount_discovery_row(index, w, cx);
                                 }
-                                v.mount_discovery_row(index, w, cx);
                                 if spin && v.discovery.loading.is_empty() {
                                     v.spin(w, cx);
                                 }
@@ -592,7 +708,7 @@ impl Session {
         let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
             return;
         };
-        while self.discovery.workers < 3 && !self.discovery.pending.is_empty() {
+        while self.discovery.workers < 6 && !self.discovery.pending.is_empty() {
             self.discovery.workers += 1;
             let servers = servers.clone();
             let client = client.clone();
@@ -636,6 +752,19 @@ impl Session {
             .detach();
         }
     }
+    pub(super) fn toggle_discovery_grid(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.discovery.show_grid = !self.discovery.show_grid;
+        self.discovery.results = Default::default();
+        self.discovery.scroll.set_offset(Default::default());
+        let row = self.discovery.active_grid_row();
+        if row < self.discovery.rows.len() {
+            self.mount_discovery_row(row, w, cx);
+        }
+        self.discovery_art(cx);
+        self.rotate_feature(w, cx);
+        cx.notify();
+    }
+
     fn rotate_feature(&self, w: &mut Window, cx: &mut Context<Self>) {
         if self.discovery.grid() || HikUiState::snapshot(cx).reduced_motion {
             return;

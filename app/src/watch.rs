@@ -39,7 +39,7 @@ fn deliberate_resume_only_rewinds_once() {
     assert_eq!(resume_start(2., false, false), 0.);
 }
 mod media;
-pub(crate) use media::{MediaControls, SUBTITLE_SIZES};
+pub(crate) use media::{MediaControls, SUBTITLE_SIZES, is_valid_subtitle_color};
 mod screening;
 mod shortcuts;
 mod stats;
@@ -131,6 +131,7 @@ pub struct Playback {
     controls_until: Instant,
     pointer: Option<gpui::Point<gpui::Pixels>>,
     last_seek: Option<Instant>,
+    pending_transcode_seek: Option<f64>,
     play: FocusHandle,
 }
 
@@ -161,7 +162,7 @@ impl Playback {
         let seek = cx.new(|cx| Timeline::new("timeline", "Movie position", false, cx));
         let volume = cx.new(|cx| Timeline::new("volume", "Volume", true, cx));
         cx.subscribe(&seek, |view, _, e: &Changed, cx| {
-            view.watch.seek_to(e.0);
+            view.seek_player_or_trailer(e.0, cx);
             cx.notify();
         })
         .detach();
@@ -206,6 +207,7 @@ impl Playback {
             controls_until: Instant::now(),
             pointer: None,
             last_seek: None,
+            pending_transcode_seek: None,
             play: cx.focus_handle().tab_stop(true),
         }
     }
@@ -292,13 +294,10 @@ impl Playback {
             .last_seek
             .is_none_or(|last| last.elapsed() > Duration::from_millis(400))
         {
+            let seekable =
+                (state.seekable || self.retry.active_target().is_some()) && state.duration > 0.;
             self.seek.update(cx, |slider, cx| {
-                slider.sync(
-                    state.position,
-                    state.duration,
-                    state.seekable && state.duration > 0.,
-                    cx,
-                )
+                slider.sync(state.position, state.duration, seekable, cx)
             });
         }
         self.intermission_tick(&state, cx);
@@ -433,6 +432,7 @@ impl Session {
             "player" if recovering => self.watch.origin,
             "discovery" => "discovery",
             "tickets" => "tickets",
+            "requests" => "requests",
             _ => "library",
         };
         self.discovery
@@ -579,6 +579,10 @@ impl Session {
                         if v.epoch != epoch {
                             return false;
                         }
+                        if let Some(target_secs) = v.watch.pending_transcode_seek.take() {
+                            let tier = v.media.quality_tier;
+                            v.switch_quality_at(tier, None, target_secs, w, cx);
+                        }
                         if v.sync_watch_stats() {
                             cx.notify();
                         }
@@ -701,7 +705,8 @@ impl Session {
     }
 
     fn skip(&mut self, amount: f64, cx: &mut Context<Self>) {
-        self.watch.seek_to(self.watch.state.position + amount);
+        let (pos, _) = self.watch.active_position_duration();
+        self.seek_player_or_trailer(pos + amount, cx);
         cx.notify();
     }
 
@@ -774,31 +779,12 @@ impl Session {
     }
 
     fn player_header(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {
+        if compact {
+            return div();
+        }
         let back = Transport::new("end", "Back to library", icon!("arrow-left"))
             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx)));
         let row = div().flex().items_center().gap(px(8.)).child(back);
-        if compact {
-            return row.child(
-                Transport::new(
-                    "aspect",
-                    if self.locked {
-                        "Unlock aspect ratio"
-                    } else {
-                        "Lock aspect ratio"
-                    },
-                    if self.locked {
-                        icon!("lock-simple")
-                    } else {
-                        icon!("lock-simple-open")
-                    },
-                )
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.locked = !v.locked;
-                    v.watch.show();
-                    cx.notify();
-                })),
-            );
-        }
         row.child(
             div()
                 .flex_1()
@@ -825,15 +811,13 @@ impl Session {
 
     fn player_footer(&self, compact: bool, w: &Window, cx: &Context<Self>) -> gpui::Div {
         let watch = &self.watch;
+        let in_trailer = watch.screening.preview_engine().is_some();
+        let (pos, dur) = watch.active_position_duration();
         let stamp = || {
             div()
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .child(format!(
-                    "{} / {}",
-                    time(watch.state.position),
-                    time(watch.state.duration)
-                ))
+                .child(format!("{} / {}", time(pos), time(dur)))
         };
         let volume = self.volume_control(compact, w, cx);
         let bar = div().w_full().flex().items_center();
@@ -874,7 +858,7 @@ impl Session {
         let next = watch.chapter(true);
         let narrow = w.viewport_size().width < px(760.);
         let mut buttons = bar.gap(px(4.)).child(watch.toggle_button("lower-play", cx));
-        if !watch.chapters.is_empty() {
+        if !in_trailer && !watch.chapters.is_empty() {
             buttons = buttons
                 .child(
                     Transport::new("previous-chapter", "Previous chapter", icon!("skip-back"))
@@ -906,18 +890,20 @@ impl Session {
             .when(!narrow, |row| row.child(stamp().ml(px(10.))))
             .child(div().flex_1().min_w_0())
             .child(self.media_buttons(cx))
-            .child(
-                Transport::new(
-                    "stats-toggle",
-                    if watch.stats_visible(self.preferences.snapshot().stats_enabled) {
-                        "Hide Stats for Nerds"
-                    } else {
-                        "Show Stats for Nerds"
-                    },
-                    icon!("pulse"),
+            .when(!in_trailer, |row| {
+                row.child(
+                    Transport::new(
+                        "stats-toggle",
+                        if watch.stats_visible(self.preferences.snapshot().stats_enabled) {
+                            "Hide Stats for Nerds"
+                        } else {
+                            "Show Stats for Nerds"
+                        },
+                        icon!("pulse"),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_stats_overlay(cx))),
                 )
-                .on_click(cx.listener(|v, _, _, cx| v.toggle_stats_overlay(cx))),
-            )
+            })
             .child(expand);
         div()
             .w_full()
@@ -940,6 +926,112 @@ impl Session {
         if let Some(target) = self.watch.chapter(forward) {
             self.watch.seek_to(target);
             cx.notify();
+        }
+    }
+
+    fn compact_aspect_pill(&self, w: &Window, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.shell.is_compact() || crate::platform::fullscreen(w) {
+            return None;
+        }
+        let hovered = if cfg!(target_os = "macos") {
+            let p = w.mouse_position();
+            let size = w.viewport_size();
+            p.x >= px(0.) && p.y >= px(0.) && p.x < size.width && p.y < size.height
+        } else {
+            w.is_window_hovered()
+        };
+        if !hovered && Instant::now() >= self.watch.controls_until {
+            return None;
+        }
+        let t = &HikUiState::snapshot(cx).theme;
+        // Dock immediately to the left of HIK's compact window pill (`Pin | Expand | [Min] | Close`).
+        let hik_pill_w = if w.is_minimizable() { 129. } else { 98. };
+        let right = 8. + hik_pill_w + 4.;
+        let label = if self.locked {
+            "Unlock aspect ratio"
+        } else {
+            "Lock aspect ratio"
+        };
+        let glyph = if self.locked {
+            icon!("lock-simple")
+        } else {
+            icon!("lock-simple-open")
+        };
+        let hover = t.bg_hover;
+        let button = HikTooltip::new(label).attach(
+            div()
+                .id("aspect")
+                .debug_selector(|| "aspect".into())
+                .accessibility_id("aspect")
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_toggled(if self.locked {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .w(px(30.))
+                .h(px(28.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .occlude()
+                .when(self.locked, |el| el.bg(t.ctrl_bg_active))
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.locked = !v.locked;
+                    v.watch.show();
+                    cx.notify();
+                }))
+                .child(
+                    gpui::svg()
+                        .data(glyph)
+                        .size(px(16.))
+                        .text_color(if self.locked {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+        );
+        Some(
+            div()
+                .id("compact-aspect-dock")
+                .absolute()
+                .top(px(8.))
+                .right(px(right))
+                .flex()
+                .items_center()
+                .p(px(2.))
+                .bg(t.bg_panel)
+                .rounded(px(9.))
+                .border_1()
+                .border_color(t.border_strong)
+                .shadow(t.canvas_shadows())
+                .occlude()
+                .child(button),
+        )
+    }
+
+    pub(super) fn seek_player_or_trailer(&mut self, seconds: f64, _cx: &mut Context<Self>) {
+        if self.watch.screening.seek_preview(seconds) {
+            self.watch.last_seek = Some(Instant::now());
+            self.watch.show();
+            return;
+        }
+        if self.watch.can_seek() {
+            self.watch.seek_to(seconds);
+        } else if !self.watch.screening.pre_show()
+            && !self.watch.screening.in_break()
+            && seconds.is_finite()
+            && self.watch.state.duration > 0.
+            && self.watch.retry.active_target().is_some()
+        {
+            self.watch.pending_transcode_seek = Some(seconds.clamp(0., self.watch.state.duration));
+            self.watch.last_seek = Some(Instant::now());
+            self.watch.show();
         }
     }
 
@@ -1025,8 +1117,8 @@ impl Session {
                         .compact_drag_area()
                         .absolute()
                         .top_0()
-                        .left(px(92.))
-                        .right(px(152.))
+                        .left(px(8.))
+                        .right(px(186.))
                         .h(px(44.)),
                 )
             });
@@ -1111,6 +1203,7 @@ impl Session {
                 &watch.state.tracks.text,
                 prefs.boxed_subtitles,
                 prefs.subtitle_scale,
+                &prefs.subtitle_color,
                 compact,
                 controls,
                 cx,
@@ -1128,6 +1221,9 @@ impl Session {
         }
         if let Some(notice) = self.screening_notice(cx) {
             video = video.child(notice);
+        }
+        if let Some(aspect_pill) = self.compact_aspect_pill(w, cx) {
+            video = video.child(aspect_pill);
         }
         if let Some(message) = self.warning(cx) {
             video = video.child(
@@ -1158,7 +1254,29 @@ impl Session {
 }
 
 impl Playback {
+    pub(super) fn active_engine(&self) -> Option<&Player> {
+        self.screening.preview_engine().or(self.engine.as_ref())
+    }
+    pub(super) fn active_tracks(&self) -> &player::Tracks {
+        self.screening
+            .preview_tracks()
+            .unwrap_or(&self.state.tracks)
+    }
+    pub(super) fn active_tracks_mut(&mut self) -> &mut Arc<player::Tracks> {
+        self.screening
+            .preview_tracks_mut()
+            .unwrap_or(&mut self.state.tracks)
+    }
+    pub(super) fn active_position_duration(&self) -> (f64, f64) {
+        self.screening
+            .preview_position()
+            .map(|(p, d, _)| (p, d))
+            .unwrap_or((self.state.position, self.state.duration))
+    }
     fn can_seek(&self) -> bool {
+        if let Some((_, d, seekable)) = self.screening.preview_position() {
+            return seekable && d.is_finite() && d > 0.;
+        }
         !self.screening.pre_show()
             && !self.screening.in_break()
             && self.state.seekable

@@ -496,7 +496,16 @@ fn boxed_surface(theme: &HikTheme) -> (Hsla, Hsla, Hsla) {
     )
 }
 
-fn outlined_text(text: SharedString, font_px: f32) -> impl IntoElement {
+pub(crate) fn parse_hex_color(input: &str) -> Option<Hsla> {
+    let hex = input.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    Some(gpui::rgb(val).into())
+}
+
+fn outlined_text(text: SharedString, font_px: f32, fg: Hsla) -> impl IntoElement {
     let stroke = (font_px * 0.048).clamp(1.0, 1.75);
     let diag = stroke * 0.71;
     let drop = (stroke * 1.65).clamp(1.5, 2.8);
@@ -529,7 +538,7 @@ fn outlined_text(text: SharedString, font_px: f32) -> impl IntoElement {
                 .child(text.clone()),
         );
     }
-    stack.child(div().text_color(white()).child(text))
+    stack.child(div().text_color(fg).child(text))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -966,6 +975,7 @@ struct Overlay {
     text: SharedString,
     boxed: bool,
     scale: u16,
+    color: Option<Hsla>,
     compact: bool,
     controls: bool,
 }
@@ -975,15 +985,22 @@ pub(super) fn overlay(
     text: &str,
     boxed: bool,
     scale: u16,
+    color: &str,
     compact: bool,
     controls: bool,
     cx: &Context<crate::Session>,
 ) -> impl IntoElement + use<> {
+    let custom_color = if color.eq_ignore_ascii_case("#FFFFFF") {
+        None
+    } else {
+        parse_hex_color(color)
+    };
     Overlay {
         session: cx.weak_entity(),
         text: SharedString::from(normalize_caption_text(text)),
         boxed,
         scale: clamp_scale(scale),
+        color: custom_color,
         compact,
         controls,
     }
@@ -1069,6 +1086,7 @@ impl RenderOnce for Overlay {
         };
 
         let active_chrome = hovered || any_focused || dragging;
+        let text_ink = self.color.unwrap_or_else(white);
         let content = if self.boxed {
             div()
                 .text_center()
@@ -1076,7 +1094,7 @@ impl RenderOnce for Overlay {
                 .child(self.text.clone())
                 .into_any_element()
         } else {
-            outlined_text(self.text.clone(), font_px).into_any_element()
+            outlined_text(self.text.clone(), font_px, text_ink).into_any_element()
         };
 
         let (bg, border, fg) = if self.boxed {
@@ -1086,7 +1104,7 @@ impl RenderOnce for Overlay {
             } else {
                 surface_border
             };
-            (surface_bg, border, surface_fg)
+            (surface_bg, border, self.color.unwrap_or(surface_fg))
         } else {
             let bg: Hsla = if active_chrome {
                 rgba(0x00000048).into()
@@ -1100,7 +1118,7 @@ impl RenderOnce for Overlay {
             } else {
                 rgba(0x00000000).into()
             };
-            (bg, border, white())
+            (bg, border, text_ink)
         };
 
         let hover_state = state.clone();
@@ -1638,5 +1656,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn subtitle_hex_color_parser_accepts_valid_and_rejects_malformed() {
+        assert!(parse_hex_color("#FFFFFF").is_some());
+        assert!(parse_hex_color("#ffd43b").is_some());
+        assert!(parse_hex_color("FFD43B").is_none());
+        assert!(parse_hex_color("#FFF").is_none());
+        assert!(parse_hex_color("#GGGGGG").is_none());
+        assert!(crate::watch::is_valid_subtitle_color("#4DABF7"));
+        assert!(!crate::watch::is_valid_subtitle_color("yellow"));
     }
 }

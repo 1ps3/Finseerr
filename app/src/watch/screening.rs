@@ -25,7 +25,11 @@ pub(super) struct Screening {
     cancel: Arc<AtomicBool>,
     ready: Option<Result<Vec<trailers::Trailer>, String>>,
     queue: VecDeque<trailers::Trailer>,
+    current_trailer: Option<trailers::Trailer>,
     trailer: Option<Player>,
+    preview_state: Snapshot,
+    failed_trailer: Option<(trailers::Trailer, String)>,
+    consecutive_failures: u32,
     name: String,
     still: Option<Arc<RenderImage>>,
     light: ambient::Ambient,
@@ -70,6 +74,38 @@ impl Screening {
                 .map(|edge| edge.map(|c| c.opacity(self.fade)))
         })
     }
+    pub(super) fn preview_engine(&self) -> Option<&Player> {
+        (self.phase == Phase::Preview)
+            .then_some(self.trailer.as_ref())
+            .flatten()
+    }
+    pub(super) fn preview_tracks(&self) -> Option<&player::Tracks> {
+        (self.phase == Phase::Preview && self.trailer.is_some())
+            .then_some(&self.preview_state.tracks)
+    }
+    pub(super) fn preview_tracks_mut(&mut self) -> Option<&mut Arc<player::Tracks>> {
+        (self.phase == Phase::Preview && self.trailer.is_some())
+            .then_some(&mut self.preview_state.tracks)
+    }
+    pub(super) fn preview_position(&self) -> Option<(f64, f64, bool)> {
+        (self.phase == Phase::Preview && self.trailer.is_some()).then_some((
+            self.preview_state.position,
+            self.preview_state.duration,
+            self.preview_state.seekable,
+        ))
+    }
+    pub(super) fn seek_preview(&mut self, seconds: f64) -> bool {
+        if self.phase == Phase::Preview
+            && seconds.is_finite()
+            && self.preview_state.seekable
+            && self.preview_state.duration > 0.
+            && let Some(player) = &self.trailer
+        {
+            player.seek(seconds.clamp(0., self.preview_state.duration));
+            return true;
+        }
+        false
+    }
     pub(super) fn preview_playing(&self) -> bool {
         self.preview_paused() == Some(false) && self.still.is_some() && !self.buffering
     }
@@ -106,12 +142,41 @@ impl Screening {
             (start.elapsed().as_secs_f32() / duration).min(1.)
         })
     }
+    fn start_trailer(&mut self, video: trailers::Trailer, w: &mut Window, cx: &mut App, volume: f64) {
+        self.started = None;
+        self.fade = 0.;
+        self.gain = 1.;
+        self.paused = false;
+        self.trailer = None;
+        self.preview_state = Snapshot::default();
+        self.failed_trailer = None;
+        if let Some(i) = self.still.take() {
+            self.light = Default::default();
+            cx.drop_image(i, Some(w));
+        }
+        self.prep.clear_hover();
+        self.name = video.title.clone();
+        self.current_trailer = Some(video.clone());
+        self.phase = Phase::Preview;
+        let p = Player::trailer(video);
+        self.buffering = true;
+        p.boxed_subtitles(true);
+        if self.levelling {
+            p.level_audio();
+        }
+        p.detect_bars(self.glow == Glow::Heavy);
+        p.volume(volume);
+        self.trailer = Some(p);
+    }
     fn next(&mut self, w: &mut Window, cx: &mut App, volume: f64) {
         self.started = None;
         self.fade = 0.;
         self.gain = 1.;
         self.paused = false;
         self.trailer = None;
+        self.current_trailer = None;
+        self.preview_state = Snapshot::default();
+        self.failed_trailer = None;
         if let Some(i) = self.still.take() {
             self.light = Default::default();
             cx.drop_image(i, Some(w));
@@ -119,16 +184,7 @@ impl Screening {
         self.prep.clear_hover();
         if let Some(video) = self.queue.pop_front() {
             self.prep.advance_trailer();
-            self.name = video.title.clone();
-            self.phase = Phase::Preview;
-            let p = Player::trailer(video);
-            self.buffering = true;
-            if self.levelling {
-                p.level_audio();
-            }
-            p.detect_bars(self.glow == Glow::Heavy);
-            p.volume(volume);
-            self.trailer = Some(p);
+            self.start_trailer(video, w, cx, volume);
         } else {
             self.phase = Phase::Opening;
         }
@@ -278,12 +334,21 @@ impl Playback {
     }
     fn finish_intro(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
+        let break_at = s.at;
         s.prep.clear_hover();
         s.phase = Phase::Feature;
         s.gain = 1.;
         s.fade = 0.;
         s.started = None;
         s.sound = None;
+        s.failed_trailer = None;
+        s.current_trailer = None;
+        s.preview_state = Snapshot::default();
+        let chapters = self.chapters.clone();
+        self.seek.update(cx, |slider, cx| {
+            slider.set_chapters(chapters, cx);
+            slider.set_intermission(break_at, cx);
+        });
         if let Some(p) = &self.engine {
             p.volume(self.volume.read(cx).value());
             if !s.hidden {
@@ -319,29 +384,54 @@ impl Playback {
                 }
             }
             Phase::Preview => {
+                if s.failed_trailer.is_some() {
+                    return;
+                }
                 let Some(player) = &s.trailer else { return };
                 let mut state = player.poll();
-                if state.ended || state.error.is_some() {
-                    if state.error.is_some() {
-                        trailers::invalidate(&s.name);
+                if let Some(error) = state.error.take() {
+                    trailers::invalidate(&s.name);
+                    let mut failed = s.current_trailer.take().unwrap_or(trailers::Trailer {
+                        title: s.name.clone(),
+                        url: String::new(),
+                        audio: None,
+                        user_agent: None,
+                        local_path: None,
+                    });
+                    if let Some(local) = failed.local_path.take() {
+                        let _ = std::fs::remove_file(local);
                     }
-                    if state.error.is_some() && s.queue.is_empty() {
-                        s.notice = Some(("Trailer unavailable. Starting the feature.".into(), now));
+                    s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+                    s.trailer = None;
+                    s.paused = false;
+                    s.buffering = false;
+                    if let Some(i) = s.still.take() {
+                        s.light = Default::default();
+                        cx.drop_image(i, Some(w));
                     }
+                    s.failed_trailer = Some((failed, error));
+                    self.show();
+                    cx.notify();
+                    return;
+                }
+                if state.ended {
                     s.next(w, cx, volume);
                     self.show();
                     cx.notify();
                     return;
                 }
-                if state.paused != s.paused || state.buffering != s.buffering {
-                    s.paused = state.paused;
-                    s.buffering = state.buffering;
-                    cx.notify();
-                }
+                let mut redraw = state.paused != s.paused
+                    || state.buffering != s.buffering
+                    || state.position.floor() != s.preview_state.position.floor()
+                    || state.duration.floor() != s.preview_state.duration.floor()
+                    || !Arc::ptr_eq(&state.tracks, &s.preview_state.tracks);
+                s.paused = state.paused;
+                s.buffering = state.buffering;
                 if let Some(frame) = state.frame.take()
                     && let Some(pixels) =
                         image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
                 {
+                    s.consecutive_failures = 0;
                     s.active_aspect = frame.active_aspect;
                     s.frame_aspect = frame.width as f32 / frame.height as f32;
                     if s.glow != Glow::Off {
@@ -367,6 +457,23 @@ impl Playback {
                         s.gain = s.fade.into();
                         player.volume(s.gain * volume);
                     }
+                    redraw = true;
+                }
+                let sync_pos = state.position;
+                let sync_dur = state.duration;
+                let sync_seekable = state.seekable && state.duration > 0.;
+                s.preview_state = state;
+                if self
+                    .last_seek
+                    .is_none_or(|last| last.elapsed() > Duration::from_millis(400))
+                {
+                    self.seek.update(cx, |slider, cx| {
+                        slider.set_chapters(Vec::new(), cx);
+                        slider.set_intermission(None, cx);
+                        slider.sync(sync_pos, sync_dur, sync_seekable, cx);
+                    });
+                }
+                if redraw {
                     cx.notify();
                 }
             }
@@ -388,6 +495,22 @@ impl Playback {
             }
             Phase::Feature => {}
         }
+    }
+    fn retry_failed_trailer(&mut self, w: &mut Window, cx: &mut Context<Session>) {
+        let volume = self.volume.read(cx).value();
+        let Some((video, _)) = self.screening.failed_trailer.take() else {
+            return;
+        };
+        self.screening.start_trailer(video, w, cx, volume);
+        self.show();
+        cx.notify();
+    }
+    fn next_after_failed_trailer(&mut self, w: &mut Window, cx: &mut Context<Session>) {
+        let volume = self.volume.read(cx).value();
+        self.screening.failed_trailer = None;
+        self.screening.next(w, cx, volume);
+        self.show();
+        cx.notify();
     }
     fn skip_programme(&mut self, all: bool, w: &mut Window, cx: &mut Context<Session>) {
         let image_ready = self.image.is_some();
@@ -562,8 +685,88 @@ impl Session {
         let compact = self.shell.is_compact();
         let prep_revealed = s.preparation_revealed(watch, w, cx);
         let preparing = s.phase == Phase::Finding
-            || (s.phase == Phase::Preview && s.still.is_none())
+            || (s.phase == Phase::Preview && s.still.is_none() && s.failed_trailer.is_none())
             || (s.phase == Phase::Opening && self.watch.image.is_none());
+        let trailer_hud = s.phase == Phase::Preview && s.still.is_some() && s.failed_trailer.is_none();
+        if let Some((ref failed, _)) = s.failed_trailer {
+            let t = &HikUiState::snapshot(cx).theme;
+            let recommend_skip = s.consecutive_failures >= 3;
+            let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
+            if recommend_skip {
+                card_body = card_body.child(
+                    HikBanner::new("trailer-skip-rec", "Several trailers failed in a row")
+                        .tone(BannerTone::Warn)
+                        .description(
+                            "You may want to skip the remaining trailers and start your movie now.",
+                        ),
+                );
+            } else {
+                card_body = card_body.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(t.text_secondary)
+                        .child(format!(
+                            "Couldn’t play “{}”. Retry it, try the next trailer, or jump straight to your movie.",
+                            failed.title
+                        )),
+                );
+            }
+            let mut actions = Page::row().justify_end();
+            actions = actions.child(
+                HikButton::new("retry-trailer", "Retry trailer")
+                    .small(compact)
+                    .when(!recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
+                    .on_click(cx.listener(|v, _, w, cx| v.watch.retry_failed_trailer(w, cx))),
+            );
+            if !s.queue.is_empty() {
+                actions = actions.child(
+                    HikButton::new("next-trailer", "Next trailer")
+                        .small(compact)
+                        .on_click(cx.listener(|v, _, w, cx| v.watch.next_after_failed_trailer(w, cx))),
+                );
+            }
+            actions = actions.child(
+                HikButton::new("skip-feature", "Skip to feature")
+                    .small(compact)
+                    .when(recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
+                    .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
+            );
+            card_body = card_body.child(actions);
+            let mut prompt = div()
+                .absolute()
+                .inset_0()
+                .bg(black())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(px(20.))
+                .child(
+                    div().w_full().max_w(px(460.)).child(
+                        HikCard::new(format!("Trailer unavailable · {}", failed.title))
+                            .child(card_body),
+                    ),
+                );
+            if !compact {
+                prompt = prompt.child(
+                    div().absolute().left(px(16.)).top(px(8.)).child(
+                        HikButton::new("exit-screening", "Back")
+                            .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
+                    ),
+                );
+            } else if !crate::platform::fullscreen(w) {
+                prompt = prompt.child(
+                    self.shell
+                        .compact_drag_area()
+                        .absolute()
+                        .top_0()
+                        .left(px(8.))
+                        .right(px(186.))
+                        .h(px(42.)),
+                );
+            }
+            return prompt;
+        }
         if s.phase == Phase::Opening {
             let p = s.progress();
             if s.options.fade {
@@ -587,6 +790,11 @@ impl Session {
         } else {
             layer = layer.bg(black());
             if let Some(i) = &s.still {
+                let trailer_controls = visible
+                    || self.media.open()
+                    || s.buffering
+                    || watch.seek.read(cx).dragging()
+                    || watch.volume.read(cx).dragging();
                 layer = layer
                     .child(
                         img(i.clone())
@@ -602,48 +810,180 @@ impl Session {
                             s.preview_light().unwrap(),
                         ))
                     });
-                if s.phase == Phase::Preview && visible {
+                if s.preview_state.tracks.boxed && !s.preview_state.tracks.text.is_empty() {
+                    let prefs = self.preferences.snapshot();
+                    layer = layer.child(caption::overlay(
+                        &s.preview_state.tracks.text,
+                        prefs.boxed_subtitles,
+                        prefs.subtitle_scale,
+                        &prefs.subtitle_color,
+                        compact,
+                        trailer_controls,
+                        cx,
+                    ));
+                }
+                if trailer_controls {
+                    let gradient = |angle| {
+                        linear_gradient(
+                            angle,
+                            linear_color_stop(black().opacity(0.87), 0.),
+                            linear_color_stop(black().opacity(0.), 1.),
+                        )
+                    };
+                    let inset = if compact { 10. } else { 18. };
+                    let skip_pills = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_none()
+                        .child(
+                            Transport::pill("skip-trailer", "Skip trailer").on_click(cx.listener(
+                                |v, _, w, cx| v.watch.skip_programme(false, w, cx),
+                            )),
+                        )
+                        .child(
+                            Transport::pill("skip-feature", "Skip to feature").on_click(
+                                cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
+                            ),
+                        );
                     layer = layer
                         .child(
                             div()
                                 .absolute()
-                                .left(px(18.))
-                                .top(px(44.))
-                                .right(px(18.))
-                                .truncate()
-                                .child(s.name.clone()),
+                                .inset_0()
+                                .bg(black().opacity(if s.paused { 0.22 } else { 0.05 })),
                         )
-                        .child(watch.toggle_button("preview-pause", cx).primary(compact));
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(if compact { 66. } else { 106. }))
+                                .bg(gradient(180.)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(if compact { 66. } else { 118. }))
+                                .bg(gradient(0.)),
+                        );
+                    if !compact {
+                        let header = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Transport::new(
+                                    "exit-screening",
+                                    "Back to library",
+                                    include_bytes!("../../../artwork/phosphor/arrow-left.svg"),
+                                )
+                                .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(16.))
+                                            .child(s.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(white().opacity(0.8))
+                                            .child("Theatrical trailer"),
+                                    ),
+                            )
+                            .child(skip_pills);
+                        layer = layer.child(
+                            div()
+                                .absolute()
+                                .top(px(15.))
+                                .left(px(inset))
+                                .right(px(inset))
+                                .child(header),
+                        );
+                    } else {
+                        layer = layer.child(
+                            div()
+                                .absolute()
+                                .bottom(px(72.))
+                                .right(px(inset))
+                                .child(skip_pills),
+                        );
+                    }
+                    let centre = if s.buffering && !s.paused {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(HikSpinner::new("buffer", "Buffering trailer"))
+                            .child("Buffering…")
+                    } else {
+                        self.centre_controls(compact, cx)
+                    };
+                    layer = layer
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(centre),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(if compact { 6. } else { 11. }))
+                                .left(px(inset))
+                                .right(px(inset))
+                                .child(self.player_footer(compact, w, cx)),
+                        );
                 }
             } else {
                 layer = layer.child(preparation::quiet_preparation_center(
                     prep_revealed.then(|| s.preparation_status(watch)),
                     compact,
                 ));
-            }
-            if s.phase == Phase::Preview {
+                if s.phase == Phase::Preview {
+                    controls = controls.child(
+                        Transport::pill("skip-trailer", "Skip trailer").on_click(
+                            cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
+                        ),
+                    );
+                }
                 controls = controls.child(
-                    Transport::pill("skip-trailer", "Skip trailer")
-                        .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx))),
+                    Transport::pill("skip-feature", "Skip to feature")
+                        .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
                 );
             }
-            controls = controls.child(
-                Transport::pill("skip-feature", "Skip to feature")
-                    .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
-            );
             if let Some(banner) = self.screening_error_banner(cx) {
                 layer = layer.child(banner);
             }
         }
-        let show_controls = if preparing {
-            prep_revealed
-        } else {
-            visible || s.prep.is_hovered()
-        };
+        let show_controls = !trailer_hud
+            && if preparing {
+                prep_revealed
+            } else {
+                visible || s.prep.is_hovered()
+            };
         if show_controls {
-            layer = layer
-                .child(preparation::hover_guard(0, controls, cx))
-                .child(preparation::hover_guard(
+            layer = layer.child(preparation::hover_guard(0, controls, cx));
+            if !compact {
+                layer = layer.child(preparation::hover_guard(
                     1,
                     div().absolute().left(px(16.)).top(px(8.)).child(
                         HikButton::new("exit-screening", "Back")
@@ -651,6 +991,7 @@ impl Session {
                     ),
                     cx,
                 ));
+            }
         }
         if compact && !crate::platform::fullscreen(w) {
             layer = layer.child(
@@ -658,8 +999,8 @@ impl Session {
                     .compact_drag_area()
                     .absolute()
                     .top_0()
-                    .left(px(95.))
-                    .right(px(155.))
+                    .left(px(8.))
+                    .right(px(186.))
                     .h(px(42.)),
             );
         }
@@ -779,5 +1120,52 @@ mod tests {
                 assert!(!watch.screening.in_break());
             })
         });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn failed_trailer_waits_for_user_and_recommends_skip_after_three_failures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = crate::tests::setup(cx);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.page = PageId::Player;
+                v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(image::RgbaImage::new(16, 9))
+                ])));
+                v.watch.screening.phase = Phase::Preview;
+                v.watch.screening.consecutive_failures = 3;
+                v.watch.screening.queue.push_back(trailers::Trailer {
+                    title: "Next Trailer".into(),
+                    url: "https://example.invalid/next.mp4".into(),
+                    audio: None,
+                    user_agent: None,
+                    local_path: None,
+                });
+                v.watch.screening.failed_trailer = Some((
+                    trailers::Trailer {
+                        title: "Broken Trailer".into(),
+                        url: "https://example.invalid/broken.mp4".into(),
+                        audio: None,
+                        user_agent: None,
+                        local_path: None,
+                    },
+                    "Playback failed".into(),
+                ));
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("retry-trailer").is_some());
+        assert!(cx.debug_bounds("next-trailer").is_some());
+        assert!(cx.debug_bounds("skip-feature").is_some());
+        assert!(cx.debug_bounds("trailer-skip-rec").is_some());
+        let skip = cx.debug_bounds("skip-feature").unwrap().center();
+        cx.simulate_click(skip, Default::default());
+        draw(cx);
+        assert!(view.read_with(cx, |v, _| v.watch.screening.phase == Phase::Opening));
     }
 }

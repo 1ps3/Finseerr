@@ -56,6 +56,7 @@ pub struct Pairing {
 #[derive(Clone)]
 pub struct Server {
     pub name: String,
+    pub server_name: String,
     pub id: String,
     server_id: String,
     user: String,
@@ -98,6 +99,9 @@ pub struct Movie {
     pub duration: f64,
     pub chapters: Vec<(f64, String)>,
     pub has_poster: bool,
+    pub has_backdrop: bool,
+    pub parent_backdrop_id: Option<String>,
+    pub has_thumb: bool,
     episode: bool,
     score: Option<f64>,
     credit: Option<Box<details::Credit>>,
@@ -112,6 +116,7 @@ pub struct MovieInfo {
     pub directors: Vec<String>,
     pub certification: String,
     pub has_backdrop: bool,
+    pub landscape: Option<(String, &'static str)>,
 }
 
 #[derive(Clone)]
@@ -299,6 +304,9 @@ impl Api {
                 .redirect(Policy::none())
                 .connect_timeout(Duration::from_secs(7))
                 .timeout(Duration::from_secs(20))
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .pool_max_idle_per_host(8)
                 .build()
                 .map_err(|_| "Couldn’t initialise the Jellyfin connection.")?,
             authorization: format!(
@@ -477,6 +485,7 @@ impl Server {
         let device_id = api.device_id.clone();
         Ok(Self {
             name: name.into(),
+            server_name: name.into(),
             id: format!("{server}:{user}"),
             server_id: server.into(),
             user: user.into(),
@@ -485,6 +494,19 @@ impl Server {
             token: token.into(),
             api,
         })
+    }
+
+    pub(crate) fn apply_nickname(&mut self, nickname: &str) {
+        let trimmed = nickname.trim();
+        self.name = if trimmed.is_empty() {
+            self.server_name.clone()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+
+    pub(crate) fn server_name(&self) -> &str {
+        &self.server_name
     }
 
     pub(crate) fn address(&self) -> String {
@@ -532,6 +554,7 @@ impl Server {
         let device_id = api.device_id.clone();
         Ok(Self {
             name: name.into(),
+            server_name: name.into(),
             id: format!("{server}:{user}"),
             server_id: server.into(),
             user: user.into(),
@@ -654,6 +677,10 @@ impl Server {
             ("Recursive", "true"),
             ("Fields", MOVIE_FIELDS),
             ("EnableUserData", "true"),
+            ("EnableTotalRecordCount", "false"),
+            ("EnableImages", "true"),
+            ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+            ("ImageTypeLimit", "1"),
             ("SortBy", "DateCreated,SortName"),
             ("SortOrder", "Descending,Ascending"),
             ("StartIndex", &offset.to_string()),
@@ -767,6 +794,17 @@ impl Server {
         source: &Source,
         request: StreamRequest,
     ) -> Result<StreamOffer, String> {
+        self.negotiate_stream_tier(movie, source, request, None, false)
+    }
+
+    pub fn negotiate_stream_tier(
+        &self,
+        movie: &Movie,
+        source: &Source,
+        request: StreamRequest,
+        max_height: Option<u32>,
+        force_transcode: bool,
+    ) -> Result<StreamOffer, String> {
         if movie.is_series()
             || self.id != movie.account
             || !valid_id(&movie.id)
@@ -776,21 +814,39 @@ impl Server {
         }
         let max_bitrate = request.max_streaming_bitrate_i32();
         let local_cap = request.effective_cap_bps();
+        let codec_profiles = if let Some(h) = max_height {
+            json!([{
+                "Type": "Video",
+                "Conditions": [{
+                    "Condition": "LessThanEqual",
+                    "Property": "Height",
+                    "Value": h.to_string(),
+                    "IsRequired": true
+                }]
+            }])
+        } else {
+            json!([])
+        };
         let info = data(self.api.request(Method::POST, &format!("Items/{}/PlaybackInfo", movie.id))
             .json(&json!({
                 "UserId": self.user,
                 "MediaSourceId": source.id,
                 "StartTimeTicks": ticks(movie.resume),
-                "EnableDirectPlay": true,
+                "EnableDirectPlay": !force_transcode,
                 "EnableTranscoding": true,
-                "EnableDirectStream": true,
-                "AllowVideoStreamCopy": true,
+                "EnableDirectStream": !force_transcode,
+                "AllowVideoStreamCopy": !force_transcode,
                 "AllowAudioStreamCopy": true,
                 "MaxStreamingBitrate": max_bitrate,
                 "DeviceProfile": {
                     "Name": "FinSeerr",
                     "MaxStreamingBitrate": max_bitrate,
-                    "DirectPlayProfiles": [{"Type":"Video", "Container":"mp4,m4v,mkv,webm,mov,avi,mpegts,ts,m2ts,mpg,mpeg,matroska,flv,asf,wmv,ogv,vob"}],
+                    "DirectPlayProfiles": if force_transcode {
+                        json!([])
+                    } else {
+                        json!([{"Type":"Video", "Container":"mp4,m4v,mkv,webm,mov,avi,mpegts,ts,m2ts,mpg,mpeg,matroska,flv,asf,wmv,ogv,vob"}])
+                    },
+                    "CodecProfiles": codec_profiles,
                     "SubtitleProfiles": subtitles::device_profiles(),
                     "TranscodingProfiles": [{"Type":"Video","Context":"Streaming","Protocol":"http","Container":"ts","VideoCodec":"h264,hevc","AudioCodec":"aac,ac3,eac3,flac,opus,mp3","CopyTimestamps":false}]
                 }
@@ -1235,9 +1291,31 @@ impl Movie {
             duration: seconds,
             chapters: chapter_marks(&v["Chapters"], seconds),
             has_poster: !field(&v["ImageTags"], "Primary").is_empty(),
+            has_backdrop: v["BackdropImageTags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| !t.as_str().unwrap_or("").trim().is_empty())),
+            parent_backdrop_id: v["ParentBackdropImageTags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| !t.as_str().unwrap_or("").trim().is_empty()))
+                .then(|| field(v, "ParentBackdropItemId"))
+                .filter(|id| valid_id(id))
+                .map(str::to_owned),
+            has_thumb: !field(&v["ImageTags"], "Thumb").is_empty(),
             episode,
             account: account.into(),
         })
+    }
+
+    pub fn landscape_art(&self) -> Option<(&str, &'static str)> {
+        if self.has_backdrop {
+            Some((&self.id, "Backdrop"))
+        } else if let Some(parent) = self.parent_backdrop_id.as_deref() {
+            Some((parent, "Backdrop"))
+        } else if self.has_thumb {
+            Some((&self.id, "Thumb"))
+        } else {
+            None
+        }
     }
 }
 

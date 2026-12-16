@@ -271,7 +271,11 @@ impl Session {
             && !self.quitting
             && matches!(
                 self.page,
-                PageId::Library | PageId::Discovery | PageId::Details | PageId::Tickets
+                PageId::Library
+                    | PageId::Discovery
+                    | PageId::Requests
+                    | PageId::Details
+                    | PageId::Tickets
             )
     }
 

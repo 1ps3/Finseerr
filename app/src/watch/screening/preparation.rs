@@ -246,7 +246,7 @@ pub(super) fn quiet_preparation_center(status: Option<String>, compact: bool) ->
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(if compact { 6. } else { 8. }))
+        .gap(px(if compact { 8. } else { 10. }))
         .px(px(20.))
         .max_w(px(560.))
         .child(
@@ -258,12 +258,15 @@ pub(super) fn quiet_preparation_center(status: Option<String>, compact: bool) ->
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(10.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(if compact { 15. } else { 17. }))
-                .text_color(white().opacity(0.92))
-                .child(HikSpinner::new("preparing-movie", HEADING))
-                .child(HEADING),
+                .child(
+                    HikSpinner::new("preparing-movie", HEADING)
+                        .size(if compact {
+                            SpinnerSize::Regular
+                        } else {
+                            SpinnerSize::Large
+                        })
+                        .accent(true),
+                ),
         );
     if let Some(detail) = status {
         stack = stack.child(
@@ -274,8 +277,8 @@ pub(super) fn quiet_preparation_center(status: Option<String>, compact: bool) ->
                 .aria_label(detail.clone())
                 .max_w_full()
                 .truncate()
-                .text_size(px(if compact { 12. } else { 13. }))
-                .text_color(white().opacity(0.72))
+                .text_size(px(if compact { 12. } else { 13.5 }))
+                .text_color(white().opacity(0.84))
                 .child(detail),
         );
     }
@@ -359,14 +362,14 @@ impl Session {
         if watch.state.paused {
             layer = layer.child(watch.toggle_button("loading-play", cx).primary(compact));
         }
-        if revealed {
+        if revealed && !compact {
             layer = layer.child(hover_guard(
                 1,
                 div()
                     .absolute()
-                    .top(px(if compact { 7. } else { 15. }))
+                    .top(px(15.))
                     .left(px(inset))
-                    .right(px(if compact { 158. } else { inset }))
+                    .right(px(inset))
                     .child(self.player_header(compact, cx)),
                 cx,
             ));
@@ -380,8 +383,8 @@ impl Session {
                     .compact_drag_area()
                     .absolute()
                     .top_0()
-                    .left(px(95.))
-                    .right(px(155.))
+                    .left(px(8.))
+                    .right(px(186.))
                     .h(px(42.)),
             );
         }

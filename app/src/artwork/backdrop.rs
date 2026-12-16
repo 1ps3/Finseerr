@@ -206,10 +206,11 @@ impl Backdrop {
                         else {
                             return;
                         };
+                        let frame = cover_frame(w.content_mask().bounds, bounds);
                         w.with_content_mask(Some(ContentMask { bounds: visible }), |w| {
                             w.paint_quad(fill(paint, fill_color).corner_radii(corners));
                             if let Some(art) = &photo {
-                                paint_cover(w, bounds, paint, corners, art);
+                                paint_cover(w, frame, paint, corners, art);
                             }
                             paint_scrims(w, bounds, paint, corners, &scrims);
                         });
@@ -229,10 +230,11 @@ impl Backdrop {
                 else {
                     return;
                 };
+                let frame = cover_frame(w.content_mask().bounds, bounds);
                 w.with_content_mask(Some(ContentMask { bounds: visible }), |w| {
                     w.paint_quad(fill(paint, fill_color).corner_radii(corners));
                     if let Some(art) = &previous {
-                        paint_cover(w, bounds, paint, corners, art);
+                        paint_cover(w, frame, paint, corners, art);
                     }
                 });
             },
@@ -248,8 +250,9 @@ impl Backdrop {
                     else {
                         return;
                     };
+                    let frame = cover_frame(w.content_mask().bounds, bounds);
                     w.with_content_mask(Some(ContentMask { bounds: visible }), |w| {
-                        paint_cover(w, bounds, paint, corners, &incoming);
+                        paint_cover(w, frame, paint, corners, &incoming);
                     });
                 },
             )
@@ -280,6 +283,16 @@ impl Backdrop {
                     .inset_0(),
                 )
             })
+    }
+}
+
+/// Frame cover-scaled artwork to the live canvas size so Discovery, Details, and
+/// TV Series never zoom or crop the same backdrop differently due to bleed gutters.
+fn cover_frame(clip: Bounds<Pixels>, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    if clip.size.width > px(0.) && clip.size.height > px(0.) {
+        Bounds::new(point(clip.origin.x, bounds.origin.y), clip.size)
+    } else {
+        bounds
     }
 }
 
@@ -471,5 +484,18 @@ mod tests {
         assert_eq!(angle, 0.);
         assert!((start - (16. / 24.)).abs() < 1e-5);
         assert!((end - 3.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cover_frame_normalizes_bleed_gutters_to_clip_size() {
+        let clip = rect(224., 45., 900., 640.);
+        let details_bleed = rect(200., 0., 948., 700.);
+        let discovery_exact = rect(224., 45., 900., 640.);
+        let f1 = cover_frame(clip, details_bleed);
+        let f2 = cover_frame(clip, discovery_exact);
+        assert_eq!(f1.size, clip.size);
+        assert_eq!(f2.size, clip.size);
+        assert_eq!(f1.origin.x, clip.origin.x);
+        assert_eq!(f1.origin.y, details_bleed.origin.y);
     }
 }

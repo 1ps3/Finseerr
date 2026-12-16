@@ -192,6 +192,7 @@ pub fn jellyfin_settings(
     let connected_owner = cx.weak_entity();
     let saved_owner = cx.weak_entity();
     let remembered_owner = cx.weak_entity();
+    let jf_rename_input = catalog.jf_rename_input.clone();
     SettingsCategory::new(JELLYFIN, "Jellyfin")
         .row(field("jf-url", "Server address", &form.address).initial_focus())
         .row(field("jf-name", "Username", &form.username))
@@ -201,6 +202,10 @@ pub fn jellyfin_settings(
             Session::sign_in_jellyfin,
             cx,
         ))
+        .row(
+            field("jf-nickname", "Nickname", &form.nickname)
+                .description("Optional display name for this Jellyfin server."),
+        )
         .row(
             SettingsRow::new("jf-stay-signed-in", "Stay signed in", move |_, _, cx| {
                 SettingsControl::focusable(stay_switch.clone(), cx)
@@ -214,37 +219,169 @@ pub fn jellyfin_settings(
         .row(SettingsRow::new(
             "jf-servers",
             "Connected servers",
-            move |_, _, _| {
+            move |_, _, cx| {
                 let owner = connected_owner.clone();
-                SettingsControl::custom([], move |_, cx| {
-                    let lines = owner
-                        .upgrade()
-                        .map(|v| {
-                            let session = v.read(cx);
-                            session
-                                .library
-                                .servers()
-                                .into_iter()
-                                .map(|s| {
-                                    let mode = if session.auth.is_session_saved(&s) {
-                                        "stays signed in"
-                                    } else {
-                                        "this session"
-                                    };
-                                    if s.username().is_empty() {
-                                        format!("{} ({mode})", s.name)
-                                    } else {
-                                        format!("{}  ·  {} ({mode})", s.name, s.username())
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    div().w(px(234.)).max_w_full().child(if lines.is_empty() {
-                        "None".into()
-                    } else {
-                        lines.join("\n")
-                    })
+                let rename_input = jf_rename_input.clone();
+                SettingsControl::custom([rename_input.focus_handle(cx)], move |_, cx| {
+                    let t = &HikUiState::snapshot(cx).theme;
+                    let Some(view) = owner.upgrade() else {
+                        return div();
+                    };
+                    let session = view.read(cx);
+                    let servers = session.library.servers();
+                    let locked = session.busy || session.auth.restoring || !session.can_manage_accounts();
+                    let editing_id = session.catalog.jf_rename_id.clone();
+                    if servers.is_empty() {
+                        return div()
+                            .w(px(280.))
+                            .max_w_full()
+                            .text_size(px(12.5))
+                            .text_color(t.text_secondary)
+                            .child("No servers connected");
+                    }
+                    let mut list = div()
+                        .w(px(300.))
+                        .max_w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.));
+                    for server in servers {
+                        let account_id = server.id.clone();
+                        let saved = session.auth.is_session_saved(&server);
+                        let is_editing = editing_id.as_deref() == Some(account_id.as_str());
+                        let subtitle = [
+                            (server.name != server.server_name()).then_some(server.server_name()),
+                            (!server.username().is_empty()).then_some(server.username()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                        let status_pill = HikStatusPill::new(
+                            format!("jf-pill-{}", account_id),
+                            if saved { "Saved" } else { "Session" },
+                        )
+                        .tone(if saved {
+                            StatusTone::Ok
+                        } else {
+                            StatusTone::Neutral
+                        });
+                        let mut card = HikCard::new(format!("jf-srv-card-{}", account_id))
+                            .title(server.name.clone())
+                            .subtitle(if subtitle.is_empty() {
+                                server.address()
+                            } else {
+                                subtitle
+                            })
+                            .trailing(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(HikStatusDot::new(StatusTone::Ok))
+                                    .child(status_pill),
+                            );
+                        if is_editing {
+                            let save_owner = owner.clone();
+                            let cancel_owner = owner.clone();
+                            let save_id = account_id.clone();
+                            card = card.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(rename_input.clone())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .gap(px(6.))
+                                            .child(
+                                                HikButton::new("jf-rename-cancel", "Cancel")
+                                                    .small(true)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = cancel_owner.update(cx, |v, cx| {
+                                                            v.catalog.jf_rename_id = None;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                HikButton::new("jf-rename-save", "Save")
+                                                    .small(true)
+                                                    .variant(ButtonVariant::PrimaryCta)
+                                                    .on_click(move |_, w, cx| {
+                                                        let _ = save_owner.update(cx, |v, cx| {
+                                                            v.commit_jellyfin_nickname(
+                                                                &save_id, w, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            );
+                        } else {
+                            let rename_owner = owner.clone();
+                            let disconnect_owner = owner.clone();
+                            let rename_id = account_id.clone();
+                            let current_nick = session
+                                .auth
+                                .store
+                                .nickname_for(&account_id)
+                                .unwrap_or(&server.name)
+                                .to_owned();
+                            let disconnect_id = account_id.clone();
+                            card = card.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(6.))
+                                    .child(
+                                        HikButton::new(
+                                            format!("jf-rename-{}", account_id),
+                                            "Nickname",
+                                        )
+                                        .small(true)
+                                        .disabled(locked)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = rename_owner.update(cx, |v, cx| {
+                                                v.catalog.jf_rename_id = Some(rename_id.clone());
+                                                v.catalog.jf_rename_input.update(cx, |input, cx| {
+                                                    input.set_text(current_nick.clone(), cx);
+                                                });
+                                                w.focus(
+                                                    &v.catalog.jf_rename_input.focus_handle(cx),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        HikButton::new(
+                                            format!("jf-disconnect-{}", account_id),
+                                            "Disconnect",
+                                        )
+                                        .small(true)
+                                        .variant(ButtonVariant::DangerSoft)
+                                        .disabled(locked)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = disconnect_owner.update(cx, |v, cx| {
+                                                v.disconnect_jellyfin_account(
+                                                    &disconnect_id,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    ),
+                            );
+                        }
+                        list = list.child(card);
+                    }
+                    list
                 })
             },
         ))
@@ -389,6 +526,7 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
     let owner = cx.weak_entity();
     let select = catalog.active_server.clone();
     let stay = catalog.stay.clone();
+    let rename_input = catalog.seerr_rename_input.clone();
     SettingsCategory::new(SEERR, "Seerr")
         .row(field("seerr-url", "Server address", &catalog.address).initial_focus())
         .row(field("seerr-method", "Sign in with", &catalog.auth))
@@ -399,6 +537,10 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
             Session::connect_seerr,
             cx,
         ))
+        .row(
+            field("seerr-nickname", "Nickname", &catalog.nickname)
+                .description("Optional display name for this Seerr account."),
+        )
         .row(
             SettingsRow::new("seerr-stay", "Stay signed in", move |_, _, cx| {
                 SettingsControl::focusable(stay.clone(), cx)
@@ -413,39 +555,171 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
             SettingsRow::new("seerr-servers", "Active account", move |_, _, cx| {
                 let owner = owner.clone();
                 let select = select.clone();
+                let rename_input = rename_input.clone();
                 let disconnect = cx.focus_handle().tab_stop(true);
                 SettingsControl::custom(
-                    [select.focus_handle(cx), disconnect.clone()],
+                    [
+                        select.focus_handle(cx),
+                        rename_input.focus_handle(cx),
+                        disconnect.clone(),
+                    ],
                     move |_, cx| {
+                        let t = &HikUiState::snapshot(cx).theme;
                         let mut column = div()
                             .flex()
                             .flex_col()
                             .items_end()
                             .gap(px(8.))
-                            .w(px(234.))
+                            .w(px(300.))
                             .max_w_full();
                         let Some(view) = owner.upgrade() else {
                             return column;
                         };
                         let v = view.read(cx);
                         if v.catalog.connections.is_empty() {
-                            return column.child("None");
+                            return column.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(t.text_secondary)
+                                    .child("None"),
+                            );
                         }
+                        let locked = v.busy || v.catalog.saving || !v.can_manage_accounts();
+                        let active_idx = v.catalog.active;
                         column = column.child(div().w_full().child(select.clone()));
-                        column.child(
-                            action(
-                                "disconnect-seerr",
-                                "Disconnect",
-                                &disconnect,
-                                &owner,
-                                Session::disconnect_seerr,
-                            )
-                            .disabled(v.busy || v.catalog.saving || !v.can_manage_accounts()),
-                        )
+                        if let Some(conn) = v.catalog.connections.get(active_idx) {
+                            let is_editing = v.catalog.seerr_rename_idx == Some(active_idx);
+                            let saved = conn.client.saved;
+                            let title = if conn.nickname.is_empty() {
+                                conn.client.name.clone()
+                            } else {
+                                conn.nickname.clone()
+                            };
+                            let subtitle = if conn.nickname.is_empty() {
+                                conn.username.clone()
+                            } else {
+                                format!("{} · {}", conn.client.name, conn.username)
+                            };
+                            let mut card = HikCard::new("seerr-active-card")
+                                .title(title)
+                                .subtitle(subtitle)
+                                .trailing(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(HikStatusDot::new(StatusTone::Ok))
+                                        .child(
+                                            HikStatusPill::new(
+                                                "seerr-active-pill",
+                                                if saved { "Saved" } else { "Session" },
+                                            )
+                                            .tone(if saved {
+                                                StatusTone::Ok
+                                            } else {
+                                                StatusTone::Neutral
+                                            }),
+                                        ),
+                                );
+                            if is_editing {
+                                let save_owner = owner.clone();
+                                let cancel_owner = owner.clone();
+                                card = card.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(rename_input.clone())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .gap(px(6.))
+                                                .child(
+                                                    HikButton::new("seerr-rename-cancel", "Cancel")
+                                                        .small(true)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ =
+                                                                cancel_owner.update(cx, |v, cx| {
+                                                                    v.catalog.seerr_rename_idx =
+                                                                        None;
+                                                                    cx.notify();
+                                                                });
+                                                        }),
+                                                )
+                                                .child(
+                                                    HikButton::new("seerr-rename-save", "Save")
+                                                        .small(true)
+                                                        .variant(ButtonVariant::PrimaryCta)
+                                                        .on_click(move |_, w, cx| {
+                                                            let _ =
+                                                                save_owner.update(cx, |v, cx| {
+                                                                    v.commit_seerr_nickname(
+                                                                        active_idx, w, cx,
+                                                                    );
+                                                                });
+                                                        }),
+                                                ),
+                                        ),
+                                );
+                            } else {
+                                let rename_owner = owner.clone();
+                                let current_nick = conn.nickname.clone();
+                                card = card.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .justify_end()
+                                        .gap(px(6.))
+                                        .child(
+                                            HikButton::new("seerr-rename-btn", "Nickname")
+                                                .small(true)
+                                                .disabled(locked)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = rename_owner.update(cx, |v, cx| {
+                                                        v.catalog.seerr_rename_idx =
+                                                            Some(active_idx);
+                                                        v.catalog.seerr_rename_input.update(
+                                                            cx,
+                                                            |input, cx| {
+                                                                input.set_text(
+                                                                    current_nick.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                        w.focus(
+                                                            &v.catalog
+                                                                .seerr_rename_input
+                                                                .focus_handle(cx),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            action(
+                                                "disconnect-seerr",
+                                                "Disconnect",
+                                                &disconnect,
+                                                &owner,
+                                                Session::disconnect_seerr,
+                                            )
+                                            .small(true)
+                                            .variant(ButtonVariant::DangerSoft)
+                                            .disabled(locked),
+                                        ),
+                                );
+                            }
+                            column = column.child(div().w_full().child(card));
+                        }
+                        column
                     },
                 )
             })
-            .description("Used for Discovery and filmographies."),
+            .description("Used for Discovery, Requests, and filmographies."),
         )
 }
 
@@ -460,6 +734,7 @@ impl Session {
             PageId::Connect
                 | PageId::Library
                 | PageId::Discovery
+                | PageId::Requests
                 | PageId::Details
                 | PageId::Tickets
         )
@@ -674,9 +949,10 @@ impl Session {
                     }
                     v.catalog.vault_error = restored.vault_error;
                     v.catalog.unavailable = restored.unavailable;
-                    for (client, username) in restored.accounts {
-                        let label = format!("{}  ·  {}", client.name, username);
-                        v.catalog.connections.push(Connection { client, label });
+                    for (client, username, nickname) in restored.accounts {
+                        v.catalog
+                            .connections
+                            .push(Connection::new(client, username, nickname));
                     }
                     if !v.catalog.connections.is_empty() {
                         v.sync_seerr_accounts(w, cx);
@@ -686,6 +962,8 @@ impl Session {
                             v.catalog.changed = true;
                         } else if v.page == PageId::Discovery {
                             v.return_discovery(w, cx);
+                        } else if v.page == PageId::Requests {
+                            v.refresh_requests(w, cx);
                         } else if v.page == PageId::Details {
                             v.reload_detail(w, cx);
                         }
@@ -739,6 +1017,7 @@ impl Session {
             self.catalog.active = i;
             self.catalog.changed = true;
             self.details.forget_catalog_history(cx);
+            self.requests.invalidate(cx);
             self.settings_notice("", cx);
         }
     }
@@ -789,6 +1068,7 @@ impl Session {
         self.catalog.active = i.saturating_sub(1);
         self.catalog.changed = true;
         self.details.forget_catalog_history(cx);
+        self.requests.invalidate(cx);
         cx.background_executor()
             .spawn(async move { removed.client.logout() })
             .detach();
@@ -816,6 +1096,7 @@ impl Session {
             .to_owned();
         let username = form.user.read(cx).text().trim().to_owned();
         let password = form.password.read(cx).text().to_owned();
+        let nickname = form.nickname.read(cx).text().trim().to_owned();
         let local = form
             .auth
             .read(cx)
@@ -828,6 +1109,7 @@ impl Session {
         }
         let stay = form.stay.read(cx).value();
         let form_user = username.clone();
+        let form_nick = nickname.clone();
         let generation = form.generation;
         self.settings_notice("Connecting…", cx);
         self.run(
@@ -848,22 +1130,27 @@ impl Session {
                     Err(message) => return v.settings_notice(message, cx),
                 };
                 let username = form_user;
+                let nickname = form_nick;
                 let existing = v.catalog.connections.iter().position(|c| c.client.same_account(&client));
                 let needs_update = stay || v.catalog.vault_error || v.catalog.unavailable.contains(&client.account_key()) || existing.is_some_and(|i| v.catalog.connections[i].client.saved);
                 if !needs_update {
-                    v.accept_seerr(client,username,false,w,cx);
+                    v.accept_seerr(client, username, nickname, false, w, cx);
                     return;
                 }
                 let vault = v.auth.store.vault();
                 let mut client = client;
                 v.catalog.saving = true;
                 let task = cx.background_executor().spawn(async move {
-                    let result = saved::update(vault.as_ref(),&client,stay.then_some(username.as_str()));
+                    let result = saved::update_with_nickname(
+                        vault.as_ref(),
+                        &client,
+                        stay.then_some((username.as_str(), nickname.as_str())),
+                    );
                     client.saved = result.is_ok() && stay;
-                    (client,username,result)
+                    (client, username, nickname, result)
                 });
                 cx.spawn_in(w, async move |this,cx| {
-                    let (client,username,result) = task.await;
+                    let (client, username, nickname, result) = task.await;
                     let _ = cx.update(|w,cx| this.update(cx, |v,cx| {
                         v.catalog.saving = false;
                         v.catalog.vault_error = result.is_err();
@@ -877,30 +1164,143 @@ impl Session {
                             v.settings_notice("Could not change the saved session. Your previous connection is still active.", cx);
                             return;
                         }
-                        v.accept_seerr(client,username,result.is_err(),w,cx);
+                        v.accept_seerr(client, username, nickname, result.is_err(), w, cx);
                     }));
                 }).detach();
             },
         );
     }
 
+    fn commit_jellyfin_nickname(
+        &mut self,
+        account_id: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.catalog.jf_rename_input.read(cx).text().to_owned();
+        match self.auth.store.set_nickname(account_id, &raw) {
+            Ok(clean) => {
+                self.library.rename_account(account_id, &clean);
+                self.library.refresh_server_selector(w, cx, false);
+                self.sync_jellyfin_settings(w, cx);
+                self.catalog.jf_rename_id = None;
+                self.catalog.changed = true;
+                self.settings_notice(
+                    if clean.is_empty() {
+                        "Reset server nickname."
+                    } else {
+                        "Updated server nickname."
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => self.settings_notice(err, cx),
+        }
+    }
+
+    fn disconnect_jellyfin_account(
+        &mut self,
+        account_id: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.auth.restoring || !self.can_manage_accounts() {
+            return;
+        }
+        let Some(removed) = self.library.remove_account(account_id) else {
+            return;
+        };
+        if self.catalog.jf_rename_id.as_deref() == Some(account_id) {
+            self.catalog.jf_rename_id = None;
+        }
+        if !self.auth.is_session_saved(&removed) {
+            cx.background_executor()
+                .spawn(async move { removed.logout() })
+                .detach();
+        }
+        self.library.refresh_server_selector(w, cx, true);
+        self.sync_jellyfin_settings(w, cx);
+        self.discovery.invalidate_connections(cx);
+        self.catalog.changed = true;
+        if self.library.servers().is_empty() {
+            self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
+            self.go(PageId::Connect, cx);
+        } else {
+            self.settings_notice("Disconnected Jellyfin server.", cx);
+        }
+        cx.notify();
+    }
+
+    fn commit_seerr_nickname(
+        &mut self,
+        idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.catalog.seerr_rename_input.read(cx).text().to_owned();
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        let Some(conn) = self.catalog.connections.get_mut(idx) else {
+            self.catalog.seerr_rename_idx = None;
+            return;
+        };
+        conn.apply_nickname(clean.clone());
+        let saved_client = conn.client.saved.then(|| conn.client.clone());
+        self.catalog.seerr_rename_idx = None;
+        self.catalog.changed = true;
+        self.sync_seerr_accounts(w, cx);
+        if let Some(client) = saved_client {
+            let vault = self.auth.store.vault();
+            let nick_copy = clean.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = saved::set_nickname(vault.as_ref(), &client, &nick_copy);
+                })
+                .detach();
+        }
+        self.settings_notice(
+            if clean.is_empty() {
+                "Reset Seerr nickname."
+            } else {
+                "Updated Seerr nickname."
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     fn accept_seerr(
         &mut self,
         client: Seerr,
         username: String,
+        nickname: String,
         failed: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("{}  ·  {}", client.name, username);
         let idx = self
             .catalog
             .connections
             .iter()
             .position(|c| c.client.same_account(&client))
             .unwrap_or(self.catalog.connections.len());
-        let entry = Connection { client, label };
+        let final_nick = if nickname.trim().is_empty() {
+            self.catalog
+                .connections
+                .get(idx)
+                .map(|c| c.nickname.clone())
+                .unwrap_or_default()
+        } else {
+            nickname
+        };
+        let entry = Connection::new(client, username, final_nick);
         self.details.forget_catalog_history(cx);
+        self.requests.invalidate(cx);
         if idx == self.catalog.connections.len() {
             self.catalog.connections.push(entry);
         } else {
@@ -918,7 +1318,7 @@ impl Session {
         self.refresh_alerts(cx);
         self.catalog.changed = true;
         self.sync_seerr_accounts(w, cx);
-        for field in [&self.catalog.address, &self.catalog.user] {
+        for field in [&self.catalog.address, &self.catalog.user, &self.catalog.nickname] {
             field.update(cx, |s, cx| s.set_text("", cx));
         }
 
@@ -932,8 +1332,11 @@ impl Session {
             return;
         }
         self.settings_notice("Connected to Seerr.", cx);
-        if matches!(self.page, PageId::Details | PageId::Discovery) {
+        if matches!(self.page, PageId::Details | PageId::Discovery | PageId::Requests) {
             self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
+            if self.page == PageId::Requests {
+                self.refresh_requests(w, cx);
+            }
         } else {
             w.focus(&self.catalog.address.focus_handle(cx), cx);
         }

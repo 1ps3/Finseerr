@@ -43,6 +43,20 @@ impl PlaybackTarget {
     }
 }
 
+impl Retry {
+    pub(super) fn active_target(
+        &self,
+    ) -> Option<(Server, Movie, jellyfin::Source, Option<artwork::Artwork>)> {
+        let t = self.captured.as_ref()?;
+        Some((
+            t.server.clone(),
+            t.movie.clone(),
+            t.source.clone(),
+            t.art.clone(),
+        ))
+    }
+}
+
 struct PendingConversion {
     server: Server,
     movie: Movie,

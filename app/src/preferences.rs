@@ -98,6 +98,7 @@ pub struct Choices {
     pub subtitle_language: String,
     pub subtitle_position: Option<[f32; 2]>,
     pub subtitle_scale: u16,
+    pub subtitle_color: String,
     pub prefer_english_downloads: bool,
     pub stats_enabled: bool,
     #[serde(skip)]
@@ -116,6 +117,7 @@ pub struct Choices {
     pub hide_wash: bool,
     pub play_hidden: bool,
     pub sidebar_collapsed: bool,
+    pub sidebar_ticket: bool,
 }
 
 impl Default for Choices {
@@ -131,6 +133,7 @@ impl Default for Choices {
             subtitle_language: "en".into(),
             subtitle_position: None,
             subtitle_scale: 100,
+            subtitle_color: "#FFFFFF".into(),
             prefer_english_downloads: true,
             stats_enabled: false,
             logging_enabled: false,
@@ -148,6 +151,7 @@ impl Default for Choices {
             hide_wash: false,
             play_hidden: false,
             sidebar_collapsed: false,
+            sidebar_ticket: true,
         }
     }
 }
@@ -185,6 +189,12 @@ impl Preferences for Choices {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Unsupported subtitle size",
+            ));
+        }
+        if !watch::is_valid_subtitle_color(&self.subtitle_color) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid subtitle colour",
             ));
         }
         if !is_known_theme(&self.theme) {
@@ -511,6 +521,19 @@ pub fn configure(
         cx.notify();
     })
     .detach();
+    let sidebar_ticket = cx.new(|cx| {
+        HikSwitch::new(
+            "sidebar-ticket",
+            "Recent ticket in sidebar",
+            SwitchState::new(choices.sidebar_ticket),
+            cx,
+        )
+    });
+    cx.subscribe(&sidebar_ticket, |v, _, e: &SwitchChanged, cx| {
+        v.edit_preferences(|p| p.sidebar_ticket = e.on, cx);
+        cx.notify();
+    })
+    .detach();
     let appearance =
         SettingsCategory::new("appearance", "Appearance").row(theme_row(&shell, &choices, cx));
     let appearance = if cfg!(target_os = "macos") {
@@ -551,7 +574,14 @@ pub fn configure(
             .row(SettingsRow::new("subtitle-enabled","Show subtitles",move|_,_,cx|SettingsControl::focusable(subtitles.clone(),cx))
                 .description("Remember the last language you chose in Player. Prefer English if it’s missing."))
             .row(select_row("subtitle-style","Subtitle style",controls.style.clone()).description("FinSeerr remembers your last subtitle choice. Image subtitles keep their original artwork."))
-            .row(select_row("subtitle-size","Subtitle size",controls.size.clone()).description("Drag a text subtitle to reposition it. Hover to reset its position.")),
+            .row(select_row("subtitle-size","Subtitle size",controls.size.clone()).description("Drag a text subtitle to reposition it. Hover to reset its position."))
+            .row({
+                let color_picker = controls.color.clone();
+                SettingsRow::new("subtitle-color", "Subtitle colour", move |_, _, cx| {
+                    SettingsControl::focusable(color_picker.clone(), cx)
+                })
+                .description("Choose the text colour for native subtitles.")
+            }),
         cinema::settings(&shell, &choices.cinema, cx),
         cinema::break_settings(&shell, &choices.cinema, cx),
         catalog::settings::jellyfin_settings(catalog, auth, cx),
@@ -601,6 +631,12 @@ pub fn configure(
                     cx,
                 )
                 .description("Show the progress bar on partially watched titles."),
+            )
+            .row(
+                SettingsRow::new("sidebar-ticket", "Recent ticket in sidebar", move |_, _, cx| {
+                    SettingsControl::focusable(sidebar_ticket.clone(), cx)
+                })
+                .description("Show your most recent movie ticket stub in the left sidebar."),
             ),
         SettingsCategory::new("general", "General")
             .row(close_row)

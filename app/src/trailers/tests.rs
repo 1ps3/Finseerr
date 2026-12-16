@@ -290,6 +290,7 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
                     url: "fixture".into(),
                     audio: None,
                     user_agent: None,
+                    local_path: None,
                 },
             ))
         },

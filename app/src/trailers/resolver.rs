@@ -79,8 +79,8 @@ fn search_cuts(raw: &Value, film: &Film) -> Vec<Cut> {
 
 pub(super) fn resolve(path: &Path, screening: &Screening<'_>, film: &Film) -> Option<Ranked> {
     let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
     let cached = LINKS.lock().ok().and_then(|mut cache| {
@@ -93,19 +93,26 @@ pub(super) fn resolve(path: &Path, screening: &Screening<'_>, film: &Film) -> Op
             .map(|hit| hit.result.clone())
     });
     if let Some(hit) = cached {
-        if available(&client, &hit.1, screening) {
+        if hit.1.local_path.as_ref().is_some_and(|p| p.is_file())
+            || available(&client, &hit.1, screening)
+        {
             return Some(hit);
         }
         invalidate(&film.title);
     }
+    let cache_dir = helper::cache_dir();
     let mut best: Option<Ranked> = None;
     let mut probe = |cut: &Cut| {
-        let Some((rank, video)) = helper::probe(path, &cut.key, screening)
+        let Some((rank, mut video)) = helper::probe(path, &cut.key, screening)
             .and_then(|data| selection::resolve(&data, film, cut, screening.opening))
         else {
             return false;
         };
-        if !available(&client, &video, screening) {
+        if let Some(dir) = cache_dir.as_deref()
+            && let Some(local) = helper::download(path, &cut.key, dir, screening)
+        {
+            video.local_path = Some(local);
+        } else if !available(&client, &video, screening) {
             return false;
         }
         if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
@@ -152,6 +159,7 @@ fn blocked_audio_rejects_the_cut_and_never_receives_credentials() {
         url: url.clone(),
         audio: Some(format!("{url}/audio")),
         user_agent: None,
+        local_path: None,
     };
     let day = Day::parse("2001-01-02").unwrap();
     let job = Screening {

@@ -49,6 +49,8 @@ pub(crate) struct SavedAccount {
     pub(crate) server_name: String,
     #[serde(default)]
     pub(crate) username: String,
+    #[serde(default)]
+    pub(crate) nickname: String,
 }
 
 impl SavedAccount {
@@ -61,10 +63,12 @@ impl SavedAccount {
     }
 
     pub(crate) fn display_label(&self) -> String {
-        let server = if self.server_name.trim().is_empty() {
-            "Jellyfin"
-        } else {
+        let server = if !self.nickname.trim().is_empty() {
+            self.nickname.trim()
+        } else if !self.server_name.trim().is_empty() {
             self.server_name.trim()
+        } else {
+            "Jellyfin"
         };
         let user = self.username.trim();
         if user.is_empty() {
@@ -81,6 +85,8 @@ pub(crate) struct Metadata {
     pub(crate) version: u32,
     pub(crate) addresses: Vec<RememberedAddress>,
     pub(crate) accounts: Vec<SavedAccount>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub(crate) nicknames: std::collections::HashMap<String, String>,
 }
 
 impl Default for Metadata {
@@ -89,6 +95,7 @@ impl Default for Metadata {
             version: SCHEMA_VERSION,
             addresses: Vec::new(),
             accounts: Vec::new(),
+            nicknames: std::collections::HashMap::new(),
         }
     }
 }
@@ -151,13 +158,22 @@ fn validate_metadata(raw: Metadata) -> io::Result<Metadata> {
                 address,
                 server_name: sanitize_text(&entry.server_name),
                 username: sanitize_text(&entry.username),
+                nickname: sanitize_text(&entry.nickname),
             });
+        }
+    }
+    let mut nicknames = std::collections::HashMap::new();
+    for (id, value) in raw.nicknames {
+        let clean = sanitize_text(&value);
+        if !clean.is_empty() && nicknames.len() < MAX_SAVED_ACCOUNTS * 4 {
+            nicknames.insert(id, clean);
         }
     }
     Ok(Metadata {
         version: SCHEMA_VERSION,
         addresses,
         accounts,
+        nicknames,
     })
 }
 
@@ -329,13 +345,57 @@ impl AuthStore {
             .map_err(|_| "Couldn’t save your Jellyfin server list to this profile.".into())
     }
 
+    pub(crate) fn nickname_for(&self, account_id: &str) -> Option<&str> {
+        self.metadata
+            .nicknames
+            .get(account_id)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.metadata
+                    .accounts
+                    .iter()
+                    .find(|entry| entry.account_id() == account_id)
+                    .map(|entry| entry.nickname.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    pub(crate) fn set_nickname(&mut self, account_id: &str, raw: &str) -> Result<String, String> {
+        let clean = sanitize_text(raw);
+        let mut next = self.metadata.clone();
+        if clean.is_empty() {
+            next.nicknames.remove(account_id);
+        } else {
+            next.nicknames.insert(account_id.to_owned(), clean.clone());
+        }
+        if let Some(entry) = next
+            .accounts
+            .iter_mut()
+            .find(|entry| entry.account_id() == account_id)
+        {
+            entry.nickname = clean.clone();
+        }
+        self.persist(&next)?;
+        self.metadata = next;
+        Ok(clean)
+    }
+
     /// Commit a Stay signed in connection after its session token was already
     /// stored in the OS credential vault. Leaves metadata unchanged on disk failure
     /// so the caller can roll back the vault entry.
     pub(crate) fn commit_saved_connection(&mut self, server: &Server) -> Result<(), String> {
         let address = normalize_address(&server.address())?;
         let mut next = self.metadata.clone();
-        upsert_address(&mut next.addresses, address.clone(), server.name.clone());
+        let existing_nick = self
+            .nickname_for(&server.id)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        upsert_address(
+            &mut next.addresses,
+            address.clone(),
+            server.server_name().to_owned(),
+        );
         upsert_account(
             &mut next.accounts,
             SavedAccount {
@@ -343,8 +403,9 @@ impl AuthStore {
                 user_id: server.user_id().to_owned(),
                 device_id: server.device_id().to_owned(),
                 address,
-                server_name: sanitize_text(&server.name),
+                server_name: sanitize_text(server.server_name()),
                 username: sanitize_text(server.username()),
+                nickname: existing_nick,
             },
         );
         self.persist(&next)?;
@@ -357,7 +418,7 @@ impl AuthStore {
     pub(crate) fn commit_unsaved_connection(&mut self, server: &Server) -> Result<(), String> {
         let address = normalize_address(&server.address())?;
         let mut next = self.metadata.clone();
-        upsert_address(&mut next.addresses, address, server.name.clone());
+        upsert_address(&mut next.addresses, address, server.server_name().to_owned());
         next.accounts
             .retain(|entry| entry.account_id() != server.id);
         self.persist(&next)?;
@@ -371,14 +432,18 @@ impl AuthStore {
             return;
         };
         let mut next = self.metadata.clone();
-        upsert_address(&mut next.addresses, address.clone(), server.name.clone());
+        upsert_address(
+            &mut next.addresses,
+            address.clone(),
+            server.server_name().to_owned(),
+        );
         if let Some(entry) = next
             .accounts
             .iter_mut()
             .find(|entry| entry.account_id() == server.id)
         {
             entry.address = address;
-            entry.server_name = sanitize_text(&server.name);
+            entry.server_name = sanitize_text(server.server_name());
             let username = sanitize_text(server.username());
             if !username.is_empty() {
                 entry.username = username;
@@ -482,58 +547,75 @@ pub(super) fn clear_rejected(
 /// Blocking startup/reconnect worker: loads session tokens from the OS vault and
 /// verifies server identity + token validity before admitting any session.
 pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault>) -> RestoreBatch {
+    enum Outcome {
+        Connected(Box<Server>),
+        Revoked(String, String),
+        Unavailable(String, String),
+    }
+
+    let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
+        let handles: Vec<_> = accounts
+            .into_iter()
+            .map(|account| {
+                let vault = vault.clone();
+                scope.spawn(move || {
+                    let account_id = account.account_id();
+                    let label = account.display_label();
+                    let Ok(key) = account.vault_key() else {
+                        return Outcome::Revoked(account_id, label);
+                    };
+                    let token = match vault.load_token(&key) {
+                        Ok(Some(token)) => token,
+                        Ok(None) => return Outcome::Revoked(account_id, label),
+                        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                            return Outcome::Revoked(account_id, label);
+                        }
+                        Err(_) => {
+                            return Outcome::Unavailable(
+                                label,
+                                format!(
+                                    "Couldn’t read your saved sign-in from {}.",
+                                    vault.backend_name()
+                                ),
+                            );
+                        }
+                    };
+                    match Server::restore(
+                        &account.address,
+                        &account.server_id,
+                        &account.user_id,
+                        &account.device_id,
+                        &token,
+                    ) {
+                        Ok(server) => Outcome::Connected(Box::new(server)),
+                        Err(RestoreError::Rejected(_)) => Outcome::Revoked(account_id, label),
+                        Err(RestoreError::Unavailable(message)) => {
+                            Outcome::Unavailable(label, message)
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+
     let mut batch = RestoreBatch {
         connected: Vec::new(),
         revoked: Vec::new(),
         expired_labels: Vec::new(),
         unavailable: Vec::new(),
     };
-    for account in accounts {
-        let account_id = account.account_id();
-        let label = account.display_label();
-        let Ok(key) = account.vault_key() else {
-            batch.revoked.push(account_id);
-            batch.expired_labels.push(label);
-            continue;
-        };
-        let token = match vault.load_token(&key) {
-            Ok(Some(token)) => token,
-            Ok(None) => {
-                batch.revoked.push(account_id);
-                batch.expired_labels.push(label);
-                continue;
-            }
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                batch.revoked.push(account_id);
-                batch.expired_labels.push(label);
-                continue;
-            }
-            Err(_) => {
-                batch.unavailable.push((
-                    label,
-                    format!(
-                        "Couldn’t read your saved sign-in from {}.",
-                        vault.backend_name()
-                    ),
-                ));
-                continue;
-            }
-        };
-        match Server::restore(
-            &account.address,
-            &account.server_id,
-            &account.user_id,
-            &account.device_id,
-            &token,
-        ) {
-            Ok(server) => batch.connected.push(server),
-            Err(RestoreError::Rejected(_)) => {
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Connected(server) => batch.connected.push(*server),
+            Outcome::Revoked(account_id, label) => {
                 batch.revoked.push(account_id);
                 batch.expired_labels.push(label);
             }
-            Err(RestoreError::Unavailable(message)) => {
-                batch.unavailable.push((label, message));
-            }
+            Outcome::Unavailable(label, message) => batch.unavailable.push((label, message)),
         }
     }
     batch

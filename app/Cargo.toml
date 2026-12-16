@@ -2,7 +2,7 @@
 
 [package]
 name = "finseerr"
-version = "0.1.3"
+version = "0.1.4"
 repository = "https://github.com/1ps3/Finseerr"
 edition = "2024"
 publish = false
@@ -18,7 +18,7 @@ gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev
 hik-gpui = { path = "../kit", default-features = false, features = ["app-shell","desktop","settings-ui","updater"] }
 tempfile = "3.27"
 hex = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "http2", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }

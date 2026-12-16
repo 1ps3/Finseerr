@@ -245,6 +245,67 @@ impl Ticket {
 }
 
 impl Session {
+    pub(crate) fn sidebar_ticket_section(
+        &self,
+        width: f32,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.preferences.snapshot().sidebar_ticket {
+            return None;
+        }
+        let book = &self.tickets;
+        let accounts = self.library.servers();
+        let ticket = book
+            .ledger
+            .issued
+            .iter()
+            .rev()
+            .find(|ticket| accounts.iter().any(|s| s.id == ticket.account))?;
+        let writing = book.writer.as_ref().is_some_and(|j| !j.is_finished());
+        let dir = book
+            .dir
+            .as_deref()
+            .filter(|d| !writing || plate::path(d, ticket.serial).is_file());
+        let height = (width / 3.0).round().max(54.);
+        let glow: gpui::Hsla = if ticket.cinema {
+            rgb(GOLD).into()
+        } else {
+            t.slider_accent
+        };
+        let card = HikInteractiveCard::new(format!("rail-ticket-{}", ticket.serial), px(width))
+            .height(px(height))
+            .radius(px(8.))
+            .tint(CardTint::Off)
+            .glow_accent(glow)
+            .aria_label(format!("Latest ticket: {}", ticket.caption()))
+            .media(
+                CardMedia::element(ticket.element(dir))
+                    .height(px(height))
+                    .inset(px(0.))
+                    .radius(px(8.))
+                    .fade(0.),
+            )
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("tickets", cx));
+                v.go(PageId::Tickets, cx);
+                cx.notify();
+            }));
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .debug_selector(|| "rail-ticket".into())
+                .child(hik_divider(t))
+                .child(hik_eyebrow("LATEST TICKET", t))
+                .child(card),
+        )
+    }
+
     pub(crate) fn ticket_screen(
         &self,
         t: &HikTheme,
@@ -268,9 +329,8 @@ impl Session {
     pub(crate) fn ticket_body(&self, t: &HikTheme, cx: &Context<Self>) -> impl IntoElement + use<> {
         let book = &self.tickets;
         let accounts = self.library.servers();
-        let mut groups: Vec<Vec<&Ticket>> = vec![];
+        let mut all_groups: Vec<Vec<&Ticket>> = vec![];
         let mut index = HashMap::new();
-        let mut count = 0;
         for ticket in book.ledger.issued.iter().rev() {
             if !accounts.iter().any(|s| s.id == ticket.account) {
                 continue;
@@ -278,74 +338,185 @@ impl Session {
             let group = *index
                 .entry((&ticket.account, &ticket.key))
                 .or_insert_with(|| {
-                    groups.push(Vec::new());
-                    groups.len() - 1
+                    all_groups.push(Vec::new());
+                    all_groups.len() - 1
                 });
-            groups[group].push(ticket);
-            count += 1;
+            all_groups[group].push(ticket);
         }
-        let label = format!(
-            "{count} ticket{} · On this device",
-            if count == 1 { "" } else { "s" }
-        );
-        let mut list = div().w_full().flex().flex_col().items_center().gap(px(24.));
+
+        let groups: Vec<Vec<&Ticket>> = all_groups
+            .into_iter()
+            .filter_map(|group| {
+                let filtered: Vec<&Ticket> = group
+                    .into_iter()
+                    .filter(|ticket| {
+                        let edition_ok = match book.filter {
+                            TicketFilter::All => true,
+                            TicketFilter::Cinema => ticket.cinema,
+                            TicketFilter::Standard => !ticket.cinema,
+                        };
+                        let query_ok = book.query.is_empty()
+                            || ticket.title.to_lowercase().contains(&book.query)
+                            || ticket.date.to_lowercase().contains(&book.query)
+                            || ticket.quality.to_lowercase().contains(&book.query);
+                        edition_ok && query_ok
+                    })
+                    .collect();
+                (!filtered.is_empty()).then_some(filtered)
+            })
+            .collect();
+
+        let owner = cx.weak_entity();
+        let current_width = book.canvas_width;
+        let measure = gpui::canvas(
+            move |bounds, w, cx| {
+                let width = bounds.size.width.as_f32();
+                if width > 180. && (width - current_width).abs() > 2. {
+                    let owner = owner.clone();
+                    w.defer(cx, move |_, cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            if (v.tickets.canvas_width - width).abs() > 2. {
+                                v.tickets.canvas_width = width;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(px(0.));
+
+        let mut root = div()
+            .id("ticket-book")
+            .role(gpui::Role::Group)
+            .aria_label("Ticket Book")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .text_color(t.text_primary)
+            .child(measure);
+
+        if book.edition_control.is_some() || book.search_control.is_some() {
+            let mut controls = Page::row().justify_between();
+            if let Some(edition) = &book.edition_control {
+                controls = controls.child(edition.clone());
+            }
+            if let Some(search) = &book.search_control {
+                controls = controls.child(div().w(px(210.)).max_w_full().child(search.clone()));
+            }
+            root = root.child(controls);
+        }
+
         if book.failed.load(Ordering::Acquire) {
-            list=list.child(HikBanner::new("ticket-warning","The Ticket Book could not read or save all local data. Check your profile folder and available disk space.").tone(BannerTone::Warn));
+            root = root.child(
+                HikBanner::new(
+                    "ticket-warning",
+                    "The Ticket Book could not read or save all local data. Check your profile folder and available disk space.",
+                )
+                .tone(BannerTone::Warn),
+            );
         }
+
         if groups.is_empty() {
-            list=list.child(HikEmptyState::new("ticket-empty","Your first ticket awaits")
-                .description("Watch 90% of a movie in FinSeerr to collect a ticket. Resume later and your watched portions still count."));
+            let empty = if book.query.is_empty() && book.filter == TicketFilter::All {
+                HikEmptyState::new("ticket-empty", "Your first ticket awaits").description(
+                    "Watch 90% of a movie in FinSeerr to collect a ticket. Resume later and your watched portions still count.",
+                )
+            } else {
+                HikEmptyState::new("ticket-empty-filtered", "No matching tickets")
+                    .description("Try switching the edition filter or clearing the search box.")
+            };
+            return root.child(empty);
         }
+
         let writing = book.writer.as_ref().is_some_and(|j| !j.is_finished());
+        let cols: usize = if current_width >= 600. { 2 } else { 1 };
+        let gap = 16.;
+        let card_w = ((current_width - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+            .clamp(240., 460.)
+            .floor();
+        let card_h = (card_w / 3.0).round();
+
+        let mut cards: Vec<gpui::AnyElement> = Vec::new();
         for group in groups {
             let latest = group[0];
             let key = (latest.account.clone(), latest.key.clone());
             let open = book.expanded.contains(&key);
-            let mut stack = div()
-                .w_full()
-                .max_w(px(720.))
-                .flex()
-                .flex_col()
-                .gap(px(10.));
-            for &ticket in group.iter().take(if open { group.len() } else { 1 }) {
+            let total_screenings = group.len();
+            for (idx, &ticket) in group
+                .iter()
+                .take(if open { total_screenings } else { 1 })
+                .enumerate()
+            {
                 let dir = book
                     .dir
                     .as_deref()
                     .filter(|d| !writing || plate::path(d, ticket.serial).is_file());
-                stack = stack.child(ticket.element(dir));
-            }
-            if group.len() > 1 {
-                let action = if open {
-                    "Collapse screenings".to_owned()
+                let glow: gpui::Hsla = if ticket.cinema {
+                    rgb(GOLD).into()
                 } else {
-                    format!("Show all {} screenings", group.len())
+                    t.slider_accent
                 };
-                stack = stack.child(
-                    Page::row().justify_end().child(
-                        HikButton::new(format!("show-tickets-{}", latest.serial), action.clone())
-                            .small(true)
-                            .aria_label(format!("{action} for {}", latest.title))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if !v.tickets.expanded.remove(&key) {
-                                    v.tickets.expanded.insert(key.clone());
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                let mut card = HikInteractiveCard::new(
+                    format!("ticket-card-{}", ticket.serial),
+                    px(card_w),
+                )
+                .height(px(card_h))
+                .radius(px(10.))
+                .tint(CardTint::Off)
+                .glow_accent(glow)
+                .aria_label(ticket.caption())
+                .media(
+                    CardMedia::element(ticket.element(dir))
+                        .height(px(card_h))
+                        .inset(px(0.))
+                        .radius(px(10.))
+                        .fade(0.),
                 );
+                if total_screenings > 1 && idx == 0 {
+                    let badge_label = if open {
+                        format!("{total_screenings}× · Hide")
+                    } else {
+                        format!("{total_screenings}×")
+                    };
+                    card = card.top_left_badge(
+                        div()
+                            .rounded_full()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(gpui::black().opacity(0.76))
+                            .border_1()
+                            .border_color(rgb(GOLD).opacity(0.6))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(GOLD))
+                            .child(badge_label),
+                    );
+                    let toggle_key = key.clone();
+                    card = card.on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.tickets.expanded.remove(&toggle_key) {
+                            v.tickets.expanded.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    }));
+                }
+                cards.push(card.into_any_element());
             }
-            list = list.child(stack);
         }
-        Page::new(
-            "ticket-book",
-            "Ticket Book",
-            PageHeader::new("Ticket Book").trailing(
-                div()
-                    .text_size(px(13.))
-                    .text_color(t.text_secondary)
-                    .child(label),
-            ),
-        )
-        .content(list, t)
+
+        let mut rows = div().w_full().flex().flex_col().gap(px(gap));
+        let mut iter = cards.into_iter();
+        loop {
+            let batch: Vec<_> = iter.by_ref().take(cols).collect();
+            if batch.is_empty() {
+                break;
+            }
+            rows = rows.child(div().w_full().flex().items_start().gap(px(gap)).children(batch));
+        }
+
+        root.child(rows)
     }
 }

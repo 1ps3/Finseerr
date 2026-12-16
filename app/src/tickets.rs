@@ -120,6 +120,14 @@ impl Screening {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TicketFilter {
+    #[default]
+    All,
+    Cinema,
+    Standard,
+}
+
 pub(crate) struct Book {
     ledger: Ledger,
     active: Option<Screening>,
@@ -127,6 +135,11 @@ pub(crate) struct Book {
     writer: Option<JoinHandle<()>>,
     failed: Arc<AtomicBool>,
     expanded: std::collections::HashSet<(String, String)>,
+    filter: TicketFilter,
+    query: String,
+    edition_control: Option<Entity<HikSegmentedControl>>,
+    search_control: Option<Entity<HikSearch>>,
+    canvas_width: f32,
 }
 
 fn profile() -> Option<PathBuf> {
@@ -206,7 +219,65 @@ impl Book {
             writer: None,
             failed: Arc::new(AtomicBool::new(failed)),
             expanded: Default::default(),
+            filter: TicketFilter::All,
+            query: String::new(),
+            edition_control: None,
+            search_control: None,
+            canvas_width: 820.,
         }
+    }
+    pub(crate) fn init_controls(&mut self, window: &mut Window, cx: &mut Context<Session>) {
+        let edition = cx.new(|cx| {
+            HikSegmentedControl::new(
+                "ticket-edition-filter",
+                "Ticket edition",
+                [
+                    ("all", "All"),
+                    ("cinema", "Cinema Edition"),
+                    ("standard", "Standard"),
+                ]
+                .into_iter()
+                .map(|(id, label)| SegmentedItem {
+                    id: id.into(),
+                    label: label.into(),
+                    elem_id: format!("ticket-filter-{id}").into(),
+                    width: None,
+                })
+                .collect(),
+                "all",
+                cx,
+            )
+        });
+        cx.subscribe(&edition, |v, _, e: &SegmentedChanged, cx| {
+            v.tickets.filter = match e.id.as_ref() {
+                "cinema" => TicketFilter::Cinema,
+                "standard" => TicketFilter::Standard,
+                _ => TicketFilter::All,
+            };
+            cx.notify();
+        })
+        .detach();
+        let search = cx.new(|cx| {
+            HikSearch::new(
+                "ticket-search",
+                "Filter ticket stubs",
+                "",
+                "Filter stubs…",
+                cx,
+            )
+        });
+        cx.subscribe_in(&search, window, |v, input, _: &TextInputChanged, _, cx| {
+            v.tickets.query = input.read(cx).text().trim().to_lowercase();
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&search, window, |v, input, _: &SearchSubmitted, _, cx| {
+            v.tickets.query = input.read(cx).text().trim().to_lowercase();
+            cx.notify();
+        })
+        .detach();
+        self.edition_control = Some(edition);
+        self.search_control = Some(search);
     }
     pub(crate) fn begin(
         &mut self,

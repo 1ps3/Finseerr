@@ -135,13 +135,28 @@ impl Server {
                 _ => {}
             }
         }
+        let parsed = Movie::parse(&item, &self.id)?;
+        let landscape = if strings(&item["BackdropImageTags"]).next().is_some() {
+            Some((parsed.id.clone(), "Backdrop"))
+        } else if strings(&item["ParentBackdropImageTags"]).next().is_some()
+            && valid_id(field(&item, "ParentBackdropItemId"))
+        {
+            Some((field(&item, "ParentBackdropItemId").to_owned(), "Backdrop"))
+        } else if !field(&item["ImageTags"], "Thumb").is_empty() {
+            Some((parsed.id.clone(), "Thumb"))
+        } else if strings(&item["ScreenshotImageTags"]).next().is_some() {
+            Some((parsed.id.clone(), "Screenshot"))
+        } else {
+            None
+        };
         Ok(MovieInfo {
-            movie: Movie::parse(&item, &self.id)?,
+            movie: parsed,
             cast,
             genres: strings(&item["Genres"]).map(str::to_owned).collect(),
             directors,
             certification: field(&item, "OfficialRating").into(),
-            has_backdrop: strings(&item["BackdropImageTags"]).next().is_some(),
+            has_backdrop: landscape.is_some(),
+            landscape,
         })
     }
 
@@ -355,7 +370,10 @@ impl Server {
     }
 
     pub fn art(&self, id: &str, kind: &str, width: u32) -> Result<Vec<u8>, String> {
-        if !valid_id(id) || !matches!(kind, "Primary" | "Backdrop") || width == 0 {
+        if !valid_id(id)
+            || !matches!(kind, "Primary" | "Backdrop" | "Thumb" | "Screenshot")
+            || width == 0
+        {
             return Err(INVALID.into());
         }
         let request = self

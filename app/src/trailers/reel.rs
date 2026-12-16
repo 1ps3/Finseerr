@@ -13,7 +13,7 @@ use std::{
 };
 
 const MAX_REEL: usize = 8;
-const DEADLINE: Duration = Duration::from_secs(32);
+const DEADLINE: Duration = Duration::from_secs(75);
 
 // Retain only the last reel's public TMDB IDs per year in this process so
 // repeated reels favour fresh films and avoid a fixed first trailer.
@@ -944,6 +944,7 @@ mod tests {
                     url: format!("https://rr1.googlevideo.com/videoplayback?id={key}"),
                     audio: None,
                     user_agent: None,
+                    local_path: None,
                 },
             ))
         };

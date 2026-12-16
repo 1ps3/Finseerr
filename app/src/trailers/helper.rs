@@ -49,6 +49,123 @@ pub(super) fn installed() -> Option<PathBuf> {
 }
 
 const FORMAT_SELECTOR: &str = "bestvideo[width<=1920][height>=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[width<=1920][vcodec^=avc1]+bestaudio/bestvideo[width<=1920]+bestaudio/best[width<=1920]/best";
+const FORMAT_SELECTOR_BROAD: &str = "best[height<=1080][ext=mp4]/bestvideo[width<=1920]+bestaudio/best[width<=1920]/best";
+const FORMAT_DOWNLOAD_MUXED: &str = "best[height<=1080][ext=mp4][vcodec!=none][acodec!=none]/best[height<=1080][vcodec!=none][acodec!=none]/best[height<=1080]/best";
+const FORMAT_DOWNLOAD_MERGE: &str = "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4][vcodec!=none][acodec!=none]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best";
+const MAX_CACHE_BYTES: u64 = 500 * 1024 * 1024;
+const MIN_CACHED_BYTES: u64 = 16 * 1024;
+
+fn has_ffmpeg(yt_dlp: &Path) -> bool {
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if let Some(dir) = yt_dlp.parent()
+        && dir.join(name).is_file()
+    {
+        return true;
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.is_absolute() && dir.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if Path::new(dir).join(name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn cache_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let dir = {
+        #[cfg(windows)]
+        {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("com.1ps3.finseerr")
+                .join("cache")
+                .join("trailers")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            PathBuf::from(std::env::var_os("HOME")?)
+                .join("Library")
+                .join("Caches")
+                .join("com.1ps3.finseerr")
+                .join("trailers")
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
+                .join("finseerr")
+                .join("trailers")
+        }
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+pub(super) fn cached_file(dir: &Path, key: &str) -> Option<PathBuf> {
+    if !super::selection::valid_key(key) {
+        return None;
+    }
+    for ext in ["mp4", "webm", "mkv", "mov"] {
+        let candidate = dir.join(format!("{key}.{ext}"));
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && meta.len() >= MIN_CACHED_BYTES
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if name.contains(".tmp.") || name.ends_with(".part") || name.ends_with(".ytdl") {
+            if now.duration_since(modified).unwrap_or_default() > Duration::from_secs(3600) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        files.push((modified, meta.len(), path));
+    }
+    // Keep newest trailers first; evict oldest once total exceeds budget.
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut total = 0u64;
+    for (_, size, path) in files {
+        total = total.saturating_add(size);
+        if total > max_bytes {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 fn base(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     #[cfg(windows)]
@@ -76,6 +193,20 @@ fn command(path: &Path, key: &str) -> Command {
         .arg(format!("https://www.youtube.com/watch?v={key}"));
     cmd
 }
+fn command_with_clients(path: &Path, key: &str, clients: &str) -> Command {
+    let mut cmd = base(path);
+    cmd.args([
+        "--no-playlist",
+        "--extractor-args",
+        &format!("youtube:player_client={clients}"),
+        "-f",
+        FORMAT_SELECTOR_BROAD,
+        "-J",
+        "--",
+    ])
+    .arg(format!("https://www.youtube.com/watch?v={key}"));
+    cmd
+}
 pub(super) fn search(path: &Path, film: &super::Film, screening: &Screening<'_>) -> Option<Value> {
     let title: String = film
         .title
@@ -92,24 +223,206 @@ pub(super) fn search(path: &Path, film: &super::Film, screening: &Screening<'_>)
         title.trim(),
         film.release.year
     ));
-    run(cmd, screening)
+    run(cmd, screening, 16)
 }
 pub(super) fn probe(path: &Path, key: &str, screening: &Screening<'_>) -> Option<Value> {
     if !super::selection::valid_key(key) || screening.stopped() {
         return None;
     }
-    run(command(path, key), screening)
+    if let Some(val) = run(command(path, key), screening, 18) {
+        return Some(val);
+    }
+    for clients in ["tv,web,android", "ios,mweb,web"] {
+        if screening.stopped() {
+            return None;
+        }
+        if let Some(val) = run(command_with_clients(path, key, clients), screening, 16) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn cleanup_temp_prefix(dir: &Path, prefix: &str) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn find_downloaded_temp(dir: &Path, prefix: &str) -> Option<(PathBuf, String)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(prefix) || name.ends_with(".part") || name.ends_with(".ytdl") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() < MIN_CACHED_BYTES {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "mp4" | "webm" | "mkv" | "mov"))?;
+        return Some((path, ext));
+    }
+    None
+}
+
+/// Downloads and caches a trailer locally using yt-dlp only so libmpv can play
+/// and scrub it reliably from disk without ephemeral CDN failures.
+pub(super) fn download(
+    path: &Path,
+    key: &str,
+    dir: &Path,
+    screening: &Screening<'_>,
+) -> Option<PathBuf> {
+    if !super::selection::valid_key(key) || screening.stopped() {
+        return None;
+    }
+    if let Some(existing) = cached_file(dir, key) {
+        return Some(existing);
+    }
+    let ffmpeg = has_ffmpeg(path);
+    let url = format!("https://www.youtube.com/watch?v={key}");
+    let strategies: &[(&str, Option<&str>, u64)] = if ffmpeg {
+        &[
+            (FORMAT_DOWNLOAD_MERGE, None, 32),
+            (FORMAT_DOWNLOAD_MERGE, Some("tv,web,android"), 28),
+            (FORMAT_DOWNLOAD_MUXED, Some("ios,mweb,web"), 24),
+        ]
+    } else {
+        &[
+            (FORMAT_DOWNLOAD_MUXED, None, 32),
+            (FORMAT_DOWNLOAD_MUXED, Some("tv,web,android"), 28),
+            ("best[height<=1080]/best", Some("ios,mweb,web"), 24),
+        ]
+    };
+    for &(format_spec, clients, timeout_secs) in strategies {
+        if screening.stopped() {
+            return None;
+        }
+        let token = uuid::Uuid::new_v4();
+        let prefix = format!("{key}.tmp.{token}.");
+        let template = dir.join(format!("{prefix}%(ext)s"));
+        let mut cmd = base(path);
+        cmd.args([
+            "--no-playlist",
+            "--no-part",
+            "--retries",
+            "2",
+            "--fragment-retries",
+            "2",
+            "-f",
+            format_spec,
+        ]);
+        if ffmpeg {
+            cmd.args(["--merge-output-format", "mp4"]);
+        }
+        if let Some(clients) = clients {
+            cmd.args([
+                "--extractor-args",
+                &format!("youtube:player_client={clients}"),
+            ]);
+        }
+        cmd.arg("-o").arg(&template).arg("--").arg(&url);
+        let ok = run_status(cmd, screening, timeout_secs);
+        if ok
+            && let Some((temp_path, ext)) = find_downloaded_temp(dir, &prefix)
+        {
+            let final_path = dir.join(format!("{key}.{ext}"));
+            if std::fs::rename(&temp_path, &final_path).is_ok() {
+                cleanup_temp_prefix(dir, &prefix);
+                prune_cache(dir, MAX_CACHE_BYTES);
+                return Some(final_path);
+            }
+            if final_path.is_file() {
+                cleanup_temp_prefix(dir, &prefix);
+                return Some(final_path);
+            }
+        }
+        cleanup_temp_prefix(dir, &prefix);
+    }
+    None
 }
 fn verification_required(bytes: &[u8]) -> bool {
     let message = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     message.contains("sign in to confirm") && message.contains("not a bot")
 }
 
-fn run(mut cmd: Command, screening: &Screening<'_>) -> Option<Value> {
+fn run_status(mut cmd: Command, screening: &Screening<'_>, timeout_secs: u64) -> bool {
+    if screening.stopped() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let drain_out = thread::Builder::new()
+        .name("trailer-dl-out".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut stdout.take(512 * 1024), &mut std::io::sink());
+        });
+    let (signal, challenge) = mpsc::sync_channel(1);
+    let drain_err = thread::Builder::new()
+        .name("trailer-dl-err".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.take(32 * 1024).read_to_end(&mut bytes);
+            let _ = signal.send(verification_required(&bytes));
+        });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return true,
+            Ok(Some(_)) => {
+                if challenge.recv_timeout(Duration::from_millis(300)) == Ok(true) {
+                    screening
+                        .verification_required
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return false;
+            }
+            Ok(None)
+                if drain_out.is_ok()
+                    && drain_err.is_ok()
+                    && !screening.stopped()
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn run(mut cmd: Command, screening: &Screening<'_>, timeout_secs: u64) -> Option<Value> {
     if screening.stopped() {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(16);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut child = cmd.spawn().ok()?;
     let pipe = child.stdout.take()?;
     // Parse only the challenge signal. Do not log or forward helper output.
@@ -207,4 +520,21 @@ fn helper_only_receives_a_public_video_id() {
         Some(&"https://www.youtube.com/watch?v=abC0123_4-5")
     );
     assert_eq!(args.iter().filter(|s| s.contains("://")).count(), 1);
+}
+
+#[test]
+fn cache_lookup_and_lru_pruning_enforce_budget() {
+    let dir = std::env::temp_dir().join(format!("FinSeerr-trailer-cache-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("abC0123_4-5.mp4");
+    let newer = dir.join("xyZ9876_5-4.mp4");
+    std::fs::write(&old, vec![1u8; 20_000]).unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    std::fs::write(&newer, vec![2u8; 20_000]).unwrap();
+    assert_eq!(cached_file(&dir, "abC0123_4-5"), Some(old.clone()));
+    assert_eq!(cached_file(&dir, "../escape"), None);
+    prune_cache(&dir, 25_000);
+    assert!(!old.exists());
+    assert!(newer.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

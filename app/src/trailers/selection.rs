@@ -250,7 +250,7 @@ fn public_video(format: &Value) -> Option<String> {
         && u.username().is_empty()
         && u.password().is_none()
         && u.port().is_none()
-        && u.path() == "/videoplayback"
+        && (u.path() == "/videoplayback" || u.path().starts_with("/api/manifest/"))
         && u.fragment().is_none()
         && !raw.chars().any(char::is_control))
     .then(|| u.into())
@@ -352,6 +352,7 @@ pub(super) fn resolve(
             audio: (sound != url).then_some(sound),
             url,
             user_agent,
+            local_path: None,
         },
     ))
 }

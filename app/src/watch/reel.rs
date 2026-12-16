@@ -43,6 +43,9 @@ pub(crate) struct Reel {
     requested: usize,
     levelling: bool,
     queue: VecDeque<trailers::Trailer>,
+    current_trailer: Option<trailers::Trailer>,
+    failed_trailer: Option<(trailers::Trailer, String)>,
+    consecutive_failures: u32,
     total: usize,
     current_index: usize,
     title: String,
@@ -50,6 +53,9 @@ pub(crate) struct Reel {
     frame: Option<Arc<RenderImage>>,
     position: f64,
     duration: f64,
+    seekable: bool,
+    speed: f64,
+    last_seek: Option<Instant>,
     paused: bool,
     buffering: bool,
     has_frame: bool,
@@ -57,6 +63,8 @@ pub(crate) struct Reel {
     fade: f32,
     applied_volume: f64,
     awake: awake::Awake,
+    seek: Option<Entity<Timeline>>,
+    seek_sub: Option<gpui::Subscription>,
     lookup_task: Option<gpui::Task<()>>,
     poll_task: Option<gpui::Task<()>>,
     volume_sub: Option<gpui::Subscription>,
@@ -88,6 +96,8 @@ impl Reel {
         }
         self.position = 0.;
         self.duration = 0.;
+        self.seekable = false;
+        self.last_seek = None;
         self.paused = false;
         self.buffering = false;
         self.has_frame = false;
@@ -98,6 +108,7 @@ impl Reel {
     fn clear_tasks(&mut self) {
         let _ = self.lookup_task.take();
         let _ = self.poll_task.take();
+        let _ = self.seek_sub.take();
         let _ = self.volume_sub.take();
         let _ = self.visibility_sub.take();
     }
@@ -108,6 +119,9 @@ impl Reel {
         self.clear_tasks();
         self.clear_media(window, cx);
         self.queue.clear();
+        self.current_trailer = None;
+        self.failed_trailer = None;
+        self.consecutive_failures = 0;
         self.ids.clear();
         self.year = 0;
         self.region.clear();
@@ -116,6 +130,7 @@ impl Reel {
         self.total = 0;
         self.current_index = 0;
         self.title.clear();
+        self.speed = 1.;
         self.applied_volume = 0.;
         self.phase = Phase::Idle;
     }
@@ -155,9 +170,11 @@ impl Reel {
         cx: &mut gpui::App,
     ) -> Option<trailers::Trailer> {
         self.clear_media(window, cx);
+        self.failed_trailer = None;
         let video = self.queue.pop_front()?;
         self.current_index += 1;
         self.title = video.title.clone();
+        self.current_trailer = Some(video.clone());
         self.buffering = true;
         self.phase = Phase::Playing;
         Some(video)
@@ -347,6 +364,17 @@ impl Session {
     }
 
     fn ensure_reel_subscriptions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.reel.seek.is_none() {
+            let seek = cx.new(|cx| Timeline::new("reel-timeline", "Trailer position", false, cx));
+            self.reel.seek = Some(seek);
+        }
+        if self.reel.seek_sub.is_none()
+            && let Some(seek) = self.reel.seek.clone()
+        {
+            self.reel.seek_sub = Some(cx.subscribe(&seek, |v, _, e: &Changed, cx| {
+                v.seek_reel(e.0, cx);
+            }));
+        }
         if self.reel.volume_sub.is_none() {
             self.reel.volume_sub =
                 Some(cx.subscribe(&self.watch.volume, |v, _, e: &Changed, _| {
@@ -360,19 +388,73 @@ impl Session {
         }
     }
 
-    fn advance_reel_inner(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(video) = self.reel.pop_next_trailer(Some(w), cx) else {
-            self.stop_year_reel(w, cx);
-            return false;
+    fn seek_reel(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        if self.reel.phase != Phase::Playing
+            || !self.reel.seekable
+            || !seconds.is_finite()
+            || self.reel.duration <= 0.
+        {
+            return;
+        }
+        let target = seconds.clamp(0., self.reel.duration);
+        if let Some(engine) = &self.reel.engine {
+            engine.seek(target);
+            self.reel.position = target;
+            self.reel.last_seek = Some(Instant::now());
+            cx.notify();
+        }
+    }
+
+    fn cycle_reel_speed(&mut self, cx: &mut Context<Self>) {
+        if self.reel.phase != Phase::Playing {
+            return;
+        }
+        const SPEEDS: &[f64] = &[1.0, 1.25, 1.5, 2.0, 0.75];
+        let cur = if self.reel.speed > 0. {
+            self.reel.speed
+        } else {
+            1.0
         };
+        let next = SPEEDS
+            .iter()
+            .position(|&s| (s - cur).abs() < 0.05)
+            .map(|i| SPEEDS[(i + 1) % SPEEDS.len()])
+            .unwrap_or(1.0);
+        self.reel.speed = next;
+        if let Some(engine) = &self.reel.engine {
+            engine.speed(next);
+        }
+        cx.notify();
+    }
+
+    fn start_reel_video(
+        &mut self,
+        video: trailers::Trailer,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_reel_subscriptions(w, cx);
         let volume = self.watch.volume.read(cx).value();
         let prefs = self.preferences.snapshot();
+        let speed = if self.reel.speed > 0. {
+            self.reel.speed
+        } else {
+            1.0
+        };
+        self.reel.speed = speed;
         let engine = Player::trailer(video);
+        engine.boxed_subtitles(true);
         if self.reel.levelling {
             engine.level_audio();
         }
+        if (speed - 1.0).abs() > 0.01 {
+            engine.speed(speed);
+        }
         engine.volume(volume);
         self.reel.applied_volume = volume;
+        if let Some(seek) = self.reel.seek.clone() {
+            seek.update(cx, |s, cx| s.sync(0., 0., false, cx));
+        }
         if should_pause_for_hidden(
             w.is_visible(),
             hik_gpui::backend::system::resident(cx),
@@ -383,7 +465,31 @@ impl Session {
             let _ = self.reel.poll_task.take();
         }
         self.reel.engine = Some(engine);
+    }
+
+    fn advance_reel_inner(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(video) = self.reel.pop_next_trailer(Some(w), cx) else {
+            self.stop_year_reel(w, cx);
+            return false;
+        };
+        self.start_reel_video(video, w, cx);
         true
+    }
+
+    fn retry_failed_reel_trailer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((video, _)) = self.reel.failed_trailer.take() else {
+            return;
+        };
+        self.reel.clear_media(Some(w), cx);
+        self.reel.title = video.title.clone();
+        self.reel.current_trailer = Some(video.clone());
+        self.reel.buffering = true;
+        self.reel.phase = Phase::Playing;
+        self.start_reel_video(video, w, cx);
+        if !self.reel.paused {
+            self.start_reel_poll(w, cx);
+        }
+        cx.notify();
     }
 
     fn start_reel_poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -450,17 +556,23 @@ impl Session {
             return None;
         }
         if let Some(error) = state.error.take() {
-            let failed = self.reel.title.clone();
-            trailers::invalidate(&failed);
-            if !self.reel.queue.is_empty() {
-                let keep = self.advance_reel_inner(w, cx) && !self.reel.paused;
-                cx.notify();
-                return keep.then_some(poll_interval(visible, resident));
-            }
+            let failed_title = self.reel.title.clone();
+            trailers::invalidate(&failed_title);
             let msg = sanitize_error(
                 &error,
                 "Couldn’t play this trailer. Check your connection or try again.".into(),
             );
+            if let Some(mut failed) = self.reel.current_trailer.take() {
+                if let Some(local) = failed.local_path.take() {
+                    let _ = std::fs::remove_file(local);
+                }
+                self.reel.consecutive_failures = self.reel.consecutive_failures.saturating_add(1);
+                let _ = self.reel.poll_task.take();
+                self.reel.clear_media(Some(w), cx);
+                self.reel.failed_trailer = Some((failed, msg));
+                cx.notify();
+                return None;
+            }
             self.reel.enter_error(msg, Some(w), cx);
             cx.notify();
             return None;
@@ -480,6 +592,7 @@ impl Session {
 
         if let Some(frame) = state.frame.take() {
             self.reel.has_frame = true;
+            self.reel.consecutive_failures = 0;
             if visible
                 && !resident
                 && let Some(pixels) =
@@ -525,6 +638,18 @@ impl Session {
         self.reel.buffering = state.buffering;
         self.reel.position = state.position;
         self.reel.duration = state.duration;
+        self.reel.seekable = state.seekable;
+        if let Some(seek) = self.reel.seek.clone()
+            && self
+                .reel
+                .last_seek
+                .is_none_or(|t| t.elapsed() > Duration::from_millis(400))
+        {
+            let seekable = state.seekable && state.duration > 0.;
+            seek.update(cx, |s, cx| {
+                s.sync(state.position, state.duration, seekable, cx)
+            });
+        }
         self.reel.awake.set(
             visible
                 && !resident
@@ -665,6 +790,14 @@ impl Session {
             }
             "m" if self.reel.phase == Phase::Playing && !event.keystroke.modifiers.shift => {
                 self.toggle_reel_mute(cx);
+                cx.stop_propagation();
+            }
+            "left" if self.reel.phase == Phase::Playing => {
+                self.seek_reel(self.reel.position - 10., cx);
+                cx.stop_propagation();
+            }
+            "right" if self.reel.phase == Phase::Playing => {
+                self.seek_reel(self.reel.position + 10., cx);
                 cx.stop_propagation();
             }
             "pageup" | "pagedown" => cx.stop_propagation(),
@@ -996,7 +1129,54 @@ impl Session {
             .items_center()
             .justify_center();
 
-        if let Some(frame) = &self.reel.frame {
+        if let Some((ref failed, ref message)) = self.reel.failed_trailer {
+            let t = &HikUiState::snapshot(cx).theme;
+            let recommend_skip = self.reel.consecutive_failures >= 3;
+            let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
+            if recommend_skip {
+                card_body = card_body.child(
+                    HikBanner::new("reel-skip-rec", "Several trailers failed in a row")
+                        .tone(BannerTone::Warn)
+                        .description(
+                            "You may want to return to Discovery or try another year.",
+                        ),
+                );
+            } else {
+                card_body = card_body.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(t.text_secondary)
+                        .child(message.clone()),
+                );
+            }
+            let mut actions = Page::row().justify_end();
+            actions = actions.child(
+                HikButton::new("reel-retry-trailer", "Retry trailer")
+                    .small(narrow)
+                    .when(!recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
+                    .on_click(cx.listener(|v, _, w, cx| v.retry_failed_reel_trailer(w, cx))),
+            );
+            if !self.reel.queue.is_empty() {
+                actions = actions.child(
+                    HikButton::new("reel-next-trailer", "Next trailer")
+                        .small(narrow)
+                        .on_click(cx.listener(|v, _, w, cx| v.skip_reel_trailer(w, cx))),
+                );
+            }
+            actions = actions.child(
+                HikButton::new("reel-close", "Back to Discovery")
+                    .small(narrow)
+                    .when(recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
+                    .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
+            );
+            card_body = card_body.child(actions);
+            stage = stage.child(
+                div().w_full().max_w(px(460.)).p(px(16.)).child(
+                    HikCard::new(format!("Trailer unavailable · {}", failed.title))
+                        .child(card_body),
+                ),
+            );
+        } else if let Some(frame) = &self.reel.frame {
             stage = stage.child(
                 img(frame.clone())
                     .size_full()
@@ -1074,13 +1254,25 @@ impl Session {
 
         let volume = &self.watch.volume;
         let muted = volume.read(cx).value() == 0.;
-        let mut footer = div()
-            .flex_none()
+        let can_seek = self.reel.seekable && self.reel.duration.is_finite() && self.reel.duration > 0.;
+        let speed = if self.reel.speed > 0. {
+            self.reel.speed
+        } else {
+            1.0
+        };
+        let speed_label: &'static str = if (speed - 0.75).abs() < 0.05 {
+            "0.75×"
+        } else if (speed - 1.25).abs() < 0.05 {
+            "1.25×"
+        } else if (speed - 1.5).abs() < 0.05 {
+            "1.5×"
+        } else if (speed - 2.0).abs() < 0.05 {
+            "2×"
+        } else {
+            "1×"
+        };
+        let mut button_row = div()
             .w_full()
-            .px(px(pad_x))
-            .py(px(if narrow { 6. } else { 8. }))
-            .border_t_1()
-            .border_color(white().opacity(0.12))
             .flex()
             .items_center()
             .gap(px(if narrow { 6. } else { 8. }))
@@ -1092,6 +1284,20 @@ impl Session {
                 )
                 .on_click(cx.listener(|v, _, w, cx| v.toggle_reel_pause(w, cx))),
             )
+            .when(!narrow, |row| {
+                row.child(
+                    Transport::new("reel-back-ten", "Back 10 seconds", b"")
+                        .skip("−10")
+                        .disabled(!can_seek)
+                        .on_click(cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position - 10., cx))),
+                )
+                .child(
+                    Transport::new("reel-ahead-thirty", "Forward 30 seconds", b"")
+                        .skip("+30")
+                        .disabled(!can_seek)
+                        .on_click(cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position + 30., cx))),
+                )
+            })
             .child(
                 Transport::new("reel-skip", "Skip trailer", b"")
                     .skip(if narrow { "Skip" } else { "Skip trailer" })
@@ -1112,7 +1318,7 @@ impl Session {
             );
 
         if self.reel.duration.is_finite() && self.reel.duration > 0. {
-            footer = footer.child(
+            button_row = button_row.child(
                 div()
                     .ml(px(4.))
                     .text_size(px(12.))
@@ -1126,11 +1332,33 @@ impl Session {
             );
         }
 
-        footer = footer.child(div().flex_1().min_w_0()).child(
-            Transport::new("reel-stop", "Stop trailer reel", b"")
-                .skip("Stop")
-                .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
-        );
+        button_row = button_row
+            .child(div().flex_1().min_w_0())
+            .child(
+                Transport::new("reel-speed", "Playback speed", b"")
+                    .skip(speed_label)
+                    .on_click(cx.listener(|v, _, _, cx| v.cycle_reel_speed(cx))),
+            )
+            .child(
+                Transport::new("reel-stop", "Stop trailer reel", b"")
+                    .skip("Stop")
+                    .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
+            );
+
+        let mut footer = div()
+            .flex_none()
+            .w_full()
+            .px(px(pad_x))
+            .py(px(if narrow { 6. } else { 8. }))
+            .border_t_1()
+            .border_color(white().opacity(0.12))
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        if let Some(seek) = &self.reel.seek {
+            footer = footer.child(seek.clone());
+        }
+        footer = footer.child(button_row);
 
         div()
             .flex_1()
@@ -1157,6 +1385,7 @@ mod tests {
             url: "https://example.invalid/video.mp4".into(),
             audio: None,
             user_agent: None,
+            local_path: None,
         }
     }
 
