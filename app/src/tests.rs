@@ -143,13 +143,22 @@ fn connections_settings_open_seerr_and_cancel_clears_the_password(cx: &mut TestA
         view.update(app, |v, cx| {
             assert!(v.page == PageId::Connect && v.settings.read(cx).is_open());
             assert!(v.catalog.jellyfin.password.read(cx).text().is_empty());
-            w.focus(&v.catalog.password.focus_handle(cx), cx);
+            w.focus(&v.catalog.password.read(cx).eye.clone(), cx);
             v.catalog
                 .password
                 .update(cx, |field, cx| field.set_text("fixture", cx));
         });
     });
     draw(cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    cx.update(|w, app| {
+        let field = &view.read(app).catalog.password;
+        assert_eq!(field.read(app).text(), "fixture");
+        assert!(field.focus_handle(app).is_focused(w));
+        let tree = w.debug_a11y_tree_json().unwrap();
+        assert!(tree.contains("Hide password") && !tree.contains("fixture"));
+    });
     cx.simulate_keystrokes("enter");
     draw(cx);
     cx.update(|_, app| {
@@ -722,13 +731,10 @@ fn review_step(
     };
     let sign_in =
         |v: &mut Session, url: &str, pw: &str, w: &mut Window, cx: &mut Context<Session>| {
-            for (entity, value) in [
-                (&v.form.address, url),
-                (&v.form.username, "test"),
-                (&v.form.password, pw),
-            ] {
+            for (entity, value) in [(&v.form.address, url), (&v.form.username, "test")] {
                 entity.update(cx, |s, cx| s.set_text(value, cx));
             }
+            v.form.password.update(cx, |s, cx| s.set_text(pw, cx));
             v.connect(false, w, cx);
             assert!(v.form.password.read(cx).text().is_empty());
         };

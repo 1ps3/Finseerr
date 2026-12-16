@@ -295,3 +295,15 @@ On Apple Silicon the preview passed 330 active Rust tests, strict Clippy,
 formatting, four mock server tests and four additional native playback
 tests with the packaged libraries. The app launched with both title icon
 settings. The ad-hoc signature and DMG checksum verified locally.
+
+## Password entry
+
+Jellyfin and Seerr use a shared native password field. The eye button
+reveals text until hidden, cleared, or focus leaves the control. Paste is
+enabled. Copy and cut are disabled even while revealed. HIK stays pinned.
+
+Mac verification is pending. Check both Settings forms and initial sign-in
+with a disposable password, including Command-V, keyboard activation of
+the eye, switching apps, and cancelling Settings. Confirm VoiceOver never
+reads the password. To roll back, rebuild 6c5cb65. That build shows
+passwords as typed. No saved account migration is needed.

@@ -14,6 +14,7 @@ mod jellyfin;
 mod library;
 mod logo;
 mod notifications;
+mod password;
 mod platform;
 mod player;
 #[cfg(all(windows, portable))]
@@ -46,6 +47,7 @@ use hik_gpui::{
     widgets::*,
 };
 use jellyfin::{Movie, Server};
+use password::PasswordField;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 const ID: AppIdentity = AppIdentity::uniform("com.1ps3.finseerr");

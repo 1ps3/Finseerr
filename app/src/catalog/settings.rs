@@ -22,7 +22,7 @@ fn field<V: gpui::Render + Focusable>(
 
 fn password_field(
     id: &'static str,
-    field: &Entity<HikTextInput>,
+    field: &Entity<PasswordField>,
     submit: Action,
     cx: &Context<Session>,
 ) -> SettingsRow {
@@ -31,21 +31,22 @@ fn password_field(
     SettingsRow::new(id, "Password", move |_, _, cx| {
         let owner = owner.clone();
         let field = field.clone();
-        SettingsControl::custom([field.focus_handle(cx)], move |_, _| {
+        let focus = field.focus_handle(cx);
+        SettingsControl::custom([focus.clone(), field.read(cx).eye.clone()], move |_, _| {
+            let focus = focus.clone();
             let owner = owner.clone();
             div()
                 .w(px(234.))
                 .max_w_full()
                 .child(field.clone())
                 .on_key_down(move |event: &gpui::KeyDownEvent, w, cx| {
-                    if event.keystroke.key == "enter" && !event.is_held {
+                    if focus.is_focused(w) && event.keystroke.key == "enter" && !event.is_held {
                         cx.stop_propagation();
                         let _ = owner.update(cx, |view, cx| submit(view, w, cx));
                     }
                 })
         })
     })
-    .description("Visible as you type.")
 }
 
 fn action(

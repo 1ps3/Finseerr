@@ -98,10 +98,12 @@ impl Session {
                 for (field, value) in [
                     (&self.catalog.address, "http://127.0.0.1:18954/seerr"),
                     (&self.catalog.user, "test"),
-                    (&self.catalog.password, "test"),
                 ] {
                     field.update(cx, |f, cx| f.set_text(value, cx));
                 }
+                self.catalog
+                    .password
+                    .update(cx, |f, cx| f.set_text("test", cx));
                 self.connect_seerr(w, cx);
                 assert!(self.catalog.password.read(cx).text().is_empty());
             }

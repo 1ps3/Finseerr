@@ -61,7 +61,7 @@ pub struct Catalog {
     pub active: usize,
     pub address: Entity<HikTextInput>,
     pub user: Entity<HikTextInput>,
-    pub password: Entity<HikTextInput>,
+    pub password: Entity<PasswordField>,
     auth: Entity<HikSelect>,
     destination: Entity<HikSelect>,
     pub jellyfin: connect::Form,
@@ -165,15 +165,7 @@ impl Catalog {
                     cx,
                 )
             }),
-            password: cx.new(|cx| {
-                HikTextInput::new(
-                    "seerr-password",
-                    "Password, visible as you type",
-                    "",
-                    "Password",
-                    cx,
-                )
-            }),
+            password: cx.new(|cx| PasswordField::new("seerr-password", cx)),
             auth,
             destination,
         }

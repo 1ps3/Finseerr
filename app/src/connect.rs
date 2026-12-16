@@ -16,7 +16,7 @@ enum PersistControl {
 pub(super) struct Form {
     pub(super) address: Entity<HikTextInput>,
     pub(super) username: Entity<HikTextInput>,
-    pub(super) password: Entity<HikTextInput>,
+    pub(super) password: Entity<PasswordField>,
     stay_signed_in: PersistControl,
     pub pair: Option<Pairing>,
     approve: FocusHandle,
@@ -70,9 +70,7 @@ impl Form {
         });
         let username =
             cx.new(|cx| HikTextInput::new(user, "Username", "", "Jellyfin username", cx));
-        let password = cx.new(|cx| {
-            HikTextInput::new(secret, "Password, visible as you type", "", "Password", cx)
-        });
+        let password = cx.new(|cx| PasswordField::new(secret, cx));
         Self {
             address,
             username,
@@ -153,7 +151,8 @@ impl Form {
     pub(crate) fn clear_settings_fields(&mut self, cx: &mut Context<Session>) {
         self.pair = None;
         self.reset_stay_signed_in(cx);
-        for input in [&self.address, &self.username, &self.password] {
+        self.erase_password(cx);
+        for input in [&self.address, &self.username] {
             input.update(cx, |field, cx| field.set_text("", cx));
         }
     }
@@ -161,7 +160,8 @@ impl Form {
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Session>) {
         self.pair = None;
         self.reset_stay_signed_in(cx);
-        for input in [&self.address, &self.username, &self.password] {
+        self.erase_password(cx);
+        for input in [&self.address, &self.username] {
             input.update(cx, |field, cx| field.set_text("", cx));
         }
         window.focus(&self.address.focus_handle(cx), cx);
@@ -1164,7 +1164,7 @@ impl Session {
                         "Add a Jellyfin server"
                     }),
             );
-        let label = |text: &'static str, field: &Entity<HikTextInput>| {
+        let label = |text: &'static str, field: gpui::AnyElement| {
             div()
                 .w_full()
                 .flex()
@@ -1176,7 +1176,7 @@ impl Session {
                         .font_weight(FontWeight::MEDIUM)
                         .child(text),
                 )
-                .child(field.clone())
+                .child(field)
         };
         if self.auth.restoring {
             let names = self
@@ -1350,12 +1350,10 @@ impl Session {
                 form = form.child(card);
             }
 
-            let mut address_block = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(label("Server address", &self.form.address));
+            let mut address_block = div().w_full().flex().flex_col().gap(px(8.)).child(label(
+                "Server address",
+                self.form.address.clone().into_any_element(),
+            ));
             let remembered = self.auth.store.remembered_addresses();
             if !remembered.is_empty() {
                 let mut rows = div().w_full().flex().flex_col().gap(px(6.)).child(
@@ -1414,20 +1412,14 @@ impl Session {
 
             form = form
                 .child(address_block)
-                .child(label("Username", &self.form.username))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(label("Password", &self.form.password))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.text_secondary)
-                                .child("Visible as you type. Cleared when you sign in."),
-                        ),
-                )
+                .child(label(
+                    "Username",
+                    self.form.username.clone().into_any_element(),
+                ))
+                .child(label(
+                    "Password",
+                    self.form.password.clone().into_any_element(),
+                ))
                 .child(self.stay_signed_in_block(t))
                 .child(
                     HikButton::new(
