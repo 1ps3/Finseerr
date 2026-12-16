@@ -1,0 +1,4 @@
+* text=auto eol=lf
+kit/** -text
+scripts/distribution/macos-ui/*.patch -text -whitespace
+scripts/distribution/package-macos.sh text eol=lf

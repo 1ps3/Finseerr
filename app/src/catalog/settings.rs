@@ -1,0 +1,807 @@
+//! Account management stays in the native sheet so browsing survives cancellation.
+use super::*;
+use crate::jellyfin::Pairing;
+
+const SEERR: &str = "connections";
+const JELLYFIN: &str = "jellyfin";
+type Action = fn(&mut Session, &mut Window, &mut Context<Session>);
+
+fn field<V: gpui::Render + Focusable>(
+    id: &'static str,
+    label: &'static str,
+    input: &Entity<V>,
+) -> SettingsRow {
+    let input = input.clone();
+    SettingsRow::new(id, label, move |_, _, cx| {
+        let input = input.clone();
+        SettingsControl::custom([input.focus_handle(cx)], move |_, _| {
+            div().w(px(234.)).max_w_full().child(input.clone())
+        })
+    })
+}
+
+fn password_field(
+    id: &'static str,
+    field: &Entity<HikTextInput>,
+    submit: Action,
+    cx: &Context<Session>,
+) -> SettingsRow {
+    let owner = cx.weak_entity();
+    let field = field.clone();
+    SettingsRow::new(id, "Password", move |_, _, cx| {
+        let owner = owner.clone();
+        let field = field.clone();
+        SettingsControl::custom([field.focus_handle(cx)], move |_, _| {
+            let owner = owner.clone();
+            div()
+                .w(px(234.))
+                .max_w_full()
+                .child(field.clone())
+                .on_key_down(move |event: &gpui::KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "enter" && !event.is_held {
+                        cx.stop_propagation();
+                        let _ = owner.update(cx, |view, cx| submit(view, w, cx));
+                    }
+                })
+        })
+    })
+    .description("Visible as you type.")
+}
+
+fn action(
+    id: &'static str,
+    label: &'static str,
+    focus: &FocusHandle,
+    owner: &gpui::WeakEntity<Session>,
+    apply: Action,
+) -> HikButton {
+    let owner = owner.clone();
+    HikButton::new(id, label)
+        .track_focus(focus)
+        .on_click(move |_, w, cx| {
+            let _ = owner.update(cx, |view, cx| apply(view, w, cx));
+        })
+}
+
+fn sign_in(id: &'static str, jellyfin: bool, cx: &mut Context<Session>) -> SettingsRow {
+    let owner = cx.weak_entity();
+    SettingsRow::new(id, "Sign in", move |_, _, cx| {
+        let owner = owner.clone();
+        let submit = cx.focus_handle().tab_stop(true);
+        let quick = cx.focus_handle().tab_stop(true);
+        let ring = std::iter::once(submit.clone()).chain(jellyfin.then(|| quick.clone()));
+        SettingsControl::custom(ring, move |_, cx| {
+            let mut content = div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(8.))
+                .w(px(262.))
+                .max_w_full();
+            let Some(view) = owner.upgrade() else {
+                return content;
+            };
+            let v = view.read(cx);
+            if !(v.can_manage_accounts() || jellyfin && v.recovery_sign_in()) {
+                return content.child("Finish the current task before changing accounts.");
+            }
+            let mut buttons = div().flex().flex_wrap().justify_end().gap(px(8.));
+            if jellyfin {
+                let pairing = v.catalog.jellyfin.pair.as_ref();
+                if let Some(pair) = pairing {
+                    content = content.child(format!(
+                        "Approve {} in Jellyfin, then choose Check approval.",
+                        pair.code
+                    ));
+                }
+                buttons = buttons
+                    .child(
+                        action(
+                            "add-jellyfin",
+                            if pairing.is_some() {
+                                "Check approval"
+                            } else {
+                                "Connect"
+                            },
+                            &submit,
+                            &owner,
+                            Session::sign_in_jellyfin,
+                        )
+                        .variant(ButtonVariant::PrimaryCta)
+                        .disabled(v.busy),
+                    )
+                    .child(
+                        action(
+                            "settings-quick-connect",
+                            if pairing.is_some() {
+                                "Cancel code"
+                            } else {
+                                "Quick Connect"
+                            },
+                            &quick,
+                            &owner,
+                            Session::quick_connect_settings,
+                        )
+                        .disabled(v.busy),
+                    );
+            } else {
+                buttons = buttons.child(
+                    action(
+                        "seerr-submit",
+                        "Connect Seerr",
+                        &submit,
+                        &owner,
+                        Session::connect_seerr,
+                    )
+                    .variant(ButtonVariant::PrimaryCta)
+                    .disabled(v.busy),
+                );
+            }
+            if !v.catalog.message.is_empty() {
+                content = content.child(v.catalog.message.clone());
+            }
+            content.child(buttons)
+        })
+    })
+}
+
+pub fn jellyfin_settings(
+    catalog: &Catalog,
+    auth: &connect::AuthState,
+    cx: &mut Context<Session>,
+) -> SettingsCategory {
+    // Programmatic category selection mounts rows while Session is already borrowed.
+    let saved_select = auth.saved_select.clone();
+    let remembered_select = auth.remembered_select.clone();
+    let form = &catalog.jellyfin;
+    let stay_switch = form
+        .stay_signed_in_switch()
+        .expect("Settings Jellyfin form uses a switch");
+    let stay_desc = if connect::platform_vault_supported() {
+        format!(
+            "Save a session token in {}. Passwords are never saved.",
+            connect::platform_vault_name()
+        )
+    } else {
+        "Requires Windows Credential Manager or macOS Keychain.".into()
+    };
+    let connected_owner = cx.weak_entity();
+    let saved_owner = cx.weak_entity();
+    let remembered_owner = cx.weak_entity();
+    SettingsCategory::new(JELLYFIN, "Jellyfin")
+        .row(field("jf-url", "Server address", &form.address).initial_focus())
+        .row(field("jf-name", "Username", &form.username))
+        .row(password_field(
+            "jf-secret",
+            &form.password,
+            Session::sign_in_jellyfin,
+            cx,
+        ))
+        .row(
+            SettingsRow::new("jf-stay-signed-in", "Stay signed in", move |_, _, cx| {
+                SettingsControl::focusable(stay_switch.clone(), cx)
+            })
+            .description(stay_desc),
+        )
+        .row(
+            sign_in("jf-login", true, cx)
+                .description("Quick Connect only needs the server address."),
+        )
+        .row(SettingsRow::new(
+            "jf-servers",
+            "Connected servers",
+            move |_, _, _| {
+                let owner = connected_owner.clone();
+                SettingsControl::custom([], move |_, cx| {
+                    let lines = owner
+                        .upgrade()
+                        .map(|v| {
+                            let session = v.read(cx);
+                            session
+                                .library
+                                .servers()
+                                .into_iter()
+                                .map(|s| {
+                                    let mode = if session.auth.is_session_saved(&s) {
+                                        "stays signed in"
+                                    } else {
+                                        "this session"
+                                    };
+                                    if s.username().is_empty() {
+                                        format!("{} ({mode})", s.name)
+                                    } else {
+                                        format!("{}  ·  {} ({mode})", s.name, s.username())
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    div().w(px(234.)).max_w_full().child(if lines.is_empty() {
+                        "None".into()
+                    } else {
+                        lines.join("\n")
+                    })
+                })
+            },
+        ))
+        .row(
+            SettingsRow::new("jf-saved-accounts", "Saved sign-ins", move |_, _, cx| {
+                let owner = saved_owner.clone();
+                let reconnect = cx.focus_handle().tab_stop(true);
+                let forget = cx.focus_handle().tab_stop(true);
+                let forget_all = cx.focus_handle().tab_stop(true);
+                let select = saved_select.clone();
+                let ring = [
+                    select.focus_handle(cx),
+                    reconnect.clone(),
+                    forget.clone(),
+                    forget_all.clone(),
+                ];
+                SettingsControl::custom(ring, move |_, cx| {
+                    let mut column = div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(8.))
+                        .w(px(234.))
+                        .max_w_full();
+                    let Some(view) = owner.upgrade() else {
+                        return column;
+                    };
+                    let v = view.read(cx);
+                    let saved = v.auth.store.saved_accounts();
+                    if saved.is_empty() {
+                        return column.child("None");
+                    }
+                    let selected_id = select.read(cx).selected().map(|item| item.value);
+                    let already_connected = selected_id
+                        .as_deref()
+                        .is_some_and(|id| v.library.servers().iter().any(|server| server.id == id));
+                    let locked = v.busy || v.auth.restoring || !v.can_manage_accounts();
+                    column = column.child(div().w_full().child(select.clone()));
+                    let mut buttons = div().flex().flex_wrap().justify_end().gap(px(8.));
+                    buttons = buttons
+                        .child(
+                            action(
+                                "reconnect-jellyfin-saved",
+                                "Reconnect",
+                                &reconnect,
+                                &owner,
+                                Session::reconnect_saved_jellyfin_settings,
+                            )
+                            .disabled(locked || selected_id.is_none() || already_connected),
+                        )
+                        .child(
+                            action(
+                                "forget-jellyfin-saved",
+                                "Forget",
+                                &forget,
+                                &owner,
+                                Session::forget_saved_jellyfin_settings,
+                            )
+                            .variant(ButtonVariant::DangerSoft)
+                            .disabled(locked || selected_id.is_none()),
+                        );
+                    if saved.len() > 1 {
+                        buttons = buttons.child(
+                            action(
+                                "forget-all-jellyfin-saved",
+                                "Forget all",
+                                &forget_all,
+                                &owner,
+                                Session::forget_all_jellyfin_settings,
+                            )
+                            .variant(ButtonVariant::DangerSoft)
+                            .disabled(locked),
+                        );
+                    }
+                    column.child(buttons)
+                })
+            })
+            .description(format!(
+                "Session tokens in {}. Forget removes the saved token.",
+                connect::platform_vault_name()
+            )),
+        )
+        .row(
+            SettingsRow::new("jf-remembered", "Remembered servers", move |_, _, cx| {
+                let owner = remembered_owner.clone();
+                let use_btn = cx.focus_handle().tab_stop(true);
+                let forget = cx.focus_handle().tab_stop(true);
+                let select = remembered_select.clone();
+                let ring = [select.focus_handle(cx), use_btn.clone(), forget.clone()];
+                SettingsControl::custom(ring, move |_, cx| {
+                    let mut column = div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(8.))
+                        .w(px(234.))
+                        .max_w_full();
+                    let Some(view) = owner.upgrade() else {
+                        return column;
+                    };
+                    let v = view.read(cx);
+                    if v.auth.store.remembered_addresses().is_empty() {
+                        return column.child("None");
+                    }
+                    let has_selection = select.read(cx).selected().is_some();
+                    let locked = v.busy || v.auth.restoring || !v.can_manage_accounts();
+                    column = column.child(div().w_full().child(select.clone()));
+                    let buttons = div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            action(
+                                "use-jellyfin-address",
+                                "Use address",
+                                &use_btn,
+                                &owner,
+                                Session::use_remembered_jellyfin_settings,
+                            )
+                            .disabled(locked || !has_selection),
+                        )
+                        .child(
+                            action(
+                                "forget-jellyfin-address",
+                                "Forget",
+                                &forget,
+                                &owner,
+                                Session::forget_remembered_jellyfin_settings,
+                            )
+                            .variant(ButtonVariant::DangerSoft)
+                            .disabled(locked || !has_selection),
+                        );
+                    column.child(buttons)
+                })
+            })
+            .description("Server addresses saved for reconnecting."),
+        )
+}
+
+pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsCategory {
+    let owner = cx.weak_entity();
+    let select = catalog.active_server.clone();
+    SettingsCategory::new(SEERR, "Seerr")
+        .row(field("seerr-url", "Server address", &catalog.address).initial_focus())
+        .row(field("seerr-method", "Sign in with", &catalog.auth))
+        .row(field("seerr-name", "Username or email", &catalog.user))
+        .row(password_field(
+            "seerr-secret",
+            &catalog.password,
+            Session::connect_seerr,
+            cx,
+        ))
+        .row(sign_in("seerr-login", false, cx))
+        .row(
+            SettingsRow::new("seerr-servers", "Active account", move |_, _, cx| {
+                let owner = owner.clone();
+                let select = select.clone();
+                let disconnect = cx.focus_handle().tab_stop(true);
+                SettingsControl::custom(
+                    [select.focus_handle(cx), disconnect.clone()],
+                    move |_, cx| {
+                        let mut column = div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(8.))
+                            .w(px(234.))
+                            .max_w_full();
+                        let Some(view) = owner.upgrade() else {
+                            return column;
+                        };
+                        let v = view.read(cx);
+                        if v.catalog.connections.is_empty() {
+                            return column.child("None");
+                        }
+                        column = column.child(div().w_full().child(select.clone()));
+                        column.child(
+                            action(
+                                "disconnect-seerr",
+                                "Disconnect",
+                                &disconnect,
+                                &owner,
+                                Session::disconnect_seerr,
+                            )
+                            .disabled(v.busy || !v.can_manage_accounts()),
+                        )
+                    },
+                )
+            })
+            .description("Used for Discovery and filmographies."),
+        )
+}
+
+impl Session {
+    pub(crate) fn recovery_sign_in(&self) -> bool {
+        self.page == PageId::Player && self.watch.retry.sign_in_target().is_some()
+    }
+
+    fn can_manage_accounts(&self) -> bool {
+        matches!(
+            self.page,
+            PageId::Connect
+                | PageId::Library
+                | PageId::Discovery
+                | PageId::Details
+                | PageId::Tickets
+        )
+    }
+
+    pub(crate) fn connection_panel_changed(
+        &mut self,
+        selected: Option<&'static str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = selected.filter(|p| matches!(*p, SEERR | JELLYFIN));
+        if panel == self.catalog.panel && (selected.is_some() || !self.catalog.changed) {
+            return;
+        }
+        self.catalog.panel = panel;
+        self.catalog.generation += 1;
+        self.catalog.clear_secret(cx);
+        self.catalog.jellyfin.pair = None;
+        self.catalog.jellyfin.reset_stay_signed_in(cx);
+        self.catalog.message.clear();
+        if panel == Some(SEERR) {
+            self.sync_seerr_accounts(w, cx);
+        }
+        if panel == Some(JELLYFIN) {
+            if self.recovery_sign_in()
+                && let Some(target) = self.watch.retry.sign_in_target()
+            {
+                let form = &self.catalog.jellyfin;
+                form.address
+                    .update(cx, |field, cx| field.set_text(target.address(), cx));
+                form.username
+                    .update(cx, |field, cx| field.set_text(target.username(), cx));
+            }
+            self.sync_jellyfin_settings(w, cx);
+        }
+        // Reload only after the sheet closes. Restoring the detail view also moves
+        // keyboard focus, so doing it on a category change breaks the modal trap.
+        if selected.is_none() && std::mem::take(&mut self.catalog.changed) {
+            self.discovery.invalidate(cx);
+            match self.page {
+                PageId::Details => self.reload_detail(w, cx),
+                PageId::Discovery => self.return_discovery(w, cx),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn settings_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.catalog.message = message.into();
+        cx.notify();
+    }
+
+    pub(crate) fn jellyfin_settings_generation(&self) -> u64 {
+        self.catalog.generation
+    }
+
+    pub(crate) fn sync_jellyfin_settings(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let locked = !self.can_manage_accounts() || self.busy || self.auth.restoring;
+        let saved_items: Vec<SelectItem> = self
+            .auth
+            .store
+            .saved_accounts()
+            .iter()
+            .map(|account| SelectItem::new(account.account_id(), account.display_label()))
+            .collect();
+        let first_saved = saved_items.first().map(|item| item.value.clone());
+        let saved_empty = saved_items.is_empty();
+        self.auth.saved_select.update(cx, |select, cx| {
+            select
+                .replace_items(saved_items, w, cx)
+                .expect("Unique saved Jellyfin account IDs");
+            if select.selected().is_none()
+                && let Some(first) = first_saved.as_deref()
+            {
+                select.set_by_value(first, cx);
+            }
+            select.set_disabled(locked || saved_empty, w, cx);
+        });
+        let remembered_items: Vec<SelectItem> = self
+            .auth
+            .store
+            .remembered_addresses()
+            .iter()
+            .map(|entry| SelectItem::new(entry.address.clone(), entry.display_label()))
+            .collect();
+        let first_address = remembered_items.first().map(|item| item.value.clone());
+        let remembered_empty = remembered_items.is_empty();
+        self.auth.remembered_select.update(cx, |select, cx| {
+            select
+                .replace_items(remembered_items, w, cx)
+                .expect("Unique remembered Jellyfin addresses");
+            if select.selected().is_none()
+                && let Some(first) = first_address.as_deref()
+            {
+                select.set_by_value(first, cx);
+            }
+            select.set_disabled(locked || remembered_empty, w, cx);
+        });
+    }
+
+    fn reconnect_saved_jellyfin_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !self.can_manage_accounts()
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        let Some(selected) = self.auth.saved_select.read(cx).selected() else {
+            return;
+        };
+        self.restore_saved_accounts(Some(selected.value.to_string()), true, w, cx);
+    }
+
+    fn forget_saved_jellyfin_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !self.can_manage_accounts()
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        let Some(selected) = self.auth.saved_select.read(cx).selected() else {
+            return;
+        };
+        self.forget_saved_account(selected.value.to_string(), true, w, cx);
+    }
+
+    fn forget_all_jellyfin_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !self.can_manage_accounts()
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        self.forget_all_saved_accounts(true, w, cx);
+    }
+
+    fn use_remembered_jellyfin_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !self.can_manage_accounts()
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        let Some(selected) = self.auth.remembered_select.read(cx).selected() else {
+            return;
+        };
+        self.use_remembered_address(selected.value.to_string(), true, w, cx);
+    }
+
+    fn forget_remembered_jellyfin_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !self.can_manage_accounts()
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        let Some(selected) = self.auth.remembered_select.read(cx).selected() else {
+            return;
+        };
+        self.forget_remembered_address(selected.value.to_string(), true, w, cx);
+    }
+
+    fn sync_seerr_accounts(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let options = self
+            .catalog
+            .connections
+            .iter()
+            .enumerate()
+            .map(|(i, c)| SelectItem::new(i.to_string(), c.label.clone()))
+            .collect();
+        self.catalog.active_server.update(cx, |select, cx| {
+            select
+                .replace_items(options, w, cx)
+                .expect("Unique Seerr account indices");
+            select.set_by_value(&self.catalog.active.to_string(), cx);
+            select.set_disabled(!self.can_manage_accounts(), w, cx);
+        });
+    }
+
+    pub(super) fn select_account(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_accounts() || self.catalog.panel != Some(SEERR) {
+            return;
+        }
+        if let Some(i) = self
+            .catalog
+            .active_server
+            .read(cx)
+            .selected()
+            .and_then(|s| s.value.parse::<usize>().ok())
+            && i < self.catalog.connections.len()
+            && i != self.catalog.active
+        {
+            self.catalog.active = i;
+            self.catalog.changed = true;
+            self.details.forget_catalog_history(cx);
+            self.settings_notice("", cx);
+        }
+    }
+
+    fn disconnect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.catalog.current().is_none() || !self.can_manage_accounts() {
+            return;
+        }
+        let i = self.catalog.active;
+        let removed = self.catalog.connections.remove(i);
+        self.refresh_alerts(cx);
+        self.catalog.sent = self
+            .catalog
+            .sent
+            .drain()
+            .filter(|((index, _, _), _)| *index != i)
+            .map(|((index, tv, id), seasons)| ((index - usize::from(index > i), tv, id), seasons))
+            .collect();
+        self.catalog.active = i.saturating_sub(1);
+        self.catalog.changed = true;
+        self.details.forget_catalog_history(cx);
+        cx.background_executor()
+            .spawn(async move { removed.client.logout() })
+            .detach();
+        self.sync_seerr_accounts(w, cx);
+        self.settings_notice("", cx);
+        w.focus(&self.catalog.address.focus_handle(cx), cx);
+    }
+
+    pub fn connect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.can_manage_accounts() || self.catalog.panel != Some(SEERR) {
+            return;
+        }
+        let form = &self.catalog;
+        let address = form
+            .address
+            .read(cx)
+            .text()
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let username = form.user.read(cx).text().trim().to_owned();
+        let password = form.password.read(cx).text().to_owned();
+        let local = form
+            .auth
+            .read(cx)
+            .selected()
+            .is_some_and(|s| s.value == "local");
+        form.clear_secret(cx);
+        if address.is_empty() || username.is_empty() || password.is_empty() {
+            self.settings_notice("Enter the Seerr address, account and password.", cx);
+            return;
+        }
+        let key = (address.clone(), username.clone(), local);
+        let generation = form.generation;
+        self.settings_notice("Connecting…", cx);
+        self.run(
+            w,
+            cx,
+            move || Ok(Seerr::login(&address, &username, &password, local)),
+            move |v, result, w, cx| {
+                if v.catalog.generation != generation {
+                    if let Ok(client) = result {
+                        cx.background_executor()
+                            .spawn(async move { client.logout() })
+                            .detach();
+                    }
+                    return;
+                }
+                let client = match result {
+                    Ok(client) => client,
+                    Err(message) => return v.settings_notice(message, cx),
+                };
+                let label = format!("{}  ·  {}", client.name, key.1);
+                let idx = v
+                    .catalog
+                    .connections
+                    .iter()
+                    .position(|c| c.key == key)
+                    .unwrap_or(v.catalog.connections.len());
+                let entry = Connection { client, label, key };
+                v.details.forget_catalog_history(cx);
+                if idx == v.catalog.connections.len() {
+                    v.catalog.connections.push(entry);
+                } else {
+                    let old = std::mem::replace(&mut v.catalog.connections[idx], entry);
+                    cx.background_executor()
+                        .spawn(async move { old.client.logout() })
+                        .detach();
+                }
+                v.catalog.active = idx;
+                v.refresh_alerts(cx);
+                v.catalog.changed = true;
+                v.sync_seerr_accounts(w, cx);
+                for field in [&v.catalog.address, &v.catalog.user] {
+                    field.update(cx, |s, cx| s.set_text("", cx));
+                }
+                v.settings_notice("Connected to Seerr.", cx);
+                if matches!(v.page, PageId::Details | PageId::Discovery) {
+                    v.settings.update(cx, |sheet, cx| sheet.close(w, cx));
+                } else {
+                    w.focus(&v.catalog.address.focus_handle(cx), cx);
+                }
+            },
+        );
+    }
+
+    fn quick_connect_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !(self.can_manage_accounts() || self.recovery_sign_in())
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        self.catalog.jellyfin.erase_password(cx);
+        if self.catalog.jellyfin.pair.take().is_some() {
+            self.settings_notice("", cx);
+            return;
+        }
+        let address = self
+            .catalog
+            .jellyfin
+            .address
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        if address.is_empty() {
+            return self.settings_notice("Enter your Jellyfin server address.", cx);
+        }
+        let generation = self.catalog.generation;
+        self.settings_notice("Getting code…", cx);
+        self.run(
+            w,
+            cx,
+            move || Ok(Pairing::begin(&address)),
+            move |v, result, _, cx| {
+                if v.catalog.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(pair) => {
+                        v.catalog.jellyfin.pair = Some(pair);
+                        v.settings_notice("", cx);
+                    }
+                    Err(message) => v.settings_notice(message, cx),
+                }
+            },
+        );
+    }
+
+    fn sign_in_jellyfin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.auth.restoring
+            || !(self.can_manage_accounts() || self.recovery_sign_in())
+            || self.catalog.panel != Some(JELLYFIN)
+        {
+            return;
+        }
+        let form = &self.catalog.jellyfin;
+        let address = form.address.read(cx).text().trim().to_owned();
+        let username = form.username.read(cx).text().trim().to_owned();
+        let password = form.password.read(cx).text().to_owned();
+        let stay_signed_in = form.stay_signed_in(cx);
+        form.erase_password(cx);
+        let pair = form.pair.clone();
+        if pair.is_none() && (address.is_empty() || username.is_empty()) {
+            return self.settings_notice("Enter your Jellyfin server address and username.", cx);
+        }
+        self.settings_notice("Connecting…", cx);
+        self.run_jellyfin_connect(stay_signed_in, true, w, cx, move || match pair {
+            Some(pair) => pair.complete(),
+            None => Server::login(&address, &username, &password).map(Some),
+        });
+    }
+}

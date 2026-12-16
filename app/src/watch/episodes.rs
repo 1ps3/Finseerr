@@ -1,0 +1,287 @@
+//! Episode transitions stay on the same Jellyfin account. An ambiguous source
+//! always returns to the picker instead of switching editions silently.
+use super::*;
+#[derive(Default)]
+pub(super) struct Episodes {
+    pub(super) from_series: bool,
+    next: Option<Movie>,
+    segments: Vec<jellyfin::Segment>,
+    deadline: Option<Instant>,
+}
+
+fn following(server: &Server, current: &Movie) -> Option<Movie> {
+    let series = current.series_id.as_deref()?;
+    let number = current.season_number?;
+    let mut seasons = server.seasons(series).ok()?;
+    seasons.sort_by_key(|s| s.number);
+    let season = seasons.iter().find(|s| s.number == number)?;
+    let episodes = server.episodes(series, &season.id).ok()?;
+    let i = episodes.iter().position(|e| e.id == current.id)?;
+    if let Some(next) = episodes.get(i + 1) {
+        return Some(next.clone());
+    }
+    if number == 0 {
+        return None;
+    }
+    let season = seasons.iter().find(|s| s.number > number)?;
+    server.episodes(series, &season.id).ok()?.into_iter().next()
+}
+fn seconds_left(deadline: Instant, now: Instant) -> u64 {
+    deadline.saturating_duration_since(now).as_secs_f64().ceil() as u64
+}
+impl Session {
+    pub(super) fn cancel_countdown(&mut self) {
+        if self.watch.episodes.deadline.take().is_some() {
+            self.watch.episodes.next = None;
+        }
+    }
+    pub(crate) fn came_from_series(&self) -> bool {
+        self.watch.episodes.from_series
+    }
+    pub(super) fn start_episode(
+        &mut self,
+        server: &Server,
+        movie: &Movie,
+        from_series: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.watch.screening_id;
+        self.watch.episodes.from_series = from_series
+            && self.tv.active_series_id() == movie.series_id.as_deref()
+            && self.tv.active_account() == Some(server.id.as_str());
+        self.watch.episodes.next = self.tv.next(&server.id, &movie.id);
+        let source = server.clone();
+        let item = movie.id.clone();
+        let worker = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            let segments = worker
+                .spawn(async move { source.segments(&item).unwrap_or_default() })
+                .await;
+            let _ = weak.update(cx, |v, cx| {
+                if v.watch.screening_id == id {
+                    v.watch.episodes.segments = segments;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        if self.watch.episodes.next.is_none()
+            && self.preferences.snapshot().next_episode_seconds > 0
+        {
+            let worker = cx.background_executor().clone();
+            let source = server.clone();
+            let current = movie.clone();
+            cx.spawn(async move |weak, cx| {
+                let next = worker
+                    .spawn(async move { following(&source, &current) })
+                    .await;
+                let _ = weak.update(cx, |v, _| {
+                    if v.watch.screening_id == id {
+                        v.watch.episodes.next = next;
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+    pub(super) fn segment_button(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let watch = &self.watch;
+        if !watch.can_seek() {
+            return None;
+        }
+        let t = watch.state.position;
+        let s = watch
+            .episodes
+            .segments
+            .iter()
+            .find(|s| s.start >= 0. && s.start <= t && t < s.end && s.end.is_finite())?;
+        let end = s.end.min(watch.state.duration);
+        Some(
+            div()
+                .absolute()
+                .right(px(16.))
+                .bottom(px(if self.shell.is_compact() { 55. } else { 92. }))
+                .child(
+                    HikButton::new(
+                        "skip-segment",
+                        if s.credits {
+                            "Skip credits"
+                        } else {
+                            "Skip intro"
+                        },
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.watch.seek_to(end);
+                        cx.notify();
+                    })),
+                ),
+        )
+    }
+    pub(super) fn start_countdown(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let secs = self.preferences.snapshot().next_episode_seconds;
+        if secs == 0
+            || self.watch.episodes.next.is_none()
+            || self.sleep_timer_active()
+            || self.shell.overlays().has_modal(cx)
+            || !w.is_visible()
+        {
+            return false;
+        }
+        let end = Instant::now() + Duration::from_secs(secs.into());
+        self.watch.episodes.deadline = Some(end);
+        let generation = self.watch.screening_id;
+        let timer = cx.background_executor().clone();
+        cx.spawn_in(w, async move |weak, cx| {
+            loop {
+                timer.timer(Duration::from_secs(1)).await;
+                let run = cx.update(|w, cx| {
+                    weak.update(cx, |v, cx| {
+                        if generation != v.watch.screening_id
+                            || v.page != PageId::Player
+                            || v.watch.episodes.deadline != Some(end)
+                        {
+                            return false;
+                        }
+                        if !w.is_visible() || v.shell.overlays().has_modal(cx) {
+                            v.cancel_countdown();
+                            v.back_to_library(w, cx);
+                            return false;
+                        }
+                        if Instant::now() >= end {
+                            v.play_following(w, cx);
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                });
+                if !matches!(run, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+    fn play_following(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.watch.episodes.next.take() else {
+            return;
+        };
+        let account =
+            self.watch.identity.as_ref().and_then(|(server, _)| {
+                self.library.servers().iter().position(|s| s.id == *server)
+            });
+        let single = next.sources.len() == 1;
+        if self.came_from_series() {
+            self.restore_player_origin(cx);
+            self.stop_playback(w, cx);
+            self.go(PageId::Series, cx);
+        } else {
+            self.back_to_library(w, cx);
+        }
+        let Some(server) = account else { return };
+        let index = self.insert_episode(server, next, cx);
+        self.show_sources(index, w, cx);
+        if single
+            && self.sources_open()
+            && let Some((source, _, _)) = self.library.source(0, 0)
+            && source.id == self.library.servers()[server].id
+        {
+            self.choose_source(0, 0, w, cx);
+        }
+    }
+    pub(super) fn countdown_panel(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let remaining = seconds_left(self.watch.episodes.deadline?, Instant::now());
+        let next = self.watch.episodes.next.as_ref()?;
+        let label = match (next.season_number, next.episode_number) {
+            (Some(s), Some(e)) => format!("S{s} E{e} · {}", next.title),
+            _ => next.title.clone(),
+        };
+        let t = HikUiState::snapshot(cx).theme;
+        Some(
+            div()
+                .id("next-episode-panel")
+                .track_focus(&self.watch.area)
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .justify_center()
+                .items_center()
+                .bg(t.bg_canvas)
+                .text_color(t.text_primary)
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(t.text_secondary)
+                        .child(format!("Next episode in {remaining} s")),
+                )
+                .child(
+                    div()
+                        .max_w(gpui::relative(0.85))
+                        .truncate()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .child(
+                            HikButton::new("cancel-next", "Cancel")
+                                .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
+                        )
+                        .child(
+                            HikButton::new("play-next", "Play now")
+                                .on_click(cx.listener(|v, _, w, cx| v.play_following(w, cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+#[test]
+fn countdown_rounds_up_and_cannot_underflow() {
+    let now = Instant::now();
+    let end = now + Duration::from_secs(10);
+    assert_eq!(seconds_left(end, now + Duration::from_millis(50)), 10);
+    assert_eq!(seconds_left(end, end + Duration::from_secs(1)), 0);
+}
+
+#[test]
+#[ignore = "requires the loopback Jellyfin TV fixture and bundled libmpv"]
+fn native_episode_resume_segments_and_next() {
+    let server = Server::login("http://127.0.0.1:18954/tv", "test", "test").unwrap();
+    let all = server.library_titles(0, "", "all").unwrap();
+    assert!(all.iter().any(|m| !m.is_series()));
+    assert!(all.iter().any(|m| m.is_series()));
+    let tv = server.library_titles(0, "", "tv").unwrap();
+    assert_eq!(tv.len(), 1);
+    assert!(tv[0].is_series());
+    let resume = server.resume_movies().unwrap();
+    let current = resume.iter().find(|m| m.is_episode()).unwrap();
+    assert_eq!(current.resume, 14.);
+    let second = following(&server, current).unwrap();
+    assert_eq!(second.episode_number, Some(2));
+    assert!(following(&server, &second).is_none());
+    let segments = server.segments(&second.id).unwrap();
+    assert!(segments.iter().any(|s| !s.credits && s.end == 6.));
+    assert!(segments.iter().any(|s| s.credits && s.start == 50.));
+    let stream = server.stream(current, &current.sources[0]).unwrap();
+    let player = Player::open(stream.url, stream.authorization, current.resume);
+    let start = Instant::now();
+    loop {
+        let s = player.poll();
+        if s.frame.is_some() && s.position >= current.resume {
+            break;
+        }
+        assert!(
+            s.error.is_none() && !s.ended && start.elapsed() < Duration::from_secs(10),
+            "Episode resume failed {:?}",
+            s.error
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}

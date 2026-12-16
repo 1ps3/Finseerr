@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="400 400 1200 1200">
+  <title>FinSeerr</title>
+  <defs>
+    <linearGradient id="fin" gradientUnits="userSpaceOnUse" x1="790" y1="820" x2="1330" y2="820">
+      <stop stop-color="#663ec7"/>
+      <stop offset=".52" stop-color="#8c45e3"/>
+      <stop offset="1" stop-color="#ab51f8"/>
+    </linearGradient>
+    <linearGradient id="ridge" gradientUnits="userSpaceOnUse" x1="620" y1="900" x2="1348" y2="454">
+      <stop stop-color="#875af3"/>
+      <stop offset="1" stop-color="#8b5bf5"/>
+    </linearGradient>
+    <linearGradient id="wave" gradientUnits="userSpaceOnUse" x1="570" y1="1120" x2="776" y2="1350">
+      <stop stop-color="#00cbf6"/>
+      <stop offset="1" stop-color="#229cdd"/>
+    </linearGradient>
+    <linearGradient id="ribbon" gradientUnits="userSpaceOnUse" x1="610" y1="1400" x2="1010" y2="1220">
+      <stop stop-color="#825af2"/>
+      <stop offset="1" stop-color="#aa50f8"/>
+    </linearGradient>
+    <linearGradient id="play" gradientUnits="userSpaceOnUse" x1="875" y1="980" x2="1316" y2="1175">
+      <stop stop-color="#407cd5"/>
+      <stop offset=".54" stop-color="#229fe2"/>
+      <stop offset="1" stop-color="#00cdf6"/>
+    </linearGradient>
+    <linearGradient id="return" gradientUnits="userSpaceOnUse" x1="975" y1="1560" x2="1282" y2="1234">
+      <stop stop-color="#189fce"/>
+      <stop offset=".57" stop-color="#08b8db"/>
+      <stop offset="1" stop-color="#00cdf6"/>
+    </linearGradient>
+    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="921" y1="1525" x2="1107" y2="1375">
+      <stop stop-color="#217cbe"/>
+      <stop offset="1" stop-color="#1799c8"/>
+    </linearGradient>
+  </defs>
+
+  <g id="sail">
+    <path fill="url(#fin)" d="M724 1052 C850 732 1094 535 1332 450
+      C1354 448 1366 470 1353 487 C1239 630 1185 806 1282 974
+      L1128 884 C1089 861 1048 848 1005 848 C898 848 819 923 775 1029Z"/>
+    <path fill="url(#ridge)" d="M619 1136 C682 787 969 478 1332 450
+      Q1341 449 1348 454 C1094 554 898 753 787 1000
+      C754 1074 735 1155 730 1241 L616 1178Z"/>
+    <path fill="#6947cf" d="M619 1136 Q629 1084 643 1038
+      Q660 1128 737 1172 Q732 1206 730 1241 L616 1178Z"/>
+  </g>
+
+  <g id="playback">
+    <path fill="url(#play)" d="M808 1134 C829 1034 884 908 1004 908
+      Q1044 908 1083 929 L1451 1141 C1489 1163 1508 1195 1508 1232
+      C1508 1271 1489 1300 1451 1322 L1296 1264
+      C1322 1249 1322 1213 1296 1198 L1064 1064
+      Q1024 1040 976 1040 C901 1040 851 1079 808 1134Z"/>
+    <path fill="url(#return)" d="M1296 1263 L1457 1318 L1100 1525
+      C1045 1557 968 1561 900 1508 Q955 1469 1027 1405
+      Q1062 1402 1106 1374Z"/>
+    <path fill="url(#fold)" d="M900 1508 Q955 1469 1027 1405
+      Q1062 1402 1106 1374 C1045 1418 992 1493 935 1530 Q917 1520 900 1508Z"/>
+  </g>
+
+  <g id="ribbons">
+    <path fill="url(#wave)" d="M637 893 C457 1006 449 1207 589 1300
+      L755 1411 L861 1323 L730 1237 C594 1151 556 1033 637 893Z"/>
+    <path fill="#2e76c7" d="M689 1367 Q738 1356 810 1290 L861 1323 L755 1411Z"/>
+    <path fill="url(#ribbon)" d="M533 1383 C760 1540 894 1183 1078 1183
+      C1135 1183 1185 1211 1215 1253 C1017 1253 910 1511 725 1511
+      C642 1511 568 1457 533 1383Z"/>
+  </g>
+</svg>

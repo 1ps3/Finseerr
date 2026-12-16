@@ -1,0 +1,32 @@
+--- a/app/src/platform.rs
++++ b/app/src/platform.rs
+@@ -27,14 +27,22 @@
+     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+     use objc2_foundation::NSString;
+     let id = NSString::from_str(crate::ID.mac_bundle);
+-    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
+     let current = NSRunningApplication::currentApplication();
+-    for index in 0..apps.count() {
+-        let app = apps.objectAtIndex(index);
+-        if !std::ptr::eq(&*current, &*app)
+-            && app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
+-        {
+-            return Ok(());
++    // Two Objective-C wrappers can represent the same running app.
++    // A second launch can precede registration of the first window.
++    for attempt in 0..10 {
++        if attempt > 0 {
++            std::thread::sleep(std::time::Duration::from_millis(100));
++        }
++        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
++        for index in 0..apps.count() {
++            let app = apps.objectAtIndex(index);
++            if *app != *current
++                && !app.isTerminated()
++                && app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
++            {
++                return Ok(());
++            }
+         }
+     }
+     Err(io::Error::other(

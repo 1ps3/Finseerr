@@ -1,0 +1,49 @@
+[workspace]
+
+[package]
+name = "finseerr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.hik]
+policy = 2
+repository = "https://github.com/1ps3/HIK"
+rev = "746ce8ab1b58d035cdee054072e6224f14d1340a"
+kit-sha256 = "bcd3bcf7eb641a273d02955719c1c8295d9dc3295ade026af02534d84cef25ba"
+
+[dependencies]
+gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4" }
+hik-gpui = { path = "../kit", default-features = false, features = ["app-shell","desktop","settings-ui"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+libloading = "0.8"
+image = { version = "0.25", default-features = false }
+smallvec = "1.16"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+image = { version = "0.25", default-features = false, features = ["ico"] }
+resvg = { version = "0.49", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = {version="0.3.2",default-features=false,features=["NSView","NSWindow","NSResponder","NSRunningApplication","objc2-core-foundation"]}
+objc2-foundation = {version="0.3.2",default-features=false,features=["NSGeometry"]}
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4", features = ["test-support"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[target.'cfg(windows)'.dev-dependencies]
+gpui_platform_windows = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4", features = ["test-support"] }

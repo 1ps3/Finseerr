@@ -1,0 +1,604 @@
+use super::{
+    store::{AuthStore, restore_accounts},
+    vault::{MemoryVault, Vault, VaultKey},
+    *,
+};
+use gpui::{TestAppContext, VisualTestContext};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+};
+
+struct TempProfile(PathBuf);
+
+#[gpui::test]
+fn leaving_settings_during_login_does_not_lock_the_page(cx: &mut TestAppContext) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.connection_panel_changed(Some("jellyfin"), w, cx);
+            v.run_jellyfin_connect(false, true, w, cx, || Err("Late error".into()));
+            assert!(v.busy);
+            v.connection_panel_changed(None, w, cx);
+        })
+    });
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| assert!(!v.busy && v.error.is_none()));
+}
+
+impl TempProfile {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("finseerr-auth-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mock_jellyfin(replies: Vec<(u16, Value)>) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/base", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (code, reply) in replies {
+            let (mut connection, _) = listener.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut connection);
+            let mut length = 0usize;
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; length];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            requests.push((head, serde_json::from_slice(&body).unwrap_or_default()));
+            let text = reply.to_string();
+            write!(
+                connection,
+                "HTTP/1.1 {code} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (address, worker)
+}
+
+#[test]
+fn os_vault_is_blocked_during_tests_and_keys_are_validated() {
+    assert!(VaultKey::new("", "me").is_err());
+    assert!(VaultKey::new("main", "../other").is_err());
+    let key = VaultKey::new("main", "me").unwrap();
+    assert_eq!(key.account_id(), "main:me");
+    assert_eq!(key.windows_target(), "com.1ps3.finseerr:jellyfin:main:me");
+    assert_eq!(key.macos_service(), "com.1ps3.finseerr");
+    assert_eq!(key.macos_account(), "jellyfin:main:me");
+
+    let mem = MemoryVault::new();
+    assert!(mem.save_token(&key, "Alex", "").is_err());
+    assert!(mem.save_token(&key, "Alex", "not a valid token!").is_err());
+    mem.save_token(&key, "Alex", "valid-token-123").unwrap();
+    assert_eq!(
+        mem.load_token(&key).unwrap().as_deref(),
+        Some("valid-token-123")
+    );
+    mem.delete_token(&key).unwrap();
+    assert_eq!(mem.load_token(&key).unwrap(), None);
+
+    #[cfg(windows)]
+    {
+        let os = vault::windows_vault::WindowsVault;
+        assert_eq!(
+            os.save_token(&key, "Alex", "tok").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            os.load_token(&key).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            os.delete_token(&key).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let os = vault::macos_vault::MacKeychainVault;
+        assert_eq!(
+            os.save_token(&key, "Alex", "tok").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            os.load_token(&key).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            os.delete_token(&key).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[test]
+fn metadata_stores_addresses_and_account_ids_never_passwords_or_tokens() {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (address, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"me","Name":"Alex"}, "ServerId":"main", "AccessToken":"tok-secret-42"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+    ]);
+    let server = Server::login(&address, "Alex", "my-raw-password-!@#").unwrap();
+    worker.join().unwrap();
+
+    let key = VaultKey::new(server.server_id(), server.user_id()).unwrap();
+    vault
+        .save_token(&key, server.username(), server.token())
+        .unwrap();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    store.commit_saved_connection(&server).unwrap();
+
+    let raw = fs::read_to_string(dir.path().join("jellyfin-accounts-v1.json")).unwrap();
+    assert!(raw.contains(&address));
+    assert!(raw.contains("\"server_id\": \"main\""));
+    assert!(raw.contains("\"user_id\": \"me\""));
+    assert!(!raw.contains("my-raw-password"));
+    assert!(!raw.contains("tok-secret-42"));
+
+    // Reopen from disk to confirm persistence across restart.
+    let mut reopened = AuthStore::open_at(Some(dir.path()), vault);
+    assert!(reopened.take_load_error().is_none());
+    assert_eq!(reopened.remembered_addresses().len(), 1);
+    assert_eq!(reopened.remembered_addresses()[0].address, address);
+    assert_eq!(reopened.saved_accounts().len(), 1);
+    assert!(reopened.is_session_saved(&server));
+
+    // Reject files containing unknown secret fields like password or token.
+    fs::write(
+        dir.path().join("jellyfin-accounts-v1.json"),
+        r#"{"version":1,"addresses":[],"accounts":[],"password":"bad"}"#,
+    )
+    .unwrap();
+    let mut rejected = AuthStore::open_at(Some(dir.path()), Arc::new(MemoryVault::new()));
+    assert!(rejected.take_load_error().is_some());
+    assert!(rejected.remembered_addresses().is_empty());
+    assert!(rejected.saved_accounts().is_empty());
+}
+
+#[test]
+fn restore_verifies_server_identity_first_and_distinguishes_revoked_from_unavailable() {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (address, worker) = mock_jellyfin(vec![
+        // 1. Server login to seed metadata
+        (
+            200,
+            json!({"User":{"Id":"me","Name":"Alex"}, "ServerId":"main", "AccessToken":"tok-valid"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        // 2. Restore with wrong server ID -> must NOT send token
+        (200, json!({"Id":"different","ServerName":"Stranger"})),
+        // 3. Restore with valid server + valid user
+        (200, json!({"Id":"main","ServerName":"Home Updated"})),
+        (200, json!({"Id":"me","Name":"Alex","ServerId":"main"})),
+        // 4. Restore with revoked 401 -> deletes token from vault
+        (200, json!({"Id":"main","ServerName":"Home Updated"})),
+        (401, json!({})),
+    ]);
+    let server = Server::login(&address, "Alex", "pw").unwrap();
+    let key = VaultKey::new(server.server_id(), server.user_id()).unwrap();
+    vault.save_token(&key, "Alex", server.token()).unwrap();
+
+    let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    store.commit_saved_connection(&server).unwrap();
+    let saved = store.saved_accounts().to_vec();
+
+    // Wrong server ID: unavailable, token kept in vault and never sent on wire.
+    let mismatch = restore_accounts(saved.clone(), vault.clone());
+    assert!(mismatch.connected.is_empty());
+    assert!(mismatch.revoked.is_empty());
+    assert_eq!(mismatch.unavailable.len(), 1);
+    assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-valid"));
+
+    // Valid restore: connects with matching DeviceId and refreshes server name.
+    let ok = restore_accounts(saved.clone(), vault.clone());
+    assert_eq!(ok.connected.len(), 1);
+    assert_eq!(ok.connected[0].name, "Home Updated");
+    assert_eq!(ok.connected[0].device_id(), server.device_id());
+    assert!(store.is_session_saved(&ok.connected[0]));
+    store.refresh_restored(&ok.connected[0]);
+    assert_eq!(store.saved_accounts()[0].server_name, "Home Updated");
+
+    // Revoked token (401): pruned from vault & saved accounts, address still remembered.
+    let mut revoked = restore_accounts(saved.clone(), vault.clone());
+    assert_eq!(vault.len(), 1, "background restore must be read-only");
+    store::clear_rejected(&mut revoked, &saved, vault.as_ref());
+    assert!(revoked.connected.is_empty());
+    assert_eq!(revoked.revoked, vec!["main:me".to_string()]);
+    assert_eq!(vault.len(), 0);
+    store.prune_revoked(&revoked.revoked);
+    assert!(store.saved_accounts().is_empty());
+    assert_eq!(store.remembered_addresses().len(), 1);
+
+    // Corrupt token in vault is deleted and pruned without network traffic.
+    vault.insert_raw(key.clone(), "corrupt token with spaces!".into());
+    let mut corrupt = restore_accounts(saved.clone(), vault.clone());
+    store::clear_rejected(&mut corrupt, &saved, vault.as_ref());
+    assert_eq!(corrupt.revoked, vec!["main:me".to_string()]);
+    assert_eq!(vault.len(), 0);
+
+    let requests = worker.join().unwrap();
+    assert!(requests[2].0.starts_with("GET /base/System/Info/Public "));
+    assert!(!requests[2].0.contains("tok-valid"));
+    assert!(requests[4].0.starts_with("GET /base/Users/Me "));
+    assert!(requests[4].0.contains("tok-valid"));
+    assert!(
+        requests[4]
+            .0
+            .contains(&format!("DeviceId=\"{}\"", server.device_id()))
+    );
+}
+
+#[test]
+fn cancelled_relogin_restores_prior_token_and_failed_delete_keeps_it() {
+    let vault = MemoryVault::new();
+    let (address, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"me","Name":"Alex"},"ServerId":"main","AccessToken":"tok-new"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+    ]);
+    let server = Server::login(&address, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+    let key = VaultKey::new("main", "me").unwrap();
+    vault.save_token(&key, "Alex", "tok-prior").unwrap();
+    for save in [true, false] {
+        let change = TokenChange::apply(&vault, &server, save, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vault.get_raw(&key).as_deref(), save.then_some("tok-new"));
+        change.rollback(&vault).unwrap();
+        assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-prior"));
+    }
+    vault.set_fail_deletes(true);
+    assert!(TokenChange::apply(&vault, &server, false, true).is_err());
+    assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-prior"));
+}
+
+#[test]
+fn logout_filter_targets_only_unsaved_sessions() {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (address, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"saved","Name":"Sam"}, "ServerId":"s1", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"s1","ServerName":"Home"})),
+        (
+            200,
+            json!({"User":{"Id":"temp","Name":"Guest"}, "ServerId":"s1", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"s1","ServerName":"Home"})),
+    ]);
+    let saved_server = Server::login(&address, "Sam", "pw1").unwrap();
+    let unsaved_server = Server::login(&address, "Guest", "pw2").unwrap();
+    worker.join().unwrap();
+
+    let key = VaultKey::new(saved_server.server_id(), saved_server.user_id()).unwrap();
+    vault.save_token(&key, "Sam", saved_server.token()).unwrap();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    store.commit_saved_connection(&saved_server).unwrap();
+    store.commit_unsaved_connection(&unsaved_server).unwrap();
+
+    assert!(store.is_session_saved(&saved_server));
+    assert!(!store.is_session_saved(&unsaved_server));
+
+    // After forgetting the saved account, both sessions become unsaved for logout.
+    vault.delete_token(&key).unwrap();
+    store
+        .remove_accounts_metadata(std::slice::from_ref(&saved_server.id))
+        .unwrap();
+    assert!(!store.is_session_saved(&saved_server));
+    assert!(!store.is_session_saved(&unsaved_server));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn connect_stay_signed_in_restores_on_startup_and_forgets_cleanly(cx: &mut TestAppContext) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (address, worker) = mock_jellyfin(vec![
+        // Initial password sign-in with Stay signed in checked
+        (
+            200,
+            json!({"User":{"Id":"me","Name":"Alex"}, "ServerId":"main", "AccessToken":"tok-persist-9"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        // Initial library load (Items + Resume)
+        (200, json!({"Items":[]})),
+        (200, json!({"Items":[]})),
+        // Startup restore verification (System/Info/Public + Users/Me)
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        (200, json!({"Id":"me","Name":"Alex","ServerId":"main"})),
+        // Restored library load (Items + Resume)
+        (200, json!({"Items":[]})),
+        (200, json!({"Items":[]})),
+        // Second unsaved account added in the same session
+        (
+            200,
+            json!({"User":{"Id":"guest","Name":"Guest"}, "ServerId":"main", "AccessToken":"tok-temp-1"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        // Combined library reload (2 servers x Items + Resume)
+        (200, json!({"Items":[]})),
+        (200, json!({"Items":[]})),
+        (200, json!({"Items":[]})),
+        (200, json!({"Items":[]})),
+        // Quit must log out ONLY the unsaved guest session (never tok-persist-9)
+        (200, json!({})),
+    ]);
+
+    let settle = |vcx: &mut VisualTestContext| {
+        for _ in 0..5 {
+            vcx.run_until_parked();
+            vcx.update(|w, app| w.draw(app).clear(app));
+        }
+    };
+
+    // 1. Sign in with opt-in Stay signed in checked on the Connect screen.
+    {
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        let initial_store = AuthStore::open_at(Some(dir.path()), vault.clone());
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.reset_auth_for_test(initial_store, w, cx);
+                assert!(!v.form.stay_signed_in(cx));
+            });
+        });
+        settle(vcx);
+
+        let checkbox = vcx.debug_bounds("stay-signed-in").unwrap().center();
+        vcx.simulate_click(checkbox, Default::default());
+        settle(vcx);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.form.stay_signed_in(cx));
+                v.form.address.update(cx, |f, cx| f.set_text(&address, cx));
+                v.form.username.update(cx, |f, cx| f.set_text("Alex", cx));
+                v.form
+                    .password
+                    .update(cx, |f, cx| f.set_text("disposable-pw", cx));
+                v.connect(false, w, cx);
+                assert!(v.form.password.read(cx).text().is_empty());
+            });
+        });
+        settle(vcx);
+
+        view.read_with(vcx, |v, _| {
+            assert!(v.page == PageId::Library);
+            assert_eq!(v.library.servers().len(), 1);
+            assert!(v.auth.is_session_saved(&v.library.servers()[0]));
+            assert!(v.auth.unsaved_servers(v.library.servers()).is_empty());
+        });
+        let key = VaultKey::new("main", "me").unwrap();
+        assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-persist-9"));
+        vcx.update(|w, _| w.remove_window());
+    }
+    cx.run_until_parked();
+
+    // 2. Simulate a fresh launch: startup restores the saved session automatically,
+    //    adds an unsaved session, verifies Settings rows, and quits logging out ONLY unsaved.
+    {
+        let restarted_store = AuthStore::open_at(Some(dir.path()), vault.clone());
+        assert_eq!(restarted_store.saved_accounts().len(), 1);
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.reset_auth_for_test(restarted_store, w, cx);
+            });
+        });
+        settle(vcx);
+
+        view.read_with(vcx, |v, _| {
+            assert!(v.page == PageId::Library);
+            assert!(!v.auth.restoring);
+            assert_eq!(v.library.servers().len(), 1);
+            assert!(v.auth.is_session_saved(&v.library.servers()[0]));
+        });
+
+        // Add a second session WITHOUT Stay signed in.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Connect, cx);
+                assert!(!v.form.stay_signed_in(cx));
+                v.form.address.update(cx, |f, cx| f.set_text(&address, cx));
+                v.form.username.update(cx, |f, cx| f.set_text("Guest", cx));
+                v.form
+                    .password
+                    .update(cx, |f, cx| f.set_text("guest-pw", cx));
+                v.connect(false, w, cx);
+            });
+        });
+        settle(vcx);
+
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.library.servers().len(), 2);
+            let unsaved = v.auth.unsaved_servers(v.library.servers());
+            assert_eq!(unsaved.len(), 1);
+            assert_eq!(unsaved[0].id, "main:guest");
+        });
+
+        // Open Settings -> Jellyfin and verify controls are mounted and default off.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+            });
+        });
+        settle(vcx);
+        let tab = vcx.debug_bounds("settings-cat-jellyfin").unwrap().center();
+        vcx.simulate_click(tab, Default::default());
+        settle(vcx);
+        assert!(vcx.debug_bounds("jf-stay-signed-in").is_some());
+        assert!(vcx.debug_bounds("forget-jellyfin-saved").is_some());
+        assert!(vcx.debug_bounds("forget-jellyfin-address").is_some());
+
+        // Vault delete failure must preserve metadata so no secret is orphaned.
+        vault.set_fail_deletes(true);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.forget_saved_account("main:me".into(), true, w, cx);
+            });
+        });
+        settle(vcx);
+        assert_eq!(vault.len(), 1);
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.auth.store.saved_accounts().len(), 1);
+        });
+        vault.set_fail_deletes(false);
+
+        // Quit logs out ONLY the unsaved guest session, keeping Alex's saved token alive.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.prepare_quit(cx));
+            });
+        });
+        settle(vcx);
+        vcx.update(|w, _| w.remove_window());
+    }
+    cx.run_until_parked();
+
+    // 3. Verify forget controls remove vault token & remembered address cleanly.
+    {
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        let store = AuthStore::open_at(Some(dir.path()), vault.clone());
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.auth.store = store;
+                v.sync_jellyfin_settings(w, cx);
+                cx.notify();
+            });
+        });
+        settle(vcx);
+
+        let forget_saved = vcx.debug_bounds("forget-saved-0").unwrap().center();
+        vcx.simulate_click(forget_saved, Default::default());
+        settle(vcx);
+        assert_eq!(vault.len(), 0);
+        view.read_with(vcx, |v, _| {
+            assert!(v.auth.store.saved_accounts().is_empty());
+            assert_eq!(v.auth.store.remembered_addresses().len(), 1);
+        });
+
+        let use_addr = vcx.debug_bounds("use-remembered-0").unwrap().center();
+        vcx.simulate_click(use_addr, Default::default());
+        settle(vcx);
+        assert_eq!(
+            view.read_with(vcx, |v, app| v.form.address.read(app).text().to_owned()),
+            address
+        );
+
+        let forget_addr = vcx.debug_bounds("forget-remembered-0").unwrap().center();
+        vcx.simulate_click(forget_addr, Default::default());
+        settle(vcx);
+        view.read_with(vcx, |v, app| {
+            assert!(v.auth.store.remembered_addresses().is_empty());
+            assert!(v.form.address.read(app).text().is_empty());
+        });
+    }
+
+    let requests = worker.join().unwrap();
+    assert_eq!(requests.len(), 15);
+    assert!(requests[14].0.starts_with("POST /base/Sessions/Logout "));
+    assert!(requests[14].0.contains("tok-temp-1"));
+    assert!(!requests[14].0.contains("tok-persist-9"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn vault_write_failure_keeps_connection_in_memory_and_warns(cx: &mut TestAppContext) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    vault.set_fail_writes(true);
+    let (address, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"me","Name":"Alex"}, "ServerId":"main", "AccessToken":"tok-fail-save"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        (200, json!({"Items":[]})),
+        (200, json!({"Items":[]})),
+    ]);
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    let store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.reset_auth_for_test(store, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, app| w.draw(app).clear(app));
+
+    let checkbox = vcx.debug_bounds("stay-signed-in").unwrap().center();
+    vcx.simulate_click(checkbox, Default::default());
+    vcx.run_until_parked();
+    vcx.update(|w, app| w.draw(app).clear(app));
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.form.address.update(cx, |f, cx| f.set_text(&address, cx));
+            v.form.username.update(cx, |f, cx| f.set_text("Alex", cx));
+            v.form.password.update(cx, |f, cx| f.set_text("pw", cx));
+            v.connect(false, w, cx);
+        });
+    });
+    for _ in 0..5 {
+        vcx.run_until_parked();
+        vcx.update(|w, app| w.draw(app).clear(app));
+    }
+
+    view.read_with(vcx, |v, _| {
+        assert!(v.page == PageId::Library);
+        assert_eq!(v.library.servers().len(), 1);
+        assert!(!v.auth.is_session_saved(&v.library.servers()[0]));
+        assert_eq!(v.auth.store.remembered_addresses().len(), 1);
+        assert!(v.auth.store.saved_accounts().is_empty());
+        assert!(v.error.is_some());
+    });
+    assert_eq!(vault.len(), 0);
+    worker.join().unwrap();
+}

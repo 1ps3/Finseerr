@@ -1,0 +1,148 @@
+//! Opt-in, session-scoped Seerr request updates. No titles in OS notifications.
+use super::*;
+use hik_gpui::backend::system;
+use std::collections::HashMap;
+
+pub(crate) struct Alerts {
+    pub host: Entity<HikToastHost>,
+    task: Option<gpui::Task<()>>,
+    generation: u64,
+}
+impl Alerts {
+    pub fn new(cx: &mut Context<Session>) -> Self {
+        Self {
+            host: cx.new(|_| HikToastHost::new()),
+            task: None,
+            generation: 0,
+        }
+    }
+}
+
+pub(crate) fn requests(data: &serde_json::Value, user: u64) -> Option<Vec<(u64, u8)>> {
+    Some(
+        data["results"]
+            .as_array()?
+            .iter()
+            .take(50)
+            .filter_map(|r| {
+                if r["requestedBy"]["id"].as_u64() != Some(user) {
+                    return None;
+                }
+                let status = r["status"].as_u64()?;
+                let id = r["id"].as_u64()?;
+                (id > 0 && (1..=5).contains(&status)).then_some((id, status as u8))
+            })
+            .collect(),
+    )
+}
+
+#[derive(Default)]
+struct History {
+    known: HashMap<u64, u8>,
+    initialized: bool,
+}
+impl History {
+    fn diff(&mut self, rows: Vec<(u64, u8)>) -> Vec<String> {
+        let mut messages = vec![];
+        for (id, status) in rows {
+            let old = self.known.insert(id, status);
+            if !self.initialized || old == Some(status) {
+                continue;
+            }
+            let label = match status {
+                1 => "pending",
+                2 => "approved",
+                3 => "declined",
+                4 => "failed",
+                5 => "completed",
+                _ => continue,
+            };
+            messages.push(format!("Seerr request #{id} · {label}"));
+        }
+        self.initialized = true;
+        if self.known.len() > 250 {
+            let mut ids: Vec<_> = self.known.keys().copied().collect();
+            ids.sort_unstable();
+            self.known.retain(|id, _| *id >= ids[ids.len() - 200]);
+        }
+        messages
+    }
+}
+impl Session {
+    pub(crate) fn refresh_alerts(&mut self, cx: &mut Context<Self>) {
+        self.alerts.task = None;
+        self.alerts.generation += 1;
+        if !self.preferences.snapshot().request_notifications || self.catalog.connections.is_empty()
+        {
+            return;
+        }
+        let generation = self.alerts.generation;
+        let clients = self
+            .catalog
+            .connections
+            .iter()
+            .map(|c| c.client.clone())
+            .collect::<Vec<_>>();
+        let executor = cx.background_executor().clone();
+        self.alerts.task = Some(cx.spawn(async move |weak, cx| {
+            let mut history = HashMap::new();
+            loop {
+                let mut notes = Vec::new();
+                for client in &clients {
+                    let scope = client.rating_scope;
+                    let api = client.clone();
+                    if let Ok(rows) = executor.spawn(async move { api.recent_requests() }).await {
+                        notes.extend(
+                            history
+                                .entry(scope)
+                                .or_insert_with(History::default)
+                                .diff(rows),
+                        );
+                    }
+                }
+                if !notes.is_empty() {
+                    let message = if notes.len() == 1 {
+                        notes.remove(0)
+                    } else {
+                        format!("{} Seerr requests updated", notes.len())
+                    };
+                    let _ = weak.update(cx, |v, cx| {
+                        if v.quitting || generation != v.alerts.generation {
+                            return;
+                        }
+                        if system::resident(cx) && system::notify(TITLE, &message, cx).is_ok() {
+                            return;
+                        }
+                        v.alerts.host.update(cx, |h, cx| {
+                            h.push_with_options(
+                                Some("requests".into()),
+                                message,
+                                ToastTone::Neutral,
+                                6000,
+                                cx,
+                            )
+                        });
+                    });
+                }
+                executor.timer(Duration::from_secs(120)).await;
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn request_alerts_ignore_other_accounts_and_seed_quietly() {
+        let rows=requests(&json!({"results":[{"id":5,"requestedBy":{"id":4},"status":1},{"id":8,"requestedBy":{"id":7},"status":2},{"id":99,"status":4}]}),4).unwrap();
+        assert_eq!(rows, vec![(5, 1)]);
+        let mut h = History::default();
+        assert!(h.diff(rows).is_empty());
+        assert_eq!(h.diff(vec![(5, 2)]), ["Seerr request #5 · approved"]);
+        assert!(h.diff(vec![(5, 2)]).is_empty());
+        assert_eq!(h.diff(vec![(5, 5)]), ["Seerr request #5 · completed"]);
+        assert!(requests(&json!({}), 4).is_none());
+    }
+}

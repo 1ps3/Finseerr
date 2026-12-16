@@ -1,0 +1,23 @@
+/target/
+/app/target/
+/.hik-new-*/
+*.pdb
+.DS_Store
+
+# HIK is provisioned separately. Keep both full copies and rollback data local.
+/kit/
+/scripts/distribution/macos-ui/hik.patch
+/scripts/distribution/macos-ui/switch_hik.py
+
+# Local planning, build inputs and signing material
+/DESIGN-SYSTEM.md
+/app/DESIGN-SYSTEM.md
+/app/AGENTS.md
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.pem
+*.mobileprovision
+__pycache__/

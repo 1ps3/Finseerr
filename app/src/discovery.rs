@@ -1,0 +1,740 @@
+//! Native Discovery. Remote catalogue and Jellyfin library scope are independent.
+use super::*;
+use crate::{details::Art, seerr::discovery::Item};
+use data::{Entry, Key, ROWS, Shelf};
+use filters::Controls;
+pub(crate) use filters::Filters;
+use std::collections::{HashMap, HashSet, VecDeque};
+mod bracket;
+mod data;
+mod deck;
+mod dropdown;
+mod filters;
+mod genre;
+mod results;
+mod search;
+mod showdown;
+#[cfg(test)]
+mod tests;
+mod time_machine;
+mod ui;
+
+type Position = (usize, usize);
+type Offset = gpui::Point<gpui::Pixels>;
+pub struct Discovery {
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) scroll: gpui::ScrollHandle,
+    menu: dropdown::FilterMenu,
+    deck: deck::Deck,
+    showdown: Option<showdown::Showdown>,
+    machine: time_machine::TimeMachine,
+    pub(super) search: Entity<HikSearch>,
+    query: String,
+    search_job: Option<gpui::Task<()>>,
+    search_note: Option<&'static str>,
+    pub nav: Entity<HikSegmentedControl>,
+    jelly: Entity<HikSelect>,
+    seerr: Entity<HikSelect>,
+    controls: Controls,
+    local_controls: Controls,
+    pub(super) local_filters: Filters,
+    pub(super) local_editing: bool,
+    applied: Filters,
+    editing: bool,
+    rows: Vec<Shelf>,
+    loading: HashSet<usize>,
+    scope: Vec<String>,
+    indexes: HashMap<String, Arc<jellyfin::DiscoveryIndex>>,
+    page: u32,
+    results: results::Windowed,
+    focused: Option<Position>,
+    focus: HashMap<Position, (FocusHandle, gpui::Subscription)>,
+    pub offset: Offset,
+    pub spun: Option<Key>,
+    hovering: bool,
+    paused: bool,
+    images: HashMap<Art, artwork::Artwork>,
+    requested: HashSet<Art>,
+    pending: VecDeque<Art>,
+    workers: usize,
+}
+impl Discovery {
+    pub fn new(
+        shell: &HikAppShell<Session>,
+        window: &mut Window,
+        cx: &mut Context<Session>,
+    ) -> Self {
+        let nav = cx.new(|cx| {
+            HikSegmentedControl::new(
+                "destinations",
+                "Browse",
+                [
+                    ("library", "Library"),
+                    ("discovery", "Discovery"),
+                    ("tickets", "Ticket Book"),
+                    ("player", "Player"),
+                ]
+                .into_iter()
+                .map(|(id, label)| SegmentedItem {
+                    id: id.into(),
+                    label: label.into(),
+                    elem_id: format!("nav-{id}").into(),
+                    width: None,
+                })
+                .collect(),
+                "library",
+                cx,
+            )
+            .toolbar(true)
+        });
+        cx.subscribe_in(&nav, window, |v, _, e: &SegmentedChanged, w, cx| {
+            if v.page == PageId::Player && e.id.as_ref() != "player" {
+                v.pause_for_browsing();
+            }
+            match (v.page, e.id.as_ref()) {
+                (
+                    PageId::Library
+                    | PageId::Discovery
+                    | PageId::Details
+                    | PageId::Series
+                    | PageId::Tickets,
+                    "player",
+                ) => {
+                    if v.page == PageId::Discovery {
+                        v.discovery.offset = v.discovery.scroll.offset();
+                    }
+                    v.details.clear(cx);
+                    v.enter_player_tab(w, cx);
+                }
+                (
+                    PageId::Library
+                    | PageId::Details
+                    | PageId::Series
+                    | PageId::Tickets
+                    | PageId::Player,
+                    "discovery",
+                ) => {
+                    v.details.clear(cx);
+                    v.return_discovery(w, cx);
+                }
+                (
+                    PageId::Discovery
+                    | PageId::Details
+                    | PageId::Series
+                    | PageId::Tickets
+                    | PageId::Player,
+                    "library",
+                ) => {
+                    if v.page == PageId::Discovery {
+                        v.discovery.offset = v.discovery.scroll.offset();
+                    }
+                    v.details.clear(cx);
+                    v.go(PageId::Library, cx);
+                    v.library_return(w, cx);
+                }
+                (
+                    PageId::Discovery
+                    | PageId::Library
+                    | PageId::Details
+                    | PageId::Series
+                    | PageId::Player,
+                    "tickets",
+                ) => {
+                    if v.page == PageId::Discovery {
+                        v.discovery.offset = v.discovery.scroll.offset();
+                    }
+                    v.details.clear(cx);
+                    v.go(PageId::Tickets, cx);
+                    w.focus(&v.shell.focus_handle(cx), cx);
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        let mut picker = |id: &'static str, label: &'static str| {
+            cx.new(|cx| {
+                HikSelect::new(id, label, SelectState::new(vec![], 0), shell.overlays(), cx)
+            })
+        };
+        let jelly = picker("discovery-jellyfin", "Jellyfin libraries");
+        let seerr = picker("discovery-seerr", "Discovery catalogue");
+        cx.subscribe_in(&jelly, window, |v, _, _: &SelectChanged, w, cx| {
+            if v.page == PageId::Discovery {
+                v.fetch_discovery(1, false, w, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&seerr, window, |v, _, e: &SelectChanged, w, cx| {
+            if v.page == PageId::Discovery
+                && let Ok(idx) = e.0.value.parse::<usize>()
+                && idx < v.catalog.connections.len()
+            {
+                v.catalog.active = idx;
+                v.fetch_discovery(1, false, w, cx);
+            }
+        })
+        .detach();
+        let search = Self::search_input(window, cx);
+        Self {
+            scroll: gpui::ScrollHandle::new(),
+            height: 630.,
+            menu: dropdown::FilterMenu::new(cx),
+            deck: deck::Deck::default(),
+            showdown: None,
+            machine: time_machine::TimeMachine::new(window, cx),
+            search,
+            query: String::new(),
+            search_job: None,
+            search_note: None,
+            width: 580.,
+            nav,
+            jelly,
+            seerr,
+            controls: Controls::new(shell, cx),
+            applied: Filters::default(),
+            editing: false,
+            local_controls: Controls::new(shell, cx),
+            local_filters: Filters::default(),
+            local_editing: false,
+            rows: vec![],
+            loading: HashSet::new(),
+            scope: vec![],
+            indexes: HashMap::new(),
+            page: 1,
+            results: Default::default(),
+            focused: None,
+            focus: HashMap::new(),
+            offset: Default::default(),
+            spun: None,
+            hovering: false,
+            paused: false,
+            images: HashMap::new(),
+            requested: HashSet::new(),
+            pending: VecDeque::new(),
+            workers: 0,
+        }
+    }
+    pub(super) fn dismiss_filters(&mut self) {
+        self.results.fetching = false;
+        self.local_editing = false;
+        self.editing = false;
+        self.search_job = None;
+        if self.search_note == Some("Searching…") {
+            self.search_note = None;
+        }
+    }
+    pub(super) fn invalidate_connections(&mut self, cx: &mut App) {
+        self.indexes.clear();
+        self.invalidate(cx);
+    }
+    fn grid(&self) -> bool {
+        self.applied.active() || !self.query.is_empty()
+    }
+    pub fn invalidate(&mut self, cx: &mut App) {
+        self.showdown = None;
+        self.results = Default::default();
+        self.deck = deck::Deck::default();
+        self.scroll.set_offset(Default::default());
+        self.search_note = None;
+        self.rows.clear();
+        self.loading.clear();
+        for (_, image) in self.images.drain() {
+            image.release(cx);
+        }
+        self.focus.clear();
+        self.focused = None;
+        self.spun = None;
+        self.hovering = false;
+        self.offset = Default::default();
+        self.reset_jobs();
+    }
+    fn reset_jobs(&mut self) {
+        self.pending.clear();
+        self.requested.clear();
+        self.workers = 0;
+    }
+    fn entry(&self, (row, i): Position) -> Option<&Entry> {
+        self.rows.get(row)?.entries.get(i)
+    }
+    pub(crate) fn rating_id(&self) -> Option<u64> {
+        let c = &self.entry(self.focused?)?.item.credit;
+        (!c.tv).then_some(c.tmdb)
+    }
+    pub(super) fn spotlight_titles(
+        &self,
+    ) -> impl Iterator<Item = (Position, &crate::seerr::Credit)> {
+        self.rows.iter().enumerate().flat_map(|(row, shelf)| {
+            shelf
+                .entries
+                .iter()
+                .enumerate()
+                .map(move |(i, entry)| ((row, i), &entry.item.credit))
+        })
+    }
+    fn artwork(&self, art: Option<Art>) -> Option<&artwork::Artwork> {
+        self.images.get(&art?)
+    }
+    fn image(&self, art: Option<Art>) -> Option<Arc<gpui::RenderImage>> {
+        self.artwork(art).map(|a| a.image.clone())
+    }
+}
+impl Session {
+    pub fn browsing_discovery(&self, cx: &App) -> bool {
+        self.discovery.nav.read(cx).selected() == "discovery"
+    }
+
+    pub fn return_discovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.go(PageId::Discovery, cx);
+        let servers = self.library.servers();
+        let scope = servers.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        let mut items = vec![SelectItem::new("all", "All Jellyfin servers")];
+        items.extend(
+            servers
+                .iter()
+                .enumerate()
+                .map(|(i, s)| SelectItem::new(i.to_string(), s.name.clone())),
+        );
+        self.discovery.jelly.update(cx, |s, cx| {
+            s.replace_items(items, w, cx)
+                .expect("unique Jellyfin indices");
+            if s.selected().is_none() {
+                s.set_by_value("all", cx);
+            }
+        });
+        let active = self.catalog.active.to_string();
+        let catalogs = self
+            .catalog
+            .connections
+            .iter()
+            .enumerate()
+            .map(|(i, c)| SelectItem::new(i.to_string(), c.label.clone()))
+            .collect();
+        self.discovery.seerr.update(cx, |s, cx| {
+            s.replace_items(catalogs, w, cx)
+                .expect("unique Seerr indices");
+            s.set_by_value(&active, cx);
+        });
+        if scope != self.discovery.scope {
+            self.discovery.invalidate_connections(cx);
+            self.discovery.scope = scope;
+        }
+        self.discovery.spun = None;
+        if self.discovery.rows.is_empty() || !self.discovery.loading.is_empty() {
+            self.fetch_discovery(1, false, w, cx);
+        } else {
+            self.discovery.scroll.set_offset(self.discovery.offset);
+            self.discovery.hovering = false;
+            self.discovery.reset_jobs();
+            self.discovery_art(cx);
+            self.rotate_feature(w, cx);
+        }
+        if let Some((focus, _)) = self
+            .discovery
+            .focused
+            .and_then(|p| self.discovery.focus.get(&p))
+        {
+            w.focus(focus, cx);
+        } else {
+            w.focus(&self.shell.focus_handle(cx), cx);
+        }
+    }
+
+    fn apply_filters(&mut self, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page == PageId::Library {
+            let filters = match self.discovery.local_controls.read(cx) {
+                Ok(f) => f,
+                Err(e) => return self.fail(e, cx),
+            };
+            self.discovery.local_editing = false;
+            self.discovery.local_filters = filters;
+            self.load(0, w, cx);
+            return;
+        }
+        let mut filters = match self.discovery.controls.read(cx) {
+            Ok(f) => f,
+            Err(e) => return self.fail(e, cx),
+        };
+        self.discovery.machine.constrain(&mut filters);
+        if spin && filters.kind == "tv" {
+            return self.fail(
+                "Surprise Me picks movies. Choose Movies or Movies & TV.",
+                cx,
+            );
+        }
+        self.discovery.editing = false;
+        if spin
+            && self.discovery.applied == filters
+            && self.discovery.loading.is_empty()
+            && !self.discovery.rows.is_empty()
+        {
+            self.spin(w, cx);
+            return;
+        }
+        self.discovery.applied = filters;
+        self.fetch_discovery(1, spin, w, cx);
+    }
+
+    fn fetch_discovery(&mut self, page: u32, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.go(PageId::Discovery, cx);
+        self.discovery.invalidate(cx);
+        let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
+            return;
+        };
+        self.discovery.page = page;
+        let epoch = self.epoch;
+        let accounts = self.discovery_accounts(cx);
+        let filters = self.discovery.applied.clone();
+        self.discovery.query = self.discovery.search.read(cx).text().trim().to_owned();
+        let n = if self.discovery.grid() { 1 } else { ROWS.len() };
+        self.discovery.rows = ROWS.iter().take(n).map(|name| Shelf::empty(name)).collect();
+        self.discovery.loading = (0..n).collect();
+        self.rotate_feature(w, cx);
+        // Two request lanes keep the first rows usable while the rest arrive.
+        for lane in 0..n.min(2) {
+            let query = self.discovery.query.clone();
+            let accounts = accounts.clone();
+            let client = client.clone();
+            let filters = filters.clone();
+            let executor = cx.background_executor().clone();
+            cx.spawn_in(w, async move |this, cx| {
+                for index in (lane..n).step_by(2) {
+                    let query = query.clone();
+                    let accounts = accounts.clone();
+                    let client = client.clone();
+                    let filters = filters.clone();
+                    let result = executor
+                        .spawn(async move {
+                            if query.is_empty() && !filters.active() {
+                                data::fetch(index, page, &filters, &client, &accounts)
+                                    .map(|r| (r, page))
+                            } else {
+                                data::batch(&query, page, &filters, &client, &accounts)
+                            }
+                        })
+                        .await;
+                    let keep = cx
+                        .update(|w, cx| {
+                            this.update(cx, |v, cx| {
+                                if v.epoch != epoch {
+                                    return false;
+                                }
+                                v.discovery.loading.remove(&index);
+                                match result {
+                                    Ok((row, last)) => {
+                                        v.discovery.rows[index] = row;
+                                        v.discovery.page = last;
+                                    }
+                                    Err(e) => v.discovery.rows[index].note = Some(e),
+                                }
+                                v.mount_discovery_row(index, w, cx);
+                                if spin && v.discovery.loading.is_empty() {
+                                    v.spin(w, cx);
+                                }
+                                cx.notify();
+                                v.epoch == epoch
+                            })
+                            .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn mount_discovery_row(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let d = &mut self.discovery;
+        let range = if d.grid() {
+            d.result_range()
+        } else {
+            0..d.rows[index].entries.len()
+        };
+        if d.grid() {
+            d.focus.retain(|pos, (handle, _)| {
+                range.contains(&pos.1) || d.focused == Some(*pos) || handle.is_focused(w)
+            });
+        }
+        for i in range {
+            let pos = (index, i);
+            if d.focus.contains_key(&pos) {
+                continue;
+            }
+            let focus = cx.focus_handle().tab_stop(true);
+            let sub = cx.on_focus(&focus, w, move |v, _, cx| v.preview_discovery(pos, cx));
+            d.focus.insert(pos, (focus, sub));
+        }
+        if d.focused.is_none() && d.deck.current == index && !d.rows[index].entries.is_empty() {
+            d.focused = Some((index, 0));
+        }
+        self.discovery_art(cx);
+    }
+
+    fn preview_discovery(&mut self, pos: Position, cx: &mut Context<Self>) {
+        if self.discovery.showdown.is_some() {
+            self.preview_contender(pos, cx);
+            return;
+        }
+        if self.page == PageId::Discovery
+            && self.discovery.entry(pos).is_some()
+            && self.discovery.deck.current == pos.0
+        {
+            self.discovery.focused = Some(pos);
+            self.discovery.deck.selection[pos.0] = pos.1;
+            self.discovery_art(cx);
+            cx.notify();
+        }
+    }
+    pub(crate) fn discovery_art(&mut self, cx: &mut Context<Self>) {
+        let d = &mut self.discovery;
+        let mut artwork = Vec::new();
+        if let Some(game) = &d.showdown {
+            artwork.extend(
+                game.visible()
+                    .into_iter()
+                    .filter_map(|pos| d.entry(pos)?.poster()),
+            );
+        }
+        let grid = d.grid();
+        let (columns, _) = d.card_layout();
+        let index = d.deck.current;
+        if !grid {
+            artwork.extend(
+                d.hero_position(index)
+                    .and_then(|pos| d.entry(pos))
+                    .and_then(Entry::banner),
+            );
+        }
+        for (i, row) in d.rows.iter().enumerate() {
+            if !grid && i != index {
+                continue;
+            }
+            let (start, limit) = if grid {
+                let range = d.result_range();
+                (range.start, range.len())
+            } else {
+                (
+                    row.start.min(row.entries.len().saturating_sub(columns)),
+                    columns,
+                )
+            };
+            artwork.extend(
+                row.entries
+                    .iter()
+                    .skip(start)
+                    .take(limit)
+                    .filter_map(Entry::poster),
+            );
+        }
+        if !grid {
+            // Prepare the nearby artwork without decoding whole offscreen shelves.
+            for neighbor in [index.checked_add(1), index.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .filter(|i| *i < ROWS.len())
+            {
+                artwork.extend(
+                    d.hero_position(neighbor)
+                        .and_then(|pos| d.entry(pos))
+                        .and_then(Entry::banner),
+                );
+            }
+        }
+        artwork.extend(
+            d.focused
+                .and_then(|pos| d.entry(pos))
+                .and_then(Entry::poster),
+        );
+        if d.images.len() > artwork.len() + columns + 5 {
+            let keep: HashSet<_> = artwork.iter().collect();
+            d.images.retain(|key, image| {
+                if keep.contains(key) {
+                    return true;
+                }
+                image.release(cx);
+                d.requested.remove(key);
+                false
+            });
+        }
+        for old in d.pending.drain(..) {
+            d.requested.remove(&old);
+        }
+        for art in artwork {
+            if !d.images.contains_key(&art) && d.requested.insert(art.clone()) {
+                d.pending.push_back(art);
+            }
+        }
+        let epoch = self.epoch;
+        let servers = Arc::new(self.library.servers());
+        let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
+            return;
+        };
+        while self.discovery.workers < 3 && !self.discovery.pending.is_empty() {
+            self.discovery.workers += 1;
+            let servers = servers.clone();
+            let client = client.clone();
+            let executor = cx.background_executor().clone();
+            let renderer = cx.svg_renderer();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let Some(art) = this
+                        .update(cx, |v, _| {
+                            if v.epoch != epoch {
+                                return None;
+                            }
+                            let art = v.discovery.pending.pop_front();
+                            if art.is_none() {
+                                v.discovery.workers -= 1;
+                            }
+                            art
+                        })
+                        .ok()
+                        .flatten()
+                    else {
+                        return;
+                    };
+                    let servers = servers.clone();
+                    let client = client.clone();
+                    let key = art.clone();
+                    let renderer = renderer.clone();
+                    if let Some(image) = executor
+                        .spawn(async move { key.fetch(&servers, Some(&client), renderer) })
+                        .await
+                    {
+                        let _ = this.update(cx, |v, cx| {
+                            if v.epoch == epoch {
+                                v.discovery.images.insert(art, image);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+    fn rotate_feature(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.discovery.grid() || HikUiState::snapshot(cx).reduced_motion {
+            return;
+        }
+        let epoch = self.epoch;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(w, async move |this, cx| {
+            loop {
+                executor.timer(Duration::from_secs(15)).await;
+                if !cx
+                    .update(|w, cx| {
+                        this.update(cx, |v, cx| {
+                            if v.epoch != epoch || v.page != PageId::Discovery {
+                                return false;
+                            }
+                            let d = &v.discovery;
+                            if !d.hovering
+                                && d.showdown.is_none()
+                                && !v.reel.active()
+                                && !d.paused
+                                && !v.preferences.snapshot().disable_rotation
+                                && !d.editing
+                                && w.is_window_active()
+                                && w.is_visible()
+                                && !HikUiState::snapshot(cx).reduced_motion
+                                && v.shell.overlays().top(cx).is_none()
+                                && d.deck.hovered.is_none()
+                                && !d.search.focus_handle(cx).is_focused(w)
+                            {
+                                v.advance(1, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn advance(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let index = self.discovery.deck.current;
+        let Some(row) = self.discovery.rows.get(index) else {
+            return;
+        };
+        let n = row.entries.len();
+        if n > 1 {
+            let next = (self.discovery.deck.selection[index] as isize + delta)
+                .rem_euclid(n as isize) as usize;
+            let (columns, _) = self.discovery.card_layout();
+            if next < row.start || next >= row.start + columns {
+                self.discovery.rows[index].start =
+                    (next / columns * columns).min(n.saturating_sub(columns));
+            }
+            self.preview_discovery((index, next), cx);
+        }
+    }
+    pub(super) fn open_discovery_entry(
+        &mut self,
+        pos: Position,
+        spin: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.discovery.entry(pos) else {
+            return;
+        };
+        let (id, tv) = entry.key();
+        let local = entry.owned.clone();
+        if self.page == PageId::Discovery {
+            self.discovery.offset = self.discovery.scroll.offset();
+        }
+        self.discovery.spun = spin.then_some((id, tv));
+        self.discovery.focused = Some(pos);
+        self.open_pick(id, tv, local, w, cx);
+    }
+    pub fn can_spin_again(&self) -> bool {
+        !data::candidates(
+            &self.discovery.rows,
+            &self.discovery.applied,
+            self.discovery.spun,
+        )
+        .is_empty()
+    }
+    pub fn spin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let options = data::candidates(
+            &self.discovery.rows,
+            &self.discovery.applied,
+            self.discovery.spun,
+        );
+        if options.is_empty() {
+            return self.fail(
+                "No matching movies here. Try more results or adjust your filters.",
+                cx,
+            );
+        }
+        let i = (uuid::Uuid::new_v4().as_u128() % options.len() as u128) as usize;
+        self.open_discovery_entry(options[i], true, w, cx);
+    }
+    fn discovery_play(&mut self, pos: Position, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.discovery.entry(pos) else {
+            return;
+        };
+        let Some((i, m)) = entry.owned.clone().filter(|(_, m)| !m.series) else {
+            return self.open_discovery_entry(pos, false, w, cx);
+        };
+        let image = self.discovery.artwork(entry.poster()).cloned();
+        if self.page == PageId::Discovery {
+            self.discovery.offset = self.discovery.scroll.offset();
+        }
+        let server = self.library.servers()[i].clone();
+        self.run(
+            w,
+            cx,
+            move || server.movie_details(&m),
+            move |v, info, w, cx| v.play_detail(i, info.movie, image, w, cx),
+        );
+    }
+}

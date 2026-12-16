@@ -1,0 +1,195 @@
+--- a/app/src/platform.rs
++++ b/app/src/platform.rs
+@@ -2,6 +2,19 @@
+ use gpui::{App, Window, px, size};
+ use hik_gpui::backend::{lifecycle::Lifecycle, system};
+ use std::io;
++
++// macOS can enter either fullscreen mode through native window controls.
++pub fn fullscreen(window: &Window) -> bool {
++    window.is_fullscreen() || window.is_simple_fullscreen()
++}
++
++pub fn toggle_fullscreen(window: &mut Window) {
++    if window.is_simple_fullscreen() {
++        window.toggle_simple_fullscreen();
++    } else {
++        window.toggle_fullscreen();
++    }
++}
+ 
+ #[cfg(windows)]
+ pub use windows::{register_main_window, show_existing};
+--- a/app/src/main.rs
++++ b/app/src/main.rs
+@@ -539,8 +539,8 @@
+     }
+ 
+     fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+-        if self.page == PageId::Player && window.is_fullscreen() {
+-            window.toggle_fullscreen();
++        if self.page == PageId::Player && crate::platform::fullscreen(window) {
++            crate::platform::toggle_fullscreen(window);
+         }
+         self.form.erase_password(cx);
+         self.form.pair = None;
+@@ -583,7 +583,7 @@
+         let displayed = self.displayed_page();
+         self.refresh_ratings(displayed, window, cx);
+         if displayed == PageId::Player
+-            && window.is_fullscreen()
++            && crate::platform::fullscreen(window)
+             && !compact
+             && !self.quitting
+         {
+--- a/app/src/watch.rs
++++ b/app/src/watch.rs
+@@ -452,9 +452,9 @@
+         if cinema
+             && options.fullscreen
+             && !self.shell.is_compact()
+-            && !w.is_fullscreen()
++            && !crate::platform::fullscreen(w)
+         {
+-            w.toggle_fullscreen();
++            crate::platform::toggle_fullscreen(w);
+         }
+         self.prepare_screening(server, movie, art, options, cinema, cx);
+         let watch = &mut self.watch;
+@@ -853,7 +853,7 @@
+                 .child(volume)
+                 .child(self.playback_options_button(cx));
+         }
+-        let fullscreen = w.is_fullscreen();
++        let fullscreen = crate::platform::fullscreen(w);
+         let expand = Transport::new(
+             "fullscreen",
+             if fullscreen {
+@@ -869,7 +869,7 @@
+         )
+         .on_click(cx.listener(|v, _, w, cx| {
+             v.watch.show();
+-            w.toggle_fullscreen();
++            crate::platform::toggle_fullscreen(w);
+             cx.notify();
+         }));
+         let prev = watch.chapter(false);
+@@ -988,7 +988,7 @@
+             || watch.seek.read(cx).dragging()
+             || watch.volume.read(cx).dragging()
+             || (HikUiState::snapshot(cx).focus_ring_visible && watch.area.contains_focused(w, cx));
+-        let inset_player = !compact && !w.is_fullscreen();
++        let inset_player = !compact && !crate::platform::fullscreen(w);
+         let mut video = div()
+             .id("cinema-player")
+             .debug_selector(|| "cinema-player".into())
+--- a/app/src/watch/shortcuts.rs
++++ b/app/src/watch/shortcuts.rs
+@@ -584,8 +584,9 @@
+             }
+             AppShortcut::Compact => {
+                 if top.is_some()
+-                    || w.is_fullscreen()
+-                    || w.is_simple_fullscreen()
++                    // On macOS HIK leaves the Space and waits for AppKit to
++                    // settle before saving the normal window size.
++                    || (!cfg!(target_os = "macos") && crate::platform::fullscreen(w))
+                     || !self.shell.available(ShellAction::Compact, cx)
+                 {
+                     return false;
+@@ -753,9 +754,9 @@
+     ) -> bool {
+         match action {
+             PlayerShortcut::Escape => {
+-                if w.is_fullscreen() {
++                if crate::platform::fullscreen(w) {
+                     self.watch.show();
+-                    w.toggle_fullscreen();
++                    crate::platform::toggle_fullscreen(w);
+                     cx.notify();
+                 } else {
+                     self.back_to_library(w, cx);
+@@ -774,7 +775,7 @@
+                     return false;
+                 }
+                 self.watch.show();
+-                w.toggle_fullscreen();
++                crate::platform::toggle_fullscreen(w);
+                 cx.notify();
+             }
+             PlayerShortcut::ToggleStats => {
+--- a/app/src/watch/retry.rs
++++ b/app/src/watch/retry.rs
+@@ -821,8 +821,8 @@
+             return false;
+         }
+         match event.keystroke.key.as_str() {
+-            "escape" if w.is_fullscreen() => {
+-                w.toggle_fullscreen();
++            "escape" if crate::platform::fullscreen(w) => {
++                crate::platform::toggle_fullscreen(w);
+                 cx.stop_propagation();
+             }
+             "escape" => {
+@@ -830,7 +830,7 @@
+                 cx.stop_propagation();
+             }
+             "f" if !self.shell.is_compact() && !event.is_held => {
+-                w.toggle_fullscreen();
++                crate::platform::toggle_fullscreen(w);
+                 cx.stop_propagation();
+             }
+             _ => {}
+@@ -1890,7 +1890,7 @@
+             .when(compact, |el| el.pt(px(42.)).pb(px(8.)).px(px(12.)))
+             .when(!compact, |el| el.p(px(20.)))
+             .child(card)
+-            .when(compact && !w.is_fullscreen(), |el| {
++            .when(compact && !crate::platform::fullscreen(w), |el| {
+                 el.child(
+                     self.shell
+                         .compact_drag_area()
+--- a/app/src/watch/caption.rs
++++ b/app/src/watch/caption.rs
+@@ -1037,7 +1037,7 @@
+             geometry.get(),
+             window.viewport_size().height.as_f32(),
+             self.compact,
+-            window.is_fullscreen(),
++            crate::platform::fullscreen(window),
+         );
+         let font_px = font_size_px(container_h, self.scale, self.compact);
+         let font_size = px(font_px);
+--- a/app/src/watch/screening.rs
++++ b/app/src/watch/screening.rs
+@@ -646,7 +646,7 @@
+                     cx,
+                 ));
+         }
+-        if compact && !w.is_fullscreen() {
++        if compact && !crate::platform::fullscreen(w) {
+             layer = layer.child(
+                 self.shell
+                     .compact_drag_area()
+--- a/app/src/watch/screening/preparation.rs
++++ b/app/src/watch/screening/preparation.rs
+@@ -374,7 +374,7 @@
+         if let Some(banner) = self.screening_error_banner(cx) {
+             layer = layer.child(banner);
+         }
+-        if compact && !w.is_fullscreen() {
++        if compact && !crate::platform::fullscreen(w) {
+             layer = layer.child(
+                 self.shell
+                     .compact_drag_area()
+--- a/app/src/watch/reel.rs
++++ b/app/src/watch/reel.rs
+@@ -709,7 +709,7 @@
+             .flex_col()
+             .on_key_down(cx.listener(Self::reel_key))
+             .child(body)
+-            .when(!compact && !w.is_fullscreen(), |panel| {
++            .when(!compact && !crate::platform::fullscreen(w), |panel| {
+                 panel.child(self.watch.corner_mask(t.bg_canvas))
+             });
+         if let Some(focus) = &self.reel.focus {

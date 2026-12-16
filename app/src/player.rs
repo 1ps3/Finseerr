@@ -1,0 +1,1602 @@
+//! One libmpv core per movie. Neither playback nor teardown blocks the GPUI thread.
+mod matte;
+mod stats;
+mod tracks;
+use reqwest::{
+    blocking::{Client, Response},
+    header, redirect,
+};
+#[cfg(test)]
+pub use stats::{AudioCodec, DisplayOutput, HwDec, SourceHdr};
+pub use stats::{Telemetry, VideoCodec};
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    io::Read,
+    ptr::{self, null_mut},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+pub(crate) use tracks::prepare_subtitle;
+pub use tracks::{Track, Tracks};
+
+pub struct Frame {
+    pub active_aspect: f32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub frame: Option<Frame>,
+    pub position: f64,
+    pub duration: f64,
+    /// False until the server honours a byte-range request.
+    pub seekable: bool,
+    pub paused: bool,
+    pub buffering: bool,
+    pub ended: bool,
+    pub error: Option<String>,
+    pub aspect: f64,
+    pub stats: Option<Telemetry>,
+    pub tracks: Arc<Tracks>,
+}
+
+enum Command {
+    Toggle,
+    Pause,
+    Resume,
+    FrameStep(bool),
+    Seek(f64),
+    Volume(f64),
+    SelectSubtitle(Option<i64>),
+    SelectAudio(i64),
+    Speed(f64),
+    SubtitleDelay(f64),
+    AudioDelay(f64),
+    LevelAudio,
+    BoxedSubtitles(bool),
+    AddSubtitle(tracks::PreparedSubtitle),
+    Stop,
+}
+pub struct Player {
+    surface: Arc<Surface>,
+    commands: mpsc::Sender<Command>,
+    worker: thread::Thread,
+    latest: Arc<Mutex<Snapshot>>,
+}
+
+enum Media {
+    Movie {
+        url: String,
+        authorization: String,
+        hold: bool,
+        timeline: (f64, f64),
+    },
+    Trailer(crate::trailers::Trailer),
+}
+impl Player {
+    pub fn open(url: String, authorization: String, start_seconds: f64) -> Self {
+        Self::launch(
+            Media::Movie {
+                url,
+                authorization,
+                hold: false,
+                timeline: (0., 0.),
+            },
+            start_seconds,
+        )
+    }
+    pub fn progressive(url: String, authorization: String, offset: f64, duration: f64) -> Self {
+        Self::launch(
+            Media::Movie {
+                url,
+                authorization,
+                hold: false,
+                timeline: (offset, duration),
+            },
+            0.,
+        )
+    }
+    pub fn prepared(url: String, authorization: String, duration: f64) -> Self {
+        Self::launch(
+            Media::Movie {
+                url,
+                authorization,
+                hold: true,
+                timeline: (0., duration),
+            },
+            0.,
+        )
+    }
+    pub fn trailer(video: crate::trailers::Trailer) -> Self {
+        Self::launch(Media::Trailer(video), 0.)
+    }
+    fn launch(media: Media, start_seconds: f64) -> Self {
+        let (commands, rx) = mpsc::channel();
+        let start = if start_seconds.is_finite() {
+            start_seconds.clamp(0., 1e8)
+        } else {
+            0.
+        };
+        let latest = Arc::new(Mutex::new(Snapshot {
+            position: start,
+            aspect: 16. / 9.,
+            buffering: true,
+            ..Default::default()
+        }));
+        let state = latest.clone();
+        let surface = Arc::new(Surface::default());
+        let render_surface = surface.clone();
+        let worker = thread::spawn(move || {
+            if let Err(message) = play(media, start, rx, &state, &render_surface) {
+                let mut state = state.lock().unwrap();
+                state.error = Some(message.into());
+                state.buffering = false;
+            }
+        })
+        .thread()
+        .clone();
+        Self {
+            surface,
+            commands,
+            worker,
+            latest,
+        }
+    }
+    pub fn detect_bars(&self, enabled: bool) {
+        self.surface.detect_bars.store(enabled, Ordering::Relaxed);
+    }
+    pub fn set_stats_enabled(&self, enabled: bool) {
+        if self.surface.stats_enabled.swap(enabled, Ordering::AcqRel) == enabled {
+            return;
+        }
+        if !enabled {
+            self.latest.lock().unwrap().stats = None;
+        }
+        self.worker.unpark();
+    }
+    fn send(&self, command: Command) {
+        if self.commands.send(command).is_ok() {
+            self.worker.unpark();
+        }
+    }
+    pub fn toggle(&self) {
+        self.send(Command::Toggle);
+    }
+    pub fn pause(&self) {
+        self.send(Command::Pause);
+    }
+    pub fn resume(&self) {
+        self.send(Command::Resume);
+    }
+    pub fn frame_step(&self, forward: bool) {
+        self.send(Command::FrameStep(forward));
+    }
+    pub fn seek(&self, seconds: f64) {
+        if seconds.is_finite() {
+            self.send(Command::Seek(seconds.max(0.)));
+        }
+    }
+    pub fn volume(&self, percent: f64) {
+        if percent.is_finite() {
+            self.send(Command::Volume(percent.clamp(0., 100.)));
+        }
+    }
+    pub fn select_subtitle(&self, id: Option<i64>) {
+        match id {
+            None => self.send(Command::SelectSubtitle(None)),
+            Some(id) => {
+                if let Some(id) = tracks::sanitize_track_id(id) {
+                    self.send(Command::SelectSubtitle(Some(id)));
+                }
+            }
+        }
+    }
+    pub fn select_audio(&self, id: i64) {
+        if let Some(id) = tracks::sanitize_track_id(id) {
+            self.send(Command::SelectAudio(id));
+        }
+    }
+    pub fn speed(&self, speed: f64) {
+        if let Some(speed) = tracks::sanitize_speed(speed) {
+            self.send(Command::Speed(speed));
+        }
+    }
+    pub fn level_audio(&self) {
+        self.send(Command::LevelAudio);
+    }
+    pub fn audio_delay(&self, seconds: f64) {
+        if seconds.is_finite() {
+            self.send(Command::AudioDelay(seconds.clamp(-2., 2.)));
+        }
+    }
+    pub fn subtitle_delay(&self, seconds: f64) {
+        if let Some(seconds) = tracks::sanitize_delay(seconds) {
+            self.send(Command::SubtitleDelay(seconds));
+        }
+    }
+    pub fn boxed_subtitles(&self, boxed: bool) {
+        self.send(Command::BoxedSubtitles(boxed));
+    }
+    pub fn attach_subtitle(&self, prepared: tracks::PreparedSubtitle) {
+        self.send(Command::AddSubtitle(prepared));
+    }
+    #[cfg(test)]
+    pub fn add_subtitle(&self, label: String, language: String, bytes: Vec<u8>) {
+        if let Some(prepared) = tracks::prepare_subtitle(label, language, bytes) {
+            self.send(Command::AddSubtitle(prepared));
+        }
+    }
+    pub fn poll(&self) -> Snapshot {
+        let mut s = self.latest.lock().unwrap();
+        Snapshot {
+            frame: s.frame.take(),
+            error: s.error.clone(),
+            tracks: Arc::clone(&s.tracks),
+            ..*s
+        }
+    }
+}
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.send(Command::Stop);
+    }
+}
+
+// libmpv 0.42 client.h, render.h and stream_cb.h. The library outlives
+// the core and the separate render worker.
+type Ptr = *mut c_void;
+type Text = *const c_char;
+type Wake = extern "C" fn(Ptr);
+type Open = unsafe extern "C" fn(Ptr, Text, *mut StreamInfo) -> i32;
+#[repr(C)]
+struct Event {
+    id: i32,
+    error: i32,
+    userdata: u64,
+    data: Ptr,
+}
+#[repr(C)]
+struct Param(i32, Ptr);
+#[repr(C)]
+struct StreamInfo {
+    cookie: Ptr,
+    read: unsafe extern "C" fn(Ptr, *mut u8, u64) -> i64,
+    seek: unsafe extern "C" fn(Ptr, i64) -> i64,
+    size: unsafe extern "C" fn(Ptr) -> i64,
+    close: unsafe extern "C" fn(Ptr),
+    cancel: unsafe extern "C" fn(Ptr),
+}
+type Result<T> = std::result::Result<T, &'static str>;
+macro_rules! mpv_api {
+    ($($name:ident : ($($arg:ty),*) $(-> $ret:ty)?),* $(,)?) => {
+        struct Api {
+            $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            _library: libloading::Library,
+        }
+        impl Api {
+            fn load() -> Result<&'static Self> {
+                // Pin the verified library, never just its path. A failed
+                // extraction or load can be retried on the next playback.
+                static API: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
+                if let Some(api) = API.get() { return Ok(api); }
+                let api = Self::open_library()?;
+                Ok(API.get_or_init(|| api))
+            }
+            fn open_library() -> Result<Self> {
+                let file = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.2.dylib" };
+                #[cfg(all(windows,portable))]
+                let path = crate::portable::player().map_err(|_| "Could not prepare FinSeerr's player. Check available space in Local AppData.")?;
+                #[cfg(not(all(windows,portable)))]
+                let path = std::env::current_exe().map_err(|_| "Cannot locate FinSeerr.")?.with_file_name(file);
+                #[cfg(all(windows,portable))]
+                let _ = file;
+                // SAFETY: load the app-local libmpv distribution using its C ABI.
+                unsafe {
+                    let library = libloading::Library::new(path).map_err(|_| "The native player could not load. Check the FinSeerr package.")?;
+                    Ok(Self {
+                        $($name: *library.get(concat!("mpv_", stringify!($name)).as_bytes()).map_err(|_| "This copy of libmpv is incompatible.")?,)*
+                        _library: library,
+                    })
+                }
+            }
+        }
+    };
+}
+mpv_api! {
+    create: () -> Ptr,
+    initialize: (Ptr) -> i32,
+    terminate_destroy: (Ptr),
+    set_option_string: (Ptr,Text,Text) -> i32,
+    get_property: (Ptr,Text,i32,Ptr) -> i32,
+    observe_property: (Ptr,u64,Text,i32) -> i32,
+    unobserve_property: (Ptr,u64) -> i32,
+    free: (Ptr),
+    command: (Ptr,*const Text) -> i32,
+    wait_event: (Ptr,f64) -> *const Event,
+    set_wakeup_callback: (Ptr, Wake, Ptr),
+    stream_cb_add_ro: (Ptr,Text,Ptr,Open) -> i32,
+    render_context_create: (*mut Ptr,Ptr,*mut Param) -> i32,
+    render_context_set_update_callback: (Ptr,Wake,Ptr),
+    render_context_update: (Ptr) -> u64,
+    render_context_render: (Ptr,*mut Param) -> i32,
+    render_context_free: (Ptr),
+}
+struct Core<'a> {
+    api: &'a Api,
+    handle: Ptr,
+}
+impl Drop for Core<'_> {
+    fn drop(&mut self) {
+        // SAFETY: unique ownership, including partial initialization. Termination
+        // synchronously retires every stream callback before Source is dropped.
+        unsafe {
+            (self.api.terminate_destroy)(self.handle);
+        }
+    }
+}
+extern "C" fn wake(data: Ptr) {
+    // SAFETY: thread remains alive until the core is fully destroyed.
+    unsafe { (&*data.cast::<thread::Thread>()).unpark() }
+}
+impl Core<'_> {
+    fn command(&self, args: &[&CStr]) -> bool {
+        let mut list: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
+        list.push(ptr::null());
+        unsafe { (self.api.command)(self.handle, list.as_ptr()) >= 0 }
+    }
+    fn observe(&self, id: u64, name: &CStr) -> bool {
+        // MPV_FORMAT_NONE
+        unsafe { (self.api.observe_property)(self.handle, id, name.as_ptr(), 0) >= 0 }
+    }
+    fn unobserve(&self, id: u64) -> bool {
+        unsafe { (self.api.unobserve_property)(self.handle, id) >= 0 }
+    }
+    fn number(&self, name: &CStr) -> Option<f64> {
+        let mut value = 0f64;
+        // MPV_FORMAT_DOUBLE
+        let status = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                5,
+                ptr::from_mut(&mut value).cast(),
+            )
+        };
+        (status >= 0 && value.is_finite() && value >= 0.).then_some(value)
+    }
+    fn flag(&self, name: &CStr) -> bool {
+        let mut value = 0i32;
+        // MPV_FORMAT_FLAG
+        unsafe {
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                3,
+                ptr::from_mut(&mut value).cast(),
+            ) >= 0
+                && value != 0
+        }
+    }
+    fn signed_number(&self, name: &CStr) -> Option<f64> {
+        let mut value = 0f64;
+        // MPV_FORMAT_DOUBLE
+        let status = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                5,
+                ptr::from_mut(&mut value).cast(),
+            )
+        };
+        (status >= 0 && value.is_finite()).then_some(value)
+    }
+    fn count(&self, name: &CStr) -> Option<u64> {
+        let mut value = 0i64;
+        // MPV_FORMAT_INT64
+        let status = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                4,
+                ptr::from_mut(&mut value).cast(),
+            )
+        };
+        if status >= 0 {
+            u64::try_from(value).ok()
+        } else {
+            None
+        }
+    }
+    fn with_text<T>(&self, name: &CStr, parse: impl FnOnce(&str) -> T) -> Option<T> {
+        struct MpvText<'a>(&'a Api, *mut c_char);
+        impl Drop for MpvText<'_> {
+            fn drop(&mut self) {
+                // SAFETY: libmpv allocated this string for MPV_FORMAT_STRING.
+                unsafe {
+                    (self.0.free)(self.1.cast());
+                }
+            }
+        }
+        let mut raw: *mut c_char = null_mut();
+        // MPV_FORMAT_STRING
+        let status = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                1,
+                ptr::from_mut(&mut raw).cast(),
+            )
+        };
+        if status < 0 || raw.is_null() {
+            return None;
+        }
+        let guard = MpvText(self.api, raw);
+        // SAFETY: libmpv guarantees a NUL-terminated string until mpv_free on drop.
+        unsafe { CStr::from_ptr(guard.1) }.to_str().ok().map(parse)
+    }
+}
+/// The original curtain cue is an in-memory WAV. A separate audio-only core
+/// never touches Jellyfin credentials, the video surface or playback reports.
+pub(crate) fn play_intro(cue: &CStr, stopped: &AtomicBool) -> Result<()> {
+    const FAILED: &str = "Cannot play the cinema introduction.";
+    let api = Api::load()?;
+    let worker = thread::current();
+    // SAFETY: Core owns this handle and tears down callbacks before the
+    // worker goes out of scope, just like the feature player below.
+    let handle = unsafe { (api.create)() };
+    if handle.is_null() {
+        return Err(FAILED);
+    }
+    let core = Core { api, handle };
+    for (key, val) in [
+        (c"config", c"no"),
+        (c"terminal", c"no"),
+        (c"load-scripts", c"no"),
+        (c"ytdl", c"no"),
+        (c"vid", c"no"),
+        (c"sub-auto", c"no"),
+        (c"audio-file-auto", c"no"),
+        #[cfg(test)]
+        (c"ao", c"null"),
+    ] {
+        if unsafe { (api.set_option_string)(handle, key.as_ptr(), val.as_ptr()) } < 0 {
+            return Err(FAILED);
+        }
+    }
+    unsafe {
+        if (api.initialize)(handle) < 0 {
+            return Err(FAILED);
+        }
+        (api.set_wakeup_callback)(handle, wake, ptr::from_ref(&worker).cast_mut().cast());
+    }
+    if stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if !core.command(&[c"loadfile", cue]) {
+        return Err(FAILED);
+    }
+    let mut loaded = false;
+    while !stopped.load(Ordering::Acquire) {
+        // SAFETY: the borrowed event lasts until the next wait_event call.
+        let event = unsafe { &*(api.wait_event)(handle, 0.) };
+        match event.id {
+            0 => thread::park(),
+            1 => return Err(FAILED),
+            7 => {
+                // MPV_EVENT_END_FILE, with MPV_END_FILE_REASON_EOF.
+                return if loaded
+                    && !event.data.is_null()
+                    && unsafe { *event.data.cast::<i32>() } == 0
+                {
+                    Ok(())
+                } else {
+                    Err(FAILED)
+                };
+            }
+            8 => loaded = true, // MPV_EVENT_FILE_LOADED
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct Renderer<'a> {
+    api: &'a Api,
+    renderer: Ptr,
+}
+// SAFETY: libmpv permits moving the software renderer between threads,
+// provided that only one thread at a time makes render calls. It is never
+// shared. The controller cannot wait on a renderer that needs a client call.
+unsafe impl Send for Renderer<'_> {}
+impl Drop for Renderer<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.render_context_free)(self.renderer);
+        }
+    }
+}
+#[derive(Default)]
+struct Surface {
+    detect_bars: AtomicBool,
+    stats_enabled: AtomicBool,
+    dimensions: Mutex<Option<(u32, u32)>>,
+    rendered: AtomicBool,
+    stop: AtomicBool,
+}
+impl Renderer<'_> {
+    fn run(self, surface: &Surface, state: &Mutex<Snapshot>) -> Result<()> {
+        let worker = thread::current();
+        // Drop the context before the wake callback's thread pointer expires.
+        let renderer = self;
+        unsafe {
+            (renderer.api.render_context_set_update_callback)(
+                renderer.renderer,
+                wake,
+                ptr::from_ref(&worker).cast_mut().cast(),
+            );
+        }
+        let mut detector = matte::Detector::default();
+        while !surface.stop.load(Ordering::Acquire) {
+            // Wait for the controller to publish the native display dimensions.
+            let dimensions = *surface.dimensions.lock().unwrap();
+            if let Some((w, h)) = dimensions
+                && unsafe { (renderer.api.render_context_update)(renderer.renderer) } & 1 != 0
+            {
+                let mut frame = renderer.draw(w, h)?;
+                if surface.detect_bars.load(Ordering::Relaxed) {
+                    frame.active_aspect = detector.active_aspect(w, h, &frame.pixels);
+                } else {
+                    detector = Default::default();
+                }
+                let mut s = state.lock().unwrap();
+                s.aspect = frame.width as f64 / frame.height as f64;
+                s.frame = Some(frame);
+                surface.rendered.store(true, Ordering::Release);
+            }
+            thread::park();
+        }
+        Ok(())
+    }
+    fn draw(&self, width: u32, height: u32) -> Result<Frame> {
+        let mut size = [width as i32, height as i32];
+        let mut stride = 4 * width as usize;
+        let mut pixels = vec![0u8; stride * height as usize];
+        if pixels.as_ptr().align_offset(4) != 0 {
+            return Err("Video surface alignment failed.");
+        }
+        // SW_SIZE, SW_FORMAT, SW_STRIDE and SW_POINTER. The pointers remain
+        // valid through the synchronous render call, including the last row.
+        let mut params = [
+            Param(17, size.as_mut_ptr().cast()),
+            Param(18, c"bgr0".as_ptr().cast_mut().cast()),
+            Param(19, ptr::from_mut(&mut stride).cast()),
+            Param(20, pixels.as_mut_ptr().cast()),
+            Param(0, null_mut()),
+        ];
+        if unsafe { (self.api.render_context_render)(self.renderer, params.as_mut_ptr()) } < 0 {
+            return Err("Cannot render this video.");
+        }
+        // bgr0's last byte is unspecified. GPUI wants opaque BGRA.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        Ok(Frame {
+            active_aspect: width as f32 / height as f32,
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
+fn play(
+    media: Media,
+    start: f64,
+    commands: mpsc::Receiver<Command>,
+    state: &Mutex<Snapshot>,
+    surface: &Surface,
+) -> Result<()> {
+    let api = Api::load()?;
+    let subtitles = tracks::SubtitleStore::default();
+    let mut trailer = None;
+    let source = match media {
+        Media::Movie {
+            url,
+            authorization,
+            hold,
+            timeline,
+        } => {
+            let mut s = Source::new(url, authorization, start > 0.)?;
+            s.hold = hold;
+            s.timeline = timeline;
+            Some(s)
+        }
+        Media::Trailer(t) => {
+            trailer = Some(t);
+            None
+        }
+    };
+    let worker = thread::current();
+    let thread_ptr = ptr::from_ref(&worker).cast_mut().cast();
+    let handle = unsafe { (api.create)() };
+    const INIT: &str = "Cannot initialise the native player.";
+    if handle.is_null() {
+        return Err(INIT);
+    }
+    let core = Core { api, handle };
+    let mut context = null_mut();
+    let offset = CString::new(format!("{start:.3}")).unwrap();
+    for (key, val) in [
+        (c"config", c"no"),
+        (c"terminal", c"no"),
+        (c"load-scripts", c"no"),
+        (c"ytdl", c"no"),
+        (c"sub-auto", c"no"),
+        (c"audio-file-auto", c"no"),
+        (c"vo", c"libmpv"),
+        (c"hwdec", c"auto-safe"),
+        (c"cache", c"yes"),
+        (c"alang", c"eng,en"),
+        (c"sid", c"no"),
+        (c"start", &offset),
+    ] {
+        if unsafe { (api.set_option_string)(handle, key.as_ptr(), val.as_ptr()) } < 0 {
+            return Err(INIT);
+        }
+    }
+    let mut target = c"finseerr://video".to_owned();
+    if source.as_ref().is_some_and(|s| s.hold)
+        && unsafe { (api.set_option_string)(handle, c"pause".as_ptr(), c"yes".as_ptr()) } < 0
+    {
+        return Err(INIT);
+    }
+    if let Some(t) = trailer {
+        // A preview core never registers the private Jellyfin stream callback.
+        target = CString::new(t.url).map_err(|_| INIT)?;
+        // mpv's audio-files option is a platform-delimited path list, even for URLs.
+        let audio = t.audio.map(|s| {
+            if cfg!(windows) {
+                s.replace(';', r"\;")
+            } else {
+                s.replace(':', r"\:")
+            }
+        });
+        for (name, value) in [
+            (c"audio-files", audio),
+            (c"user-agent", t.user_agent),
+            (c"network-timeout", Some("12".into())),
+        ] {
+            if let Some(value) = value {
+                let value = CString::new(value).map_err(|_| INIT)?;
+                if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
+                    return Err(INIT);
+                }
+            }
+        }
+    }
+    let mut params = [
+        Param(1, c"sw".as_ptr().cast_mut().cast()),
+        Param(0, null_mut()),
+    ];
+    // SAFETY: worker, subtitles and source stay in this scope until after Core::drop.
+    unsafe {
+        if (api.initialize)(handle) < 0
+            || source.as_ref().is_some_and(|source| {
+                (api.stream_cb_add_ro)(
+                    handle,
+                    c"finseerr".as_ptr(),
+                    ptr::from_ref(source).cast_mut().cast(),
+                    open_stream,
+                ) < 0
+            })
+            || (api.stream_cb_add_ro)(
+                handle,
+                c"finseerr-sub".as_ptr(),
+                ptr::from_ref(&subtitles).cast_mut().cast(),
+                tracks::open_subtitle_stream,
+            ) < 0
+            || (api.render_context_create)(&mut context, handle, params.as_mut_ptr()) < 0
+        {
+            return Err(INIT);
+        }
+        (api.set_wakeup_callback)(handle, wake, thread_ptr);
+    }
+    let renderer = Renderer {
+        api,
+        renderer: context,
+    };
+    thread::scope(|scope| {
+        let thread = scope.spawn(|| renderer.run(surface, state));
+        let result = control(
+            &core,
+            commands,
+            state,
+            source.as_ref(),
+            &subtitles,
+            &target,
+            surface,
+            &thread,
+        );
+        surface.stop.store(true, Ordering::Release);
+        thread.thread().unpark();
+        thread.join().map_err(|_| "The video renderer stopped.")??;
+        result
+    })
+}
+enum StatsUpdate {
+    Keep,
+    Clear,
+    Set(Telemetry),
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep renderer and subtitle callback lifetimes scoped to the native playback worker"
+)]
+fn control(
+    core: &Core,
+    commands: mpsc::Receiver<Command>,
+    state: &Mutex<Snapshot>,
+    source: Option<&Source>,
+    subtitles: &tracks::SubtitleStore,
+    target_url: &CStr,
+    surface: &Surface,
+    renderer: &thread::ScopedJoinHandle<Result<()>>,
+) -> Result<()> {
+    const FAILED: &str = "Cannot play this copy. Check your connection or choose another source.";
+    let (offset, total) = source.map_or((0., 0.), |s| s.timeline);
+    let mut tracker = tracks::Tracker::new();
+    tracker.timeline_offset = offset;
+    tracker.attach(core);
+    if !core.command(&[c"loadfile", target_url]) {
+        return Err(FAILED);
+    }
+    let mut configure = true;
+    let mut sampler = stats::Sampler::default();
+    loop {
+        if renderer.is_finished() {
+            return Err(FAILED);
+        }
+        // Collapse drag updates to avoid queuing a decoder seek at every
+        // intermediate position while the user is still moving the slider.
+        let mut target = None;
+        let mut speed_target = None;
+        let mut delay_target = None;
+        for command in commands.try_iter() {
+            match command {
+                Command::Stop => return Ok(()),
+                Command::Toggle => {
+                    core.command(&[c"cycle", c"pause"]);
+                }
+                Command::Pause => {
+                    core.command(&[c"set", c"pause", c"yes"]);
+                }
+                Command::Resume => {
+                    core.command(&[c"set", c"pause", c"no"]);
+                }
+                Command::FrameStep(forward) => {
+                    if core.flag(c"pause") && (forward || source.is_some_and(Source::seekable)) {
+                        core.command(&[if forward {
+                            c"frame-step"
+                        } else {
+                            c"frame-back-step"
+                        }]);
+                        tracker.mark_text_dirty();
+                    }
+                }
+                Command::Seek(s) => target = Some(s),
+                Command::Volume(v) => {
+                    core.command(&[c"set", c"volume", &CString::new(v.to_string()).unwrap()]);
+                }
+                Command::SelectSubtitle(id) => tracker.select_subtitle(core, id),
+                Command::SelectAudio(id) => {
+                    if tracker.select_audio(core, id) {
+                        sampler.invalidate();
+                    }
+                }
+                Command::Speed(speed) => speed_target = Some(speed),
+                Command::SubtitleDelay(seconds) => delay_target = Some(seconds),
+                Command::LevelAudio => {
+                    core.command(&[c"af",c"set",c"lavfi=[acompressor=threshold=0.125:ratio=3:attack=15:release=250:makeup=2,alimiter=limit=0.95:level=false:latency=true]"]);
+                }
+                Command::AudioDelay(seconds) => {
+                    if let Ok(value) = CString::new(format!("{seconds:.3}")) {
+                        core.command(&[c"set", c"audio-delay", &value]);
+                    }
+                }
+                Command::BoxedSubtitles(boxed) => tracker.set_boxed(core, boxed),
+                Command::AddSubtitle(sub) => tracker.add_subtitle(core, subtitles, sub),
+            }
+        }
+        if let Some(speed) = speed_target {
+            tracker.set_speed(core, speed);
+        }
+        if let Some(seconds) = delay_target {
+            tracker.set_delay(core, seconds);
+        }
+        if let Some(s) = target
+            && offset == 0.
+            && source.is_some_and(Source::seekable)
+        {
+            core.command(&[
+                c"seek",
+                &CString::new(format!("{s:.3}")).unwrap(),
+                c"absolute+exact",
+            ]);
+            sampler.invalidate();
+            tracker.mark_text_dirty();
+        }
+        loop {
+            // SAFETY: event data belongs to this handle until the next wait.
+            let event = unsafe { &*(core.api.wait_event)(core.handle, 0.) };
+            match event.id {
+                0 => break,
+                7 => {
+                    // MPV_EVENT_END_FILE, reason is the first i32.
+                    if source.is_some_and(Source::resume_blocked) {
+                        return Err(
+                            "This server doesn’t support byte ranges, so FinSeerr can’t resume this copy. Your saved position is unchanged.",
+                        );
+                    }
+                    if event.data.is_null()
+                        || unsafe { *event.data.cast::<i32>() } != 0
+                        || source.is_some_and(|s| s.failed.load(Ordering::Acquire))
+                        || !surface.rendered.load(Ordering::Acquire)
+                    {
+                        return Err(FAILED);
+                    }
+                    let mut s = state.lock().unwrap();
+                    // A chunked transcode can close cleanly when its upstream
+                    // encoder fails. Keep the last real frame for recovery.
+                    if source.is_some_and(|source| !source.seekable())
+                        && premature_eof(s.position, total)
+                    {
+                        return Err(FAILED);
+                    }
+                    s.ended = true;
+                    s.buffering = false;
+                    if s.duration > 0. {
+                        s.position = s.duration;
+                    }
+                    return Ok(());
+                }
+                8 => {
+                    // MPV_EVENT_FILE_LOADED
+                    tracker.on_file_loaded(core, subtitles);
+                    sampler.invalidate();
+                }
+                17 => {
+                    configure = true; // MPV_EVENT_VIDEO_RECONFIG
+                    sampler.invalidate();
+                }
+                18 => {
+                    // MPV_EVENT_AUDIO_RECONFIG
+                    tracker.mark_tracks_dirty();
+                    sampler.invalidate();
+                }
+                20 | 21 => {
+                    // MPV_EVENT_SEEK | MPV_EVENT_PLAYBACK_RESTART
+                    tracker.mark_text_dirty();
+                }
+                22 => {
+                    // MPV_EVENT_PROPERTY_CHANGE
+                    tracker.on_property_change(event.userdata);
+                }
+                24 => {
+                    // MPV_EVENT_QUEUE_OVERFLOW
+                    tracker.on_queue_overflow();
+                }
+                _ => {}
+            }
+        }
+        if configure
+            && let (Some(w), Some(h)) = (core.number(c"dwidth"), core.number(c"dheight"))
+            && w > 0.
+            && h > 0.
+        {
+            let scale = (3840. / w).min(2160. / h).min(1.);
+            *surface.dimensions.lock().unwrap() = Some((
+                (w * scale).round().max(1.) as u32,
+                (h * scale).round().max(1.) as u32,
+            ));
+            configure = false;
+            renderer.thread().unpark();
+        }
+        let position = core.number(c"time-pos");
+        let duration = core.number(c"duration");
+        let paused = core.flag(c"pause");
+        let rendered = surface.rendered.load(Ordering::Acquire);
+        let paused_for_cache = rendered && core.flag(c"paused-for-cache");
+        let buffering = !rendered || paused_for_cache;
+        let stats_update = if surface.stats_enabled.load(Ordering::Acquire) {
+            if sampler.sample_due(Instant::now()) {
+                StatsUpdate::Set(stats::sample(core, position, rendered, paused_for_cache))
+            } else {
+                StatsUpdate::Keep
+            }
+        } else if sampler.reset_if_active() {
+            StatsUpdate::Clear
+        } else {
+            StatsUpdate::Keep
+        };
+        let tracks_update = tracker.refresh(core);
+        {
+            let mut s = state.lock().unwrap();
+            s.seekable = offset == 0. && source.is_some_and(Source::seekable);
+            if let Some(p) = position {
+                s.position = p + offset;
+            }
+            if total > offset {
+                s.duration = total;
+            } else if let Some(d) = duration {
+                s.duration = d + offset;
+            }
+            s.paused = paused;
+            s.buffering = buffering;
+            match stats_update {
+                StatsUpdate::Set(telemetry) if surface.stats_enabled.load(Ordering::Acquire) => {
+                    s.stats = Some(telemetry);
+                }
+                StatsUpdate::Clear | StatsUpdate::Set(_) => {
+                    s.stats = None;
+                }
+                StatsUpdate::Keep => {}
+            }
+            if let Some(tracks) = tracks_update {
+                s.tracks = tracks;
+            }
+        }
+        // Render and event callbacks wake us immediately. A delayed first
+        // frame is never treated as a failure, even with a zero-length cache.
+        if paused && !buffering {
+            thread::park();
+        } else {
+            thread::park_timeout(Duration::from_millis(150));
+        }
+    }
+}
+
+fn premature_eof(position: f64, duration: f64) -> bool {
+    duration > 0. && duration - position > (duration * 0.05).clamp(15., 120.)
+}
+
+#[test]
+fn interrupted_conversion_preserves_progress_before_credits() {
+    assert!(premature_eof(6., 7200.));
+    assert!(premature_eof(3606., 7200.));
+    assert!(!premature_eof(7198., 7200.));
+    assert!(!premature_eof(0., 0.));
+}
+
+// The URL and token stay in the HTTP client. mpv receives only finseerr://video.
+// Redirects, embedded playlist entries and external subtitles cannot inherit
+// the Jellyfin header. reqwest timeouts apply to individual blocked reads.
+#[derive(Clone)]
+struct Source {
+    url: String,
+    authorization: String,
+    client: Client,
+    failed: Arc<AtomicBool>,
+    supports_range: Arc<OnceLock<bool>>,
+    resuming: bool,
+    hold: bool,
+    timeline: (f64, f64),
+}
+impl Source {
+    fn new(url: String, authorization: String, resuming: bool) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(7))
+            .tcp_keepalive(Duration::from_secs(30))
+            // The blocking client applies this separately to each blocked read.
+            .timeout(Duration::from_secs(20))
+            .redirect(redirect::Policy::none())
+            .build()
+            .map_err(|_| "Cannot start the video connection.")?;
+        Ok(Self {
+            url,
+            authorization,
+            client,
+            failed: Arc::default(),
+            supports_range: Arc::default(),
+            resuming,
+            timeline: (0., 0.),
+            hold: false,
+        })
+    }
+    fn seekable(&self) -> bool {
+        self.supports_range.get() == Some(&true)
+    }
+    fn resume_blocked(&self) -> bool {
+        self.resuming && self.supports_range.get() == Some(&false)
+    }
+    fn range(&self, offset: u64) -> Option<(Response, Option<u64>, bool)> {
+        let response = self
+            .client
+            .get(&self.url)
+            .header(header::AUTHORIZATION, &self.authorization)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, format!("bytes={offset}-"))
+            .send()
+            .ok()?;
+        match response.status().as_u16() {
+            200 if offset == 0 => {
+                let length = response.content_length();
+                Some((response, length, false))
+            }
+            206 => {
+                let content = response
+                    .headers()
+                    .get(header::CONTENT_RANGE)?
+                    .to_str()
+                    .ok()?;
+                let (range, total) = content.strip_prefix("bytes ")?.split_once('/')?;
+                let (first, last) = range.split_once('-')?;
+                let length = total.parse::<u64>().ok()?;
+                if first.parse::<u64>().ok()? != offset
+                    || last.parse::<u64>().ok()?.checked_add(1)? != length
+                    || offset >= length
+                    || length > i64::MAX as u64
+                {
+                    return None;
+                }
+                Some((response, Some(length), true))
+            }
+            _ => None,
+        }
+    }
+}
+struct Stream {
+    source: Source,
+    cancelled: AtomicBool,
+    length: Option<u64>,
+    seekable: bool,
+    cursor: Mutex<Cursor>,
+}
+struct Cursor {
+    response: Option<Response>,
+    position: u64,
+}
+
+// SAFETY: libmpv calls open with the registered Source and writable StreamInfo.
+// Each success transfers a unique Box to mpv until close. The cancel callback
+// may race a blocking read, so it touches only the atomic flag.
+unsafe extern "C" fn open_stream(data: Ptr, uri: Text, info: *mut StreamInfo) -> i32 {
+    let source = unsafe { &*data.cast::<Source>() };
+    if unsafe { CStr::from_ptr(uri) } != c"finseerr://video" {
+        return -13;
+    }
+    let Some((response, length, seekable)) = source.range(0) else {
+        return -13;
+    };
+    // Fail before handing a non-seekable body to libmpv on Resume. Otherwise
+    // playback can silently restart at zero and overwrite the saved position.
+    if *source.supports_range.get_or_init(|| seekable) != seekable || source.resume_blocked() {
+        return -13;
+    }
+    let stream = Box::new(Stream {
+        source: source.clone(),
+        cancelled: AtomicBool::new(false),
+        length,
+        seekable,
+        cursor: Mutex::new(Cursor {
+            response: Some(response),
+            position: 0,
+        }),
+    });
+    unsafe {
+        info.write(StreamInfo {
+            cookie: Box::into_raw(stream).cast(),
+            read: read_stream,
+            seek: seek_stream,
+            size: stream_size,
+            close: close_stream,
+            cancel: cancel_stream,
+        });
+    }
+    0
+}
+unsafe extern "C" fn read_stream(data: Ptr, buffer: *mut u8, size: u64) -> i64 {
+    let stream = unsafe { &*data.cast::<Stream>() };
+    if stream.cancelled.load(Ordering::Relaxed) {
+        return -1;
+    }
+    let Ok(mut cursor) = stream.cursor.lock() else {
+        return -1;
+    };
+    if size == 0 || stream.length == Some(cursor.position) {
+        return 0;
+    }
+    // mpv supplies writable, potentially uninitialized storage. Read::read
+    // requires an initialized slice, even for short reads.
+    let len = size.min(128 * 1024) as usize;
+    let bytes = unsafe {
+        ptr::write_bytes(buffer, 0, len);
+        std::slice::from_raw_parts_mut(buffer, len)
+    };
+    // Only retry the exact unread offset of a known-length, seekable stream.
+    // Replaying earlier bytes would corrupt the decoder's input. A recovered
+    // interruption must not turn a later real EOF into a playback error.
+    const RETRIES: usize = 2;
+    for attempt in 0..=RETRIES {
+        if stream.cancelled.load(Ordering::Relaxed) || stream.source.failed.load(Ordering::Acquire)
+        {
+            return -1;
+        }
+        if cursor.response.is_none() {
+            cursor.response = stream
+                .source
+                .range(cursor.position)
+                .filter(|(_, len, ranges)| *ranges && *len == stream.length)
+                .map(|(body, ..)| body);
+        }
+        if stream.cancelled.load(Ordering::Relaxed) {
+            return -1;
+        }
+        let count = cursor.response.as_mut().and_then(|r| r.read(bytes).ok());
+        if stream.cancelled.load(Ordering::Relaxed) {
+            return -1;
+        }
+        if let Some(n) = count
+            && (n > 0 || stream.length.is_none())
+        {
+            cursor.position += n as u64;
+            return n as i64;
+        }
+        cursor.response = None;
+        if !stream.seekable || attempt == RETRIES {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100 << attempt));
+    }
+    stream.source.failed.store(true, Ordering::Release);
+    -1
+}
+unsafe extern "C" fn seek_stream(data: Ptr, offset: i64) -> i64 {
+    let stream = unsafe { &*data.cast::<Stream>() };
+    if !stream.seekable {
+        return -18;
+    }
+    if offset < 0
+        || stream.length.is_some_and(|len| offset as u64 > len)
+        || stream.cancelled.load(Ordering::Relaxed)
+    {
+        return -20;
+    }
+    let Ok(mut cursor) = stream.cursor.lock() else {
+        return -20;
+    };
+    if cursor.position != offset as u64 {
+        cursor.position = offset as u64;
+        cursor.response = None;
+    }
+    offset
+}
+unsafe extern "C" fn stream_size(data: Ptr) -> i64 {
+    unsafe { &*data.cast::<Stream>() }
+        .length
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(-18)
+}
+unsafe extern "C" fn cancel_stream(data: Ptr) {
+    unsafe { &*data.cast::<Stream>() }
+        .cancelled
+        .store(true, Ordering::Relaxed);
+}
+unsafe extern "C" fn close_stream(data: Ptr) {
+    unsafe {
+        drop(Box::from_raw(data.cast::<Stream>()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
+    fn wait(player: &Player, done: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let start = Instant::now();
+        loop {
+            let s = player.poll();
+            if done(&s) {
+                return s;
+            }
+            assert!(
+                s.error.is_none() && !s.ended && start.elapsed() < Duration::from_secs(10),
+                "Position {} duration {} paused {} ended {} error {:?}",
+                s.position,
+                s.duration,
+                s.paused,
+                s.ended,
+                s.error
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn reject_redirect_and_incorrect_range() {
+        for status in [
+            "302 Found\r\nLocation: /next",
+            "206 Partial Content\r\nContent-Range: bytes 0-2/3",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let source = Source::new(
+                format!("http://{}/stream", listener.local_addr().unwrap()),
+                "test".into(),
+                false,
+            )
+            .unwrap();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: 3\r\nConnection: close\r\n\r\nfoo"
+                )
+                .unwrap();
+            });
+            assert!(source.range(1).is_none());
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_range_retries_exactly_the_unread_bytes() {
+        for recover in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let source = Source::new(
+                format!("http://{}/stream", listener.local_addr().unwrap()),
+                "test".into(),
+                false,
+            )
+            .unwrap();
+            assert!(!source.seekable());
+            let server = thread::spawn(move || {
+                // Truncate the original response after three bytes. Drop the
+                // first retry too, then either recover or exhaust the budget.
+                for (attempt, offset) in [0, 3, 3].into_iter().enumerate() {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let headers = BufReader::new(&socket)
+                        .lines()
+                        .map_while(|l| l.ok())
+                        .take_while(|l| !l.is_empty())
+                        .collect::<Vec<_>>();
+                    assert!(
+                        headers
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case(&format!("range: bytes={offset}-")))
+                    );
+                    let body = match attempt {
+                        0 => "abc",
+                        2 if recover => "def",
+                        _ => "",
+                    };
+                    write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",6-offset).unwrap();
+                }
+            });
+            let mut info = std::mem::MaybeUninit::<StreamInfo>::uninit();
+            let mut bytes = [0u8; 6];
+            // Exercise the actual callback ABI without starting a player.
+            unsafe {
+                assert_eq!(
+                    open_stream(
+                        ptr::from_ref(&source).cast_mut().cast(),
+                        c"finseerr://video".as_ptr(),
+                        info.as_mut_ptr()
+                    ),
+                    0
+                );
+                let info = info.assume_init();
+                assert!(source.seekable());
+                assert_eq!((info.read)(info.cookie, bytes.as_mut_ptr(), 6), 3);
+                let n = (info.read)(info.cookie, bytes.as_mut_ptr().add(3), 3);
+                assert_eq!(n, if recover { 3 } else { -1 });
+                if recover {
+                    assert_eq!(&bytes, b"abcdef");
+                }
+                assert_eq!(
+                    (info.read)(info.cookie, bytes.as_mut_ptr(), 6),
+                    if recover { 0 } else { -1 }
+                );
+                (info.close)(info.cookie);
+            }
+            assert_eq!(source.failed.load(Ordering::Acquire), !recover);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stats_sampling_defaults_off_with_empty_snapshot() {
+        assert!(!Surface::default().stats_enabled.load(Ordering::Relaxed));
+        let snap = Snapshot::default();
+        assert!(snap.stats.is_none());
+        assert_eq!(*snap.tracks, Tracks::default());
+        assert_eq!(snap.tracks.speed, 1.0);
+        assert_eq!(snap.tracks.delay, 0.0);
+        assert!(!snap.tracks.boxed);
+    }
+
+    #[test]
+    fn player_poll_clones_tracks_arc_and_rejects_invalid_commands() {
+        let (commands, rx) = mpsc::channel();
+        let shared = Arc::new(Tracks {
+            loaded: true,
+            subtitles: vec![Track {
+                id: 1,
+                language: "eng".into(),
+                label: "English".into(),
+                english: true,
+                bitmap: false,
+                selected: true,
+            }],
+            audio: vec![],
+            speed: 1.25,
+            delay: -0.5,
+            text: "Hello".into(),
+            boxed: true,
+        });
+        let player = Player {
+            surface: Arc::new(Surface::default()),
+            commands,
+            worker: thread::current(),
+            latest: Arc::new(Mutex::new(Snapshot {
+                frame: Some(Frame {
+                    active_aspect: 16. / 9.,
+                    width: 2,
+                    height: 2,
+                    pixels: vec![0; 16],
+                }),
+                error: Some("notice".into()),
+                tracks: Arc::clone(&shared),
+                ..Default::default()
+            })),
+        };
+
+        let first = player.poll();
+        assert!(first.frame.is_some());
+        assert_eq!(first.error.as_deref(), Some("notice"));
+        assert!(Arc::ptr_eq(&first.tracks, &shared));
+        let second = player.poll();
+        assert!(second.frame.is_none());
+        assert!(Arc::ptr_eq(&second.tracks, &shared));
+
+        // Invalid values are dropped before enqueueing.
+        player.select_subtitle(Some(0));
+        player.select_subtitle(Some(-2));
+        player.select_audio(0);
+        player.select_audio(-1);
+        player.speed(f64::NAN);
+        player.speed(f64::INFINITY);
+        player.speed(0.0);
+        player.speed(-1.0);
+        player.subtitle_delay(f64::NAN);
+        player.audio_delay(f64::NAN);
+        player.subtitle_delay(f64::NEG_INFINITY);
+        player.add_subtitle("Bad".into(), "eng".into(), b"not a subtitle".to_vec());
+        assert!(rx.try_recv().is_err());
+
+        // Valid values enqueue cleanly and clamp to documented bounds.
+        player.select_subtitle(None);
+        player.select_subtitle(Some(2));
+        player.select_audio(1);
+        player.speed(5.0);
+        player.subtitle_delay(-20.0);
+        player.boxed_subtitles(true);
+        player.add_subtitle(
+            "English".into(),
+            "eng".into(),
+            b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHi\n".to_vec(),
+        );
+        player.frame_step(true);
+        player.frame_step(false);
+        assert!(matches!(rx.try_recv(), Ok(Command::SelectSubtitle(None))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SelectSubtitle(Some(2)))
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Command::SelectAudio(1))));
+        assert!(matches!(rx.try_recv(), Ok(Command::Speed(v)) if (v - 3.0).abs() < 1e-9));
+        assert!(matches!(rx.try_recv(), Ok(Command::SubtitleDelay(v)) if (v + 10.0).abs() < 1e-9));
+        assert!(matches!(rx.try_recv(), Ok(Command::BoxedSubtitles(true))));
+        assert!(matches!(rx.try_recv(), Ok(Command::AddSubtitle(_))));
+        assert!(matches!(rx.try_recv(), Ok(Command::FrameStep(true))));
+        assert!(matches!(rx.try_recv(), Ok(Command::FrameStep(false))));
+        drop(player);
+        assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let server = thread::spawn(move || {
+            let mut movie = b"YUV4MPEG2 W160 H90 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+            for frame in 0..144 {
+                movie.extend(b"FRAME\n");
+                movie.extend([frame + 16; 160 * 90]);
+                movie.extend([128; 160 * 90 / 2]);
+            }
+            listener.set_nonblocking(true).unwrap();
+            while !quit.load(Ordering::Relaxed) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                socket.set_nonblocking(false).unwrap();
+                let request: Vec<_> = BufReader::new(&socket)
+                    .lines()
+                    .map_while(|l| l.ok())
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                if request[0].contains("/preview") {
+                    assert!(
+                        !request
+                            .iter()
+                            .any(|l| l.to_lowercase().starts_with("authorization:"))
+                    );
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/x-yuv4mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        movie.len()
+                    );
+                    let _ = socket.write_all(&movie);
+                    continue;
+                }
+                assert!(
+                    request
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case("authorization: test"))
+                );
+                if request[0].contains("/missing") {
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                if request[0].contains("/whole") {
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        movie.len()
+                    );
+                    let _ = socket.write_all(&movie);
+                    continue;
+                }
+                let start: usize = request
+                    .iter()
+                    .find_map(|line| line.split_once("bytes="))
+                    .unwrap()
+                    .1
+                    .trim_end_matches('-')
+                    .parse()
+                    .unwrap();
+                let n = movie.len();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    n - 1,
+                    n,
+                    n - start
+                );
+                let _ = socket.write_all(&movie[start..]);
+            }
+        });
+        let missing = Player::open(format!("{base}/missing"), "test".into(), 0.);
+        let error = wait(&missing, |s| s.error.is_some());
+        assert!(!error.ended);
+        let blocked = Player::open(format!("{base}/whole"), "test".into(), 2.25);
+        let error = wait(&blocked, |s| s.error.is_some());
+        assert!(error.error.as_deref().unwrap().contains("byte ranges"));
+        assert!(!error.ended && !error.seekable && error.frame.is_none());
+        assert_eq!(error.position, 2.25);
+        let linear = Player::open(format!("{base}/whole"), "test".into(), 0.);
+        let initial = wait(&linear, |s| s.frame.is_some());
+        assert!(!initial.seekable);
+        drop(linear);
+        let converted = Player::progressive(
+            format!("{base}/whole?StartTimeTicks=420000000"),
+            "test".into(),
+            42.,
+            100.,
+        );
+        let resumed = wait(&converted, |s| {
+            s.frame.is_some() && s.position >= 42. && s.tracks.loaded
+        });
+        assert!(!resumed.seekable && resumed.position < 45.);
+        assert_eq!(resumed.duration, 100.);
+        assert!(resumed.tracks.delay.abs() < 0.001);
+        drop(converted);
+        let held = Player::prepared(format!("{base}/stream"), "test".into(), 0.);
+        let first = wait(&held, |s| s.frame.is_some());
+        assert!(first.paused);
+        let trailer = Player::trailer(crate::trailers::Trailer {
+            url: format!("{base}/preview"),
+            title: "Sample".into(),
+            audio: None,
+            user_agent: Some("FinSeerr test".into()),
+        });
+        wait(&trailer, |s| s.frame.is_some() && s.position >= 0.2);
+        drop(trailer);
+        assert!(held.poll().paused && held.poll().position < 0.1);
+        held.resume();
+        wait(&held, |s| s.position > 0.2);
+        drop(held);
+        let player = Player::open(format!("{base}/stream"), "test".into(), 0.25);
+        let s = wait(&player, |s| s.frame.is_some() && s.position >= 0.25);
+        assert!(s.seekable);
+        assert!(s.stats.is_none());
+        let frame = s.frame.unwrap();
+        assert_eq!((frame.width, frame.height), (160, 90));
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
+        player.pause();
+        wait(&player, |s| s.paused);
+        player.set_stats_enabled(true);
+        let sampled = wait(&player, |s| s.stats.is_some());
+        let stats = sampled.stats.unwrap();
+        assert_eq!(stats.resolution, Some((160, 90)));
+        assert!(stats.frame_rate.is_some_and(|fps| (fps - 24.0).abs() < 0.1));
+        player.set_stats_enabled(false);
+        assert!(player.poll().stats.is_none());
+        player.pause();
+        player.volume(25.);
+        player.speed(1.5);
+        player.subtitle_delay(-0.5);
+        player.boxed_subtitles(true);
+        player.add_subtitle(
+            "English".into(),
+            "eng".into(),
+            b"1\n00:00:00,000 --> 00:00:10,000\nBoxed line\n".to_vec(),
+        );
+        player.seek(1.0);
+        let tracks_snap = wait(&player, |s| {
+            s.tracks.boxed
+                && (s.tracks.speed - 1.5).abs() < 0.01
+                && (s.tracks.delay + 0.5).abs() < 0.01
+                && s.tracks
+                    .subtitles
+                    .iter()
+                    .any(|t| t.english && t.selected && !t.bitmap)
+                && s.tracks.text == "Boxed line"
+        });
+        assert!(!tracks_snap.tracks.subtitles.is_empty());
+        player.boxed_subtitles(false);
+        wait(&player, |s| !s.tracks.boxed && s.tracks.text.is_empty());
+        player.select_subtitle(None);
+        wait(&player, |s| s.tracks.subtitles.iter().all(|t| !t.selected));
+        player.speed(1.0);
+        player.subtitle_delay(0.0);
+        player.seek(4.5);
+        wait(&player, |s| s.paused && (s.position - 4.5).abs() < 0.05);
+        player.toggle();
+        wait(&player, |s| !s.paused && s.position > 4.7);
+        wait(&player, |s| s.ended);
+        drop(player);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+}

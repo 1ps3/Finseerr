@@ -1,0 +1,2089 @@
+//! Session-only Jellyfin API. All I/O here is blocking and belongs on a worker.
+//! Never include URLs, request errors or server response bodies in UI errors.
+use reqwest::{
+    Method, Url,
+    blocking::{Client, RequestBuilder, Response},
+    header::{AUTHORIZATION, HeaderValue},
+    redirect::Policy,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::Read,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+mod chapters;
+mod details;
+mod discovery;
+mod quality;
+mod recovery;
+mod subtitles;
+mod tv;
+pub(crate) use discovery::DiscoveryIndex;
+pub use quality::{
+    ProbeError, ProbeState, QualityMode, SourceAdvice, StreamRequest, ThroughputSample,
+    ThroughputTracker, assess_source, format_mbps_from_bps, max_bitrate_for_mode,
+    short_reason_label,
+};
+pub use subtitles::Subtitle;
+pub use tv::{Season, Segment};
+
+const INVALID: &str = "Unexpected Jellyfin response. Check the address and try again.";
+const EXPIRED: &str = "This Quick Connect code has expired. Request a new code.";
+const TICKS: f64 = 10_000_000.0;
+const MOVIE_FIELDS: &str =
+    "Overview,DateCreated,ProviderIds,MediaSources,MediaStreams,Chapters,Genres";
+pub const PAGE_SIZE: usize = 24;
+
+#[derive(Clone)]
+struct Api {
+    base: Url,
+    client: Client,
+    authorization: String,
+    device_id: String,
+}
+
+#[derive(Clone)]
+pub struct Pairing {
+    pub code: String,
+    secret: String,
+    api: Api,
+}
+
+#[derive(Clone)]
+pub struct Server {
+    pub name: String,
+    pub id: String,
+    server_id: String,
+    user: String,
+    username: String,
+    device_id: String,
+    token: String,
+    api: Api,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The expected server rejected the saved token or account identity.
+    Rejected(String),
+    /// Server unreachable, timed out, mismatched server ID, redirect, or unexpected reply.
+    Unavailable(String),
+}
+
+#[derive(Clone)]
+pub struct Movie {
+    pub id: String,
+    pub series: bool,
+    pub series_id: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub played: bool,
+    pub title: String,
+    pub year: String,
+    pub premiere: String,
+    pub overview: String,
+    pub genres: Vec<String>,
+    pub rating: String,
+    pub critic_score: Option<f64>,
+    pub runtime: String,
+    pub added: String,
+    pub key: String,
+    pub sources: Vec<Source>,
+    pub resume: f64,
+    pub last_played: String,
+    pub(crate) local_playback: Option<std::time::Instant>,
+    pub duration: f64,
+    pub chapters: Vec<(f64, String)>,
+    pub has_poster: bool,
+    episode: bool,
+    score: Option<f64>,
+    credit: Option<Box<details::Credit>>,
+    account: String,
+}
+
+#[derive(Clone)]
+pub struct MovieInfo {
+    pub movie: Movie,
+    pub cast: Vec<CastMember>,
+    pub genres: Vec<String>,
+    pub directors: Vec<String>,
+    pub certification: String,
+    pub has_backdrop: bool,
+}
+
+#[derive(Clone)]
+pub struct CastMember {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub has_image: bool,
+}
+
+#[derive(Clone)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub biography: String,
+    pub birthplace: String,
+    pub born: String,
+    pub died: String,
+    pub tmdb: Option<u64>,
+    pub has_image: bool,
+}
+
+#[derive(Clone)]
+pub struct Source {
+    pub id: String,
+    pub quality: String,
+    pub bitrate: String,
+    pub bitrate_bps: Option<u64>,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct Stream {
+    pub method: &'static str,
+    pub url: String,
+    pub authorization: String,
+    pub transcode_reason: Option<String>,
+    pub bitrate_bps: Option<u64>,
+    pub quality: QualityMode,
+    pub capped_bitrate_bps: Option<u64>,
+    pub external_subtitles: Vec<Subtitle>,
+    api: Api,
+    item: String,
+    source: String,
+    session: String,
+    subtitle_routes: Vec<subtitles::Delivery>,
+}
+
+#[derive(Clone)]
+pub enum StreamOffer {
+    Ready(Stream),
+    ConversionRequired { stream: Stream, explanation: String },
+}
+
+struct PlaybackRoute {
+    url: Url,
+    method: &'static str,
+    transcode_reason: Option<String>,
+    bitrate_bps: Option<u64>,
+    external_subtitles: Vec<Subtitle>,
+    subtitle_routes: Vec<subtitles::Delivery>,
+}
+
+pub(crate) fn server_base(address: &str) -> Result<Url, String> {
+    const FORMAT: &str = "Enter the full server address, including https:// or http://.";
+    let address = address.trim().trim_end_matches('/');
+    let url = Url::parse(address).map_err(|_| FORMAT)?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !address.contains("://")
+        || address.contains(['\\', '@'])
+        || address.chars().any(char::is_whitespace)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(
+            "Use the server address only, without credentials, a query or a page link.".into(),
+        );
+    }
+    let host = url.host_str().ok_or(FORMAT)?;
+    let local = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        Err(_) => !host.contains('.') || host.ends_with(".local") || host.ends_with(".home.arpa"),
+    };
+    if url.scheme() == "http" && !local {
+        return Err("Use HTTPS for remote servers to protect your Jellyfin session.".into());
+    }
+    Ok(url)
+}
+
+pub(crate) fn normalize_address(address: &str) -> Result<String, String> {
+    Ok(server_base(address)?.as_str().trim_end_matches('/').into())
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+impl Api {
+    fn url(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        url.set_path(&format!(
+            "{}/{path}",
+            self.base.path().trim_end_matches('/')
+        ));
+        url
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut header = HeaderValue::from_str(&self.authorization)
+            .expect("only ASCII device details and validated tokens");
+        header.set_sensitive(true);
+        self.client
+            .request(method, self.url(path))
+            .header(AUTHORIZATION, header)
+    }
+}
+
+fn response(request: RequestBuilder) -> Result<Response, String> {
+    let r = request.send().map_err(|e| {
+        if e.is_timeout() {
+            "Jellyfin took too long to respond. Try again."
+        } else {
+            "Couldn’t reach Jellyfin. Check the address, network and certificate."
+        }
+    })?;
+    match r.status().as_u16() {
+        200..=299 => Ok(r),
+        300..=399 => Err("Jellyfin redirected the request. Enter the final server address.".into()),
+        401 => Err(
+            "Jellyfin rejected the sign-in. Check your username and password or reconnect.".into(),
+        ),
+        403 => Err("Jellyfin denied access. Check your permissions or reconnect.".into()),
+        404 => Err(
+            "Jellyfin couldn’t find this item or endpoint. Check the address or refresh.".into(),
+        ),
+        code => Err(format!("Jellyfin returned HTTP {code}. Try again.")),
+    }
+}
+
+fn bytes(response: Response, max: u64) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    response
+        .take(max + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "Jellyfin interrupted the transfer.")?;
+    if data.len() as u64 > max {
+        return Err("Jellyfin’s response was too large.".into());
+    }
+    Ok(data)
+}
+
+fn data(request: RequestBuilder) -> Result<Value, String> {
+    let r = response(request)?;
+    serde_json::from_slice(&bytes(r, 16 << 20)?).map_err(|_| INVALID.into())
+}
+
+fn field<'a>(v: &'a Value, name: &str) -> &'a str {
+    v[name].as_str().unwrap_or_default().trim()
+}
+
+impl Api {
+    fn new(address: &str) -> Result<Self, String> {
+        let device_id = Uuid::new_v4().simple().to_string();
+        Self::with_device(address, &device_id)
+    }
+
+    fn with_device(address: &str, device_id: &str) -> Result<Self, String> {
+        if !valid_id(device_id) {
+            return Err(INVALID.into());
+        }
+        let base = server_base(address)?;
+        Ok(Self {
+            base,
+            client: Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(7))
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|_| "Couldn’t initialise the Jellyfin connection.")?,
+            authorization: format!(
+                "MediaBrowser Client=\"FinSeerr\", Device=\"{}\", DeviceId=\"{device_id}\", Version=\"{}\"",
+                std::env::consts::OS,
+                env!("CARGO_PKG_VERSION")
+            ),
+            device_id: device_id.into(),
+        })
+    }
+}
+
+impl Pairing {
+    pub fn begin(address: &str) -> Result<Self, String> {
+        let api = Api::new(address)?;
+        let start = api.request(Method::POST, "QuickConnect/Initiate");
+        let raw = start
+            .send()
+            .map_err(|_| "Couldn’t reach Jellyfin. Check the address, network and certificate.")?;
+        match raw.status().as_u16() {
+            200 => (),
+            401 | 403 => {
+                return Err(
+                    "Quick Connect is unavailable. Check that it’s enabled in Jellyfin.".into(),
+                );
+            }
+            300..=399 => {
+                return Err(
+                    "Enter the final server address, including the correct scheme and base path."
+                        .into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "Quick Connect failed. Check the server address and Jellyfin settings.".into(),
+                );
+            }
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Code {
+            code: String,
+            secret: String,
+        }
+        let Code { code, secret } =
+            serde_json::from_slice(&bytes(raw, 65536)?).map_err(|_| INVALID)?;
+        if !(4..=12).contains(&code.len())
+            || !code.bytes().all(|b| b.is_ascii_digit())
+            || !valid_id(&secret)
+        {
+            return Err(INVALID.into());
+        }
+        Ok(Self { code, secret, api })
+    }
+
+    pub fn complete(&self) -> Result<Option<Server>, String> {
+        let status = self
+            .api
+            .request(Method::GET, "QuickConnect/Connect")
+            .query(&[("secret", &self.secret)])
+            .send()
+            .map_err(|_| "Couldn’t check the code. Please try again.")?;
+        if status.status().as_u16() == 404 {
+            return Err(EXPIRED.into());
+        }
+        if !status.status().is_success() {
+            return Err("Couldn’t verify the code. Check Quick Connect in Jellyfin.".into());
+        }
+        let state: Value = serde_json::from_slice(&bytes(status, 65536)?).map_err(|_| INVALID)?;
+        if !state["Authenticated"].as_bool().ok_or(INVALID)? {
+            return Ok(None);
+        }
+        let auth = data(
+            self.api
+                .request(Method::POST, "Users/AuthenticateWithQuickConnect")
+                .json(&json!({"Secret": self.secret})),
+        )?;
+        Server::authenticated(self.api.clone(), auth).map(Some)
+    }
+}
+
+impl Server {
+    pub fn login(address: &str, username: &str, password: &str) -> Result<Self, String> {
+        let username = username.trim();
+        if username.is_empty() {
+            return Err("Enter your Jellyfin username.".into());
+        }
+        let api = Api::new(address)?;
+        let auth = data(
+            api.request(Method::POST, "Users/AuthenticateByName")
+                .json(&json!({"Username": username, "Pw": password})),
+        )?;
+        let mut server = Self::authenticated(api, auth)?;
+        if server.username.is_empty() {
+            server.username = username.into();
+        }
+        Ok(server)
+    }
+
+    /// Restore a saved session token after verifying the server identity before
+    /// transmitting the token on the wire.
+    pub fn restore(
+        address: &str,
+        expected_server_id: &str,
+        expected_user_id: &str,
+        device_id: &str,
+        token: &str,
+    ) -> Result<Self, RestoreError> {
+        if ![expected_server_id, expected_user_id, device_id, token]
+            .into_iter()
+            .all(valid_id)
+        {
+            return Err(RestoreError::Rejected(
+                "Your saved sign-in is no longer valid. Sign in again to reconnect.".into(),
+            ));
+        }
+        let mut api = Api::with_device(address, device_id).map_err(RestoreError::Unavailable)?;
+        let info = data(
+            api.request(Method::GET, "System/Info/Public")
+                .timeout(Duration::from_secs(5)),
+        )
+        .map_err(RestoreError::Unavailable)?;
+        let server = field(&info, "Id");
+        if !valid_id(server) || server != expected_server_id {
+            return Err(RestoreError::Unavailable(
+                "This address did not match the saved Jellyfin server. Reconnect or forget this saved sign-in.".into(),
+            ));
+        }
+        let name = match field(&info, "ServerName") {
+            "" => api.base.host_str().unwrap_or("Jellyfin"),
+            name => name,
+        };
+        api.authorization.push_str(&format!(", Token=\"{token}\""));
+        let reply = api
+            .request(Method::GET, "Users/Me")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .map_err(|e| {
+                RestoreError::Unavailable(if e.is_timeout() {
+                    "Jellyfin took too long to respond. Try again.".into()
+                } else {
+                    "Couldn’t reach Jellyfin. Check the address, network and certificate.".into()
+                })
+            })?;
+        match reply.status().as_u16() {
+            200..=299 => {}
+            401 | 403 => {
+                return Err(RestoreError::Rejected(
+                    "Your saved sign-in expired or was revoked. Sign in again to reconnect.".into(),
+                ));
+            }
+            300..=399 => {
+                return Err(RestoreError::Unavailable(
+                    "Jellyfin redirected the request. Enter the final server address.".into(),
+                ));
+            }
+            code => {
+                return Err(RestoreError::Unavailable(format!(
+                    "Jellyfin returned HTTP {code}. Try again."
+                )));
+            }
+        }
+        let me: Value =
+            serde_json::from_slice(&bytes(reply, 1 << 20).map_err(RestoreError::Unavailable)?)
+                .map_err(|_| RestoreError::Unavailable(INVALID.into()))?;
+        let user = field(&me, "Id");
+        let user_server = field(&me, "ServerId");
+        if user != expected_user_id
+            || (!user_server.is_empty() && user_server != expected_server_id)
+        {
+            return Err(RestoreError::Rejected(
+                "Your saved sign-in did not match this account. Sign in again to reconnect.".into(),
+            ));
+        }
+        let username = field(&me, "Name");
+        let device_id = api.device_id.clone();
+        Ok(Self {
+            name: name.into(),
+            id: format!("{server}:{user}"),
+            server_id: server.into(),
+            user: user.into(),
+            username: username.into(),
+            device_id,
+            token: token.into(),
+            api,
+        })
+    }
+
+    pub(crate) fn address(&self) -> String {
+        self.api.base.as_str().trim_end_matches('/').into()
+    }
+
+    pub(crate) fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    pub(crate) fn user_id(&self) -> &str {
+        &self.user
+    }
+
+    pub(crate) fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub(crate) fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn authenticated(mut api: Api, auth: Value) -> Result<Self, String> {
+        let token = field(&auth, "AccessToken");
+        let user = field(&auth["User"], "Id");
+        let username = field(&auth["User"], "Name");
+        let server = field(&auth, "ServerId");
+        if ![token, user, server].into_iter().all(valid_id) {
+            return Err(INVALID.into());
+        }
+        let info = data(
+            api.request(Method::GET, "System/Info/Public")
+                .timeout(Duration::from_secs(3)),
+        )
+        .unwrap_or_default();
+        api.authorization.push_str(&format!(", Token=\"{token}\""));
+        let name = match field(&info, "ServerName") {
+            "" => api.base.host_str().unwrap_or("Jellyfin"),
+            name => name,
+        };
+        let device_id = api.device_id.clone();
+        Ok(Self {
+            name: name.into(),
+            id: format!("{server}:{user}"),
+            server_id: server.into(),
+            user: user.into(),
+            username: username.into(),
+            device_id,
+            token: token.into(),
+            api,
+        })
+    }
+}
+
+impl Server {
+    #[cfg(test)]
+    pub fn movies(&self, offset: usize, search: &str) -> Result<Vec<Movie>, String> {
+        self.library_titles(offset, search, "movies")
+    }
+
+    pub fn library_titles(
+        &self,
+        offset: usize,
+        search: &str,
+        kind: &str,
+    ) -> Result<Vec<Movie>, String> {
+        let (item_types, allow_movie, allow_series) =
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "all" => ("Movie,Series", true, true),
+                "movies" => ("Movie", true, false),
+                "tv" => ("Series", false, true),
+                _ => return Err(INVALID.into()),
+            };
+        let request = self.api.request(Method::GET, "Items");
+        let request = if search.is_empty() {
+            request
+        } else {
+            request.query(&[("SearchTerm", search)])
+        };
+        self.items_page(request, offset, item_types, |item_type| match item_type {
+            "" | "Movie" => allow_movie,
+            "Series" => allow_series,
+            _ => false,
+        })
+    }
+
+    pub fn resume_movies(&self) -> Result<Vec<Movie>, String> {
+        // The resume endpoint orders by last play, independent of library pagination.
+        let reply = data(
+            self.api
+                .request(Method::GET, "UserItems/Resume")
+                .timeout(Duration::from_secs(3))
+                .query(&[
+                    ("UserId", self.user.as_str()),
+                    ("MediaTypes", "Video"),
+                    ("IncludeItemTypes", "Movie,Episode"),
+                    ("Fields", MOVIE_FIELDS),
+                    ("EnableUserData", "true"),
+                    ("EnableTotalRecordCount", "false"),
+                    ("Limit", "8"),
+                ]),
+        )?;
+        Ok(reply["Items"]
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .filter(|item| matches!(field(item, "Type"), "Movie" | "Episode"))
+            .filter_map(|item| {
+                let mut movie = Movie::parse(item, &self.id).ok()?;
+                if movie.is_episode() {
+                    movie.title = tv::episode_display_name(item, &movie);
+                }
+                Some(movie)
+            })
+            .filter(|movie| movie.resume > 0.)
+            .take(8)
+            .collect())
+    }
+
+    pub fn matching(&self, movie: &Movie) -> Result<Vec<Movie>, String> {
+        let provider = match movie
+            .key
+            .strip_prefix("movie:")
+            .and_then(|key| key.split_once(':'))
+        {
+            Some(("tmdb", id))
+                if id
+                    .parse::<u64>()
+                    .is_ok_and(|n| n != 0 && n.to_string() == id) =>
+            {
+                format!("Tmdb.{id}")
+            }
+            Some(("imdb", id)) if valid_imdb(id) => format!("Imdb.{id}"),
+            _ => return Ok(Vec::new()),
+        };
+        // Jellyfin can ignore AnyProviderIdEquals. Search the whole library by
+        // title as well, but never use a title match as proof of identity.
+        let request = self.api.request(Method::GET, "Items").query(&[
+            ("AnyProviderIdEquals", provider.as_str()),
+            ("SearchTerm", movie.title.as_str()),
+        ]);
+        let mut candidates = self.movie_page(request, 0)?;
+        candidates.retain(|other| other.key == movie.key);
+        Ok(candidates)
+    }
+
+    fn movie_page(&self, request: RequestBuilder, offset: usize) -> Result<Vec<Movie>, String> {
+        self.items_page(request, offset, "Movie", |item_type| {
+            matches!(item_type, "" | "Movie")
+        })
+    }
+
+    fn items_page(
+        &self,
+        request: RequestBuilder,
+        offset: usize,
+        item_types: &str,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Movie>, String> {
+        let reply = data(request.query(&[
+            ("UserId", self.user.as_str()),
+            ("IncludeItemTypes", item_types),
+            ("Recursive", "true"),
+            ("Fields", MOVIE_FIELDS),
+            ("EnableUserData", "true"),
+            ("SortBy", "DateCreated,SortName"),
+            ("SortOrder", "Descending,Ascending"),
+            ("StartIndex", &offset.to_string()),
+            ("Limit", &PAGE_SIZE.to_string()),
+        ]))?;
+        reply["Items"]
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .filter(|v| accept(field(v, "Type")))
+            .map(|v| Movie::parse(v, &self.id))
+            .collect()
+    }
+
+    pub fn poster(&self, item_id: &str) -> Result<Vec<u8>, String> {
+        self.art(item_id, "Primary", 420)
+    }
+
+    fn probe_bitrate_once(
+        &self,
+        requested_bytes: u64,
+        timeout: Duration,
+    ) -> Result<ThroughputSample, ProbeError> {
+        let size = requested_bytes.clamp(
+            quality::MIN_SAMPLE_BYTES,
+            quality::MAX_SUSTAINED_PROBE_BYTES,
+        );
+        let request = self
+            .api
+            .request(Method::GET, "Playback/BitrateTest")
+            .query(&[("Size", size.to_string())])
+            .timeout(timeout);
+        let started = Instant::now();
+        let mut resp = request.send().map_err(|_| ProbeError::Offline)?;
+        if !resp.status().is_success() {
+            return Err(ProbeError::Unknown);
+        }
+        let body_started = Instant::now();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total_bytes = 0u64;
+        let mut midpoint: Option<(u64, Instant)> = None;
+        loop {
+            let n = resp.read(&mut buf).map_err(|_| ProbeError::Offline)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > quality::MAX_PROBE_READ_BYTES {
+                return Err(ProbeError::Unknown);
+            }
+            if midpoint.is_none()
+                && total_bytes >= 256 * 1024
+                && body_started.elapsed() >= Duration::from_millis(250)
+            {
+                midpoint = Some((total_bytes, Instant::now()));
+            }
+        }
+        let now = Instant::now();
+        let total_elapsed = now.saturating_duration_since(started);
+        let tail = midpoint.map(|(mid_bytes, mid_time)| {
+            (
+                total_bytes.saturating_sub(mid_bytes),
+                now.saturating_duration_since(mid_time),
+            )
+        });
+        let bps = quality::effective_probe_bps(total_bytes, total_elapsed, tail)
+            .ok_or(ProbeError::Unknown)?;
+        Ok(ThroughputSample {
+            bytes: total_bytes,
+            duration: total_elapsed,
+            bps,
+            recorded_at: now,
+        })
+    }
+
+    pub fn measure_throughput(&self) -> Result<Vec<ThroughputSample>, ProbeError> {
+        let first =
+            self.probe_bitrate_once(quality::INITIAL_PROBE_BYTES, Duration::from_secs(8))?;
+        let mut samples = vec![first];
+        if !first.is_sustained() {
+            let next_size = quality::sustained_probe_size(first.bps);
+            match self.probe_bitrate_once(next_size, Duration::from_secs(8)) {
+                Ok(second) => samples.push(second),
+                Err(ProbeError::Offline) => return Err(ProbeError::Offline),
+                Err(ProbeError::Unknown) => {}
+            }
+        }
+        Ok(samples)
+    }
+
+    #[cfg(test)]
+    pub fn stream(&self, movie: &Movie, source: &Source) -> Result<Stream, String> {
+        match self.negotiate_stream(
+            movie,
+            source,
+            StreamRequest {
+                mode: QualityMode::Auto,
+                max_bitrate_bps: None,
+                allow_conversion: true,
+            },
+        )? {
+            StreamOffer::Ready(stream) | StreamOffer::ConversionRequired { stream, .. } => {
+                Ok(stream)
+            }
+        }
+    }
+
+    pub fn negotiate_stream(
+        &self,
+        movie: &Movie,
+        source: &Source,
+        request: StreamRequest,
+    ) -> Result<StreamOffer, String> {
+        if movie.is_series()
+            || self.id != movie.account
+            || !valid_id(&movie.id)
+            || !movie.sources.iter().any(|s| s.id == source.id)
+        {
+            return Err("Select a copy from the current library.".into());
+        }
+        let max_bitrate = request.max_streaming_bitrate_i32();
+        let local_cap = request.effective_cap_bps();
+        let info = data(self.api.request(Method::POST, &format!("Items/{}/PlaybackInfo", movie.id))
+            .json(&json!({
+                "UserId": self.user,
+                "MediaSourceId": source.id,
+                "StartTimeTicks": ticks(movie.resume),
+                "EnableDirectPlay": true,
+                "EnableTranscoding": true,
+                "EnableDirectStream": true,
+                "AllowVideoStreamCopy": true,
+                "AllowAudioStreamCopy": true,
+                "MaxStreamingBitrate": max_bitrate,
+                "DeviceProfile": {
+                    "Name": "FinSeerr",
+                    "MaxStreamingBitrate": max_bitrate,
+                    "DirectPlayProfiles": [{"Type":"Video", "Container":"mp4,m4v,mkv,webm,mov,avi,mpegts,ts,m2ts,mpg,mpeg,matroska,flv,asf,wmv,ogv,vob"}],
+                    "SubtitleProfiles": subtitles::device_profiles(),
+                    "TranscodingProfiles": [{"Type":"Video","Context":"Streaming","Protocol":"http","Container":"ts","VideoCodec":"h264,hevc","AudioCodec":"aac,ac3,eac3,flac,opus,mp3","CopyTimestamps":false}]
+                }
+            })))?;
+        let session = field(&info, "PlaySessionId");
+        let route = self.playback_route_details(&info, &movie.id, &source.id)?;
+        let stream = Stream {
+            method: route.method,
+            url: route.url.into(),
+            authorization: self.api.authorization.clone(),
+            transcode_reason: route.transcode_reason,
+            bitrate_bps: route.bitrate_bps.or(source.bitrate_bps),
+            quality: request.mode,
+            capped_bitrate_bps: if route.method == "DirectPlay" {
+                None
+            } else {
+                local_cap
+            },
+            external_subtitles: route.external_subtitles,
+            item: movie.id.clone(),
+            source: source.id.clone(),
+            session: session.into(),
+            api: self.api.clone(),
+            subtitle_routes: route.subtitle_routes,
+        };
+        if stream.method != "DirectPlay" && !request.allow_conversion {
+            let explanation = quality::explain_conversion(
+                stream.method,
+                stream.transcode_reason.as_deref(),
+                request.mode,
+                local_cap,
+            );
+            return Ok(StreamOffer::ConversionRequired {
+                stream,
+                explanation,
+            });
+        }
+        Ok(StreamOffer::Ready(stream))
+    }
+
+    #[cfg(test)]
+    fn playback_route(
+        &self,
+        info: &Value,
+        item: &str,
+        source: &str,
+    ) -> Result<(Url, &'static str), String> {
+        let route = self.playback_route_details(info, item, source)?;
+        Ok((route.url, route.method))
+    }
+
+    fn playback_route_details(
+        &self,
+        info: &Value,
+        item: &str,
+        source: &str,
+    ) -> Result<PlaybackRoute, String> {
+        let session = field(info, "PlaySessionId");
+        let media = info["MediaSources"]
+            .as_array()
+            .and_then(|list| {
+                list.iter()
+                    .find(|s| field(s, "Id").eq_ignore_ascii_case(source))
+            })
+            .ok_or(
+                "Jellyfin did not return this version. Refresh the library or select another copy.",
+            )?;
+        if !valid_id(session) {
+            return Err(
+                "Jellyfin did not return a valid playback session. Reconnect and try again.".into(),
+            );
+        }
+        let bitrate_bps = media["Bitrate"].as_u64().filter(|b| *b > 0);
+        let mut url = self.api.url(&format!("Videos/{item}/stream"));
+        let mut excluded_subtitle = None;
+        let (method, transcode_reason) = if media["SupportsDirectPlay"] == true {
+            url.query_pairs_mut().append_pair("Static", "true");
+            ("DirectPlay", None)
+        } else if media["SupportsTranscoding"] == true || media["SupportsDirectStream"] == true {
+            let route = field(media, "TranscodingUrl");
+            let mut raw_reasons = Vec::new();
+            match &media["TranscodeReasons"] {
+                Value::Array(items) => {
+                    for entry in items {
+                        if let Some(s) = entry.as_str() {
+                            raw_reasons.push(s.to_owned());
+                        }
+                    }
+                }
+                Value::String(s) => raw_reasons.push(s.clone()),
+                _ => {}
+            }
+            if route.is_empty() && media["SupportsDirectStream"] == true {
+                url.query_pairs_mut().append_pair("Static", "false");
+                let reason =
+                    quality::parse_transcode_reasons(raw_reasons.iter().map(String::as_str));
+                ("DirectStream", reason)
+            } else {
+                let problem =
+                    "Jellyfin did not offer a compatible progressive stream for this version.";
+                let (path, query) = route.split_once('?').ok_or(problem)?;
+                let ext = matched_stream_ext(self.api.base.path(), path, item).ok_or(problem)?;
+                // Rebuild the URL against the authenticated server, never forward
+                // a returned origin, token, or substituted item/session identifier.
+                url = self.api.url(&format!("Videos/{item}/stream.{ext}"));
+                let mut offered = url.clone();
+                offered.set_query(Some(query));
+                let mut video_copy = false;
+                let mut sub_index = None;
+                let mut sub_embedded_or_burned = false;
+                for (key, value) in offered.query_pairs() {
+                    if key.eq_ignore_ascii_case("transcodereasons") {
+                        raw_reasons.push(value.to_string());
+                    }
+                    if key.eq_ignore_ascii_case("videocodec") && value.eq_ignore_ascii_case("copy")
+                    {
+                        video_copy = true;
+                    }
+                    if key.eq_ignore_ascii_case("subtitlestreamindex") {
+                        sub_index = value.parse::<i32>().ok();
+                    }
+                    if key.eq_ignore_ascii_case("subtitlemethod")
+                        && (value.eq_ignore_ascii_case("encode")
+                            || value.eq_ignore_ascii_case("embed"))
+                    {
+                        sub_embedded_or_burned = true;
+                    }
+                    match key.to_ascii_lowercase().as_str() {
+                        "api_key" | "apikey" | "token" | "access_token" | "accesstoken"
+                        | "mediasourceid" | "playsessionid" | "static" | "starttimeticks" => {
+                            continue;
+                        }
+                        _ => url.query_pairs_mut().append_pair(&key, &value),
+                    };
+                }
+                if sub_embedded_or_burned {
+                    excluded_subtitle = sub_index;
+                }
+                let method = if media["SupportsDirectStream"] == true
+                    && (media["SupportsTranscoding"] != true || video_copy)
+                {
+                    "DirectStream"
+                } else {
+                    "Transcode"
+                };
+                let reason =
+                    quality::parse_transcode_reasons(raw_reasons.iter().map(String::as_str));
+                (method, reason)
+            }
+        } else {
+            return Err("Jellyfin declined Direct Play and offered no alternative stream. Check playback permissions or try another version.".into());
+        };
+        let (external_subtitles, subtitle_routes) = subtitles::discover(
+            media,
+            self.api.base.path(),
+            item,
+            source,
+            method,
+            excluded_subtitle,
+        );
+        url.query_pairs_mut()
+            .append_pair("MediaSourceId", source)
+            .append_pair("PlaySessionId", session);
+        Ok(PlaybackRoute {
+            url,
+            method,
+            transcode_reason,
+            bitrate_bps,
+            external_subtitles,
+            subtitle_routes,
+        })
+    }
+
+    pub fn logout(&self) {
+        let _ = self
+            .api
+            .request(Method::POST, "Sessions/Logout")
+            .timeout(Duration::from_secs(3))
+            .send();
+    }
+}
+
+fn ticks(seconds: f64) -> i64 {
+    if seconds.is_finite() && seconds.is_sign_positive() {
+        (seconds * TICKS).round() as i64
+    } else {
+        0
+    }
+}
+
+impl Stream {
+    /// Only use the validated route built above. Converted responses often
+    /// cannot seek by byte, so start the server encoder at the requested time.
+    pub fn playback_url(&self, position: f64) -> String {
+        if self.method == "DirectPlay" || ticks(position) == 0 {
+            return self.url.clone();
+        }
+        let mut url = Url::parse(&self.url).expect("validated Jellyfin route");
+        url.query_pairs_mut()
+            .append_pair("StartTimeTicks", &ticks(position).to_string());
+        url.into()
+    }
+    pub fn subtitle(&self, index: i32) -> Result<Vec<u8>, String> {
+        subtitles::fetch(self, index)
+    }
+
+    #[cfg(test)]
+    pub fn report(&self, event: &str, position: f64, paused: bool, seekable: bool) {
+        let _ = self.send_report(event, position, paused, seekable);
+    }
+
+    pub(crate) fn reporter(self, account: Option<String>) -> recovery::Reporter {
+        recovery::Reporter::new(self, account)
+    }
+
+    fn send_report(
+        &self,
+        event: &str,
+        position: f64,
+        paused: bool,
+        seekable: bool,
+    ) -> Option<recovery::ReportResult> {
+        let path = match event {
+            "start" => "Sessions/Playing",
+            "progress" => "Sessions/Playing/Progress",
+            "stop" => "Sessions/Playing/Stopped",
+            _ => return None,
+        };
+        let response = self
+            .api
+            .request(Method::POST, path)
+            .timeout(Duration::from_secs(3))
+            .json(&json!({
+                "PlayMethod": self.method, "CanSeek": seekable, "IsPaused": paused,
+                "PositionTicks": ticks(position), "ItemId": self.item,
+                "MediaSourceId": self.source, "PlaySessionId": self.session
+            }))
+            .send();
+        Some(recovery::classify_report(response))
+    }
+}
+
+fn valid_imdb(id: &str) -> bool {
+    id.strip_prefix("tt").is_some_and(|n| {
+        (7..=12).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && n.bytes().any(|b| b != b'0')
+    })
+}
+
+fn chapter_marks(value: &Value, duration: f64) -> Vec<(f64, String)> {
+    let mut chapters: Vec<_> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|chapter| {
+            let seconds = chapter["StartPositionTicks"].as_u64()? as f64 / TICKS;
+            if duration > 0. && seconds >= duration {
+                return None;
+            }
+            Some((seconds, field(chapter, "Name").to_owned()))
+        })
+        .collect();
+    chapters.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.is_empty().cmp(&b.1.is_empty()))
+    });
+    chapters.dedup_by(|a, b| a.0 == b.0);
+    for (index, (_, name)) in chapters.iter_mut().enumerate() {
+        if name.is_empty() {
+            *name = format!("Chapter {:02}", index + 1);
+        }
+    }
+    chapters
+}
+
+fn provider_tmdb(v: &Value) -> Option<u64> {
+    field(&v["ProviderIds"], "Tmdb")
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n != 0)
+}
+
+impl Movie {
+    pub(crate) fn account(&self) -> &str {
+        &self.account
+    }
+    pub fn is_series(&self) -> bool {
+        self.series
+    }
+
+    pub fn is_episode(&self) -> bool {
+        self.episode || (!self.series && self.series_id.is_some())
+    }
+
+    pub fn tmdb(&self) -> Option<u64> {
+        if self.is_episode() {
+            return None;
+        }
+        self.key
+            .strip_prefix(if self.series {
+                "series:tmdb:"
+            } else {
+                "movie:tmdb:"
+            })?
+            .parse()
+            .ok()
+            .filter(|n| *n != 0)
+    }
+
+    pub fn score(&self) -> Option<f64> {
+        self.score
+    }
+
+    pub(super) fn parse(v: &Value, account: &str) -> Result<Self, String> {
+        Self::parse_item(v, account, false)
+    }
+
+    fn parse_episode(
+        v: &Value,
+        account: &str,
+        fallback_series_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut movie = Self::parse_item(v, account, true)?;
+        if movie.series_id.is_none()
+            && let Some(sid) = fallback_series_id.filter(|sid| valid_id(sid))
+        {
+            movie.series_id = Some(sid.to_owned());
+        }
+        Ok(movie)
+    }
+
+    fn parse_item(v: &Value, account: &str, force_episode: bool) -> Result<Self, String> {
+        let id = field(v, "Id");
+        if !valid_id(id) {
+            return Err(INVALID.into());
+        }
+        // An unlabelled item remains distinct, even on cloned servers.
+        let tmdb = provider_tmdb(v);
+        let imdb = field(&v["ProviderIds"], "Imdb");
+        let item_type = field(v, "Type");
+        let series = !force_episode && item_type == "Series";
+        let episode = force_episode || item_type == "Episode";
+        let kind = if series {
+            "series"
+        } else if episode {
+            "episode"
+        } else {
+            "movie"
+        };
+        let key = match tmdb {
+            Some(n) => format!("{kind}:tmdb:{n}"),
+            None if valid_imdb(imdb) => format!("{kind}:imdb:{imdb}"),
+            _ => format!("item:{account}:{id}"),
+        };
+        let series_id = if episode {
+            let sid = field(v, "SeriesId");
+            valid_id(sid).then(|| sid.to_owned())
+        } else {
+            None
+        };
+        let season_number = if episode {
+            v["ParentIndexNumber"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+        } else {
+            None
+        };
+        let episode_number = if episode {
+            v["IndexNumber"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+        } else {
+            None
+        };
+        let played = v["UserData"]["Played"].as_bool().unwrap_or(false);
+        let mut ratings = Vec::new();
+        let score = v["CommunityRating"]
+            .as_f64()
+            .filter(|s| (0.0..=10.0).contains(s));
+        if let Some(score) = score {
+            ratings.push(format!("{score:.1}/10"));
+        }
+        let critic_score = v["CriticRating"]
+            .as_f64()
+            .filter(|s| (0.0..=100.0).contains(s));
+        if let Some(score) = critic_score {
+            ratings.push(format!("{score:.0}% critics"));
+        }
+        let classification = field(v, "OfficialRating");
+        if !classification.is_empty() {
+            ratings.push(classification.into());
+        }
+        let seconds = v["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / TICKS;
+        let minutes = (seconds / 60.0).round() as u64;
+        let resume = v["UserData"]["PlaybackPositionTicks"].as_u64().unwrap_or(0) as f64 / TICKS;
+        let sources = v["MediaSources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Source::parse)
+            .collect();
+        Ok(Self {
+            id: id.into(),
+            series,
+            series_id,
+            season_number,
+            episode_number,
+            played,
+            title: v["Name"].as_str().unwrap_or("Untitled").into(),
+            premiere: field(v, "PremiereDate")
+                .get(..10)
+                .unwrap_or_default()
+                .into(),
+            year: v["ProductionYear"]
+                .as_u64()
+                .map(|y| y.to_string())
+                .unwrap_or_default(),
+            overview: field(v, "Overview").into(),
+            genres: v["Genres"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            rating: ratings.join("  ·  "),
+            critic_score,
+            score,
+            credit: None,
+            runtime: match minutes {
+                0 => String::new(),
+                1..60 => format!("{minutes} min"),
+                _ => format!("{}h {}m", minutes / 60, minutes % 60),
+            },
+            added: field(v, "DateCreated").into(),
+            key,
+            sources,
+            resume: if resume < seconds { resume } else { 0.0 },
+            local_playback: None,
+            last_played: field(&v["UserData"], "LastPlayedDate").into(),
+            duration: seconds,
+            chapters: chapter_marks(&v["Chapters"], seconds),
+            has_poster: !field(&v["ImageTags"], "Primary").is_empty(),
+            episode,
+            account: account.into(),
+        })
+    }
+}
+
+impl Source {
+    fn parse(v: &Value) -> Option<Self> {
+        let id = field(v, "Id");
+        if !valid_id(id) {
+            return None;
+        }
+        let mut detail = Vec::new();
+        let tracks = v["MediaStreams"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(video) = tracks.iter().find(|s| s["Type"] == "Video") {
+            if let Some(height) = video["Height"].as_u64().filter(|h| *h > 0) {
+                detail.push(format!("{height}p"));
+            }
+            detail.push(field(video, "VideoRange").to_owned());
+            detail.push(field(video, "Codec").to_uppercase());
+        }
+        if let Some(audio) = tracks
+            .iter()
+            .filter(|s| s["Type"] == "Audio")
+            .max_by_key(|s| s["IsDefault"] == true)
+        {
+            detail.push(field(audio, "Codec").to_uppercase());
+        }
+        detail.retain(|s| !s.is_empty());
+        let name = field(v, "Name");
+        let quality = match (name.is_empty(), detail.is_empty()) {
+            (true, true) => "Original file".into(),
+            (true, false) => detail.join(" · "),
+            (false, true) => name.into(),
+            (false, false) => format!("{name}  ·  {}", detail.join(" · ")),
+        };
+        let bitrate_bps = v["Bitrate"].as_u64().filter(|b| *b > 0);
+        let bitrate = bitrate_bps
+            .map(format_mbps_from_bps)
+            .unwrap_or_else(|| "Unknown".into());
+        Some(Self {
+            id: id.into(),
+            quality,
+            bitrate,
+            bitrate_bps,
+            name: name.into(),
+        })
+    }
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    (text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix))
+    .then(|| &text[prefix.len()..])
+}
+
+fn matched_stream_ext(base_path: &str, path: &str, item: &str) -> Option<&'static str> {
+    let base_path = base_path.trim_end_matches('/');
+    let rel = if !base_path.is_empty()
+        && path.len() > base_path.len()
+        && path.is_char_boundary(base_path.len())
+        && path[..base_path.len()].eq_ignore_ascii_case(base_path)
+        && path.as_bytes()[base_path.len()] == b'/'
+    {
+        &path[base_path.len()..]
+    } else {
+        path
+    };
+    let suffix = strip_ascii_prefix(rel, &format!("/Videos/{item}/")).or_else(|| {
+        let id = Uuid::parse_str(item).ok()?;
+        strip_ascii_prefix(rel, &format!("/videos/{id}/"))
+    })?;
+    match suffix.to_ascii_lowercase().as_str() {
+        "stream.ts" => Some("ts"),
+        "stream.mkv" => Some("mkv"),
+        "stream.mp4" => Some("mp4"),
+        "stream.webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn server_validation_preserves_reverse_proxy_prefix() {
+        for address in [
+            "file:///test",
+            "http://jellyfin.example.org",
+            "https://user:pass@host",
+            "https://host/?api_key=secret",
+            "https://host/#/web",
+            "localhost:8096",
+        ] {
+            assert!(server_base(address).is_err());
+        }
+        for address in [
+            "http://192.168.1.8:8096",
+            "http://[::1]:8096",
+            "http://nas.local:8096",
+        ] {
+            assert!(server_base(address).is_ok());
+        }
+        let api = Api::new(" https://host/media/jellyfin/ ").unwrap();
+        assert_eq!(
+            api.url("Items").as_str(),
+            "https://host/media/jellyfin/Items"
+        );
+    }
+
+    #[test]
+    fn grouping_requires_a_real_provider_identifier() {
+        let mut item = json!({"Id":"ab", "Name":"A", "RunTimeTicks": 10000000,
+            "UserData":{"PlaybackPositionTicks":20000000}, "ProviderIds":{"Tmdb":"0"}});
+        let a = Movie::parse(&item, "one").unwrap();
+        let b = Movie::parse(&item, "two").unwrap();
+        assert_ne!(a.key, b.key);
+        assert_eq!(a.resume, 0.0);
+        item["ProviderIds"]["Tmdb"] = json!("406956");
+        assert_eq!(
+            Movie::parse(&item, "one").unwrap().key,
+            Movie::parse(&item, "two").unwrap().key
+        );
+        item["Id"] = json!("../other");
+        assert!(Movie::parse(&item, "one").is_err());
+    }
+
+    pub(super) fn mock(
+        replies: Vec<(u16, Value)>,
+    ) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/base", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (code, reply) in replies {
+                let (mut connection, _) = listener.accept().unwrap();
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut connection);
+                let mut length = 0;
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                requests.push((head, serde_json::from_slice(&body).unwrap_or_default()));
+                let text = reply.to_string();
+                write!(
+                    connection,
+                    "HTTP/1.1 {code} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        (address, worker)
+    }
+
+    pub(super) fn credentials() -> Value {
+        json!({"User":{"Id":"me"}, "ServerId":"main", "AccessToken":"fake-token"})
+    }
+
+    #[test]
+    fn progressive_fallback_stays_on_the_same_server_and_edition() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        worker.join().unwrap();
+        let item = "0123456789abcdef0123456789abcdef";
+        let mut info = json!({"PlaySessionId":"play","MediaSources":[{"Id":"edition","SupportsDirectPlay":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/01234567-89ab-cdef-0123-456789abcdef/stream.ts?VideoCodec=h264&api_key=private&MediaSourceId=wrong&PlaySessionId=other"}]});
+        let (url, method) = server.playback_route(&info, item, "edition").unwrap();
+        assert_eq!(method, "Transcode");
+        assert_eq!(
+            url.as_str(),
+            format!(
+                "{address}/Videos/{item}/stream.ts?VideoCodec=h264&MediaSourceId=edition&PlaySessionId=play"
+            )
+        );
+        for bad in [
+            "https://example.org/videos/movie/stream.ts?a=b",
+            "/videos/other/stream.ts?a=b",
+            "/videos/movie/master.m3u8?a=b",
+        ] {
+            info["MediaSources"][0]["TranscodingUrl"] = json!(bad);
+            assert!(server.playback_route(&info, item, "edition").is_err());
+        }
+        info["MediaSources"][0]["SupportsDirectPlay"] = json!(true);
+        assert_eq!(
+            server.playback_route(&info, item, "edition").unwrap().1,
+            "DirectPlay"
+        );
+    }
+
+    #[test]
+    fn movie_and_person_detail_requests_keep_the_current_account_and_item_identity() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+            (
+                200,
+                json!({
+                    "Type":"Movie","Id":"film","Name":"Waves","CommunityRating":8.15,
+                    "OfficialRating":"G", "Genres":["Drama",null," "], "BackdropImageTags":["wide"],
+                    "ProviderIds":{"Tmdb":"42"}, "People":[
+                        {"Type":"Actor","Id":"alex","Name":"Alex","Role":"Pilot","PrimaryImageTag":"portrait"},
+                        {"Type":"Director","Name":"Robin"},
+                        {"Type":"Writer","Name":"Kim"},
+                        {"Type":"Actor","Id":"../other","Name":"Invalid"}
+                    ]
+                }),
+            ),
+            (
+                200,
+                json!({"Items":[
+                    {"Id":"film","Type":"Movie"},
+                    {"Id":"alt","Type":"Movie","ProviderIds":{"Tmdb":"42"}},
+                    {"Id":"series","Type":"Series"},
+                    {"Id":"related","Type":"Movie"}
+                ]}),
+            ),
+            (
+                200,
+                json!({
+                    "Type":"Person","Id":"alex","Name":"Alex","Overview":"From Sydney",
+                    "ProductionLocations":["Sydney"],"PremiereDate":"1950-06-20T00:00:00Z",
+                    "EndDate":"2025-12-02","ProviderIds":{"Tmdb":"7"},"ImageTags":{"Primary":"tag"}
+                }),
+            ),
+            (200, json!({"Type":"Person","Id":"different","Name":"Alex"})),
+            (200, json!({"Type":"Episode","Id":"film"})),
+            (200, json!({"Not":"JPEG"})),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let foreign = Movie::parse(&json!({"Id":"film"}), "another").unwrap();
+        assert!(server.movie_details(&foreign).is_err());
+        assert!(server.similar_movies(&foreign).is_err());
+        assert!(server.person("../bad").is_err());
+        assert!(server.person_movies("../bad").is_err());
+        assert!(server.art("film", "Logo", 400).is_err());
+        assert!(server.art("../bad", "Primary", 400).is_err());
+        let local = Movie::parse(&json!({"Id":"film"}), &server.id).unwrap();
+        let info = server.movie_details(&local).unwrap();
+        assert_eq!(info.movie.tmdb(), Some(42));
+        assert_eq!(info.movie.score(), Some(8.15));
+        assert_eq!(info.cast.len(), 1);
+        assert_eq!(info.cast[0].name, "Alex");
+        assert_eq!(info.cast[0].role, "Pilot");
+        assert!(info.cast[0].has_image && info.has_backdrop);
+        assert_eq!(info.directors, ["Robin"]);
+        assert_eq!(info.certification, "G");
+        assert_eq!(info.genres, ["Drama"]);
+        let related = server.similar_movies(&info.movie).unwrap();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].id, "related");
+        let actor = server.person(&info.cast[0].id).unwrap();
+        assert_eq!(actor.id, "alex");
+        assert_eq!(actor.tmdb, Some(7));
+        assert_eq!(actor.born, "1950-06-20");
+        assert_eq!(actor.died, "2025-12-02");
+        assert_eq!(actor.birthplace, "Sydney");
+        assert_eq!(actor.biography, "From Sydney");
+        assert!(actor.has_image);
+        assert!(server.person("alex").is_err());
+        assert!(server.movie_details(&local).is_err());
+        assert!(server.art("film", "Backdrop", 1600).is_err());
+        let requests = worker.join().unwrap();
+        assert!(requests[2].0.contains("/base/Items/film?UserId=me"));
+        assert!(
+            requests[3]
+                .0
+                .contains("/base/Items/film/Similar?UserId=me&Limit=12")
+        );
+        assert!(requests[4].0.contains("/base/Items/alex?UserId=me"));
+        assert!(
+            requests[7]
+                .0
+                .contains("/base/Items/film/Images/Backdrop?MaxWidth=1600")
+        );
+        assert!(requests[7].0.contains("Format=Jpg"));
+    }
+
+    #[test]
+    fn credits_page_with_the_matched_person_id_and_keep_local_roles_separate() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({})),
+            (
+                200,
+                json!({"Items":[
+                    {"Id":"wrong","Type":"Person","Name":"Alex","ProviderIds":{"Tmdb":"44"}},
+                    {"Id":"verified","Type":"Person","Name":"Alex","ProviderIds":{"Tmdb":"45"}}
+                ]}),
+            ),
+            (
+                200,
+                json!({"TotalRecordCount":3, "Items":[
+                    {"Id":"first","Type":"Movie","People":[
+                        {"Id":"wrong","Type":"Actor","Role":"Smith"},
+                        {"Id":"verified","Type":"Actor","Role":"Lee"},
+                        {"Id":"verified","Type":"Director"}
+                    ]}
+                ]}),
+            ),
+            (
+                200,
+                json!({"TotalRecordCount":3,"Items":[
+                    {"Id":"second","Type":"Movie","CommunityRating":11.0},
+                    {"Id":"other","Type":"Episode"}
+                ]}),
+            ),
+            (
+                200,
+                json!({"Items":[{"Id":"wrong","Type":"Person","Name":"Alex"}]}),
+            ),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let movies = server.person_titles(45, "Alex").unwrap();
+        assert_eq!(movies.len(), 2);
+        assert_eq!(movies[0].credit_person_id(), Some("verified"));
+        assert_eq!(movies[0].cast_credit("verified"), Some("Lee"));
+        assert_eq!(movies[0].crew_credit("verified"), Some("Director"));
+        assert_eq!(movies[0].cast_credit("wrong"), None);
+        assert_eq!(movies[1].credit_person_id(), None);
+        assert_eq!(movies[1].score(), None);
+        assert!(server.person_titles(45, "Alex").unwrap().is_empty());
+        let requests = worker.join().unwrap();
+        assert!(requests[2].0.contains("/base/Persons?SearchTerm=Alex"));
+        for request in &requests[3..=4] {
+            assert!(request.0.contains("PersonIds=verified"));
+            assert!(request.0.contains("IncludeItemTypes=Movie"));
+            assert!(request.0.contains("UserId=me"));
+            assert!(request.0.contains("People"));
+        }
+        assert!(requests[4].0.contains("StartIndex=1"));
+    }
+
+    #[test]
+    fn movie_and_series_matches_require_both_provider_id_and_media_type() {
+        let wrong = json!({"Items":[
+            {"Id":"movie","Type":"Movie","ProviderIds":{"Tmdb":"42"}},
+            {"Id":"series","Type":"Series","ProviderIds":{"Tmdb":"43"}}
+        ]});
+        let repeated = json!({"TotalRecordCount":5,"Items":[{"Id":"repeat","Type":"Movie"}]});
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({})),
+            (200, wrong.clone()),
+            (200, wrong.clone()),
+            (200, wrong.clone()),
+            (200, wrong),
+            (200, repeated.clone()),
+            (200, repeated),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        assert!(server.by_tmdb(0, "Waves").unwrap().is_empty());
+        assert!(server.by_tmdb(43, "Waves").unwrap().is_empty());
+        let movies = server.by_tmdb(42, "Waves").unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].id, "movie");
+        assert!(!server.has_series(42, "Waves").unwrap());
+        assert!(server.has_series(43, "Waves").unwrap());
+        assert!(server.person_movies("alex").is_err());
+        let requests = worker.join().unwrap();
+        assert!(requests[3].0.contains("SearchTerm=Waves"));
+        assert!(requests[4].0.contains("IncludeItemTypes=Series"));
+    }
+
+    #[test]
+    fn resume_uses_the_signed_in_account_and_normalizes_chapters() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+            (
+                200,
+                json!({"Items":[
+                    {"Id":"abc","Type":"Movie","RunTimeTicks":600000000,
+                        "UserData":{"PlaybackPositionTicks":140000000},
+                        "Chapters":[
+                            {"StartPositionTicks":120000000},
+                            {"StartPositionTicks":0},
+                            {"StartPositionTicks":120000000,"Name":"Departure"},
+                            {"StartPositionTicks":600000000},
+                            {"StartPositionTicks":-1},
+                            {"Name":"Missing time"}
+                        ]},
+                    {"Id":"ep","Type":"Episode","Name":"In Perpetuity","SeriesId":"show",
+                        "SeriesName":"Severance","ParentIndexNumber":1,"IndexNumber":3,
+                        "RunTimeTicks":600000000,
+                        "UserData":{"PlaybackPositionTicks":140000000,"Played":false}},
+                    {"Id":"show","Type":"Series","RunTimeTicks":600000000,
+                        "UserData":{"PlaybackPositionTicks":140000000}},
+                    {"Id":"done","Type":"Movie","RunTimeTicks":600000000,
+                        "UserData":{"PlaybackPositionTicks":600000000}}
+                ]}),
+            ),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let movies = server.resume_movies().unwrap();
+        assert_eq!(movies.len(), 2);
+        assert_eq!(movies[0].id, "abc");
+        assert!(!movies[0].is_series());
+        assert!(!movies[0].is_episode());
+        assert_eq!(movies[0].resume, 14.);
+        assert_eq!(
+            movies[0].chapters,
+            vec![
+                (0., "Chapter 01".to_string()),
+                (12., "Departure".to_string())
+            ]
+        );
+        assert_eq!(movies[1].id, "ep");
+        assert!(!movies[1].is_series());
+        assert!(movies[1].is_episode());
+        assert_eq!(movies[1].title, "Severance · S01E03 · In Perpetuity");
+        assert_eq!(movies[1].series_id.as_deref(), Some("show"));
+        assert_eq!(movies[1].season_number, Some(1));
+        assert_eq!(movies[1].episode_number, Some(3));
+        assert!(!movies[1].played);
+        assert_eq!(movies[1].resume, 14.);
+        let requests = worker.join().unwrap();
+        assert!(requests[2].0.contains("/UserItems/Resume?"));
+        assert!(requests[2].0.contains("UserId=me"));
+        assert!(requests[2].0.contains("IncludeItemTypes=Movie%2CEpisode"));
+        assert!(requests[2].0.contains("Chapters"));
+    }
+
+    #[test]
+    fn matching_filters_unrelated_results_and_skips_ambiguous_items() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName":"Second"})),
+            (
+                200,
+                json!({"Items":[
+                    {"Id":"wrong","Name":"Film","ProviderIds":{"Tmdb":"99"}},
+                    {"Id":"right","Name":"Film","ProviderIds":{"Tmdb":"42"}},
+                    {"Id":"unknown","Name":"Film"}
+                ]}),
+            ),
+            (
+                200,
+                json!({"Items":[{"Id":"other","Name":"Film","ProviderIds":{"Imdb":"tt1234567"}}]}),
+            ),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let mut film = Movie::parse(&json!({"Id":"local","Name":"Film"}), "first").unwrap();
+        assert!(server.matching(&film).unwrap().is_empty());
+        film.key = "movie:tmdb:42".into();
+        let copies = server.matching(&film).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].id, "right");
+        assert_eq!(copies[0].account, server.id);
+        film.key = "movie:imdb:tt1234567".into();
+        assert_eq!(server.matching(&film).unwrap()[0].id, "other");
+        let requests = worker.join().unwrap();
+        assert!(requests[2].0.contains("AnyProviderIdEquals=Tmdb.42"));
+        assert!(requests[2].0.contains("SearchTerm=Film"));
+        assert!(requests[3].0.contains("AnyProviderIdEquals=Imdb.tt1234567"));
+    }
+
+    #[test]
+    fn quick_connect_requires_approval_and_handles_expiry() {
+        let (address, worker) = mock(vec![
+            (200, json!({"Code":"123456", "Secret":"nonce"})),
+            (200, json!({"Authenticated":false})),
+            (200, json!({"Authenticated":true})),
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+            (404, json!({})),
+        ]);
+        let pairing = Pairing::begin(&address).unwrap();
+        assert_eq!(pairing.code, "123456");
+        assert!(pairing.complete().unwrap().is_none());
+        assert_eq!(pairing.complete().unwrap().unwrap().name, "Home");
+        assert_eq!(pairing.complete().err().as_deref(), Some(EXPIRED));
+        let requests = worker.join().unwrap();
+        assert!(
+            requests[1]
+                .0
+                .starts_with("GET /base/QuickConnect/Connect?secret=nonce ")
+        );
+        assert_eq!(requests[3].1["Secret"], "nonce");
+    }
+
+    #[test]
+    fn password_login_direct_play_and_progress_remain_bound_to_the_account() {
+        let (address, worker) = mock(vec![
+            (401, json!("private error")),
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+            (
+                200,
+                json!({"Items":[{"Id":"movie", "Name":"Film", "MediaSources":[
+                    {"Id":"edition", "Bitrate":7405457, "MediaStreams":[{"Type":"Video","Height":1080,"Codec":"h264"}]}
+                ]}]}),
+            ),
+            (
+                200,
+                json!({"PlaySessionId":"play", "MediaSources":[{"Id":"edition","SupportsDirectPlay":false}]}),
+            ),
+            (
+                200,
+                json!({"PlaySessionId":"play", "MediaSources":[{"Id":"edition","SupportsDirectPlay":true}]}),
+            ),
+            (200, json!({})),
+            (200, json!({})),
+            (200, json!({})),
+            (200, json!({})),
+        ]);
+        let error = Server::login(&address, "me", "secret").err().unwrap();
+        assert!(!error.contains("private") && !error.contains("secret"));
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let movie = server.movies(60, "").unwrap().remove(0);
+        let source = &movie.sources[0];
+        assert_eq!(source.bitrate, "7.4 Mbps");
+        assert!(source.quality.contains("1080p"));
+        let mut other = server.clone();
+        other.id = "main:other".into();
+        assert!(other.stream(&movie, source).is_err());
+        assert!(server.stream(&movie, source).is_err());
+        let stream = server.stream(&movie, source).unwrap();
+        assert!(stream.url.starts_with(&format!(
+            "{address}/Videos/movie/stream?Static=true&MediaSourceId=edition"
+        )));
+        assert!(!stream.url.contains("fake-token"));
+        assert!(stream.authorization.contains("fake-token"));
+        stream.report("start", 0.0, false, false);
+        stream.report("progress", 2.5, true, true);
+        stream.report("stop", 3.0, true, true);
+        server.logout();
+        let requests = worker.join().unwrap();
+        assert!(
+            requests[1]
+                .0
+                .starts_with("POST /base/Users/AuthenticateByName ")
+        );
+        assert_eq!(requests[1].1["Pw"], "secret");
+        assert!(requests[3].0.contains("StartIndex=60"));
+        assert!(requests[3].0.contains("fake-token"));
+        assert_eq!(requests[7].1["PositionTicks"], 25000000);
+        assert_eq!(requests[6].1["CanSeek"], false);
+        assert_eq!(requests[7].1["CanSeek"], true);
+        assert_eq!(requests[7].1["IsPaused"], true);
+        assert_eq!(requests[8].1["MediaSourceId"], "edition");
+        assert_eq!(requests[8].1["PlaySessionId"], "play");
+        assert!(requests[9].0.starts_with("POST /base/Sessions/Logout "));
+    }
+
+    #[test]
+    fn auto_and_original_negotiation_prevent_silent_transcode_and_sanitize_reasons() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+            (
+                200,
+                json!({"Items":[{"Id":"movie", "Name":"Film", "MediaSources":[
+                    {"Id":"uhd", "Name":"Original", "Bitrate":120_000_000,
+                     "MediaStreams":[{"Type":"Video","Height":2160,"Codec":"hevc","VideoRange":"HDR"}]}
+                ]}]}),
+            ),
+            // 1. Auto with observed 33.75 Mbps cap: server offers transcode with safe + unsafe reasons.
+            (
+                200,
+                json!({
+                    "PlaySessionId":"sess1",
+                    "MediaSources":[{
+                        "Id":"uhd",
+                        "Bitrate":120_000_000,
+                        "SupportsDirectPlay":false,
+                        "SupportsTranscoding":true,
+                        "TranscodingUrl":"/base/videos/movie/stream.ts?VideoCodec=h264&api_key=leak&TranscodeReasons=ContainerBitrateExceedsLimit,https://evil.test/secret"
+                    }]
+                }),
+            ),
+            // 2. Auto with explicit conversion approval starts capped transcode with safe reason.
+            (
+                200,
+                json!({
+                    "PlaySessionId":"sess2",
+                    "MediaSources":[{
+                        "Id":"uhd",
+                        "Bitrate":120_000_000,
+                        "SupportsDirectPlay":false,
+                        "SupportsTranscoding":true,
+                        "TranscodingUrl":"/videos/movie/stream.ts?VideoCodec=h264&TranscodeReasons=ContainerBitrateExceedsLimit"
+                    }]
+                }),
+            ),
+            // 3. Original Quality overrides adaptive cap, receives Direct Play with no transcode_reason.
+            (
+                200,
+                json!({
+                    "PlaySessionId":"sess3",
+                    "MediaSources":[{
+                        "Id":"uhd",
+                        "Bitrate":120_000_000,
+                        "SupportsDirectPlay":true
+                    }]
+                }),
+            ),
+            // 4. Original Quality when server requires DirectStream remux explains limitation first.
+            (
+                200,
+                json!({
+                    "PlaySessionId":"sess4",
+                    "MediaSources":[{
+                        "Id":"uhd",
+                        "Bitrate":120_000_000,
+                        "SupportsDirectPlay":false,
+                        "SupportsDirectStream":true,
+                        "SupportsTranscoding":true,
+                        "TranscodeReasons":["ContainerNotSupported","SecretTitleLeak"],
+                        "TranscodingUrl":"/videos/movie/stream.mkv?VideoCodec=copy&AudioCodec=copy"
+                    }]
+                }),
+            ),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let movie = server.movies(0, "").unwrap().remove(0);
+        let source = &movie.sources[0];
+        assert_eq!(source.bitrate_bps, Some(120_000_000));
+        assert_eq!(source.name, "Original");
+
+        // Auto without allow_conversion refuses silent transcode and surfaces safe reason code.
+        let offer = server
+            .negotiate_stream(
+                &movie,
+                source,
+                StreamRequest {
+                    mode: QualityMode::Auto,
+                    max_bitrate_bps: Some(33_750_000),
+                    allow_conversion: false,
+                },
+            )
+            .unwrap();
+        match offer {
+            StreamOffer::ConversionRequired {
+                stream,
+                explanation,
+            } => {
+                assert_eq!(stream.method, "Transcode");
+                let resume = stream.playback_url(42.25);
+                assert_eq!(resume.matches("StartTimeTicks=").count(), 1);
+                assert!(resume.contains("StartTimeTicks=422500000"));
+                assert_eq!(stream.playback_url(0.), stream.url);
+                assert_eq!(
+                    stream.transcode_reason.as_deref(),
+                    Some("ContainerBitrateExceedsLimit")
+                );
+                assert_eq!(stream.capped_bitrate_bps, Some(33_750_000));
+                assert!(!stream.url.contains("api_key"));
+                assert!(
+                    stream
+                        .url
+                        .starts_with(&format!("{address}/Videos/movie/stream.ts?"))
+                );
+                assert!(explanation.contains("ContainerBitrateExceedsLimit"));
+                assert!(!explanation.contains("evil.test"));
+            }
+            StreamOffer::Ready(_) => panic!("Auto must not silently transcode"),
+        }
+
+        // Auto with explicit viewer approval proceeds cleanly.
+        let approved = server
+            .negotiate_stream(
+                &movie,
+                source,
+                StreamRequest {
+                    mode: QualityMode::Auto,
+                    max_bitrate_bps: Some(33_750_000),
+                    allow_conversion: true,
+                },
+            )
+            .unwrap();
+        match approved {
+            StreamOffer::Ready(stream) => {
+                assert_eq!(stream.method, "Transcode");
+                assert_eq!(
+                    stream.transcode_reason.as_deref(),
+                    Some("ContainerBitrateExceedsLimit")
+                );
+                assert_eq!(stream.capped_bitrate_bps, Some(33_750_000));
+            }
+            StreamOffer::ConversionRequired { .. } => panic!("Approved conversion should start"),
+        }
+
+        // Original Quality ignores local bitrate cap and Direct Plays when server permits.
+        let original_dp = server
+            .negotiate_stream(
+                &movie,
+                source,
+                StreamRequest {
+                    mode: QualityMode::Original,
+                    max_bitrate_bps: Some(1_000_000),
+                    allow_conversion: false,
+                },
+            )
+            .unwrap();
+        match original_dp {
+            StreamOffer::Ready(stream) => {
+                assert_eq!(stream.method, "DirectPlay");
+                assert_eq!(stream.transcode_reason, None);
+                assert_eq!(stream.capped_bitrate_bps, None);
+                assert_eq!(stream.quality, QualityMode::Original);
+            }
+            StreamOffer::ConversionRequired { .. } => panic!("Direct Play should start"),
+        }
+
+        // Original Quality when server requires remux returns DirectStream confirmation with safe code.
+        let remux = server
+            .negotiate_stream(
+                &movie,
+                source,
+                StreamRequest {
+                    mode: QualityMode::Original,
+                    max_bitrate_bps: None,
+                    allow_conversion: false,
+                },
+            )
+            .unwrap();
+        match remux {
+            StreamOffer::ConversionRequired {
+                stream,
+                explanation,
+            } => {
+                assert_eq!(stream.method, "DirectStream");
+                assert_eq!(
+                    stream.transcode_reason.as_deref(),
+                    Some("ContainerNotSupported")
+                );
+                assert!(
+                    stream
+                        .url
+                        .starts_with(&format!("{address}/Videos/movie/stream.mkv?"))
+                );
+                assert!(explanation.contains("Original Quality"));
+                assert!(explanation.contains("ContainerNotSupported"));
+                assert!(!explanation.contains("SecretTitleLeak"));
+            }
+            StreamOffer::Ready(_) => panic!("Server-required remux must explain before playing"),
+        }
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests[3].1["MaxStreamingBitrate"], 33_750_000);
+        assert_eq!(
+            requests[3].1["DeviceProfile"]["MaxStreamingBitrate"],
+            33_750_000
+        );
+        assert_eq!(requests[5].1["MaxStreamingBitrate"], i32::MAX);
+        assert_eq!(
+            requests[5].1["DeviceProfile"]["MaxStreamingBitrate"],
+            i32::MAX
+        );
+    }
+
+    #[test]
+    fn throughput_probe_counts_actual_bytes_and_distinguishes_unknown_from_offline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/base", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let mut seen_sizes = Vec::new();
+            for step in 0..5 {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&mut conn);
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                let mut req_body = vec![0u8; length];
+                reader.read_exact(&mut req_body).unwrap();
+                match step {
+                    0 => {
+                        let text = credentials().to_string();
+                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+                    }
+                    1 => {
+                        let text = json!({"ServerName":"Home"}).to_string();
+                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+                    }
+                    2 | 3 => {
+                        // Record requested Size and return a different actual byte count (1 MiB)
+                        // with a short delay so both probes run and total 2 MiB sustained.
+                        seen_sizes.push(head);
+                        thread::sleep(Duration::from_millis(40));
+                        let payload = vec![0x55u8; 1024 * 1024];
+                        write!(
+                            conn,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .unwrap();
+                        conn.write_all(&payload).unwrap();
+                    }
+                    _ => {
+                        write!(
+                            conn,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            seen_sizes
+        });
+
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let samples = server.measure_throughput().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|s| s.bytes == 1024 * 1024));
+        // HTTP 404 means endpoint unavailable (Unknown), not Offline.
+        assert_eq!(server.measure_throughput().err(), Some(ProbeError::Unknown));
+
+        let seen = worker.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("/base/Playback/BitrateTest?Size=1048576"));
+        assert!(seen[1].contains("/base/Playback/BitrateTest?Size="));
+        assert!(!seen[1].contains("Size=1048576 "));
+
+        // Listener has now stopped, so a subsequent probe reports Offline.
+        assert_eq!(server.measure_throughput().err(), Some(ProbeError::Offline));
+    }
+}

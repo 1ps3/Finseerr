@@ -1,0 +1,3020 @@
+use super::*;
+use crate::artwork::Artwork as Poster;
+use feed::{
+    BatchOutcome, FeedState, LibraryKind, MAX_CONSECUTIVE_EMPTY_BATCHES, MovieCopy, title_key,
+};
+use gpui::{Pixels, Point, ScrollHandle, canvas};
+use hik_gpui::foundation::{
+    focus::FocusTrap,
+    overlay::{Layer, OverlayKind, Panel},
+};
+use hik_gpui::{
+    HikUiSnapshot,
+    layout::{ShellLayout, should_autohide_sidebar},
+    motion::{MotionFrame, Tween},
+};
+use posters::{MAX_CACHED_POSTERS, MAX_POSTER_WORKERS, PosterCache, plan_poster_targets};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+    time::Instant,
+};
+use viewport::{
+    CARD_GAP, CardLayout, GridMetrics, MIN_CARD_WIDTH, RowWindow, compute_window,
+    reanchor_metrics_on_resize, should_load_more,
+};
+
+mod feed;
+mod posters;
+pub(crate) mod rail;
+mod search;
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, windows))]
+impl Session {
+    pub(crate) fn review_scrolling(
+        &mut self,
+        stage: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match stage {
+            61 => {
+                self.library
+                    .search
+                    .update(cx, |s, cx| s.set_text("scroll fixture", cx));
+                self.load(0, w, cx);
+            }
+            62..=64 => {
+                let count = self.library.feed.grid.len();
+                let expected = [61, 40, 1][stage - 62];
+                if count < expected {
+                    let scroll = &self.library.scroll;
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+                    cx.notify();
+                    return false;
+                }
+                assert_eq!(count, expected);
+                if stage < 64 {
+                    self.discovery.local_filters.rating = if stage == 62 { 75 } else { 85 };
+                    self.load(0, w, cx);
+                } else {
+                    assert_eq!(
+                        self.library.titles[self.library.feed.grid[0]].copies[0]
+                            .1
+                            .id,
+                        "scroll-59"
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+        true
+    }
+}
+mod viewport;
+
+fn drop_posters(posters: Vec<Poster>, mut window: Option<&mut Window>, cx: &mut App) {
+    for poster in posters {
+        cx.drop_image(poster.image, window.as_deref_mut());
+    }
+}
+
+/// Episodes never request their own `Primary` still frame (spoilers / landscape);
+/// always target the parent series portrait poster when available.
+fn poster_target_id(movie: &Movie) -> Option<&str> {
+    if movie.is_episode() {
+        movie.series_id.as_deref().filter(|id| !id.is_empty())
+    } else {
+        movie.has_poster.then_some(movie.id.as_str())
+    }
+}
+
+fn episode_code(season: Option<u32>, episode: Option<u32>) -> Option<String> {
+    match (season, episode) {
+        (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+        (None, Some(e)) => Some(format!("Episode {e}")),
+        (Some(s), None) => Some(format!("Season {s}")),
+        (None, None) => None,
+    }
+}
+
+fn jellyfin_episode_code(season: Option<u32>, episode: Option<u32>) -> Option<String> {
+    match (season, episode) {
+        (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+        (None, Some(e)) => Some(format!("E{e:02}")),
+        (Some(s), None) => Some(format!("S{s:02}")),
+        (None, None) => None,
+    }
+}
+
+/// Extract only the leading series title from `Server::resume_movies()` episode
+/// display names (`"{Series} · S01E03 · {Episode}"`), stripping the episode
+/// title so spoilers never surface in Continue Watching or the source picker.
+fn series_name_from_episode_title(movie: &Movie) -> Option<&str> {
+    if !movie.is_episode() {
+        return None;
+    }
+    let code = jellyfin_episode_code(movie.season_number, movie.episode_number)?;
+    let marker = format!(" · {code}");
+    let (series, rest) = movie.title.split_once(&marker)?;
+    if !series.is_empty() && (rest.is_empty() || rest.starts_with(" · ")) {
+        Some(series)
+    } else {
+        None
+    }
+}
+
+fn continue_labels(series_name: Option<&str>, movie: &Movie) -> (String, String) {
+    let resume_text = format!("Resume {}", watch::time(movie.resume));
+    if !movie.is_episode() {
+        return (movie.title.clone(), resume_text);
+    }
+    let code = episode_code(movie.season_number, movie.episode_number);
+    match (series_name.filter(|s| !s.is_empty()), code) {
+        (Some(series), Some(code)) => (series.to_owned(), format!("{code} · {resume_text}")),
+        (Some(series), None) => (series.to_owned(), resume_text),
+        (None, Some(code)) => (format!("TV · {code}"), resume_text),
+        (None, None) => ("TV Episode".to_owned(), resume_text),
+    }
+}
+
+fn should_prompt_cinema(cinema_enabled: bool, movie: &Movie) -> bool {
+    cinema_enabled && movie.resume <= 0. && !movie.is_series() && !movie.is_episode()
+}
+
+struct Title {
+    copies: Vec<MovieCopy>,
+}
+
+struct CardFocus {
+    handle: FocusHandle,
+    _focused: gpui::Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ObservedViewport {
+    generation: u64,
+    epoch: u64,
+    batch_seq: u64,
+    item_count: usize,
+    grid_width: i32,
+    viewport_height: i32,
+    vis_top: i32,
+    vis_bottom: i32,
+    scroll_y: i32,
+    max_scroll_y: i32,
+}
+
+pub(crate) enum QualityPrompt {
+    BandwidthLimit {
+        copy: usize,
+        version: usize,
+        alternative: Option<usize>,
+        budget_bps: u64,
+        estimated_mbps: f64,
+    },
+    OriginalBuffering {
+        copy: usize,
+        version: usize,
+        budget_bps: u64,
+        estimated_mbps: f64,
+    },
+    ConversionRequired {
+        copy: usize,
+        version: usize,
+        cinema: bool,
+        stream: Box<jellyfin::Stream>,
+        explanation: String,
+        can_use_auto: bool,
+    },
+}
+
+pub struct Library {
+    accounts: Vec<Server>,
+    titles: Vec<Title>,
+    feed: FeedState,
+    continuing: Vec<(usize, usize)>,
+    account_filter: Option<usize>,
+    selected: usize,
+    pub(super) selector: Entity<HikSelect>,
+    pub(super) search: Entity<HikSearch>,
+    pub(crate) kind_filter: Entity<HikSegmentedControl>,
+    kind: LibraryKind,
+    series_names: HashMap<(usize, String), String>,
+    lookup: search::Lookup,
+    // The visible grid always uses its own committed query for subsequent batches.
+    query: String,
+    pub(super) scroll: ScrollHandle,
+    saved_scroll: Rc<Cell<Point<Pixels>>>,
+    last_probe: Rc<Cell<Option<ObservedViewport>>>,
+    last_return_epoch: Rc<Cell<Option<u64>>>,
+    latest_metrics: GridMetrics,
+    window: RowWindow,
+    card_focus: HashMap<usize, CardFocus>,
+    continue_focus: HashMap<usize, FocusHandle>,
+    posters: PosterCache<Poster>,
+    poster_queue: VecDeque<usize>,
+    poster_in_flight: HashSet<usize>,
+    poster_workers: usize,
+    generation: u64,
+    batch_seq: u64,
+    initial_offset: usize,
+    initial_pending: bool,
+    loading_more_epoch: Option<u64>,
+    more_interrupted: bool,
+    last_rendered_epoch: u64,
+    pub(crate) throughput: jellyfin::ThroughputTracker,
+    speed_generation: u64,
+    checking: usize,
+    source_origin: PageId,
+    source_previous_selected: Option<usize>,
+    pub(crate) choice: Option<(usize, usize)>,
+    pub(crate) quality_prompt: Option<QualityPrompt>,
+    pub(crate) quality_override: Option<jellyfin::QualityMode>,
+    pub(crate) allow_conversion_once: bool,
+    source_layer: std::rc::Weak<()>,
+    sign_in_fade: Option<(Tween<f32>, u64)>,
+}
+
+impl Library {
+    pub(super) fn spotlight_titles(&self) -> impl Iterator<Item = (u64, usize, &Movie)> {
+        self.feed.grid.iter().filter_map(|&index| {
+            Some((
+                self.generation,
+                index,
+                &self.titles.get(index)?.copies.first()?.1,
+            ))
+        })
+    }
+
+    pub fn new(shell: &HikAppShell<Session>, cx: &mut Context<Session>) -> Self {
+        let selector = cx.new(|cx| {
+            HikSelect::new(
+                "servers",
+                "Jellyfin server",
+                SelectState::new(vec![SelectItem::new("all", "All Servers")], 0),
+                shell.overlays(),
+                cx,
+            )
+        });
+        let kind_filter = cx.new(|cx| {
+            HikSegmentedControl::new(
+                "library-kind",
+                "Library media type",
+                [("all", "All"), ("movies", "Movies"), ("tv", "TV")]
+                    .into_iter()
+                    .map(|(id, label)| SegmentedItem {
+                        id: id.into(),
+                        label: label.into(),
+                        elem_id: format!("library-kind-{id}").into(),
+                        width: None,
+                    })
+                    .collect(),
+                "all",
+                cx,
+            )
+        });
+        let search = cx.new(|cx| {
+            HikSearch::new(
+                "search",
+                "Search movies and TV",
+                "",
+                "Search movies and TV",
+                cx,
+            )
+        });
+        Self {
+            accounts: vec![],
+            titles: vec![],
+            feed: FeedState::default(),
+            continuing: vec![],
+            account_filter: None,
+            selected: 0,
+            selector,
+            search,
+            kind_filter,
+            kind: LibraryKind::All,
+            series_names: HashMap::new(),
+            lookup: search::Lookup::default(),
+            query: String::new(),
+            scroll: ScrollHandle::new(),
+            saved_scroll: Rc::default(),
+            last_probe: Rc::default(),
+            last_return_epoch: Rc::default(),
+            latest_metrics: GridMetrics::default(),
+            window: RowWindow::default(),
+            card_focus: HashMap::new(),
+            continue_focus: HashMap::new(),
+            posters: PosterCache::new(MAX_CACHED_POSTERS),
+            poster_queue: VecDeque::new(),
+            poster_in_flight: HashSet::new(),
+            poster_workers: 0,
+            generation: 0,
+            batch_seq: 0,
+            initial_offset: 0,
+            initial_pending: false,
+            loading_more_epoch: None,
+            more_interrupted: false,
+            last_rendered_epoch: 0,
+            throughput: jellyfin::ThroughputTracker::default(),
+            speed_generation: 0,
+            checking: 0,
+            source_origin: PageId::Library,
+            source_previous_selected: None,
+            choice: None,
+            quality_prompt: None,
+            quality_override: None,
+            allow_conversion_once: false,
+            source_layer: Default::default(),
+            sign_in_fade: None,
+        }
+    }
+
+    fn begin_sign_in_fade(&mut self, ui: HikUiSnapshot) {
+        self.sign_in_fade = Some((
+            Tween::settled_spec(0., ui.motion.content_fade),
+            ui.theme_revision,
+        ));
+    }
+
+    // Wait for the first library response so network time cannot consume the fade.
+    // A fast server needs no extra delay. Later poster arrivals share this clock.
+    fn entry_opacity(&mut self, ui: HikUiSnapshot, busy: bool, now: Instant) -> Option<f32> {
+        let Some((fade, theme)) = &mut self.sign_in_fade else {
+            return Some(1.);
+        };
+        if busy && fade.target() == 0. {
+            return None;
+        }
+        fade.retarget_spec(
+            1.,
+            ui.motion.content_fade,
+            ui.reduced_motion || *theme != ui.theme_revision,
+            now,
+        );
+        if busy || !fade.is_running(now) {
+            self.sign_in_fade = None;
+            return Some(1.);
+        }
+        Some(fade.sample(now))
+    }
+
+    pub fn render_entry(
+        &mut self,
+        ui: HikUiSnapshot,
+        busy: bool,
+        window: &mut Window,
+    ) -> Option<f32> {
+        let opacity = self.entry_opacity(ui, busy, Instant::now());
+        let mut frame = MotionFrame::new();
+        frame.track(opacity.is_some_and(|value| value < 1.));
+        frame.finish(window);
+        opacity
+    }
+
+    pub fn bind(&self, window: &Window, cx: &mut Context<Session>) {
+        cx.subscribe_in(&self.selector, window, |v, _, _: &SelectChanged, w, cx| {
+            v.load(0, w, cx)
+        })
+        .detach();
+        cx.subscribe_in(
+            &self.kind_filter,
+            window,
+            |v, _, _: &SegmentedChanged, w, cx| v.load(0, w, cx),
+        )
+        .detach();
+        cx.subscribe_in(&self.search, window, |v, _, q: &SearchSubmitted, w, cx| {
+            v.search_library(&q.0, true, w, cx);
+        })
+        .detach();
+        cx.subscribe_in(&self.search, window, |v, _, q: &TextInputChanged, w, cx| {
+            v.search_library(&q.0, false, w, cx);
+        })
+        .detach();
+    }
+
+    pub(crate) fn selected_kind(&self, cx: &App) -> LibraryKind {
+        LibraryKind::from_id(self.kind_filter.read(cx).selected())
+    }
+
+    fn remember_series_names(&mut self) {
+        for title in &self.titles {
+            for (account, movie) in &title.copies {
+                if movie.is_series() && !movie.title.is_empty() {
+                    let key = (*account, movie.id.clone());
+                    if self.series_names.len() < 2048 || self.series_names.contains_key(&key) {
+                        self.series_names.insert(key, movie.title.clone());
+                    }
+                }
+            }
+        }
+        for title in &self.titles {
+            for (account, movie) in &title.copies {
+                if let Some(series_id) = movie.series_id.as_deref().filter(|id| !id.is_empty())
+                    && let Some(name) = series_name_from_episode_title(movie)
+                {
+                    let key = (*account, series_id.to_owned());
+                    if self.series_names.len() < 2048 && !self.series_names.contains_key(&key) {
+                        self.series_names.insert(key, name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn series_title_for<'a>(&'a self, account: usize, movie: &'a Movie) -> Option<&'a str> {
+        if let Some(series_id) = movie.series_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(name) = self
+                .titles
+                .iter()
+                .find_map(|title| {
+                    title
+                        .copies
+                        .iter()
+                        .find(|(s, m)| *s == account && m.is_series() && m.id == series_id)
+                        .map(|(_, m)| m.title.as_str())
+                })
+                .filter(|name| !name.is_empty())
+            {
+                return Some(name);
+            }
+            if let Some(name) = self
+                .series_names
+                .get(&(account, series_id.to_owned()))
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                return Some(name);
+            }
+            if let Some(name) = self
+                .titles
+                .iter()
+                .find_map(|title| {
+                    title
+                        .copies
+                        .iter()
+                        .find(|(_, m)| m.is_series() && m.id == series_id)
+                        .map(|(_, m)| m.title.as_str())
+                })
+                .filter(|name| !name.is_empty())
+            {
+                return Some(name);
+            }
+        }
+        series_name_from_episode_title(movie)
+    }
+
+    fn series_overview_for(&self, account: usize, movie: &Movie) -> Option<&str> {
+        let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
+        self.titles.iter().find_map(|title| {
+            title
+                .copies
+                .iter()
+                .find(|(s, m)| *s == account && m.is_series() && m.id == series_id)
+                .map(|(_, m)| m.overview.as_str())
+        })
+    }
+
+    pub fn servers(&self) -> Vec<Server> {
+        self.accounts.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.accounts.is_empty()
+    }
+
+    pub fn restore_focus(&self, w: &mut Window, cx: &mut Context<Session>) {
+        let saved = self.saved_scroll.get();
+        if self.scroll.offset().y == px(0.) && saved.y < px(0.) {
+            self.scroll.set_offset(saved);
+        }
+        let materialized = self
+            .window
+            .item_range(self.window.materialized.clone(), self.feed.grid.len());
+        let selected_mounted = self
+            .feed
+            .grid
+            .get(materialized.clone())
+            .is_some_and(|slice| slice.contains(&self.selected));
+        let focus = selected_mounted
+            .then(|| {
+                self.card_focus
+                    .get(&self.selected)
+                    .map(|f| f.handle.clone())
+            })
+            .flatten()
+            .or_else(|| {
+                self.feed
+                    .grid
+                    .get(materialized)
+                    .and_then(|slice| slice.first())
+                    .and_then(|idx| self.card_focus.get(idx).map(|f| f.handle.clone()))
+            })
+            .unwrap_or_else(|| self.search.focus_handle(cx));
+        w.focus(&focus, cx);
+    }
+
+    fn active(&self) -> Option<&Title> {
+        self.titles.get(self.selected)
+    }
+    pub(crate) fn rating_id(&self) -> Option<u64> {
+        let movie = &self.active()?.copies.first()?.1;
+        if movie.is_series() || movie.is_episode() {
+            None
+        } else {
+            movie.tmdb()
+        }
+    }
+
+    pub fn source(&self, copy: usize, version: usize) -> Option<(Server, Movie, jellyfin::Source)> {
+        let (server, movie) = self.active()?.copies.get(copy)?;
+        Some((
+            self.accounts.get(*server)?.clone(),
+            movie.clone(),
+            movie.sources.get(version)?.clone(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn update_resume(&mut self, copy: usize, resume: f64) {
+        let index = self.selected;
+        self.update_resume_at(index, copy, resume, false);
+    }
+    pub(crate) fn record_playback(&mut self, server: &str, item: &str, resume: f64, ended: bool) {
+        if let Some((index, copy)) = self.playback_index(server, item) {
+            self.update_resume_at(index, copy, resume, ended);
+        }
+    }
+    pub(crate) fn playback_index(&self, server: &str, item: &str) -> Option<(usize, usize)> {
+        let account = self.accounts.iter().position(|s| s.id == server)?;
+        self.titles.iter().enumerate().find_map(|(index, t)| {
+            t.copies
+                .iter()
+                .position(|(s, m)| *s == account && m.id == item)
+                .map(|copy| (index, copy))
+        })
+    }
+    fn update_resume_at(&mut self, index: usize, copy: usize, resume: f64, ended: bool) {
+        let Some(title) = self.titles.get_mut(index) else {
+            return;
+        };
+        let Some((account, movie)) = title.copies.get_mut(copy) else {
+            return;
+        };
+        movie.resume = if !ended
+            && resume.is_finite()
+            && resume > 0.
+            && (movie.duration == 0. || resume < movie.duration)
+        {
+            resume
+        } else {
+            0.
+        };
+        if ended {
+            movie.played = true;
+        }
+        if self.account_filter.is_some_and(|id| id != *account) {
+            return;
+        }
+        self.lookup.update_resume(*account, movie);
+        self.continuing.retain(|&(selected, _)| selected != index);
+        if movie.resume > 0. {
+            self.continuing.insert(0, (index, copy));
+        } else if let Some(other) = title.copies.iter().position(|(server, m)| {
+            m.resume > 0. && self.account_filter.is_none_or(|id| id == *server)
+        }) {
+            self.continuing.push((index, other));
+        } else if self.selected == index && !self.feed.in_grid.contains(&index) {
+            self.selected = self.feed.grid.first().copied().unwrap_or(0);
+        }
+    }
+
+    fn poster_for(&self, index: usize) -> Option<&Poster> {
+        if let Some(poster) = self.posters.get(index) {
+            return Some(poster);
+        }
+        let (account, movie) = self.titles.get(index)?.copies.first()?;
+        if !movie.is_episode() {
+            return None;
+        }
+        let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
+        let series_index = self.titles.iter().position(|title| {
+            title
+                .copies
+                .iter()
+                .any(|(s, m)| *s == *account && m.is_series() && m.id == series_id)
+        })?;
+        self.posters.get(series_index)
+    }
+
+    // Discovery can resolve a library ID before it has playback metadata.
+    // Reuse the exact same server copy, never another account's position.
+    pub(crate) fn watch_progress(&self, server: usize, movie: &Movie) -> Option<f64> {
+        let key = title_key(movie);
+        let known = self
+            .feed
+            .title_by_key
+            .get(&key)
+            .and_then(|&i| self.titles.get(i))
+            .and_then(|t| {
+                t.copies
+                    .iter()
+                    .find(|(s, m)| *s == server && m.id == movie.id)
+            })
+            .map(|(_, m)| m)
+            .filter(|m| m.duration > 0.)
+            .unwrap_or(movie);
+        artwork::progress(known.resume, known.duration)
+    }
+
+    fn is_loading_more(&self, epoch: u64) -> bool {
+        self.loading_more_epoch == Some(epoch)
+    }
+
+    fn needs_continue_focus(&self) -> bool {
+        self.continuing
+            .iter()
+            .any(|(index, _)| !self.continue_focus.contains_key(index))
+    }
+
+    fn poster_plan(&self) -> posters::PosterPlan {
+        let selected = (self.selected < self.titles.len()).then_some(self.selected);
+        let continuing: Vec<usize> = self.continuing.iter().map(|&(index, _)| index).collect();
+        plan_poster_targets(selected, &continuing, &self.feed.grid, &self.window)
+    }
+
+    fn metrics_with_live_scroll(&self) -> GridMetrics {
+        let mut metrics = self.latest_metrics;
+        let scroll_y = (-f32::from(self.scroll.offset().y)).max(0.0);
+        let max_scroll_y = f32::from(self.scroll.max_offset().y).max(0.0);
+        let viewport_h = f32::from(self.scroll.bounds().size.height);
+        if viewport_h.is_finite() && viewport_h > 0.0 {
+            metrics.viewport_height = viewport_h;
+        }
+        let delta_y = scroll_y - metrics.scroll_y;
+        metrics.scroll_y = scroll_y;
+        metrics.max_scroll_y = max_scroll_y;
+        metrics.vis_top = (metrics.vis_top + delta_y).max(0.0);
+        metrics.vis_bottom = (metrics.vis_top + metrics.viewport_height).max(metrics.vis_top);
+        metrics
+    }
+
+    fn initial_metrics(
+        window: &Window,
+        compact: bool,
+        sidebar_collapsed: bool,
+        shell_layout: ShellLayout,
+    ) -> GridMetrics {
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width);
+        let grid_width = if !vw.is_finite() || vw <= 0.0 {
+            GridMetrics::default().grid_width
+        } else if compact {
+            (vw - 24.0).max(MIN_CARD_WIDTH)
+        } else {
+            let rail = if !should_autohide_sidebar(vw) && !sidebar_collapsed {
+                shell_layout.sidebar + shell_layout.gap
+            } else {
+                0.0
+            };
+            let canvas_width = (vw - 2.0 * shell_layout.outer - rail).max(0.0);
+            let inset = if canvas_width < 610.0 { 16.0 } else { 24.0 };
+            (canvas_width - 2.0 * inset).max(MIN_CARD_WIDTH)
+        };
+        let layout = CardLayout::for_width(grid_width);
+        let raw_vh = f32::from(vp.height);
+        let vh = if raw_vh.is_finite() {
+            raw_vh.max(layout.card_height)
+        } else {
+            layout.card_height
+        };
+        GridMetrics {
+            grid_width,
+            viewport_height: vh,
+            vis_top: 0.0,
+            vis_bottom: vh,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+        }
+    }
+
+    fn pop_poster_job(&mut self, generation: u64, page: PageId) -> Option<(usize, Server, String)> {
+        if self.generation != generation || page != PageId::Library {
+            return None;
+        }
+        while let Some(index) = self.poster_queue.pop_front() {
+            if self.posters.contains(index)
+                || self.posters.is_failed(index)
+                || self.poster_in_flight.contains(&index)
+            {
+                continue;
+            }
+            let Some(title) = self.titles.get(index) else {
+                continue;
+            };
+            let Some((server_idx, target_id)) = title
+                .copies
+                .iter()
+                .find_map(|(server_idx, m)| Some((*server_idx, poster_target_id(m)?.to_owned())))
+            else {
+                continue;
+            };
+            let Some(server) = self.accounts.get(server_idx).cloned() else {
+                continue;
+            };
+            self.poster_in_flight.insert(index);
+            return Some((index, server, target_id));
+        }
+        None
+    }
+
+    fn finish_poster_worker(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.poster_workers = self.poster_workers.saturating_sub(1);
+        }
+    }
+}
+
+impl Session {
+    pub fn connected(&mut self, server: Server, w: &mut Window, cx: &mut Context<Self>) {
+        self.connected_batch(vec![server], w, cx);
+    }
+    pub(crate) fn connected_batch(
+        &mut self,
+        servers: Vec<Server>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recovery = self.recovery_sign_in()
+            && servers.len() == 1
+            && self.watch.retry.accepts_sign_in(&servers[0]);
+        if recovery {
+            self.watch.retry.signed_in(&servers[0]);
+        } else {
+            self.form.reset(w, cx);
+        }
+        let reconnect: Vec<_> = servers
+            .iter()
+            .filter(|s| s.has_pending_progress())
+            .cloned()
+            .collect();
+        let library = &mut self.library;
+        for server in servers {
+            if let Some(index) = library.accounts.iter().position(|s| s.id == server.id) {
+                let old = std::mem::replace(&mut library.accounts[index], server);
+                // A failed vault change may leave the previous device saved.
+                // Keep that session usable until it is successfully replaced.
+                if old.token() != library.accounts[index].token()
+                    && !self.auth.is_session_saved(&old)
+                {
+                    cx.background_executor()
+                        .spawn(async move { old.logout() })
+                        .detach();
+                }
+            } else {
+                library.accounts.push(server);
+            }
+        }
+        let mut items = vec![SelectItem::new("all", "All Servers")];
+        for (idx, server) in library.accounts.iter().enumerate() {
+            items.push(SelectItem::new(idx.to_string(), server.name.clone()));
+        }
+        library.selector.update(cx, |s, cx| {
+            s.replace_items(items, w, cx)
+                .expect("Unique account indices");
+            if !recovery {
+                s.set_by_value("all", cx);
+            }
+        });
+        if recovery {
+            // Retry must stay explicit. Preserve the selected library, filters,
+            // episode context and exact resume point across reauthentication.
+            for server in reconnect {
+                cx.background_executor()
+                    .spawn(async move { server.sync_pending_progress() })
+                    .detach();
+            }
+            w.focus(&self.watch.area, cx);
+            cx.notify();
+            return;
+        }
+        library.search.update(cx, |s, cx| s.set_text("", cx));
+        library.query.clear();
+        library.begin_sign_in_fade(HikUiState::snapshot(cx));
+        self.details.clear(cx);
+        self.discovery
+            .nav
+            .update(cx, |nav, cx| nav.set_selected("library", cx));
+        self.discovery.invalidate_connections(cx);
+        self.go(PageId::Library, cx);
+        if !reconnect.is_empty() {
+            self.library.initial_offset = 0;
+            self.library.initial_pending = true;
+            self.run(
+                w,
+                cx,
+                move || {
+                    for server in reconnect {
+                        server.sync_pending_progress();
+                    }
+                    Ok(())
+                },
+                |view, (), w, cx| view.load(0, w, cx),
+            );
+        } else {
+            self.load(0, w, cx);
+        }
+    }
+
+    pub(super) fn load(&mut self, offset: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != PageId::Library {
+            return;
+        }
+        self.epoch += 1;
+        self.busy = false;
+        let evicted = self.library.posters.clear();
+        drop_posters(evicted, Some(w), cx);
+
+        let selected = self
+            .library
+            .selector
+            .read(cx)
+            .selected()
+            .and_then(|s| s.value.parse::<usize>().ok());
+        let kind = self.library.selected_kind(cx);
+        let compact = self.shell.is_compact();
+        let sidebar_collapsed = self.preferences.snapshot().sidebar_collapsed;
+        let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+
+        let library = &mut self.library;
+        library.lookup = search::Lookup::default();
+        library.query = library.search.read(cx).text().trim().to_owned();
+        library.kind = kind;
+        library.source_previous_selected = None;
+        library.generation += 1;
+        library.batch_seq = 0;
+        library.poster_workers = 0;
+        library.poster_queue.clear();
+        library.poster_in_flight.clear();
+        library.account_filter = selected;
+        library.initial_offset = offset;
+        library.initial_pending = true;
+        library.loading_more_epoch = None;
+        library.more_interrupted = false;
+        library.last_rendered_epoch = self.epoch;
+        library.feed.reset(library.accounts.len(), selected, offset);
+        library.feed.filters = self.discovery.local_filters.clone();
+        library.feed.kind = kind;
+        library.titles.clear();
+        library.continuing.clear();
+        library.selected = 0;
+        library.card_focus.clear();
+        library.continue_focus.clear();
+        library.saved_scroll.set(Point::default());
+        library.last_probe.set(None);
+        library.last_return_epoch.set(Some(self.epoch));
+        library.latest_metrics =
+            Library::initial_metrics(w, compact, sidebar_collapsed, shell_layout);
+        library.window = compute_window(0, library.latest_metrics);
+
+        let servers = library.servers();
+        let query = library.query.clone();
+        let kind_str = kind.as_str();
+        let requests = library.feed.next_requests();
+        let generation = library.generation;
+        let fetch_resumes = offset == 0;
+        self.library.scroll.set_offset(Default::default());
+
+        self.run(
+            w,
+            cx,
+            move || {
+                let mut outcomes = Vec::with_capacity(requests.len());
+                let mut resumes = Vec::new();
+                for (i, start_offset) in requests {
+                    let Some(server) = servers.get(i) else {
+                        continue;
+                    };
+                    match server.library_titles(start_offset, &query, kind_str) {
+                        Ok(list) => {
+                            if fetch_resumes {
+                                let in_progress = server.resume_movies().unwrap_or_else(|_| {
+                                    list.iter()
+                                        .filter(|movie| movie.resume > 0. && !movie.is_series())
+                                        .cloned()
+                                        .collect()
+                                });
+                                resumes.extend(in_progress.into_iter().map(|m| (i, m)));
+                            }
+                            outcomes.push(BatchOutcome {
+                                server: i,
+                                result: Ok(list),
+                            });
+                        }
+                        Err(err) => outcomes.push(BatchOutcome {
+                            server: i,
+                            result: Err(format!("{} · {err}", server.name)),
+                        }),
+                    }
+                }
+                Ok((generation, outcomes, resumes))
+            },
+            |view, (generation, outcomes, resumes), w, cx| {
+                if view.library.generation != generation {
+                    return;
+                }
+                view.library.initial_pending = false;
+                view.library.batch_seq += 1;
+                let summary = view.library.feed.apply_batch(
+                    outcomes,
+                    &mut view.library.titles,
+                    |copies| Title { copies },
+                    |title| &mut title.copies,
+                );
+                let continuing = view.library.feed.merge_resumes(
+                    resumes,
+                    &mut view.library.titles,
+                    |copies| Title { copies },
+                    |title| &mut title.copies,
+                );
+                view.library.continuing = continuing;
+                view.library.remember_series_names();
+                if !summary.errors.is_empty() {
+                    view.fail(summary.errors.join("  ·  "), cx);
+                }
+                view.library.selected = view.library.feed.grid.first().copied().unwrap_or(0);
+                if view.library.last_probe.get().is_none() {
+                    let compact = view.shell.is_compact();
+                    let sidebar_collapsed = view.preferences.snapshot().sidebar_collapsed;
+                    let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+                    view.library.latest_metrics =
+                        Library::initial_metrics(w, compact, sidebar_collapsed, shell_layout);
+                }
+                view.sync_after_data_change(w, cx);
+                // Edits may have arrived while a new account or filter was loading.
+                let text = view.library.search.read(cx).text().to_owned();
+                if text.trim() != view.library.query {
+                    view.search_library(&text, false, w, cx);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn restore_episode_selection(&mut self) {
+        if self
+            .library
+            .active()
+            .is_some_and(|t| t.copies.first().is_some_and(|(_, m)| m.is_episode()))
+        {
+            if let Some(prev) = self.library.source_previous_selected.take()
+                && self
+                    .library
+                    .titles
+                    .get(prev)
+                    .and_then(|t| t.copies.first())
+                    .is_some_and(|(_, m)| !m.is_episode())
+            {
+                self.library.selected = prev;
+            } else if let Some(&first) = self.library.feed.grid.first() {
+                self.library.selected = first;
+            }
+        } else {
+            self.library.source_previous_selected = None;
+        }
+    }
+
+    pub(super) fn library_return(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != PageId::Library {
+            return;
+        }
+        self.library.last_rendered_epoch = self.epoch;
+        self.library.last_return_epoch.set(Some(self.epoch));
+        if self.library.is_empty() && self.library.titles.is_empty() {
+            return;
+        }
+        self.restore_episode_selection();
+        if let Some(in_flight) = self.library.loading_more_epoch
+            && in_flight != self.epoch
+        {
+            self.library.loading_more_epoch = None;
+            self.library.more_interrupted = true;
+        }
+        if self.library.initial_pending {
+            if !self.busy && !self.library.is_empty() {
+                self.load(self.library.initial_offset, w, cx);
+            }
+            return;
+        }
+        if self.library.lookup.interrupted(self.epoch) {
+            let text = self.library.search.read(cx).text().to_owned();
+            self.search_library(&text, true, w, cx);
+        }
+        let saved = self.library.saved_scroll.get();
+        if self.library.scroll.offset().y == px(0.) && saved.y < px(0.) {
+            self.library.scroll.set_offset(saved);
+        }
+        self.library.last_probe.set(None);
+        self.sync_after_data_change(w, cx);
+        let resume_more = self.library.more_interrupted
+            || should_load_more(
+                self.library.latest_metrics,
+                self.library.feed.grid.len(),
+                self.library.feed.has_more(),
+                self.busy,
+                self.library.is_loading_more(self.epoch),
+            );
+        self.library.more_interrupted = false;
+        if resume_more {
+            self.load_more(w, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_more(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != PageId::Library
+            || self.busy
+            || self.library.is_empty()
+            || self.library.initial_pending
+            || self.library.is_loading_more(self.epoch)
+            || !self.library.feed.has_more()
+        {
+            return;
+        }
+        let requests = self.library.feed.next_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let servers = self.library.servers();
+        let query = self.library.query.clone();
+        let kind_str = self.library.kind.as_str();
+        let generation = self.library.generation;
+        let epoch = self.epoch;
+        self.library.loading_more_epoch = Some(epoch);
+        self.library.more_interrupted = false;
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { search::fetch_batch(&servers, requests, &query, kind_str) });
+
+        cx.spawn_in(w, async move |this, cx| {
+            let outcomes = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if view.library.generation != generation {
+                        return;
+                    }
+                    if view.page != PageId::Library || view.epoch != epoch {
+                        if view.library.loading_more_epoch == Some(epoch) {
+                            view.library.loading_more_epoch = None;
+                            view.library.more_interrupted = true;
+                        }
+                        return;
+                    }
+                    view.library.loading_more_epoch = None;
+                    view.library.batch_seq += 1;
+                    let was_empty = view.library.feed.grid.is_empty();
+                    let summary = view.library.feed.apply_batch(
+                        outcomes,
+                        &mut view.library.titles,
+                        |copies| Title { copies },
+                        |title| &mut title.copies,
+                    );
+                    view.library.remember_series_names();
+                    if was_empty && let Some(&idx) = view.library.feed.grid.first() {
+                        view.library.selected = idx;
+                    }
+                    if !summary.errors.is_empty() {
+                        view.fail(summary.errors.join("  ·  "), cx);
+                    }
+                    view.sync_after_data_change(w, cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn sync_after_data_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let metrics = self.library.metrics_with_live_scroll();
+        self.library.latest_metrics = metrics;
+        self.library.window = compute_window(self.library.feed.grid.len(), metrics);
+        self.ensure_window_focus(w, cx);
+        self.ensure_continue_focus(cx);
+        self.sync_posters(w, cx);
+        if self.library.feed.grid.is_empty()
+            && (self.library.feed.filters.active() || self.library.feed.kind != LibraryKind::All)
+        {
+            self.load_more(w, cx);
+        }
+    }
+
+    fn sync_library_viewport(
+        &mut self,
+        generation: u64,
+        metrics: GridMetrics,
+        scrolled_down: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != PageId::Library || self.library.generation != generation {
+            return;
+        }
+        if self.library.last_rendered_epoch != self.epoch {
+            self.library_return(w, cx);
+            if self.library.generation != generation || self.busy {
+                return;
+            }
+        }
+        let item_count = self.library.feed.grid.len();
+        let (metrics, scroll_update) =
+            reanchor_metrics_on_resize(item_count, &self.library.window, metrics);
+        if let Some(scroll_y) = scroll_update {
+            let offset = gpui::point(px(0.), px(-scroll_y));
+            self.library.scroll.set_offset(offset);
+            self.library.saved_scroll.set(offset);
+            if let Some(mut observed) = self.library.last_probe.get() {
+                observed.scroll_y = scroll_y.round() as i32;
+                self.library.last_probe.set(Some(observed));
+            }
+        }
+        self.library.latest_metrics = metrics;
+        let mut changed = false;
+        if self.library.needs_continue_focus() {
+            self.ensure_continue_focus(cx);
+            changed = true;
+        }
+        let next_window = compute_window(item_count, metrics);
+        if next_window != self.library.window {
+            let items_changed = next_window.layout.cols != self.library.window.layout.cols
+                || next_window.visible != self.library.window.visible
+                || next_window.materialized != self.library.window.materialized
+                || next_window.poster_keep != self.library.window.poster_keep;
+            self.library.window = next_window;
+            if items_changed {
+                self.ensure_window_focus(w, cx);
+                self.sync_posters(w, cx);
+            }
+            changed = true;
+        }
+        if scrolled_down {
+            self.library.feed.resume_on_scroll();
+        }
+        if should_load_more(
+            metrics,
+            item_count,
+            self.library.feed.has_more(),
+            self.busy,
+            self.library.is_loading_more(self.epoch),
+        ) {
+            self.load_more(w, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn ensure_window_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut keep = HashSet::new();
+        let range = self.library.window.item_range(
+            self.library.window.materialized.clone(),
+            self.library.feed.grid.len(),
+        );
+        for &index in &self.library.feed.grid[range] {
+            keep.insert(index);
+        }
+        if self.library.feed.in_grid.contains(&self.library.selected) {
+            keep.insert(self.library.selected);
+        }
+
+        self.library
+            .card_focus
+            .retain(|index, entry| keep.contains(index) || entry.handle.is_focused(w));
+
+        for index in keep {
+            self.library.card_focus.entry(index).or_insert_with(|| {
+                let handle = cx.focus_handle().tab_stop(true);
+                let focused =
+                    cx.on_focus(&handle, w, move |view, w, cx| view.highlight(index, w, cx));
+                CardFocus {
+                    handle,
+                    _focused: focused,
+                }
+            });
+        }
+    }
+
+    fn ensure_continue_focus(&mut self, cx: &mut Context<Self>) {
+        let keep: HashSet<usize> = self
+            .library
+            .continuing
+            .iter()
+            .map(|&(index, _)| index)
+            .collect();
+        self.library
+            .continue_focus
+            .retain(|index, _| keep.contains(index));
+        for index in keep {
+            self.library
+                .continue_focus
+                .entry(index)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+    }
+
+    fn sync_posters(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let plan = self.library.poster_plan();
+        let evicted = self.library.posters.prune(&plan.retain, &plan.pinned);
+        drop_posters(evicted, Some(w), cx);
+
+        self.library.poster_queue.clear();
+        for index in plan.priority_fetch {
+            let has_poster = self
+                .library
+                .titles
+                .get(index)
+                .is_some_and(|t| t.copies.iter().any(|(_, m)| poster_target_id(m).is_some()));
+            if has_poster
+                && !self.library.posters.contains(index)
+                && !self.library.posters.is_failed(index)
+                && !self.library.poster_in_flight.contains(&index)
+            {
+                self.library.poster_queue.push_back(index);
+            }
+        }
+
+        if self.page != PageId::Library || self.library.poster_queue.is_empty() {
+            return;
+        }
+
+        let generation = self.library.generation;
+        let to_spawn = MAX_POSTER_WORKERS
+            .saturating_sub(self.library.poster_workers)
+            .min(self.library.poster_queue.len());
+        for _ in 0..to_spawn {
+            self.library.poster_workers += 1;
+            let executor = cx.background_executor().clone();
+            let renderer = cx.svg_renderer();
+            cx.spawn_in(w, async move |this, cx| {
+                loop {
+                    let next = cx.update(|_, cx| {
+                        this.update(cx, |view, _| {
+                            view.library.pop_poster_job(generation, view.page)
+                        })
+                    });
+                    let Ok(Ok(Some((index, server, movie_id)))) = next else {
+                        let _ = cx.update(|_, cx| {
+                            let _ = this.update(cx, |view, _| {
+                                view.library.finish_poster_worker(generation);
+                            });
+                        });
+                        break;
+                    };
+                    let renderer = renderer.clone();
+                    let decoded = executor
+                        .spawn(async move {
+                            let bytes = server.poster(&movie_id).ok()?;
+                            Poster::decode(bytes, renderer)
+                        })
+                        .await;
+                    let committed = cx.update(|w, cx| {
+                        this.update(cx, |view, cx| {
+                            view.commit_poster(generation, index, decoded, w, cx);
+                        })
+                    });
+                    if !matches!(committed, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn commit_poster(
+        &mut self,
+        generation: u64,
+        index: usize,
+        decoded: Option<Poster>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.generation != generation {
+            if let Some(image) = decoded {
+                cx.drop_image(image.image, Some(w));
+            }
+            return;
+        }
+        self.library.poster_in_flight.remove(&index);
+        let Some(image) = decoded else {
+            self.library.posters.mark_failed(index);
+            return;
+        };
+        let plan = self.library.poster_plan();
+        if !plan.retain.contains(&index) && !plan.pinned.contains(&index) {
+            cx.drop_image(image.image, Some(w));
+            return;
+        }
+        let evicted = self
+            .library
+            .posters
+            .insert(index, image, &plan.retain, &plan.pinned);
+        drop_posters(evicted, Some(w), cx);
+        if self.page == PageId::Library {
+            cx.notify();
+        }
+    }
+
+    fn highlight(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != PageId::Library
+            || index == self.library.selected
+            || index >= self.library.titles.len()
+        {
+            return;
+        }
+        self.library.selected = index;
+        self.sync_posters(w, cx);
+        cx.notify();
+    }
+
+    pub(super) fn displayed_page(&self) -> PageId {
+        if self.page == PageId::Sources {
+            self.library.source_origin
+        } else {
+            self.page
+        }
+    }
+    pub(super) fn sources_open(&self) -> bool {
+        self.page == PageId::Sources && self.library.source_layer.strong_count() > 0
+    }
+    pub(super) fn selected_poster(&self) -> Option<Poster> {
+        self.library.poster_for(self.library.selected).cloned()
+    }
+    pub(crate) fn active_quality_mode(&self) -> jellyfin::QualityMode {
+        self.library.quality_override.unwrap_or_else(|| {
+            jellyfin::QualityMode::from_original_quality(
+                self.preferences.snapshot().original_quality,
+            )
+        })
+    }
+    fn proceed_to_play(&mut self, ci: usize, si: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, movie, _)) = self.library.source(ci, si) else {
+            return;
+        };
+        if !self.watch.retry.is_active()
+            && should_prompt_cinema(self.preferences.snapshot().cinema.enabled, &movie)
+        {
+            self.library.choice = Some((ci, si));
+            cx.notify();
+        } else {
+            self.start(ci, si, w, cx);
+        }
+    }
+    pub(super) fn choose_source(
+        &mut self,
+        ci: usize,
+        si: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((server, movie, _)) = self.library.source(ci, si) else {
+            return;
+        };
+        let mode = self.active_quality_mode();
+        let estimate = self.library.throughput.estimate(&server.id, Instant::now());
+        match jellyfin::assess_source(mode, &movie.sources, si, estimate) {
+            jellyfin::SourceAdvice::AutoPreferLowerCopy {
+                alternative_index,
+                budget_bps,
+            } => {
+                self.library.quality_prompt = Some(QualityPrompt::BandwidthLimit {
+                    copy: ci,
+                    version: si,
+                    alternative: Some(alternative_index),
+                    budget_bps,
+                    estimated_mbps: estimate.map_or(0.0, |e| e.mbps()),
+                });
+                cx.notify();
+            }
+            jellyfin::SourceAdvice::AutoNeedsTranscode { budget_bps } => {
+                self.library.quality_prompt = Some(QualityPrompt::BandwidthLimit {
+                    copy: ci,
+                    version: si,
+                    alternative: None,
+                    budget_bps,
+                    estimated_mbps: estimate.map_or(0.0, |e| e.mbps()),
+                });
+                cx.notify();
+            }
+            jellyfin::SourceAdvice::OriginalLikelyToBuffer { budget_bps } => {
+                self.library.quality_prompt = Some(QualityPrompt::OriginalBuffering {
+                    copy: ci,
+                    version: si,
+                    budget_bps,
+                    estimated_mbps: estimate.map_or(0.0, |e| e.mbps()),
+                });
+                cx.notify();
+            }
+            jellyfin::SourceAdvice::DirectPlayReady
+            | jellyfin::SourceAdvice::UnverifiedDirectPlay => {
+                self.proceed_to_play(ci, si, w, cx);
+            }
+        }
+    }
+    pub(crate) fn close_sources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.watch.retry.end_source_picker();
+        if self.page != PageId::Sources {
+            return;
+        }
+        if self.shell.overlays().is_open(cx.entity_id(), cx) {
+            self.shell.overlays().dismiss(w, cx);
+        }
+        self.library.choice = None;
+        self.library.quality_prompt = None;
+        self.library.quality_override = None;
+        self.library.allow_conversion_once = false;
+        self.library.speed_generation += 1;
+        self.library.throughput.cancel_measuring();
+        self.restore_episode_selection();
+        self.page = self.library.source_origin;
+        self.epoch += 1;
+        self.busy = false;
+        self.error = None;
+        match self.page {
+            PageId::Details => self.load_art(cx),
+            PageId::Series => self.resume_series_after_sources(w, cx),
+            PageId::Player => w.focus(&self.shell.focus_handle(cx), cx),
+            PageId::Discovery => self.return_discovery(w, cx),
+            PageId::Tickets | PageId::Request => {}
+            _ => self.library_return(w, cx),
+        }
+        cx.notify();
+    }
+    pub(crate) fn show_sources(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.library.titles.len() {
+            return;
+        }
+        if let Some(movie) = self.library.titles[index].copies.first().map(|(_, m)| m)
+            && movie.is_series()
+        {
+            let movie = movie.clone();
+            self.open_library_series(index, movie, w, cx);
+            return;
+        }
+        if !(matches!(
+            self.page,
+            PageId::Library
+                | PageId::Details
+                | PageId::Series
+                | PageId::Discovery
+                | PageId::Tickets
+                | PageId::Request
+        ) || self.page == PageId::Player && self.watch.retry.is_active())
+        {
+            return;
+        }
+        self.library.source_previous_selected =
+            (self.library.selected != index).then_some(self.library.selected);
+        self.library.source_origin = self.page;
+        self.library.choice = None;
+        self.library.quality_prompt = None;
+        self.library.quality_override = None;
+        self.library.allow_conversion_once = false;
+        if self.page == PageId::Discovery {
+            self.discovery.offset = self.discovery.scroll.offset();
+        }
+        let token = Rc::new(());
+        self.library.source_layer = Rc::downgrade(&token);
+        let cancel = cx.focus_handle().tab_stop(true);
+        let scroll = ScrollHandle::new();
+        let handles = std::cell::RefCell::new(Vec::new());
+        self.shell.overlays().clone().present(
+            Layer::new(OverlayKind::Dialog, cancel.clone(), w.focused(cx)),
+            w,
+            cx,
+            move |v, _, w, cx| {
+                let _keep_alive = &token;
+                v.source_panel(w, &cancel, &scroll, &mut handles.borrow_mut(), cx)
+            },
+        );
+        if self.library.source_layer.strong_count() == 0 {
+            self.library.source_previous_selected = None;
+            return;
+        }
+        self.library.selected = index;
+        // Suspend browsing work without resetting the underlying canvas.
+        self.discovery.dismiss_filters();
+        self.epoch += 1;
+        self.page = PageId::Sources;
+        self.error = None;
+        self.busy = false;
+        self.measure(false, cx);
+    }
+
+    fn open_library_series(
+        &mut self,
+        index: usize,
+        movie: Movie,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == PageId::Library {
+            self.library.saved_scroll.set(self.library.scroll.offset());
+        }
+        self.library.selected = index;
+        self.open_series(movie, w, cx);
+    }
+
+    pub(super) fn inspect_movie(
+        &mut self,
+        index: usize,
+        version: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.library.titles.get(index) else {
+            return;
+        };
+        let Some((account, movie)) = title.copies.get(version).cloned() else {
+            return;
+        };
+        self.library.selected = index;
+        if movie.is_series() {
+            self.open_library_series(index, movie, w, cx);
+        } else if movie.is_episode() {
+            self.show_sources(index, w, cx);
+        } else {
+            self.open_movie(account, movie, w, cx);
+        }
+    }
+
+    /// Upsert an episode into `Library::titles` without mutating the main Library grid,
+    /// returning its title index for `show_sources`.
+    pub(crate) fn insert_episode(
+        &mut self,
+        server_index: usize,
+        movie: Movie,
+        cx: &mut Context<Session>,
+    ) -> usize {
+        let index = self.library.feed.upsert_detail(
+            server_index,
+            movie,
+            &mut self.library.titles,
+            |copies| Title { copies },
+            |title| &mut title.copies,
+        );
+        cx.notify();
+        index
+    }
+
+    // A related title or actor credit can be outside the current loaded grid.
+    // Keep a playable copy without changing the library's grid or Resume order.
+    pub(super) fn play_detail(
+        &mut self,
+        account: usize,
+        movie: Movie,
+        image: Option<Poster>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.library.feed.upsert_detail(
+            account,
+            movie,
+            &mut self.library.titles,
+            |copies| Title { copies },
+            |title| &mut title.copies,
+        );
+        if let Some(image) = image
+            && !self.library.posters.contains(index)
+        {
+            let mut plan = self.library.poster_plan();
+            plan.retain.insert(index);
+            plan.pinned.insert(index);
+            let evicted = self
+                .library
+                .posters
+                .insert(index, image, &plan.retain, &plan.pinned);
+            drop_posters(evicted, Some(w), cx);
+        }
+        self.show_sources(index, w, cx);
+    }
+
+    fn measure(&mut self, force: bool, cx: &mut Context<Self>) {
+        const REUSE_WINDOW: Duration = Duration::from_secs(120);
+        self.library.speed_generation += 1;
+        let speed_gen = self.library.speed_generation;
+        self.library.throughput.cancel_measuring();
+        let Some(title) = self.library.active() else {
+            return;
+        };
+        let Some((_, first)) = title.copies.first() else {
+            return;
+        };
+        let movie = first.clone();
+        let original_is_episode = movie.is_episode();
+        let original_is_series = movie.is_series();
+        let original_key = title_key(&movie);
+        let now = Instant::now();
+        let mut servers: Vec<_> = self
+            .library
+            .accounts
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(idx, s)| (idx, s, title.copies.iter().any(|(i, _)| *i == idx)))
+            .collect();
+        servers.sort_by_key(|(_, _, present)| !*present);
+        self.library.checking = servers.iter().filter(|(_, _, known)| !*known).count();
+        for (_, server, known) in &servers {
+            if *known
+                && (force
+                    || !self
+                        .library
+                        .throughput
+                        .has_fresh_estimate(&server.id, now, REUSE_WINDOW))
+            {
+                self.library.throughput.begin_measure(&server.id, force);
+            }
+        }
+        let epoch = self.epoch;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            // Probe servers sequentially so speed tests never compete on one connection.
+            for (idx, server, known) in servers {
+                let active = this
+                    .read_with(cx, |v, _| {
+                        v.epoch == epoch && v.library.speed_generation == speed_gen
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+                if !known {
+                    let client = server.clone();
+                    let original = movie.clone();
+                    let matches = executor
+                        .spawn(async move { client.matching(&original) })
+                        .await;
+                    let matched = this
+                        .update(cx, |view, cx| {
+                            if view.epoch != epoch || view.library.speed_generation != speed_gen {
+                                return false;
+                            }
+                            view.library.checking -= 1;
+                            cx.notify();
+                            match matches {
+                                Ok(mut items) => {
+                                    items.retain(|m| {
+                                        m.is_episode() == original_is_episode
+                                            && m.is_series() == original_is_series
+                                    });
+                                    let mut added = false;
+                                    if let Some(title) =
+                                        view.library.titles.get_mut(view.library.selected)
+                                        && title
+                                            .copies
+                                            .first()
+                                            .is_some_and(|(_, m)| title_key(m) == original_key)
+                                    {
+                                        for item in items {
+                                            if !title
+                                                .copies
+                                                .iter()
+                                                .any(|(s, m)| *s == idx && m.id == item.id)
+                                            {
+                                                title.copies.push((idx, item));
+                                                added = true;
+                                            }
+                                        }
+                                    }
+                                    if added
+                                        && (force
+                                            || !view.library.throughput.has_fresh_estimate(
+                                                &server.id,
+                                                Instant::now(),
+                                                REUSE_WINDOW,
+                                            ))
+                                    {
+                                        view.library.throughput.begin_measure(&server.id, force);
+                                    }
+                                    added
+                                }
+                                Err(_) => {
+                                    view.fail(
+                                        format!(
+                                            "Could not check {} for other versions.",
+                                            server.name
+                                        ),
+                                        cx,
+                                    );
+                                    false
+                                }
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !matched {
+                        continue;
+                    }
+                }
+                let should_probe = this
+                    .read_with(cx, |v, _| {
+                        v.epoch == epoch
+                            && v.library.speed_generation == speed_gen
+                            && (force
+                                || !v.library.throughput.has_fresh_estimate(
+                                    &server.id,
+                                    Instant::now(),
+                                    REUSE_WINDOW,
+                                ))
+                    })
+                    .unwrap_or(false);
+                if !should_probe {
+                    continue;
+                }
+                let id = server.id.clone();
+                let result = executor
+                    .spawn(async move { server.measure_throughput() })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.epoch == epoch && view.library.speed_generation == speed_gen {
+                        view.library
+                            .throughput
+                            .finish_measure(&id, result, Instant::now());
+                        cx.notify();
+                    }
+                });
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.epoch == epoch && view.library.speed_generation == speed_gen {
+                    view.library.throughput.cancel_measuring();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn continue_card(
+        &self,
+        title_index: usize,
+        copy_index: usize,
+        width: f32,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Option<HikInteractiveCard> {
+        let title = self.library.titles.get(title_index)?;
+        let (account, movie) = title.copies.get(copy_index)?;
+        let poster = self.library.poster_for(title_index);
+        let thumb = match poster {
+            Some(poster) => div()
+                .flex_none()
+                .w(px(36.))
+                .h(px(52.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(t.bg_well)
+                .child(
+                    img(poster.image.clone())
+                        .size_full()
+                        .rounded(px(6.))
+                        .object_fit(gpui::ObjectFit::Cover),
+                ),
+            None => div()
+                .flex_none()
+                .w(px(36.))
+                .h(px(52.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(t.bg_well)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(logo::mark(22.)),
+        };
+        let (primary, secondary) =
+            continue_labels(self.library.series_title_for(*account, movie), movie);
+        let details = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(primary.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(t.text_secondary)
+                    .child(secondary.clone()),
+            )
+            .when(movie.duration > 0., |col| {
+                col.child(
+                    HikProgressBar::new(
+                        format!(
+                            "continue-progress-{}-{title_index}-{copy_index}",
+                            self.library.generation
+                        ),
+                        format!("{primary} progress"),
+                    )
+                    .value((100. * movie.resume / movie.duration).clamp(0., 100.))
+                    .active(false),
+                )
+            });
+        let body = div()
+            .w_full()
+            .p(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(thumb)
+            .child(details);
+        let mut card = HikInteractiveCard::new(
+            format!(
+                "continue-{}-{title_index}-{copy_index}",
+                self.library.generation
+            ),
+            px(width),
+        )
+        .radius(px(10.))
+        .content(body)
+        .aria_label(format!("{primary} · {secondary} · Choose a source"))
+        .on_click(cx.listener(move |v, _, w, cx| v.show_sources(title_index, w, cx)));
+        if let Some(tone) = poster.and_then(|p| p.accent) {
+            card = card.glow_accent(tone);
+        }
+        if let Some(focus) = self.library.continue_focus.get(&title_index) {
+            card = card.track_focus(focus);
+        }
+        Some(card)
+    }
+
+    pub(super) fn sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
+        let mut rail = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .text_color(t.text_primary);
+        let preview_index = if self.page == PageId::Sources
+            && self
+                .library
+                .active()
+                .is_some_and(|t| t.copies.first().is_some_and(|(_, m)| m.is_episode()))
+        {
+            self.library
+                .source_previous_selected
+                .filter(|&i| {
+                    self.library
+                        .titles
+                        .get(i)
+                        .and_then(|t| t.copies.first())
+                        .is_some_and(|(_, m)| !m.is_episode())
+                })
+                .unwrap_or(self.library.selected)
+        } else {
+            self.library.selected
+        };
+        if let Some(title) = self.library.titles.get(preview_index)
+            && let Some((account, movie)) = title.copies.first()
+        {
+            let resume = title.copies.iter().any(|(_, m)| m.resume > 0.);
+            if movie.is_series() {
+                rail = rail.child(
+                    rail::Preview {
+                        poster: self.library.poster_for(preview_index),
+                        title: &movie.title,
+                        date: if movie.premiere.is_empty() {
+                            &movie.year
+                        } else {
+                            &movie.premiere
+                        },
+                        runtime: "TV series",
+                        score: self.rating_badge(None, Some(movie), None),
+                        status: None,
+                        action: HikButton::new("open-series", "View series")
+                            .variant(ButtonVariant::PrimaryCta)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(movie) = v
+                                    .library
+                                    .titles
+                                    .get(preview_index)
+                                    .and_then(|t| t.copies.first())
+                                    .map(|(_, m)| m.clone())
+                                {
+                                    v.open_library_series(preview_index, movie, w, cx);
+                                }
+                            })),
+                        synopsis: &movie.overview,
+                    }
+                    .render(t),
+                );
+            } else if movie.is_episode() {
+                let (ep_title, _) =
+                    continue_labels(self.library.series_title_for(*account, movie), movie);
+                let code = episode_code(movie.season_number, movie.episode_number);
+                let meta = [
+                    code.as_deref(),
+                    (!movie.runtime.is_empty()).then_some(movie.runtime.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+                let synopsis = self
+                    .library
+                    .series_overview_for(*account, movie)
+                    .unwrap_or("");
+                rail = rail.child(
+                    rail::Preview {
+                        poster: self.library.poster_for(preview_index),
+                        title: &ep_title,
+                        date: "",
+                        runtime: &meta,
+                        score: None,
+                        status: None,
+                        action: HikButton::new(
+                            "play-now",
+                            if resume { "Resume" } else { "Play now" },
+                        )
+                        .variant(ButtonVariant::PrimaryCta)
+                        .on_click(
+                            cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
+                        ),
+                        synopsis,
+                    }
+                    .render(t),
+                );
+            } else {
+                rail = rail.child(
+                    rail::Preview {
+                        poster: self.library.poster_for(preview_index),
+                        title: &movie.title,
+                        date: if movie.premiere.is_empty() {
+                            &movie.year
+                        } else {
+                            &movie.premiere
+                        },
+                        runtime: &movie.runtime,
+                        score: self.rating_badge(movie.tmdb(), Some(movie), None),
+                        status: None,
+                        action: HikButton::new(
+                            "play-now",
+                            if resume { "Resume" } else { "Play now" },
+                        )
+                        .variant(ButtonVariant::PrimaryCta)
+                        .on_click(
+                            cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
+                        ),
+                        synopsis: &movie.overview,
+                    }
+                    .render(t),
+                );
+            }
+        }
+        self.with_continuing(rail, t, cx)
+    }
+    pub(crate) fn with_continuing(
+        &self,
+        mut rail: gpui::Div,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        if !self.library.continuing.is_empty() {
+            let layout = ShellLayout::for_theme(t.id);
+            let width = (layout.sidebar - if layout.glass { 24. } else { 19. }).max(140.);
+            let mut list = div().w_full().flex().flex_col().gap(px(8.));
+            for &(index, copy) in &self.library.continuing {
+                if let Some(card) = self.continue_card(index, copy, width, t, cx) {
+                    list = list.child(card);
+                }
+            }
+            rail = rail.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(hik_divider(t))
+                    .debug_selector(|| "rail-continuing".into())
+                    .child(hik_eyebrow("CONTINUE WATCHING", t))
+                    .child(list),
+            );
+        }
+        rail
+    }
+
+    fn viewport_probe(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let scroll = self.library.scroll.clone();
+        let owner = cx.weak_entity();
+        let saved_scroll = self.library.saved_scroll.clone();
+        let last_probe = self.library.last_probe.clone();
+        let last_return_epoch = self.library.last_return_epoch.clone();
+        let generation = self.library.generation;
+        let epoch = self.epoch;
+        let batch_seq = self.library.batch_seq;
+        let item_count = self.library.feed.grid.len();
+        let current_window = self.library.window.clone();
+        let has_more = self.library.feed.has_more();
+        let paused_on_empty =
+            self.library.feed.consecutive_empty_batches >= MAX_CONSECUTIVE_EMPTY_BATCHES;
+        let busy = self.busy;
+        let loading_more = self.library.is_loading_more(self.epoch);
+        let needs_epoch_return = self.library.last_rendered_epoch != self.epoch;
+        let needs_continue_focus = self.library.needs_continue_focus();
+
+        div().absolute().inset_0().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    if !needs_epoch_return {
+                        saved_scroll.set(scroll.offset());
+                    } else if last_return_epoch.get() != Some(epoch) {
+                        last_return_epoch.set(Some(epoch));
+                        let owner = owner.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                if view.page == PageId::Library && view.epoch == epoch {
+                                    view.library_return(window, cx);
+                                }
+                            });
+                        });
+                        return;
+                    }
+                    let viewport = scroll.bounds();
+                    let grid_width = f32::from(bounds.size.width);
+                    let viewport_height = f32::from(viewport.size.height);
+                    if !grid_width.is_finite()
+                        || grid_width <= 0.0
+                        || !viewport_height.is_finite()
+                        || viewport_height <= 0.0
+                    {
+                        return;
+                    }
+                    let vis_top = (f32::from(viewport.top()) - f32::from(bounds.top())).max(0.0);
+                    let vis_bottom =
+                        (f32::from(viewport.bottom()) - f32::from(bounds.top())).max(0.0);
+                    let scroll_y = (-f32::from(scroll.offset().y)).max(0.0);
+                    let max_scroll_y = f32::from(scroll.max_offset().y).max(0.0);
+                    let metrics = GridMetrics {
+                        grid_width,
+                        viewport_height,
+                        vis_top,
+                        vis_bottom,
+                        scroll_y,
+                        max_scroll_y,
+                    };
+                    let observed = ObservedViewport {
+                        generation,
+                        epoch,
+                        batch_seq,
+                        item_count,
+                        grid_width: grid_width.round() as i32,
+                        viewport_height: viewport_height.round() as i32,
+                        vis_top: vis_top.round() as i32,
+                        vis_bottom: vis_bottom.round() as i32,
+                        scroll_y: scroll_y.round() as i32,
+                        max_scroll_y: max_scroll_y.round() as i32,
+                    };
+                    let prev = last_probe.get();
+                    if prev == Some(observed) && !needs_continue_focus {
+                        return;
+                    }
+                    let scrolled_down = prev.is_some_and(|p| {
+                        p.generation == generation
+                            && p.grid_width == observed.grid_width
+                            && observed.scroll_y > p.scroll_y
+                    });
+                    let next_window = compute_window(item_count, metrics);
+                    let window_changed = next_window != current_window;
+                    let want_more = !window_changed
+                        && should_load_more(metrics, item_count, has_more, busy, loading_more);
+                    let need_sync = needs_continue_focus
+                        || window_changed
+                        || want_more
+                        || (paused_on_empty && scrolled_down);
+                    if !need_sync {
+                        return;
+                    }
+                    last_probe.set(Some(observed));
+                    let owner = owner.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = owner.update(cx, |view, cx| {
+                            view.sync_library_viewport(
+                                generation,
+                                metrics,
+                                scrolled_down,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                },
+            )
+            .size_full(),
+        )
+    }
+
+    fn return_probe(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        let epoch = self.epoch;
+        let last_return_epoch = self.library.last_return_epoch.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                if last_return_epoch.get() == Some(epoch) {
+                    return;
+                }
+                last_return_epoch.set(Some(epoch));
+                let owner = owner.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = owner.update(cx, |view, cx| {
+                        if view.page == PageId::Library && view.epoch == epoch {
+                            view.library_return(window, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .w_full()
+        .h(px(0.))
+    }
+
+    fn movie_tile(
+        &self,
+        index: usize,
+        layout: CardLayout,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let card_width = layout.card_width;
+        let poster_height = layout.poster_height;
+        let card_height = layout.card_height;
+        let title = &self.library.titles[index];
+        let movie = &title.copies[0].1;
+        let is_series = movie.is_series();
+        let poster = self.library.poster_for(index);
+        let media = match poster {
+            Some(p) => p.media(),
+            None => CardMedia::element(
+                div()
+                    .size_full()
+                    .rounded_t(px(9.))
+                    .bg(t.bg_well)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(logo::mark(62.)),
+            ),
+        };
+        let subtitle = if is_series {
+            [
+                Some("TV"),
+                (!movie.year.is_empty()).then_some(movie.year.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+        } else {
+            [movie.year.as_str(), movie.runtime.as_str()]
+                .into_iter()
+                .filter(|f| !f.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
+        let footer = div()
+            .pb(px(6.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .child(movie.title.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(t.text_secondary)
+                    .child(subtitle),
+            );
+        let id = format!("movie-{}-{index}", self.library.generation);
+        let card = HikInteractiveCard::new(id.clone(), px(card_width))
+            .height(px(card_height))
+            .media(media.height(px(poster_height)))
+            .footer(footer)
+            .on_click(cx.listener(move |v, _, w, cx| v.inspect_movie(index, 0, w, cx)));
+        let resume = if is_series {
+            None
+        } else {
+            self.library
+                .continuing
+                .iter()
+                .find(|(i, _)| *i == index)
+                .and_then(|&(_, copy)| title.copies.get(copy))
+                .or_else(|| {
+                    title
+                        .copies
+                        .iter()
+                        .filter(|(_, m)| m.resume > 0.)
+                        .max_by_key(|(_, m)| &m.last_played)
+                })
+        };
+        let label = if is_series {
+            if movie.year.is_empty() {
+                format!("{} · TV series", movie.title)
+            } else {
+                format!("{} {} · TV series", movie.title, movie.year)
+            }
+        } else {
+            format!("{} {} · Movie details", movie.title, movie.year)
+        };
+        let mut card = artwork::finish_card(
+            &self.preferences.snapshot(),
+            card,
+            poster,
+            &id,
+            label,
+            resume.and_then(|(_, m)| artwork::progress(m.resume, m.duration)),
+        );
+        if let Some(focus) = self.library.card_focus.get(&index) {
+            card = card.track_focus(&focus.handle);
+        }
+        div()
+            .id(("tile", index))
+            .debug_selector(move || format!("library-card-{index}"))
+            .flex_none()
+            .on_hover(cx.listener(move |v, hovered: &bool, w, cx| {
+                if *hovered {
+                    v.highlight(index, w, cx);
+                }
+            }))
+            .child(card)
+    }
+
+    fn movie_grid(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
+        let library = &self.library;
+        let total_items = library.feed.grid.len();
+        let expected_rows = total_items.div_ceil(library.window.layout.cols.max(1));
+        let window = if total_items > 0
+            && (library.window.materialized.is_empty()
+                || library.window.total_rows != expected_rows)
+        {
+            compute_window(total_items, library.latest_metrics)
+        } else {
+            library.window.clone()
+        };
+        let layout = window.layout;
+        let cols = layout.cols.max(1);
+        let total_rows = window.total_rows;
+        let top_spacer = window.top_spacer();
+        let bottom_spacer = window.bottom_spacer();
+
+        let mut grid = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.viewport_probe(cx));
+
+        if top_spacer > 0.0 {
+            grid = grid.child(div().w_full().h(px(top_spacer)).flex_none());
+        }
+
+        for row in window.materialized.clone() {
+            let start = row * cols;
+            let end = (start + cols).min(total_items);
+            let mut row_el = div()
+                .w_full()
+                .h(px(layout.card_height))
+                .flex_none()
+                .flex()
+                .gap(px(CARD_GAP))
+                .when(row + 1 < total_rows, |el| el.mb(px(CARD_GAP)));
+
+            for &index in &library.feed.grid[start..end] {
+                row_el = row_el.child(self.movie_tile(index, layout, t, cx));
+            }
+            grid = grid.child(row_el);
+        }
+
+        if bottom_spacer > 0.0 {
+            grid = grid.child(div().w_full().h(px(bottom_spacer)).flex_none());
+        }
+
+        grid
+    }
+
+    pub fn library_screen(
+        &self,
+        t: &HikTheme,
+        opacity: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> ShellContent<'static> {
+        let page = self.compact_library(t, window, cx);
+        let content = ShellContent::new(page.opacity(opacity));
+        self.remember_sidebar(window, cx);
+        content.sidebar(
+            self.sidebar(t, cx)
+                .track_focus(&self.rail_presence)
+                .opacity(opacity),
+        )
+    }
+
+    pub fn compact_library(&self, t: &HikTheme, w: &Window, cx: &Context<Self>) -> gpui::Div {
+        self.browse_frame(
+            self.library_body(t, cx),
+            Some(&self.library.scroll),
+            t,
+            w,
+            cx,
+        )
+    }
+
+    fn library_body(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
+        let library = &self.library;
+        let kind = library.selected_kind(cx);
+        let mut header = Page::row()
+            .justify_between()
+            .debug_selector(|| "library-kind-bar".into())
+            .child(library.kind_filter.clone());
+        if !library.query.is_empty() && !library.feed.grid.is_empty() {
+            header = header.child(hik_eyebrow("SEARCH RESULTS", t));
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(header)
+            .children(self.warning(cx));
+        if self.busy && self.page != PageId::Sources {
+            return body.child(HikSpinner::new("loading", kind.loading_label()));
+        }
+        if !library.feed.grid.is_empty() {
+            body = body.child(self.movie_grid(t, cx));
+        } else {
+            if library.last_rendered_epoch != self.epoch {
+                body = body.child(self.return_probe(cx));
+            }
+            if library.initial_pending {
+                body = body.child(HikSpinner::new("loading", kind.loading_label()));
+            } else if self.error.is_none() && !library.is_loading_more(self.epoch) {
+                body = body.child(
+                    HikEmptyState::new("empty", kind.empty_title())
+                        .description("Check the media or server filter, or try another search."),
+                );
+            }
+        }
+        body.when(library.is_loading_more(self.epoch), |el| {
+            let more = kind.loading_more_label();
+            el.child(
+                Page::row()
+                    .child(HikSpinner::new("loading-more", more))
+                    .child(format!("{more}…")),
+            )
+        })
+    }
+
+    fn source_panel(
+        &self,
+        w: &Window,
+        cancel: &FocusHandle,
+        scroll: &ScrollHandle,
+        handles: &mut Vec<FocusHandle>,
+        cx: &Context<Self>,
+    ) -> Panel {
+        let t = &HikUiState::snapshot(cx).theme;
+        let mut order = vec![cancel.clone()];
+        let mut count = 0;
+        let bg = if t.id.is_glass() {
+            t.bg_canvas
+        } else {
+            t.bg_card
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .children(self.warning_banner(cx));
+        if let Some(title) = self.library.active()
+            && let Some((first_account, m)) = title.copies.first()
+        {
+            let heading = if m.is_episode() {
+                let series = self.library.series_title_for(*first_account, m);
+                let code = episode_code(m.season_number, m.episode_number);
+                match (series, code) {
+                    (Some(series), Some(code)) => format!("{series} · {code}"),
+                    (Some(series), None) => series.to_owned(),
+                    (None, Some(code)) => code,
+                    (None, None) => "TV Episode".to_owned(),
+                }
+            } else {
+                m.title.clone()
+            };
+            body = body
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(heading),
+                )
+                .child(metadata(m, t));
+            if let Some(prompt) = &self.library.quality_prompt {
+                match prompt {
+                    QualityPrompt::BandwidthLimit {
+                        copy,
+                        version,
+                        alternative,
+                        budget_bps,
+                        estimated_mbps,
+                    } => {
+                        let (copy, version, alternative, budget_bps, estimated_mbps) =
+                            (*copy, *version, *alternative, *budget_bps, *estimated_mbps);
+                        let chosen_bitrate = self
+                            .library
+                            .source(copy, version)
+                            .map(|(_, _, s)| s.bitrate)
+                            .unwrap_or_else(|| "selected".into());
+                        let alt_label = alternative
+                            .and_then(|si| self.library.source(copy, si))
+                            .map(|(_, _, s)| format!("Play {} copy", s.bitrate));
+                        let has_alt = alt_label.is_some();
+                        let cap_label = jellyfin::format_mbps_from_bps(budget_bps);
+                        let btn_count = if has_alt { 4 } else { 3 };
+                        while handles.len() < btn_count {
+                            handles.push(cx.focus_handle().tab_stop(true));
+                        }
+                        if !self.busy {
+                            order.extend(handles[..btn_count].iter().cloned());
+                        }
+                        let desc = if has_alt {
+                            format!(
+                                "This {chosen_bitrate} version exceeds the ≈ {cap_label} Auto budget on this ≈ {estimated_mbps:.1} Mbps connection. Play a lower-bitrate copy on this server for Direct Play, transcode to fit, or play the original file anyway."
+                            )
+                        } else {
+                            format!(
+                                "This {chosen_bitrate} version exceeds the ≈ {cap_label} Auto budget on this ≈ {estimated_mbps:.1} Mbps connection. Choose whether to transcode within the safe budget or play the original file anyway."
+                            )
+                        };
+                        let mut row = Page::row().flex_wrap().child(
+                            HikButton::new("quality-back", "Back")
+                                .track_focus(&handles[0])
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.library.quality_prompt = None;
+                                    v.error = None;
+                                    cx.notify();
+                                })),
+                        );
+                        let mut next_handle = 1usize;
+                        if let (Some(alt_si), Some(label)) = (alternative, alt_label) {
+                            let h = handles[next_handle].clone();
+                            next_handle += 1;
+                            row = row.child(
+                                HikButton::new("quality-lower-copy", label)
+                                    .variant(ButtonVariant::PrimaryCta)
+                                    .track_focus(&h)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.library.quality_prompt = None;
+                                        v.library.quality_override =
+                                            Some(jellyfin::QualityMode::Auto);
+                                        v.library.allow_conversion_once = false;
+                                        v.proceed_to_play(copy, alt_si, w, cx);
+                                    })),
+                            );
+                        }
+                        let transcode_handle = handles[next_handle].clone();
+                        let orig_handle = handles[next_handle + 1].clone();
+                        let mut transcode_btn = HikButton::new(
+                            "quality-transcode",
+                            format!("Transcode to ≈ {cap_label}"),
+                        )
+                        .track_focus(&transcode_handle)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.library.quality_prompt = None;
+                            v.library.quality_override = Some(jellyfin::QualityMode::Auto);
+                            v.library.allow_conversion_once = true;
+                            v.proceed_to_play(copy, version, w, cx);
+                        }));
+                        if !has_alt {
+                            transcode_btn = transcode_btn.variant(ButtonVariant::PrimaryCta);
+                        }
+                        row = row.child(transcode_btn).child(
+                            HikButton::new("quality-original-anyway", "Play Original anyway")
+                                .track_focus(&orig_handle)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.library.quality_prompt = None;
+                                    v.library.quality_override =
+                                        Some(jellyfin::QualityMode::Original);
+                                    v.library.allow_conversion_once = false;
+                                    v.proceed_to_play(copy, version, w, cx);
+                                })),
+                        );
+                        body = body
+                            .child(
+                                HikBanner::new(
+                                    "quality-bandwidth-warning",
+                                    "Connection may not sustain this copy",
+                                )
+                                .tone(BannerTone::Warn)
+                                .description(desc),
+                            )
+                            .child(row);
+                    }
+                    QualityPrompt::OriginalBuffering {
+                        copy,
+                        version,
+                        budget_bps,
+                        estimated_mbps,
+                    } => {
+                        let (copy, version, budget_bps, estimated_mbps) =
+                            (*copy, *version, *budget_bps, *estimated_mbps);
+                        while handles.len() < 3 {
+                            handles.push(cx.focus_handle().tab_stop(true));
+                        }
+                        if !self.busy {
+                            order.extend(handles[..3].iter().cloned());
+                        }
+                        let chosen_bitrate = self
+                            .library
+                            .source(copy, version)
+                            .map(|(_, _, s)| s.bitrate)
+                            .unwrap_or_else(|| "selected".into());
+                        let cap_label = jellyfin::format_mbps_from_bps(budget_bps);
+                        let desc = format!(
+                            "This {chosen_bitrate} copy exceeds the ≈ {cap_label} safe headroom on this ≈ {estimated_mbps:.1} Mbps connection. Original Quality overrides FinSeerr’s bitrate cap, so playback is likely to buffer."
+                        );
+                        body = body
+                            .child(
+                                HikBanner::new(
+                                    "quality-buffering-warning",
+                                    "Original Quality is likely to buffer",
+                                )
+                                .tone(BannerTone::Warn)
+                                .description(desc),
+                            )
+                            .child(
+                                Page::row()
+                                    .flex_wrap()
+                                    .child(
+                                        HikButton::new("quality-back", "Back")
+                                            .track_focus(&handles[0])
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.library.quality_prompt = None;
+                                                v.error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        HikButton::new("quality-switch-auto", "Use Auto quality")
+                                            .track_focus(&handles[1])
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.library.quality_prompt = None;
+                                                v.library.quality_override =
+                                                    Some(jellyfin::QualityMode::Auto);
+                                                v.library.allow_conversion_once = false;
+                                                v.choose_source(copy, version, w, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        HikButton::new(
+                                            "quality-original-confirm",
+                                            "Play Original anyway",
+                                        )
+                                        .variant(ButtonVariant::PrimaryCta)
+                                        .track_focus(&handles[2])
+                                        .disabled(self.busy)
+                                        .on_click(
+                                            cx.listener(move |v, _, w, cx| {
+                                                v.library.quality_prompt = None;
+                                                v.library.quality_override =
+                                                    Some(jellyfin::QualityMode::Original);
+                                                v.library.allow_conversion_once = false;
+                                                v.proceed_to_play(copy, version, w, cx);
+                                            }),
+                                        ),
+                                    ),
+                            );
+                    }
+                    QualityPrompt::ConversionRequired {
+                        copy,
+                        version,
+                        cinema,
+                        stream,
+                        explanation,
+                        can_use_auto,
+                    } => {
+                        let (copy, version, cinema, can_use_auto) =
+                            (*copy, *version, *cinema, *can_use_auto);
+                        let is_remux = stream.method == "DirectStream";
+                        let btn_count = if can_use_auto { 3 } else { 2 };
+                        while handles.len() < btn_count {
+                            handles.push(cx.focus_handle().tab_stop(true));
+                        }
+                        if !self.busy {
+                            order.extend(handles[..btn_count].iter().cloned());
+                        }
+                        let mut row = Page::row().flex_wrap().child(
+                            HikButton::new("conversion-back", "Back")
+                                .track_focus(&handles[0])
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.library.quality_prompt = None;
+                                    v.error = None;
+                                    cx.notify();
+                                })),
+                        );
+                        let mut next_handle = 1usize;
+                        if can_use_auto {
+                            let h = handles[next_handle].clone();
+                            next_handle += 1;
+                            row = row.child(
+                                HikButton::new("conversion-use-auto", "Use Auto quality")
+                                    .track_focus(&h)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.library.quality_prompt = None;
+                                        v.library.quality_override =
+                                            Some(jellyfin::QualityMode::Auto);
+                                        v.library.allow_conversion_once = true;
+                                        v.start_screening(copy, version, cinema, w, cx);
+                                    })),
+                            );
+                        }
+                        let confirm_handle = handles[next_handle].clone();
+                        row = row.child(
+                            HikButton::new(
+                                "conversion-confirm",
+                                if is_remux {
+                                    "Play remuxed stream"
+                                } else {
+                                    "Play converted stream"
+                                },
+                            )
+                            .variant(ButtonVariant::PrimaryCta)
+                            .track_focus(&confirm_handle)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                if let Some(QualityPrompt::ConversionRequired {
+                                    copy,
+                                    version,
+                                    cinema,
+                                    stream,
+                                    ..
+                                }) = v.library.quality_prompt.take()
+                                    && let Some(info) = v.library.source(copy, version)
+                                {
+                                    v.begin_playback(*stream, info, cinema, w, cx);
+                                }
+                            })),
+                        );
+                        body = body
+                            .child(
+                                HikBanner::new(
+                                    "quality-conversion-warning",
+                                    if is_remux {
+                                        "Server requires remux"
+                                    } else {
+                                        "Server requires conversion"
+                                    },
+                                )
+                                .tone(BannerTone::Warn)
+                                .description(explanation.clone()),
+                            )
+                            .child(row);
+                    }
+                }
+            } else if let Some((ci, si)) = self.library.choice {
+                let o = &self.preferences.snapshot().cinema;
+                while handles.len() < 3 {
+                    handles.push(cx.focus_handle().tab_stop(true));
+                }
+                if !self.busy {
+                    order.extend(handles[..3].iter().cloned());
+                }
+                let label = if o.count == 0 || self.catalog.current().is_none() {
+                    "Start cinema"
+                } else {
+                    "Start trailers"
+                };
+                let description = if o.count == 0 {
+                    "Play the introduction before the movie."
+                } else if self.catalog.current().is_none() {
+                    "Seerr is disconnected. Cinema will open with the introduction only."
+                } else {
+                    "Play original theatrical trailers when available, then the introduction."
+                };
+                body = body
+                    .child(div().text_color(t.text_secondary).child(description))
+                    .child(
+                        Page::row()
+                            .flex_wrap()
+                            .child(
+                                HikButton::new("other-source", "Back")
+                                    .track_focus(&handles[0])
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.library.choice = None;
+                                        v.library.quality_override = None;
+                                        v.library.allow_conversion_once = false;
+                                        v.error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                HikButton::new("movie-only", "Just the movie")
+                                    .track_focus(&handles[1])
+                                    .disabled(self.busy)
+                                    .on_click(
+                                        cx.listener(move |v, _, w, cx| v.start(ci, si, w, cx)),
+                                    ),
+                            )
+                            .child(
+                                HikButton::new("start-cinema", label)
+                                    .variant(ButtonVariant::PrimaryCta)
+                                    .track_focus(&handles[2])
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.start_screening(ci, si, true, w, cx)
+                                    })),
+                            ),
+                    );
+            } else {
+                let now = Instant::now();
+                let mode = self.active_quality_mode();
+                let measuring = self.library.throughput.any_measuring();
+                if handles.len() == count {
+                    handles.push(cx.focus_handle().tab_stop(true));
+                }
+                let refresh_focus = handles[count].clone();
+                if !self.busy && !measuring {
+                    order.push(refresh_focus.clone());
+                }
+                count += 1;
+                body = body.child(
+                    Page::row()
+                        .justify_between()
+                        .items_center()
+                        .child(HikStatusPill::new(
+                            "quality-mode",
+                            format!("Quality · {}", mode.label()),
+                        ))
+                        .child(
+                            HikButton::new("refresh-speeds", "Refresh speeds")
+                                .small(true)
+                                .track_focus(&refresh_focus)
+                                .disabled(self.busy || measuring)
+                                .on_click(cx.listener(|v, _, _, cx| v.measure(true, cx))),
+                        ),
+                );
+                for (ci, (account, movie)) in title.copies.iter().enumerate() {
+                    let Some(server) = self.library.accounts.get(*account) else {
+                        continue;
+                    };
+                    let probe_state = self.library.throughput.state(&server.id, now);
+                    let estimate = self.library.throughput.estimate(&server.id, now);
+                    let speed = match probe_state {
+                        jellyfin::ProbeState::Measuring => "Measuring connection…".to_string(),
+                        jellyfin::ProbeState::Measured(est) => est.format_dated(now),
+                        jellyfin::ProbeState::Unknown => "Speed unknown".to_string(),
+                        jellyfin::ProbeState::Offline => "Server offline".to_string(),
+                    };
+                    let recommended: HashSet<usize> = movie
+                        .sources
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, _)| {
+                            match jellyfin::assess_source(mode, &movie.sources, i, estimate) {
+                                jellyfin::SourceAdvice::AutoPreferLowerCopy {
+                                    alternative_index,
+                                    ..
+                                } => Some(alternative_index),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    let mut card = HikCard::new(format!("source-{ci}"))
+                        .title(server.name.clone())
+                        .subtitle(speed);
+                    if movie.sources.is_empty() {
+                        card = card.description("No playable versions found on this server.");
+                    }
+                    for (si, source) in movie.sources.iter().enumerate() {
+                        if handles.len() == count {
+                            handles.push(cx.focus_handle().tab_stop(true));
+                        }
+                        let focus = handles[count].clone();
+                        if !self.busy {
+                            order.push(focus.clone());
+                        }
+                        count += 1;
+                        let resume = self
+                            .watch
+                            .retry
+                            .override_resume(server, movie)
+                            .unwrap_or(movie.resume);
+                        let label = if resume > 0. {
+                            format!("Resume {}", watch::time(resume))
+                        } else {
+                            "Play".into()
+                        };
+                        let note = match jellyfin::assess_source(mode, &movie.sources, si, estimate)
+                        {
+                            jellyfin::SourceAdvice::DirectPlayReady
+                                if recommended.contains(&si) =>
+                            {
+                                Some((
+                                    StatusTone::Ok,
+                                    "Recommended for this connection · Direct Play".to_string(),
+                                ))
+                            }
+                            jellyfin::SourceAdvice::AutoPreferLowerCopy { budget_bps, .. } => {
+                                Some((
+                                    StatusTone::Warn,
+                                    format!(
+                                        "Exceeds ≈ {} Auto budget · Lower-bitrate copy available",
+                                        jellyfin::format_mbps_from_bps(budget_bps)
+                                    ),
+                                ))
+                            }
+                            jellyfin::SourceAdvice::AutoNeedsTranscode { budget_bps } => Some((
+                                StatusTone::Warn,
+                                format!(
+                                    "Exceeds ≈ {} Auto budget · Will need transcode",
+                                    jellyfin::format_mbps_from_bps(budget_bps)
+                                ),
+                            )),
+                            jellyfin::SourceAdvice::OriginalLikelyToBuffer { budget_bps } => {
+                                Some((
+                                    StatusTone::Warn,
+                                    format!(
+                                        "Likely to buffer in Original Quality (safe ≈ {})",
+                                        jellyfin::format_mbps_from_bps(budget_bps)
+                                    ),
+                                ))
+                            }
+                            jellyfin::SourceAdvice::DirectPlayReady
+                            | jellyfin::SourceAdvice::UnverifiedDirectPlay => None,
+                        };
+                        card = card.child(
+                            Page::row()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(source.quality.clone())
+                                        .child(
+                                            div()
+                                                .text_color(t.text_secondary)
+                                                .text_size(px(13.))
+                                                .child(format!(
+                                                    "Source bitrate · {}",
+                                                    source.bitrate
+                                                )),
+                                        )
+                                        .when_some(note, |col, (tone, text)| {
+                                            col.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(HikStatusDot::new(tone))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(12.))
+                                                            .text_color(t.text_secondary)
+                                                            .child(text),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    HikButton::new(format!("start-{ci}-{si}"), label)
+                                        .track_focus(&focus)
+                                        .disabled(self.busy)
+                                        .variant(ButtonVariant::PrimaryCta)
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.choose_source(ci, si, w, cx)
+                                        })),
+                                ),
+                        );
+                    }
+                    body = body.child(card);
+                }
+                if self.library.checking > 0 {
+                    body = body.child(
+                        Page::row()
+                            .child(HikSpinner::new("other-copies", "Searching servers"))
+                            .child("Checking other servers…"),
+                    );
+                }
+            }
+            if self.busy {
+                body = body.child(HikSpinner::new(
+                    "starting",
+                    if m.is_episode() {
+                        "Opening episode"
+                    } else {
+                        "Opening movie"
+                    },
+                ));
+            }
+        }
+        let height = (w.viewport_size().height.as_f32() - 120.).clamp(128., 520.);
+        let title_label = if self.library.quality_prompt.is_some() {
+            "Playback quality"
+        } else if self.library.choice.is_some() {
+            "Cinema Mode"
+        } else {
+            "Choose a source"
+        };
+        let card = div()
+            .id("source-picker")
+            .debug_selector(|| "source-picker".into())
+            .role(gpui::Role::Dialog)
+            .aria_label(title_label)
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(540.))
+            .bg(bg)
+            .text_color(t.text_primary)
+            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow(t.float_shadows())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_none()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title_label),
+                    )
+                    .child(
+                        HikButton::new("cancel-source", "Cancel")
+                            .track_focus(cancel)
+                            .on_click(cx.listener(|v, _, w, cx| v.close_sources(w, cx))),
+                    ),
+            )
+            .child(
+                HikScrollArea::new("source-list", scroll)
+                    .max_height(px(height))
+                    .corner_radius(px(10.))
+                    .fade_bg(bg)
+                    .consume_boundary_scroll(true)
+                    .padding_trbl(px(14.), px(18.), px(18.), px(18.))
+                    .content(body),
+            );
+        Panel::new(card, FocusTrap::new(order))
+    }
+}
+
+fn metadata(movie: &Movie, t: &HikTheme) -> gpui::Div {
+    div().text_size(px(13.)).text_color(t.text_secondary).child(
+        [&movie.year, &movie.runtime, &movie.rating]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  "),
+    )
+}

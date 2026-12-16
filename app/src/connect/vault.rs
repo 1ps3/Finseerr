@@ -1,0 +1,736 @@
+//! OS credential store adapter for Jellyfin session tokens.
+//! Only validated Jellyfin access tokens may be persisted here; passwords are
+//! never stored. Tests are strictly isolated from real OS vaults.
+
+use std::{io, sync::Arc};
+
+const MAX_LABEL_CHARS: usize = 128;
+
+/// Deterministic, validated lookup key derived exclusively from the app ID and
+/// Jellyfin `(server_id, user_id)`. Never controlled by arbitrary user input.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VaultKey {
+    server_id: String,
+    user_id: String,
+}
+
+impl VaultKey {
+    pub(crate) fn new(server_id: &str, user_id: &str) -> io::Result<Self> {
+        if !crate::jellyfin::valid_id(server_id) || !crate::jellyfin::valid_id(user_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid Jellyfin account identifier",
+            ));
+        }
+        Ok(Self {
+            server_id: server_id.to_owned(),
+            user_id: user_id.to_owned(),
+        })
+    }
+
+    pub(crate) fn account_id(&self) -> String {
+        format!("{}:{}", self.server_id, self.user_id)
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn windows_target(&self) -> String {
+        format!(
+            "{}:jellyfin:{}:{}",
+            crate::ID.product,
+            self.server_id,
+            self.user_id
+        )
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn macos_service(&self) -> &'static str {
+        crate::ID.product
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn macos_account(&self) -> String {
+        format!("jellyfin:{}:{}", self.server_id, self.user_id)
+    }
+}
+
+pub(crate) trait Vault: Send + Sync {
+    /// Persist only a validated Jellyfin session token (never a password).
+    fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()>;
+
+    /// Load a previously stored Jellyfin session token, or `Ok(None)` if absent.
+    fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>>;
+
+    /// Delete a stored token if present. Missing entries succeed.
+    fn delete_token(&self, key: &VaultKey) -> io::Result<()>;
+
+    /// Whether this vault can persist session tokens on this platform.
+    fn supported(&self) -> bool;
+
+    /// Human-readable store name for UI copy.
+    fn backend_name(&self) -> &'static str;
+}
+
+pub(crate) fn platform_vault_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Windows Credential Manager"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Keychain"
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        "your OS credential store"
+    }
+}
+
+pub(crate) fn platform_vault_supported() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
+pub(crate) fn default_vault() -> Arc<dyn Vault> {
+    #[cfg(test)]
+    {
+        // Never touch the real Windows Credential Manager or macOS Keychain in tests.
+        Arc::new(MemoryVault::new())
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        Arc::new(windows_vault::WindowsVault)
+    }
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        Arc::new(macos_vault::MacKeychainVault)
+    }
+    #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+    {
+        Arc::new(UnsupportedVault)
+    }
+}
+
+pub(super) fn validate_token(token: &str) -> io::Result<()> {
+    if !crate::jellyfin::valid_id(token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Jellyfin session token",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn sanitize_label(label: &str, fallback: &str) -> String {
+    let cleaned: String = label
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '\0')
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.chars().take(MAX_LABEL_CHARS).collect()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+struct UnsupportedVault;
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+impl Vault for UnsupportedVault {
+    fn save_token(&self, _: &VaultKey, _: &str, _: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Stay signed in requires Windows Credential Manager or macOS Keychain",
+        ))
+    }
+
+    fn load_token(&self, _: &VaultKey) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn delete_token(&self, _: &VaultKey) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn supported(&self) -> bool {
+        false
+    }
+
+    fn backend_name(&self) -> &'static str {
+        platform_vault_name()
+    }
+}
+
+#[cfg(windows)]
+pub(super) mod windows_vault {
+    use super::{Vault, VaultKey, sanitize_label, validate_token};
+    use std::{ffi::c_void, io, ptr};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::{
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+            CredReadW, CredWriteW,
+        },
+    };
+
+    pub(crate) struct WindowsVault;
+
+    struct CredGuard(*mut CREDENTIALW);
+
+    impl Drop for CredGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `CredReadW` and is freed once here.
+                unsafe { CredFree(self.0 as *const c_void) };
+            }
+        }
+    }
+
+    fn to_wide_nul(text: &str) -> Vec<u16> {
+        text.encode_utf16()
+            .filter(|&unit| unit != 0)
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn last_win32_error(fallback: &'static str) -> io::Error {
+        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            io::Error::from_raw_os_error(code as i32)
+        } else {
+            io::Error::other(fallback)
+        }
+    }
+
+    impl Vault for WindowsVault {
+        fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Windows Credential Manager is disabled in tests",
+                ));
+            }
+            validate_token(token)?;
+            let mut target = to_wide_nul(&key.windows_target());
+            let label = sanitize_label(account_label, &key.account_id());
+            let mut user = to_wide_nul(&label);
+            let mut comment = to_wide_nul("FinSeerr Jellyfin session token");
+            let mut blob = token.as_bytes().to_vec();
+            let blob_len = u32::try_from(blob.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Session token is too large")
+            })?;
+            let cred = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: target.as_mut_ptr(),
+                Comment: comment.as_mut_ptr(),
+                CredentialBlobSize: blob_len,
+                CredentialBlob: blob.as_mut_ptr(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                UserName: user.as_mut_ptr(),
+                ..Default::default()
+            };
+            // SAFETY: All pointers in `cred` stay valid for the synchronous call;
+            // unused fields are zero-initialized via `Default`.
+            let ok = unsafe { CredWriteW(&cred, 0) };
+            let error = if ok == 0 {
+                Some(last_win32_error(
+                    "Could not save session token in Windows Credential Manager",
+                ))
+            } else {
+                None
+            };
+            blob.fill(0);
+            match error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Windows Credential Manager is disabled in tests",
+                ));
+            }
+            let target = to_wide_nul(&key.windows_target());
+            let mut raw: *mut CREDENTIALW = ptr::null_mut();
+            // SAFETY: `target` is NUL-terminated UTF-16 and `raw` is a valid out-pointer.
+            let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Ok(None);
+                }
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            let guard = CredGuard(raw);
+            if guard.0.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: `CredReadW` succeeded and `guard` owns this allocation until drop.
+            let cred = unsafe { &*guard.0 };
+            if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Stored session token was empty",
+                ));
+            }
+            // SAFETY: `CredentialBlob` is readable for `CredentialBlobSize` bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+            };
+            let token = std::str::from_utf8(bytes)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Stored session token was not valid UTF-8",
+                    )
+                })?
+                .to_owned();
+            validate_token(&token)?;
+            Ok(Some(token))
+        }
+
+        fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Windows Credential Manager is disabled in tests",
+                ));
+            }
+            let target = to_wide_nul(&key.windows_target());
+            // SAFETY: `target` is NUL-terminated UTF-16.
+            let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Ok(());
+                }
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            Ok(())
+        }
+
+        fn supported(&self) -> bool {
+            true
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "Windows Credential Manager"
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) mod macos_vault {
+    use super::{Vault, VaultKey, sanitize_label, validate_token};
+    use std::{ffi::c_void, io, ptr};
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CFIndex = isize;
+    type CFTypeID = usize;
+    type OSStatus = i32;
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        static kCFBooleanTrue: CFTypeRef;
+
+        fn CFDictionaryCreateMutable(
+            allocator: CFAllocatorRef,
+            capacity: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFMutableDictionaryRef;
+        fn CFDictionarySetValue(
+            the_dict: CFMutableDictionaryRef,
+            key: *const c_void,
+            value: *const c_void,
+        );
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFDataGetTypeID() -> CFTypeID;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecAttrLabel: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFStringRef;
+        static kSecValueData: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+        -> OSStatus;
+        fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
+    }
+
+    pub(crate) struct MacKeychainVault;
+
+    struct CfOwned(CFTypeRef);
+
+    impl CfOwned {
+        fn new(ptr: CFTypeRef) -> io::Result<Self> {
+            if ptr.is_null() {
+                Err(io::Error::other("CoreFoundation allocation failed"))
+            } else {
+                Ok(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned CoreFoundation object.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct CfDict(CFMutableDictionaryRef);
+
+    impl CfDict {
+        fn new(capacity: CFIndex) -> io::Result<Self> {
+            // SAFETY: Passing null allocator and CoreFoundation's standard type callbacks.
+            let ptr = unsafe {
+                CFDictionaryCreateMutable(
+                    ptr::null(),
+                    capacity,
+                    (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                    (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+                )
+            };
+            if ptr.is_null() {
+                Err(io::Error::other(
+                    "Could not create macOS Keychain query dictionary",
+                ))
+            } else {
+                Ok(Self(ptr))
+            }
+        }
+
+        fn set(&mut self, key: CFTypeRef, value: CFTypeRef) {
+            // SAFETY: `self.0` is a live mutable CFDictionary; `key` and `value` are valid CF types.
+            unsafe { CFDictionarySetValue(self.0, key, value) };
+        }
+
+        fn as_ref(&self) -> CFDictionaryRef {
+            self.0.cast_const()
+        }
+    }
+
+    impl Drop for CfDict {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned CFMutableDictionaryRef.
+                unsafe { CFRelease(self.0.cast_const()) };
+            }
+        }
+    }
+
+    fn cf_string(text: &str) -> io::Result<CfOwned> {
+        let len = CFIndex::try_from(text.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Keychain string is too large")
+        })?;
+        // SAFETY: `text` bytes are valid UTF-8 for `len` bytes.
+        let ptr = unsafe {
+            CFStringCreateWithBytes(ptr::null(), text.as_ptr(), len, CF_STRING_ENCODING_UTF8, 0)
+        };
+        CfOwned::new(ptr)
+    }
+
+    fn cf_data(bytes: &[u8]) -> io::Result<CfOwned> {
+        let len = CFIndex::try_from(bytes.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Keychain value is too large")
+        })?;
+        // SAFETY: `bytes` is readable for `len` bytes.
+        let ptr = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) };
+        CfOwned::new(ptr)
+    }
+
+    fn base_query(key: &VaultKey) -> io::Result<CfDict> {
+        let service = cf_string(key.macos_service())?;
+        let account = cf_string(&key.macos_account())?;
+        let mut dict = CfDict::new(6)?;
+        // SAFETY: Security framework constants are valid CFStringRef globals.
+        unsafe {
+            dict.set(kSecClass, kSecClassGenericPassword);
+            dict.set(kSecAttrService, service.as_ptr());
+            dict.set(kSecAttrAccount, account.as_ptr());
+        }
+        Ok(dict)
+    }
+
+    fn keychain_error(status: OSStatus) -> io::Error {
+        io::Error::other(format!("macOS Keychain error ({status})"))
+    }
+
+    impl Vault for MacKeychainVault {
+        fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS Keychain is disabled in tests",
+                ));
+            }
+            validate_token(token)?;
+            let mut add = base_query(key)?;
+            let label_text = format!(
+                "FinSeerr ({})",
+                sanitize_label(account_label, &key.account_id())
+            );
+            let label = cf_string(&label_text)?;
+            let data = cf_data(token.as_bytes())?;
+            // SAFETY: Security framework constants are valid CFStringRef globals.
+            unsafe {
+                add.set(kSecAttrLabel, label.as_ptr());
+                add.set(
+                    kSecAttrAccessible,
+                    kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                );
+                add.set(kSecValueData, data.as_ptr());
+            }
+            // SAFETY: `add` is a valid Keychain attributes dictionary.
+            let status = unsafe { SecItemAdd(add.as_ref(), ptr::null_mut()) };
+            if status == ERR_SEC_SUCCESS {
+                return Ok(());
+            }
+            if status == ERR_SEC_DUPLICATE_ITEM {
+                let query = base_query(key)?;
+                let mut update = CfDict::new(3)?;
+                // SAFETY: Security framework constants are valid CFStringRef globals.
+                unsafe {
+                    update.set(kSecAttrLabel, label.as_ptr());
+                    update.set(
+                        kSecAttrAccessible,
+                        kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                    );
+                    update.set(kSecValueData, data.as_ptr());
+                }
+                // SAFETY: Both dictionaries are valid Keychain dictionaries.
+                let update_status = unsafe { SecItemUpdate(query.as_ref(), update.as_ref()) };
+                return if update_status == ERR_SEC_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(keychain_error(update_status))
+                };
+            }
+            Err(keychain_error(status))
+        }
+
+        fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS Keychain is disabled in tests",
+                ));
+            }
+            let mut query = base_query(key)?;
+            // SAFETY: CoreFoundation and Security globals are valid CFTypeRef constants.
+            unsafe {
+                query.set(kSecReturnData, kCFBooleanTrue);
+                query.set(kSecMatchLimit, kSecMatchLimitOne);
+            }
+            let mut result: CFTypeRef = ptr::null();
+            // SAFETY: `query` is a valid dictionary and `result` receives a retained CFTypeRef.
+            let status = unsafe { SecItemCopyMatching(query.as_ref(), &mut result) };
+            if status == ERR_SEC_ITEM_NOT_FOUND {
+                return Ok(None);
+            }
+            if status != ERR_SEC_SUCCESS {
+                return Err(keychain_error(status));
+            }
+            let owned = CfOwned::new(result)?;
+            // SAFETY: `owned` is a non-null CoreFoundation object.
+            if unsafe { CFGetTypeID(owned.as_ptr()) != CFDataGetTypeID() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unexpected macOS Keychain item type",
+                ));
+            }
+            // SAFETY: Type ID was verified to be CFData.
+            let len = unsafe { CFDataGetLength(owned.as_ptr()) };
+            if len <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Stored session token was empty",
+                ));
+            }
+            // SAFETY: Type ID was verified to be CFData and `len > 0`.
+            let ptr = unsafe { CFDataGetBytePtr(owned.as_ptr()) };
+            if ptr.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Stored session token had no bytes",
+                ));
+            }
+            // SAFETY: `ptr` is readable for `len` bytes while `owned` is alive.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let token = std::str::from_utf8(bytes)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Stored session token was not valid UTF-8",
+                    )
+                })?
+                .to_owned();
+            validate_token(&token)?;
+            Ok(Some(token))
+        }
+
+        fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS Keychain is disabled in tests",
+                ));
+            }
+            let query = base_query(key)?;
+            // SAFETY: `query` is a valid Keychain query dictionary.
+            let status = unsafe { SecItemDelete(query.as_ref()) };
+            if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(keychain_error(status))
+            }
+        }
+
+        fn supported(&self) -> bool {
+            true
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "macOS Keychain"
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct MemoryVault {
+    entries: std::sync::Mutex<std::collections::HashMap<VaultKey, String>>,
+    fail_writes: std::sync::atomic::AtomicBool,
+    fail_deletes: std::sync::atomic::AtomicBool,
+    supported: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl MemoryVault {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Default::default(),
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
+            fail_deletes: std::sync::atomic::AtomicBool::new(false),
+            supported: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn set_fail_deletes(&self, fail: bool) {
+        self.fail_deletes
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn get_raw(&self, key: &VaultKey) -> Option<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn insert_raw(&self, key: VaultKey, value: String) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[cfg(test)]
+impl Vault for MemoryVault {
+    fn save_token(&self, key: &VaultKey, _: &str, token: &str) -> io::Result<()> {
+        if self.fail_writes.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("Simulated vault write failure"));
+        }
+        validate_token(token)?;
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), token.to_owned());
+        Ok(())
+    }
+
+    fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
+        let Some(token) = self.get_raw(key) else {
+            return Ok(None);
+        };
+        validate_token(&token)?;
+        Ok(Some(token))
+    }
+
+    fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
+        if self.fail_deletes.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("Simulated vault delete failure"));
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        Ok(())
+    }
+
+    fn supported(&self) -> bool {
+        self.supported.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        platform_vault_name()
+    }
+}

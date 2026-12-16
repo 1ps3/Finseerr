@@ -1,0 +1,734 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod artwork;
+mod availability;
+mod browse;
+mod catalog;
+mod cinema;
+mod connect;
+mod curtains;
+mod details;
+mod discovery;
+mod jellyfin;
+mod library;
+mod logo;
+mod notifications;
+mod platform;
+mod player;
+#[cfg(all(windows, portable))]
+mod portable;
+mod preferences;
+mod ratings;
+mod seerr;
+mod spotlight;
+#[cfg(test)]
+mod tests;
+mod tickets;
+mod timeline;
+mod trailers;
+mod transport;
+mod tv;
+mod watch;
+
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat, Window, div, img,
+    prelude::*, px,
+};
+use hik_gpui::{
+    HikUiState,
+    app::{HikApp, HikAppShell, ShellAction, ShellContent, ShellHost, TitleBarIcon, WindowSpec},
+    backend::lifecycle::{ExitRequest, Lifecycle},
+    identity::AppIdentity,
+    layout::{Page, PageHeader},
+    tokens::HikTheme,
+    widgets::*,
+};
+use jellyfin::{Movie, Server};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+
+const ID: AppIdentity = AppIdentity::uniform("com.1ps3.finseerr");
+const TITLE: &str = "FinSeerr";
+const COMPACT_SIZE: gpui::Size<gpui::Pixels> = gpui::size(px(480.), px(270.));
+
+fn main() -> gpui::Result<()> {
+    let Some(profile) = preferences::Profile::load()? else {
+        return Ok(());
+    };
+    let config = hik_gpui::HikConfig {
+        theme: profile.store.snapshot().resolved_theme(),
+        ..Default::default()
+    };
+    HikApp::new(ID, TITLE)
+        .config(config)
+        .run(move |app, cx| open(app, cx, profile))
+}
+
+fn open(app: &HikApp, cx: &mut App, profile: preferences::Profile) -> gpui::Result<()> {
+    let mut options = WindowSpec::desktop(TITLE).into_options(cx)?;
+    if let Some(placement) = &profile.placement {
+        placement.restore(&mut options, cx);
+    }
+    app.open_window(cx, options, move |window, cx| {
+        if let Some(placement) = profile.placement {
+            let settings = profile.store.clone();
+            placement.attach(window, cx, move || settings.flush());
+            platform::register_main_window(window);
+        }
+        cx.new(|cx| Session::with_settings(window, profile.store, cx))
+    })?;
+    cx.activate(true);
+    Ok(())
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum PageId {
+    Connect,
+    Library,
+    Discovery,
+    Tickets,
+    Details,
+    Series,
+    Request,
+    Sources,
+    Player,
+}
+
+#[cfg(test)]
+type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
+
+struct Session {
+    shell: HikAppShell<Self>,
+    spotlight: Entity<spotlight::Spotlight>,
+    settings: Entity<hik_gpui::settings::SettingsSheet>,
+    close_select: Entity<HikSelect>,
+    preferences: preferences::Store,
+    tools: preferences::Tools,
+    alerts: notifications::Alerts,
+    rail_presence: FocusHandle,
+    page: PageId,
+    error: Option<String>,
+    form: connect::Form,
+    auth: connect::AuthState,
+    library: library::Library,
+    discovery: discovery::Discovery,
+    details: details::Details,
+    tv: tv::Tv,
+    catalog: catalog::Catalog,
+    watch: watch::Playback,
+    pub(crate) reel: watch::reel::Reel,
+    media: watch::MediaControls,
+    tickets: tickets::Book,
+    ratings: ratings::Cache,
+    _close: Entity<HikCloseActionDialog>,
+    aspect: platform::AspectLock,
+    locked: bool,
+    busy: bool,
+    epoch: u64,
+    quitting: bool,
+    quitting_flag: Rc<Cell<bool>>,
+    ready_to_quit: bool,
+    pending_stops: Vec<watch::Finish>,
+    #[cfg(test)]
+    quit_requests: Rc<Cell<usize>>,
+    #[cfg(test)]
+    hide_override: Option<HideOverride>,
+}
+
+impl ShellHost for Session {
+    fn shell(&mut self) -> &mut HikAppShell<Self> {
+        &mut self.shell
+    }
+
+    fn shell_action_failed(&mut self, action: ShellAction, cx: &mut Context<Self>) {
+        self.fail(
+            match action {
+                ShellAction::Pin => "Could not change the window level.",
+                _ => "Could not change window size. Try switching views again.",
+            },
+            cx,
+        );
+    }
+}
+
+impl Session {
+    #[cfg(test)]
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_settings(window, preferences::Profile::temporary().store, cx)
+    }
+
+    fn with_settings(
+        window: &mut Window,
+        preferences: preferences::Store,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        HikUiState::set_theme(cx, preferences.snapshot().resolved_theme());
+        let shell = HikAppShell::new(window, cx)
+            .app_icon(TitleBarIcon::svg(logo::ART))
+            .compact(COMPACT_SIZE)
+            .pinning_per_mode()
+            .on_palette(Self::open_spotlight)
+            .window_policy(Lifecycle::should_close, |_, cx| {
+                cx.defer(|cx| {
+                    let _ = Lifecycle::request_quit(cx);
+                });
+            });
+        let catalog = catalog::Catalog::new(&shell, window, cx);
+        let auth = connect::AuthState::new(&shell, cx);
+        let media = watch::MediaControls::new(&shell, &preferences.snapshot(), window, cx);
+        let (shell, settings, close_select) =
+            preferences::configure(shell, &preferences, &catalog, &auth, &media, window, cx);
+        // A second launch or a Dock activation can restore the owner without
+        // going through the tray's Show handler.
+        // The OS can show a window without granting foreground activation.
+        cx.observe_window_visibility(window, |_, _, window, cx| {
+            if window.is_visible() && hik_gpui::backend::system::resident(cx) {
+                let _ = hik_gpui::backend::system::set_resident(false, TITLE, window, cx);
+            }
+        })
+        .detach();
+        let close = cx.new(|cx| HikCloseActionDialog::new(shell.overlays(), cx));
+        cx.subscribe_in(
+            &close,
+            window,
+            |view, _, e: &CloseActionEvent, window, cx| match e.choice() {
+                Some(CloseActionChoice::MinimizeToTray) => {
+                    if view.minimize_on_close(window, cx) {
+                        view.remember_close_action(preferences::CloseAction::Minimize, cx);
+                    }
+                }
+                Some(CloseActionChoice::Quit) => {
+                    view.remember_close_action(preferences::CloseAction::Quit, cx);
+                    let owner = cx.weak_entity();
+                    cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+                }
+                None => {}
+            },
+        )
+        .detach();
+        let dialog = close.downgrade();
+        let owner = cx.weak_entity();
+        let report_owner = owner.clone();
+        let prefs = preferences.clone();
+        let quitting_flag = Rc::new(Cell::new(false));
+        let guard_quitting = quitting_flag.clone();
+        let close_pending = Rc::new(Cell::new(false));
+        Lifecycle::guard_exit(
+            window,
+            cx,
+            move |request, cx| match request {
+                ExitRequest::Close => Err(std::io::ErrorKind::WouldBlock.into()),
+                ExitRequest::Quit
+                    if !owner.update(cx, |v, cx| v.prepare_quit(cx)).unwrap_or(true) =>
+                {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                }
+                _ => Ok(()),
+            },
+            move |window, cx, error| {
+                // Caption actions run inside a Session update. Only borrow independent
+                // state here, or defer any Session update until after the caption handler.
+                match error.kind() {
+                    std::io::ErrorKind::Interrupted => return,
+                    std::io::ErrorKind::WouldBlock => {}
+                    _ => {
+                        let owner = report_owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |v, cx| {
+                                v.quitting = false;
+                                v.quitting_flag.set(false);
+                                v.fail("Could not save your preferences before quitting.", cx);
+                            });
+                        });
+                        return;
+                    }
+                }
+                if guard_quitting.get() {
+                    return;
+                }
+                match prefs.snapshot().close_action {
+                    action
+                    @ (preferences::CloseAction::Ask | preferences::CloseAction::AskOnce) => {
+                        let request = CloseActionRequest::new(TITLE)
+                            .title("Close FinSeerr?")
+                            .description(
+                                "Minimise to keep this session open, or quit and sign out.",
+                            )
+                            .minimize_label(if cfg!(target_os = "macos") {
+                                "Minimise to Menu Bar"
+                            } else {
+                                "Minimise to Tray"
+                            })
+                            .quit_label("Quit")
+                            .hint((action == preferences::CloseAction::AskOnce).then(|| {
+                                "Remembered for future closes. Change anytime in Settings.".into()
+                            }));
+                        let _ = dialog.update(cx, |d, cx| d.open(request, window, cx));
+                    }
+                    preferences::CloseAction::Minimize => {
+                        if close_pending.replace(true) {
+                            return;
+                        }
+                        let owner = report_owner.clone();
+                        let pending = close_pending.clone();
+                        window.defer(cx, move |window, cx| {
+                            pending.set(false);
+                            let _ = owner.update(cx, |view, cx| {
+                                if !view.quitting {
+                                    view.minimize_on_close(window, cx);
+                                }
+                            });
+                        });
+                    }
+                    preferences::CloseAction::Quit => {
+                        if close_pending.replace(true) {
+                            return;
+                        }
+                        let owner = report_owner.clone();
+                        let pending = close_pending.clone();
+                        cx.defer(move |cx| {
+                            pending.set(false);
+                            Self::finish_quit_request(owner, cx);
+                        });
+                    }
+                }
+            },
+        )
+        .expect("Install the main window close policy");
+        cx.on_app_quit(|view, cx| {
+            view.auth.cancel_pending();
+            let servers = if view.ready_to_quit {
+                vec![]
+            } else {
+                view.auth.unsaved_servers(view.library.servers())
+            };
+            let mut stops = std::mem::take(&mut view.pending_stops);
+            view.tickets.stop();
+            stops.extend(view.watch.take_session());
+            cx.background_executor().spawn(async move {
+                for finish in stops {
+                    finish.finish();
+                }
+                for server in servers {
+                    server.logout();
+                }
+            })
+        })
+        .detach();
+        let form = connect::Form::new(window, cx);
+        let library = library::Library::new(&shell, cx);
+        library.bind(window, cx);
+        let details = details::Details::new(&shell, cx);
+        let discovery = discovery::Discovery::new(&shell, window, cx);
+        let watch = watch::Playback::new(preferences.snapshot().glow, cx);
+        let spotlight = Self::make_spotlight(&shell, window, cx);
+        let mut session = Self {
+            shell,
+            spotlight,
+            settings,
+            close_select,
+            tools: Default::default(),
+            alerts: notifications::Alerts::new(cx),
+            preferences,
+            rail_presence: cx.focus_handle(),
+            page: PageId::Connect,
+            form,
+            auth,
+            library,
+            discovery,
+            details,
+            tv: Default::default(),
+            catalog,
+            watch,
+            reel: Default::default(),
+            media,
+            tickets: tickets::Book::new(),
+            ratings: Default::default(),
+            _close: close,
+            aspect: Default::default(),
+            locked: false,
+            error: None,
+            busy: false,
+            epoch: 0,
+            quitting: false,
+            quitting_flag,
+            ready_to_quit: false,
+            pending_stops: vec![],
+            #[cfg(test)]
+            quit_requests: Default::default(),
+            #[cfg(test)]
+            hide_override: None,
+        };
+        session.begin_startup_auth(window, cx);
+        session.start_update_check(cx);
+        session
+    }
+
+    fn finish_quit_request(owner: gpui::WeakEntity<Self>, cx: &mut App) {
+        if let Err(error) = Lifecycle::request_quit(cx)
+            && error.kind() != std::io::ErrorKind::Interrupted
+        {
+            let _ = owner.update(cx, |v, cx| {
+                v.quitting = false;
+                v.quitting_flag.set(false);
+                v.fail("Could not save your preferences before quitting.", cx);
+            });
+        }
+    }
+
+    fn remember_close_action(&mut self, action: preferences::CloseAction, cx: &mut Context<Self>) {
+        if self.preferences.snapshot().close_action != preferences::CloseAction::AskOnce {
+            return;
+        }
+        self.edit_preferences(|settings| settings.close_action = action, cx);
+        self.close_select
+            .update(cx, |select, cx| select.set_by_value(action.id(), cx));
+    }
+
+    fn minimize_on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.form.erase_password(cx);
+        self.catalog.clear_secret(cx);
+        self.hide_to_tray(window, cx)
+    }
+
+    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(test)]
+        let result = if let Some(hook) = self.hide_override.clone() {
+            hook(window, cx)
+        } else {
+            platform::hide(window, cx)
+        };
+        #[cfg(not(test))]
+        let result = platform::hide(window, cx);
+        if result.is_err() {
+            self.fail("Could not minimise FinSeerr. The window is still open.", cx);
+            return false;
+        }
+        self.watch.release_display();
+        self.reel.clear(cx);
+        if let Some(player) = &self.watch.engine
+            && !self.preferences.snapshot().play_hidden
+        {
+            // An explicit pause cannot restart a movie that was already paused.
+            player.pause();
+            self.watch.hide_screening();
+        }
+        true
+    }
+
+    // GPUI's final shutdown hook has a short deadline. Drain progress reports
+    // before asking the platform to terminate, including Quit from the tray.
+    fn prepare_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.reel.clear(cx);
+        // The GPUI test platform's quit() is a no-op. Observe the lifecycle
+        // request here, before control passes to the platform.
+        #[cfg(test)]
+        self.quit_requests.set(self.quit_requests.get() + 1);
+        if self.ready_to_quit || self.library.is_empty() {
+            self.auth.cancel_pending();
+            return true;
+        }
+        if self.quitting {
+            return false;
+        }
+        self.auth.cancel_pending();
+        self.tickets.stop();
+        let mut stops = std::mem::take(&mut self.pending_stops);
+        stops.extend(self.watch.take_session());
+        let servers = self.auth.unsaved_servers(self.library.servers());
+        if stops.is_empty() && servers.is_empty() {
+            self.ready_to_quit = true;
+            return true;
+        }
+        self.quitting = true;
+        self.quitting_flag.set(true);
+        self.epoch += 1;
+        let cleanup = cx.background_executor().spawn(async move {
+            for finish in stops {
+                finish.finish();
+            }
+            for server in servers {
+                server.logout();
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            cleanup.await;
+            let _ = this.update(cx, |v, cx| {
+                v.ready_to_quit = true;
+                let owner = cx.weak_entity();
+                cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+            });
+        })
+        .detach();
+        cx.notify();
+        false
+    }
+
+    fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
+    fn go(&mut self, page: PageId, cx: &mut Context<Self>) {
+        if self.reel.active() {
+            self.reel.clear(cx);
+        }
+        self.discovery.dismiss_filters();
+        self.epoch += 1;
+        self.page = page;
+        self.error = None;
+        self.busy = false;
+        self.shell.canvas_scroll().set_offset(Default::default());
+        cx.notify();
+    }
+
+    // One foreground operation per page. Discard late completions after navigation.
+    fn run<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let epoch = self.epoch;
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |view, cx| {
+                    if view.epoch != epoch {
+                        return;
+                    }
+                    view.busy = false;
+                    match result {
+                        Ok(value) => apply(view, value, window, cx),
+                        Err(error) => view.fail(error, cx),
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn warning(&self, cx: &Context<Self>) -> Option<HikBanner> {
+        if self.page == PageId::Sources {
+            return None;
+        }
+        self.warning_banner(cx)
+    }
+
+    fn warning_banner(&self, cx: &Context<Self>) -> Option<HikBanner> {
+        self.error.as_ref().map(|msg| {
+            HikBanner::new("notice", msg.clone())
+                .tone(BannerTone::Warn)
+                .action(
+                    HikButton::new("dismiss", "Dismiss")
+                        .small(true)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.error = None;
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
+    fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == PageId::Player && crate::platform::fullscreen(window) {
+            crate::platform::toggle_fullscreen(window);
+        }
+        self.form.erase_password(cx);
+        self.form.pair = None;
+        if self.page == PageId::Player {
+            let series = self.came_from_series();
+            self.restore_player_origin(cx);
+            self.stop_playback(window, cx);
+            if series && self.tv.is_open() {
+                self.return_to_series(window, cx);
+                return;
+            }
+        }
+        let position = self.details.clear(cx);
+        if self.browsing_discovery(cx) {
+            self.return_discovery(window, cx);
+            return;
+        }
+        if self.discovery.nav.read(cx).selected() == "tickets" {
+            self.go(PageId::Tickets, cx);
+            window.focus(&self.shell.focus_handle(cx), cx);
+            return;
+        }
+        self.go(PageId::Library, cx);
+        if let Some(offset) = position {
+            self.library.scroll.set_offset(offset);
+        }
+        self.library.restore_focus(window, cx);
+        self.library_return(window, cx);
+    }
+}
+
+impl Render for Session {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = HikUiState::snapshot(cx);
+        let t = ui.theme;
+        let compact = self.shell.is_compact();
+        if self.page == PageId::Sources && !self.sources_open() && !self.quitting {
+            self.close_sources(window, cx);
+        }
+        let displayed = self.displayed_page();
+        self.refresh_ratings(displayed, window, cx);
+        if displayed == PageId::Player
+            && crate::platform::fullscreen(window)
+            && !compact
+            && !self.quitting
+        {
+            let player = self.player_screen(window, cx);
+            return self
+                .shell
+                .overlays()
+                .root(player, cx)
+                .child(self.alerts.host.clone())
+                .on_key_down(cx.listener(Self::player_key))
+                .into_any_element();
+        }
+        let opacity = if self.page == PageId::Library && !self.quitting {
+            self.library.render_entry(ui, self.busy, window)
+        } else {
+            Some(1.)
+        };
+        if self
+            .aspect
+            .update(
+                window,
+                compact && self.locked && self.page == PageId::Player,
+                self.watch.aspect(),
+            )
+            .is_err()
+        {
+            self.locked = false;
+            self.error = Some("Could not lock the window to the movie’s proportions.".into());
+        }
+        let content = if self.quitting {
+            ShellContent::new(
+                Page::row()
+                    .child(HikSpinner::new("quitting", "Signing out"))
+                    .child("Saving progress and signing out…"),
+            )
+        } else if opacity.is_none() {
+            ShellContent::new(
+                Page::row()
+                    .justify_center()
+                    .child(HikSpinner::new("opening-library", "Loading your library"))
+                    .child("Loading your library…"),
+            )
+        } else if compact && displayed != PageId::Player {
+            // Compact has no canvas. Keep its controls clear of the scrollable task.
+            let body = match displayed {
+                PageId::Connect => self.connect_screen(&t, window, cx).into_any_element(),
+                PageId::Discovery => self.discovery_body(&t, window, cx).into_any_element(),
+                PageId::Tickets => self.ticket_body(&t, cx).into_any_element(),
+                PageId::Library => self
+                    .compact_library(&t, window, cx)
+                    .opacity(opacity.unwrap_or(1.))
+                    .into_any_element(),
+                PageId::Details => self.details_screen(&t, window, cx).into_any_element(),
+                PageId::Series => self.series_screen(window, cx).into_any_element(),
+                PageId::Request => self.request_screen(&t, cx).into_any_element(),
+                PageId::Player | PageId::Sources => unreachable!(),
+            };
+            ShellContent::new(
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(
+                        self.shell
+                            .compact_drag_area()
+                            .mr(px(160.))
+                            .h(px(44.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div().flex_1().min_h_0().relative().child(
+                            HikScrollArea::new("compact-content", self.shell.canvas_scroll())
+                                .padding(px(16.), px(6.))
+                                .content(body),
+                        ),
+                    ),
+            )
+        } else {
+            match displayed {
+                PageId::Connect => ShellContent::new(self.connect_screen(&t, window, cx)),
+                PageId::Library => self
+                    .library_screen(&t, opacity.unwrap_or(1.), window, cx)
+                    .navigation(&self.discovery.nav),
+                PageId::Discovery => self
+                    .discovery_screen(&t, window, cx)
+                    .navigation(&self.discovery.nav),
+                PageId::Series => {
+                    self.remember_sidebar(window, cx);
+                    ShellContent::new(self.series_screen(window, cx))
+                        .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
+                        .navigation(&self.discovery.nav)
+                }
+                PageId::Details => {
+                    let content = ShellContent::new(self.details_screen(&t, window, cx))
+                        .navigation(&self.discovery.nav);
+                    self.remember_sidebar(window, cx);
+                    if self.browsing_discovery(cx) {
+                        content.sidebar(self.discovery_sidebar(&t, cx))
+                    } else {
+                        content.sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
+                    }
+                }
+                PageId::Request => ShellContent::new(self.request_screen(&t, cx))
+                    .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence)),
+                PageId::Tickets => self
+                    .ticket_screen(&t, window, cx)
+                    .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
+                    .navigation(&self.discovery.nav),
+                PageId::Sources => unreachable!(),
+                PageId::Player => ShellContent::new(self.player_screen(window, cx))
+                    .navigation(&self.discovery.nav),
+            }
+        };
+        let ambient = self.page == PageId::Player
+            && !compact
+            && !self.quitting
+            && self.watch.has_lit_frame()
+            && !self.shell.overlays().has_modal(cx);
+        self.shell
+            .render(TITLE, content, window, cx)
+            .child(self.alerts.host.clone())
+            .when(self.page != PageId::Player, |el| {
+                el.on_key_down(cx.listener(|v, e, w, cx| {
+                    if v.handle_app_shortcut(e, w, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
+            .when(ambient, |el| el.child(self.watch.window_glow()))
+            .when(self.page == PageId::Discovery, |el| {
+                el.on_key_down(cx.listener(Self::discovery_keys))
+            })
+            .when(self.page == PageId::Series, |el| {
+                el.on_key_down(cx.listener(Self::series_key))
+            })
+            .when(self.page == PageId::Player, |el| {
+                el.on_key_down(cx.listener(Self::player_key))
+            })
+            .when(
+                matches!(
+                    self.page,
+                    PageId::Details | PageId::Sources | PageId::Request
+                ),
+                |el| el.on_key_down(cx.listener(Self::detail_key)),
+            )
+            .into_any_element()
+    }
+}

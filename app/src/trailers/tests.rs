@@ -1,0 +1,249 @@
+use super::*;
+use serde_json::json;
+
+// Explicit opt-in only. Neither stdout nor failures print signed CDN URLs.
+#[test]
+#[ignore = "requires FINSEERR_LIVE_TRAILER and the portable helpers"]
+fn live_preview_stream() {
+    if std::env::var_os("FINSEERR_LIVE_TRAILER").is_none() {
+        return;
+    }
+    let cancel = AtomicBool::new(false);
+    let job = Screening {
+        verification_required: AtomicBool::new(false),
+        opening: day("2026-01-01"),
+        until: day("2026-05-01"),
+        region: "AU",
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancel: &cancel,
+    };
+    let key = "YoHD9XEInc0";
+    let cut = Cut {
+        key: key.into(),
+        name: "Official trailer".into(),
+        advertised_height: 1080,
+    };
+    let film = Film {
+        release: day("2010-07-22"),
+        title: "Inception".into(),
+        cuts: vec![cut],
+    };
+    let (_, video) = resolver::resolve(&helper::installed().expect("yt-dlp"), &job, &film)
+        .expect("no playable upload");
+    let player = crate::player::Player::trailer(video);
+    player.volume(0.);
+    let now = Instant::now();
+    loop {
+        let state = player.poll();
+        assert!(
+            state.error.is_none() && now.elapsed() < Duration::from_secs(25),
+            "Preview playback failed at {} seconds {:?}",
+            state.position,
+            state.error
+        );
+        if state.frame.is_some() && state.position >= 0.2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn day(text: &str) -> Day {
+    Day::parse(text).unwrap()
+}
+
+fn meta(id: u64, date: &str) -> Value {
+    json!({"id":id,"title":format!("Film {id}"),"releaseDate":date,
+        "releases":{"results":[{"iso_3166_1":"US","release_dates":[{"release_date":"2024-01-05","type":3}]},
+            {"iso_3166_1":"AU","release_dates":[{"release_date":"2024-01-01","type":1},
+            {"release_date":"2024-01-02","type":4},{"release_date":"2024-12-31","type":3},
+            {"release_date":date,"type":2}]}]},
+        "relatedVideos":[{"site":"YouTube","type":"Trailer","name":"Official Trailer","key":"abC0123_4-5","size":1080}]})
+}
+
+fn sample() -> Value {
+    json!({"id":"abC0123_4-5","title":"Film 2 | Official Trailer","upload_date":"20240214",
+           "duration":123,"channel":"Universal Pictures","channel_is_verified":true,
+           "http_headers":{"User-Agent":"Player","Authorization":"never forward"},
+           "width":1280,"height":720,"language":"en","vcodec":"avc1","acodec":"mp4a",
+           "url":"https://rr1.googlevideo.com/videoplayback?id=public"})
+}
+
+#[test]
+fn region_and_days_are_verified_across_boundaries() {
+    assert_eq!(day("2000-02-28").offset(1).iso(), "2000-02-29");
+    assert_eq!(day("20250101").offset(-2).iso(), "2024-12-30");
+    assert!(Day::parse("1900-02-29").is_none());
+    assert!(Day::parse("2025-13-01").is_none());
+    let mut film = meta(2, "2024-05-14T00:00:00.000Z");
+    assert_eq!(dates::theatrical(&film, "AU"), Some(day("20240514")));
+    assert_eq!(dates::theatrical(&film, "US"), Some(day("20240105")));
+    assert_eq!(dates::theatrical(&film, "NZ"), None);
+    film["releaseDate"] = json!("1984-05-14");
+    assert_eq!(dates::theatrical(&film, "AU"), None);
+}
+
+#[test]
+fn candidate_checks_dates_key_and_cut_before_probing() {
+    let screening = Screening {
+        verification_required: AtomicBool::new(false),
+        region: "AU",
+        opening: day("20240215"),
+        until: day("20240615"),
+        deadline: Instant::now() + Duration::from_secs(4),
+        cancel: &AtomicBool::new(false),
+    };
+    for bad in ["2024-02-15", "2024-02-10", "2024-06-16"] {
+        assert!(screening.candidate(&meta(2, bad)).is_none());
+    }
+    let mut good = meta(2, "2024-02-29");
+    let video = good["relatedVideos"][0].clone();
+    let items = good["relatedVideos"].as_array_mut().unwrap();
+    items.push(video);
+    items.push(
+        json!({"site":"YouTube","type":"Trailer","key":"x-yHjKL0987","name":"Trailer – Auslan"}),
+    );
+    items.push(json!({"site":"YouTube","type":"Trailer","key":"../../file1"}));
+    items.push(json!({"site":"YouTube","type":"Teaser","key":"12345678901"}));
+    assert_eq!(screening.candidate(&good).unwrap().cuts.len(), 1);
+    for title in [
+        "Trailer ASL",
+        "BSL trailer",
+        "Fan-made trailer",
+        "Reaction",
+        "Audio-Described trailer",
+        "Trailer [AD]",
+        "Anniversary trailer",
+    ] {
+        assert!(selection::unwanted(title, ""));
+    }
+    assert!(selection::unwanted(
+        "Trailer",
+        "with American sign-language interpretation"
+    ));
+    assert!(!selection::unwanted(
+        "Ad Astra – Trailer",
+        "CC and subtitles available"
+    ));
+}
+
+#[test]
+fn resolver_checks_upload_source_audio_and_rejects_late_recuts() {
+    let cut = Cut {
+        key: "abC0123_4-5".into(),
+        name: "Official Trailer".into(),
+        advertised_height: 1080,
+    };
+    let film = Film {
+        title: "Film 2".into(),
+        release: day("20240331"),
+        cuts: vec![],
+    };
+    let check = |raw: &Value| selection::resolve(raw, &film, &cut, day("20240215"));
+    let (quality, trailer) = check(&sample()).unwrap();
+    assert_eq!(trailer.user_agent.as_deref(), Some("Player"));
+    assert!(trailer.audio.is_none());
+    assert_eq!(quality, (3, 720));
+    for (key, value) in [
+        ("description", json!("Auslan version")),
+        ("title", json!("Wrong film | Official Trailer")),
+        ("format_note", json!("English (Audio Description)")),
+        ("width", json!(440)),
+        ("language", json!("it")),
+        ("acodec", json!("none")),
+        (
+            "url",
+            json!("https://rr1.googlevideo.com.invalid/videoplayback"),
+        ),
+        ("url", json!("http://rr1.googlevideo.com/videoplayback")),
+        (
+            "url",
+            json!("https://token@rr1.googlevideo.com/videoplayback"),
+        ),
+        ("id", json!("12345678901")),
+        ("duration", json!(420)),
+        ("upload_date", json!("20240515")),
+    ] {
+        let mut bad = sample();
+        bad[key] = value;
+        assert!(check(&bad).is_none(), "{key}");
+    }
+    let mut later = sample();
+    later["upload_date"] = json!("20260511");
+    later["title"] = json!("Film 2 – 2024 Original theatrical trailer");
+    later["requested_formats"] = json!([
+        {"width":1920,"height":1080,"vcodec":"avc1","acodec":"none","url":"https://video.googlevideo.com/videoplayback"},
+        {"acodec":"aac","vcodec":"none","url":"https://audio.googlevideo.com/videoplayback"}
+    ]);
+    let (rank, split) = check(&later).unwrap();
+    assert!(rank > quality);
+    assert_eq!(
+        split.audio.as_deref(),
+        Some("https://audio.googlevideo.com/videoplayback")
+    );
+    later["channel"] = json!("Unverified");
+    later["channel_is_verified"] = json!(false);
+    assert!(check(&later).is_none());
+}
+
+#[test]
+fn only_regional_candidates_reach_the_resolver() {
+    // The loopback server returns fixed responses in order. Mark 3 as the
+    // previous pick so this also verifies the next programme favours 2.
+    RECENT.lock().unwrap().push_front((1, vec![3]));
+    let (address, worker) = crate::seerr::tests::mock(vec![
+        (200, "", json!({"initialized":true})),
+        (
+            200,
+            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
+            json!({"id":1}),
+        ),
+        (200, "", json!({"id":1})),
+        (200, "", meta(1, "2024-02-15")),
+        (
+            200,
+            "",
+            json!({"results":[{"id":1,"title":"Feature"},{"id":2,"title":"Film 2"},{"id":3,"title":"Already screened"}]}),
+        ),
+        (200, "", meta(2, "2024-03-31")),
+        (200, "", meta(3, "2024-01-14")),
+    ]);
+    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = select(&seerr, 1, "AU", 3, &cancel, |screen, film| {
+        selection::resolve(&sample(), film, &film.cuts[0], screen.opening)
+    })
+    .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].title, "Film 2");
+    let calls = worker.join().unwrap();
+    assert!(calls[4].0.contains("primaryReleaseDateGte=2023-12-17"));
+    assert!(calls[4].0.contains("primaryReleaseDateLte=2024-06-14"));
+    assert!(calls[5].0.starts_with("GET /seerr/api/v1/movie/2 "));
+    assert!(calls[6].0.starts_with("GET /seerr/api/v1/movie/3 "));
+    let movie = Movie::parse(
+        &json!({"Name":"Feature","Id":"demo","ProviderIds":{"Tmdb":"1"}}),
+        "test",
+    )
+    .unwrap();
+    assert!(
+        programme(&seerr, &movie, "AU", 0, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    cancel.store(true, Ordering::Relaxed);
+    assert!(
+        programme(&seerr, &movie, "AU", 8, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn fresh_films_precede_repeats_even_with_a_small_pool() {
+    let mut ids = [1, 2, 3, 4, 5];
+    rotate(&mut ids, &[1, 3, 5]);
+    assert!(ids[..2].iter().all(|id| [2, 4].contains(id)));
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3, 4, 5]);
+}

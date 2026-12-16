@@ -1,0 +1,399 @@
+use super::*;
+use crate::seerr::{
+    Credit, Seerr,
+    discovery::{Feed, Query},
+};
+use std::collections::{HashMap, HashSet};
+
+pub(super) type Key = (u64, bool);
+pub(super) type Accounts = Vec<(usize, Server, Arc<jellyfin::DiscoveryIndex>)>;
+pub(super) const ROWS: [&str; 8] = [
+    "Trending Now",
+    "Popular Movies",
+    "Popular TV Shows",
+    "Upcoming Releases",
+    "Top Rated",
+    "Hidden Gems",
+    "Because You Watched",
+    "Available in Your Library",
+];
+
+pub(super) struct Entry {
+    pub item: Item,
+    pub owned: Option<(usize, Arc<Movie>)>,
+    pub checked: bool,
+}
+impl Entry {
+    pub fn key(&self) -> Key {
+        (self.item.credit.tmdb, self.item.credit.tv)
+    }
+    pub fn poster(&self) -> Option<Art> {
+        if !self.item.credit.poster.is_empty() {
+            Some(Art::Seerr(self.item.credit.poster.clone(), 342))
+        } else {
+            self.owned.as_ref().and_then(|(i, m)| {
+                m.has_poster
+                    .then(|| Art::Jellyfin(*i, m.id.clone(), "Primary", 342))
+            })
+        }
+    }
+    pub fn banner(&self) -> Option<Art> {
+        if self.item.backdrop.is_empty() {
+            self.poster()
+        } else {
+            Some(Art::Seerr(self.item.backdrop.clone(), 1280))
+        }
+    }
+    pub fn available(&self, mode: &str) -> bool {
+        match mode {
+            "owned" => self.owned.is_some(),
+            "missing" => self.checked && self.owned.is_none(),
+            "requested" => self
+                .item
+                .status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Requested") || s.starts_with("Processing")),
+            _ => true,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Shelf {
+    pub name: String,
+    pub entries: Vec<Entry>,
+    pub more: bool,
+    pub start: usize,
+    pub note: Option<String>,
+}
+impl Shelf {
+    pub fn empty(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+fn library_row(accounts: &Accounts) -> Shelf {
+    let mut row = Shelf::empty(ROWS[7]);
+    let mut seen = HashSet::new();
+    for (i, server, _) in accounts {
+        let Ok(movies) = server.discovery_movies() else {
+            row.note = Some("Some libraries couldn’t load.".into());
+            continue;
+        };
+        for movie in movies {
+            let Some(tmdb) = movie.tmdb() else { continue };
+            if movie.series || !seen.insert(tmdb) {
+                continue;
+            }
+            let credit = Credit {
+                tmdb,
+                tv: false,
+                title: movie.title.clone(),
+                date: movie.year.clone(),
+                score: movie.score(),
+                poster: String::new(),
+                overview: movie.overview.clone(),
+                acting: false,
+                crew: false,
+                role: String::new(),
+                crew_role: String::new(),
+            };
+            let item = Item {
+                credit,
+                genres: vec![],
+                language: String::new(),
+                popularity: 0.,
+                backdrop: String::new(),
+                votes: 0,
+                status: None,
+            };
+            row.entries.push(Entry {
+                item,
+                owned: Some((*i, Arc::new(movie))),
+                checked: true,
+            });
+        }
+    }
+    row.entries.sort_by(|a, b| {
+        b.owned
+            .as_ref()
+            .unwrap()
+            .1
+            .added
+            .cmp(&a.owned.as_ref().unwrap().1.added)
+    });
+    row.entries.truncate(20);
+    row
+}
+
+fn enrich(row: &mut Shelf, items: Vec<Item>, accounts: &Accounts, f: &Filters) {
+    let mut seen = HashSet::new();
+    let mut entries: Vec<_> = items
+        .into_iter()
+        .filter(|item| f.accepts(item) && seen.insert((item.credit.tmdb, item.credit.tv)))
+        .map(|item| Entry {
+            item,
+            owned: None,
+            checked: true,
+        })
+        .collect();
+    let ids: Vec<_> = entries.iter().map(Entry::key).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut known = HashMap::new();
+    let mut complete = true;
+    for (index, server, cache) in accounts {
+        match server.discovery_matches(cache, &ids) {
+            Ok(movies) => {
+                for movie in movies {
+                    if let Some(id) = movie.tmdb() {
+                        known
+                            .entry((id, movie.series))
+                            .or_insert_with(|| (*index, Arc::new(movie)));
+                    }
+                }
+            }
+            Err(_) => complete = false,
+        }
+    }
+    if !complete {
+        row.note = Some("Some library matches couldn’t be checked.".into());
+    }
+    for mut entry in entries.drain(..) {
+        entry.owned = known.remove(&entry.key());
+        entry.checked = complete || entry.owned.is_some();
+        if entry.available(&f.availability) {
+            row.entries.push(entry);
+        }
+    }
+}
+
+fn sort_items(items: &mut [Item], f: &Filters) {
+    items.sort_by(|a, b| match f.sort.as_str() {
+        "vote_average.desc" => b
+            .credit
+            .score
+            .partial_cmp(&a.credit.score)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        "release_date.desc" => b.credit.date.cmp(&a.credit.date),
+        "release_date.asc" => a
+            .credit
+            .date
+            .is_empty()
+            .cmp(&b.credit.date.is_empty())
+            .then_with(|| a.credit.date.cmp(&b.credit.date)),
+        _ => b.popularity.total_cmp(&a.popularity),
+    });
+}
+
+// People-only pages and local filters can leave a page empty. Bound remote
+// work per request so restrictive filters cannot scan an entire catalogue.
+pub(super) fn batch(
+    text: &str,
+    start: u32,
+    f: &Filters,
+    seerr: &Seerr,
+    accounts: &Accounts,
+) -> Result<(Shelf, u32), String> {
+    let mut page = start;
+    loop {
+        let row = if text.is_empty() {
+            fetch(0, page, f, seerr, accounts)?
+        } else {
+            search(text, page, f, seerr, accounts)?
+        };
+        if !row.more || !row.entries.is_empty() || page - start >= 3 || page == u32::MAX {
+            return Ok((row, page));
+        }
+        page += 1;
+    }
+}
+
+pub(super) fn search(
+    text: &str,
+    page: u32,
+    f: &Filters,
+    seerr: &Seerr,
+    accounts: &Accounts,
+) -> Result<Shelf, String> {
+    let mut results = seerr.search_titles(text, page)?;
+    let mut row = Shelf::empty("Search results");
+    row.more = results.more;
+    if f.min > 0 || f.max > 0 {
+        results.items.retain(|item| {
+            f.accepts(item)
+                && seerr
+                    .runtime_minutes(item.credit.tmdb, item.credit.tv)
+                    .is_some_and(|minutes| {
+                        minutes >= u64::from(f.min) && (f.max == 0 || minutes <= u64::from(f.max))
+                    })
+        });
+    }
+    if !f.sort.is_empty() {
+        sort_items(&mut results.items, f);
+    }
+    enrich(&mut row, results.items, accounts, f);
+    Ok(row)
+}
+
+pub(super) fn fetch(
+    index: usize,
+    page: u32,
+    f: &Filters,
+    seerr: &Seerr,
+    accounts: &Accounts,
+) -> Result<Shelf, String> {
+    if !f.active() && index == 7 {
+        return Ok(library_row(accounts));
+    }
+    let mut row = Shelf::empty(if f.active() { "Results" } else { ROWS[index] });
+    let mut items = vec![];
+    if f.active() {
+        let mut errors = vec![];
+        for tv in [false, true] {
+            let Some(query) = f.query(tv, page) else {
+                continue;
+            };
+            match seerr.discover(if tv { Feed::Tv } else { Feed::Movies }, &query) {
+                Ok(result) => {
+                    row.more |= result.more;
+                    items.extend(result.items);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            if items.is_empty() {
+                return Err(errors.remove(0));
+            }
+            row.note = Some(errors.remove(0));
+        }
+        sort_items(&mut items, f);
+    } else {
+        let mut q = Query {
+            page: 1,
+            ..Query::default()
+        };
+        let feed = match index {
+            0 => Feed::Trending,
+            1 => Feed::Movies,
+            2 => Feed::Tv,
+            3 => Feed::Upcoming,
+            4 => {
+                q.sort = "vote_average.desc".into();
+                q.min_votes = 500;
+                Feed::Movies
+            }
+            5 => {
+                q.sort = "vote_average.desc".into();
+                q.min_votes = 80;
+                q.max_votes = 5000;
+                q.min_score = 7.;
+                Feed::Movies
+            }
+            6 => {
+                let last = accounts
+                    .iter()
+                    .filter_map(|(_, s, _)| s.last_watched_movie().ok().flatten())
+                    .max_by(|a, b| a.last_played.cmp(&b.last_played));
+                let Some((movie, id)) = last.and_then(|m| m.tmdb().map(|id| (m, id))) else {
+                    row.note =
+                        Some("Finish a movie in Jellyfin for personalised recommendations.".into());
+                    return Ok(row);
+                };
+                row.name = format!("Because You Watched {}", movie.title);
+                Feed::Recommendations(id)
+            }
+            _ => unreachable!(),
+        };
+        items = seerr.discover(feed, &q)?.items;
+        if index == 5 {
+            items.retain(|i| {
+                (80..=5000).contains(&i.votes) && i.credit.score.is_some_and(|r| r >= 7.)
+            });
+        }
+    }
+    enrich(&mut row, items, accounts, f);
+    Ok(row)
+}
+
+pub(super) fn candidates(
+    rows: &[Shelf],
+    filters: &Filters,
+    previous: Option<Key>,
+) -> Vec<(usize, usize)> {
+    let mut seen = HashSet::new();
+    let mut choices = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        for (j, e) in row.entries.iter().enumerate() {
+            if !e.item.credit.tv
+                && Some(e.key()) != previous
+                && filters.accepts(&e.item)
+                && e.available(&filters.availability)
+                && seen.insert(e.key())
+            {
+                choices.push((i, j));
+            }
+        }
+    }
+    choices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn surprise_uses_strict_grid_predicate_and_never_relaxes_a_filter() {
+        let mut filters = Filters {
+            rating: 75,
+            ..Filters::default()
+        };
+        filters.genres[10] = genre::Choice::Must;
+        let mut shelf = Shelf::empty("Results");
+        for (id, score, genres, tv) in [
+            (1, Some(7.5), vec![27], false),
+            (2, Some(9.), vec![18], false),
+            (3, None, vec![27], false),
+            (4, Some(7.6), vec![27], false),
+            (5, Some(9.), vec![27], true),
+            (4, Some(7.6), vec![27], false),
+        ] {
+            let credit = Credit {
+                tmdb: id,
+                tv,
+                score,
+                title: "Movie".into(),
+                date: "2025".into(),
+                poster: String::new(),
+                overview: String::new(),
+                acting: false,
+                crew: false,
+                role: String::new(),
+                crew_role: String::new(),
+            };
+            let item = Item {
+                credit,
+                genres,
+                language: String::new(),
+                popularity: 0.,
+                backdrop: String::new(),
+                votes: 0,
+                status: None,
+            };
+            shelf.entries.push(Entry {
+                item,
+                owned: None,
+                checked: true,
+            });
+        }
+        let rows = [shelf];
+        assert_eq!(candidates(&rows, &filters, None), vec![(0, 3)]);
+        assert!(candidates(&rows, &filters, Some((4, false))).is_empty());
+        filters.availability = "owned".into();
+        assert!(candidates(&rows, &filters, None).is_empty());
+    }
+}

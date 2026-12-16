@@ -1,0 +1,25 @@
+--- a/scripts/distribution/package-macos.sh
++++ b/scripts/distribution/package-macos.sh
+@@ -10,6 +10,7 @@
+ REPO_ROOT="$(cd -P -- "$SCRIPT_DIR/../.." && pwd)"
+ CARGO_MANIFEST="$REPO_ROOT/app/Cargo.toml"
+ ICON_SOURCE="$REPO_ROOT/artwork/originals/FinSeerr.jpg"
++STATUS_SOURCE="$REPO_ROOT/artwork/originals/FinSeerr.png"
+ PHOSPHOR_LICENSE="$REPO_ROOT/artwork/phosphor/LICENSE.txt"
+ OFL_LICENSE="$REPO_ROOT/kit/assets/fonts/OFL.txt"
+ RELOCATOR="$SCRIPT_DIR/relocate-macos-dylibs.py"
+@@ -407,6 +408,14 @@
+ cp "$STAGED_BIN" "$APP_STAGE/Contents/MacOS/$EXE_NAME"
+ chmod 0755 "$APP_STAGE/Contents/MacOS/$EXE_NAME"
+ cp "$STAGED_ICNS" "$APP_STAGE/Contents/Resources/FinSeerr.icns"
++# AppKit uses the transparent mark's alpha at 20 points, independently of
++# the full-colour Finder/Dock icon and the native window toolbar.
++STATUS_ICON="$APP_STAGE/Contents/Resources/HIKStatusTemplate.png"
++[[ -f "$STATUS_SOURCE" ]] || die "Missing transparent menu bar artwork: $STATUS_SOURCE"
++# Match the centred 1200 px viewBox in the 2000 px source.
++/usr/bin/sips -c 1200 1200 "$STATUS_SOURCE" --out "$STATUS_ICON" >/dev/null
++/usr/bin/sips -z 40 40 "$STATUS_ICON" >/dev/null
++/usr/bin/sips -g hasAlpha "$STATUS_ICON" | grep -q 'hasAlpha: yes' || die "Menu bar icon is missing its alpha channel."
+ cp "$PHOSPHOR_LICENSE" "$APP_STAGE/Contents/Resources/licenses/PHOSPHOR-LICENSE.txt"
+ cp "$OFL_LICENSE" "$APP_STAGE/Contents/Resources/licenses/OFL.txt"
+ 

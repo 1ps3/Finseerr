@@ -1,0 +1,145 @@
+# FinSeerr on macOS · 16 December 2026
+
+This is the change and rollback record for the HIK update. Keep it with the source.
+All paths below start at the FinSeerr root. The Mac layout still needs a visual
+check on a Mac. No macOS build was signed or distributed in this pass.
+
+## What should stay the same
+
+- In Normal, the native traffic lights come first. The sidebar toggle follows
+  when available. There is no FinSeerr mark, title or empty icon space on the
+  Mac toolbar. Windows retains its app mark.
+- Finder and the Dock use the full-colour app icon. The Mac status item uses a
+  separate resource. Its existence still depends on the resident window policy.
+- No changes to the traffic light placement, native title bar, Glass materials,
+  theme palette, type, app navigation order, or 480 × 270 Compact minimum.
+  The player retains its inset corners in Normal and fills fullscreen.
+- The toolbar assertion in `app/src/tests.rs` now checks that the normal Mac
+  toolbar exists with no app mark. This corrects a Windows-only expectation
+  in the test. It does not draw or remove an icon.
+
+## Mac changes in FinSeerr
+
+| Surface | User-visible behaviour and implementation | Rollback unit |
+| --- | --- | --- |
+| System menu bar | `scripts/distribution/package-macos.sh` crops the centred 1200 × 1200 region of the existing 2000 × 2000 transparent `artwork/originals/FinSeerr.png` and scales to 40 × 40. The bundle gets `Contents/Resources/HIKStatusTemplate.png`. AppKit uses the alpha mask at 20 points and supplies the tint. Removing this packaging step restores the text label on a fresh build. | `menu-icon.patch` |
+| Compact shortcut | On macOS, ⌘⇧C can hand off from fullscreen to HIK. An open overlay still blocks the action. Windows keeps its existing fullscreen guard. | `window-modes.patch` |
+| Player and overlays | Both native and simple fullscreen use the full player. F, Escape, Back and recovery leave the active fullscreen mode. Cinema avoids entering fullscreen twice. Header, footer, caption, preparation, recovery and trailer reel controls use the same fullscreen test. The paths are `app/src/platform.rs`, `main.rs`, `watch.rs` and `watch/{shortcuts,caption,retry,reel,screening,screening/preparation}.rs`. | `window-modes.patch` |
+| Second launch | `app/src/platform.rs` uses AppKit application equality, skips terminated instances and makes up to ten activation attempts 100 ms apart in the second process. Check that the existing hidden window comes forward. | `activation.patch` |
+| Toolbar assertion | Only the platform expectation in `app/src/tests.rs` changes. Keep this test unless comparing against the previous test source. | `toolbar-test.patch` |
+| Bundle permissions | The packaging work directory stays private. Signing, stapling and DMG assembly use umask 022 so other local users can read the installed bundle. No artwork or layout change. | `package-modes.patch` |
+
+## Mac changes inherited from HIK
+
+The shared kit moved from `bb9774ca015994103a4c21f8c194d787491a40c5`
+to `746ce8ab1b58d035cdee054072e6224f14d1340a`. Both report version 0.1.0.
+The HIK package and its rollback files are supplied privately. FinSeerr
+consumes the whole package. The five FinSeerr patches in this directory
+can be applied independently without the private package delta.
+
+| HIK file below `kit/src/` | What to look for |
+| --- | --- |
+| `app/shell.rs` | The Mac More menu adds Compact Mode for apps with a Compact size. Exiting fullscreen waits for two stable windowed sizes, with checks every 150 ms from the fourth check and an upper bound of 20 checks. Repeated Compact commands are blocked during the transition. A failed transition uses the existing action failure path. |
+| `foundation/window.rs` | Expanding from Compact restores a zoomed window's actual viewport instead of treating AppKit zoom as Windows maximisation. |
+| `platform_mac/compact.rs` | AppKit rounding the minimum size no longer blocks Compact unless the applied minimum exceeds the target width or height. |
+| `app/shell/compact.rs` | After shrinking, hover depends on the pointer being inside the new viewport. A focused window alone does not keep controls visible. |
+| `backend/macos.rs` | A valid status template uses system tint, the original label as tooltip and accessible name, and no adjacent text. A missing or invalid resource falls back to the label. |
+| `app/chrome/tests.rs` | Upstream test coverage for the Mac toolbar. No production layout change. |
+
+## Shared GUI fixes also visible on Mac
+
+These fixes apply to Windows too. They stay in place when reversing the Mac
+changes. They do not require a new HIK theme or window layout.
+
+- **Jellyfin and recovery** — `app/src/{main,preferences,connect,library}.rs`,
+  `catalog/settings.rs` and `watch/retry.rs`. Opening Settings from a failed
+  player pre-fills the affected account, leaves the password blank and keeps
+  the retry position. Closing a stale reconnect should leave the new screen alone.
+- **TV and requests** — `library.rs`, `library/{feed,search}.rs`, `tv.rs`,
+  `tv/{ui,model}.rs`, `catalog.rs`, `details.rs` and `details/{data,ui}.rs`.
+  The sidebar restores the prior title after an episode choice. A linked
+  series with a TMDB ID offers Choose seasons in Seerr. Request review returns
+  to the series. Movie requests stay available for other destinations. The
+  confirmation control is disabled for a destination already used.
+- **Discovery** — `discovery/filters.rs` skips impossible media types when fewer
+  than half the optional genres can match. It avoids phantom result pages.
+- **Player** — `watch.rs`, `watch/caption.rs`, `watch/media/sleep.rs`,
+  `watch/screening.rs`, `player.rs` and `player/tracks.rs`. Pointer drags
+  return focus to playback. A blank cue finishes a drag. Converted Cinema
+  playback keeps the full duration. Sidecar timing follows the selected
+  subtitle. A stream that ends much too early enters recovery. Display sleep
+  follows active trailers and the sleep timer.
+
+## Roll back one change
+
+Quit FinSeerr and stop builds first. Run commands in the project root using Git
+and Python 3. The patches contain only the named hunks. The first command
+checks whether the change still applies cleanly. Stop on any error, especially
+after subsequent source changes. Do not force or partially apply the patches.
+
+```sh
+git -c core.autocrlf=false apply --check -R scripts/distribution/macos-ui/menu-icon.patch
+git -c core.autocrlf=false apply -R scripts/distribution/macos-ui/menu-icon.patch
+```
+
+Substitute any of the five FinSeerr patches in the table. Omit `-R` in both
+commands to reapply. Repackage from a clean staging directory to see the menu
+icon change. Never edit a signed bundle in place.
+
+## Roll back the complete Mac integration
+
+Full dependency rollback requires the separately supplied `switch_hik.py`
+and `hik.patch` in this directory. Check that both are present before starting.
+The helper pins the two package hashes. The delta covers all nine changed
+files including upstream documentation, tests and revision metadata.
+
+Starting from the updated version with all patches present, run the following.
+If you already reversed individual patches, leave those paths out. Keep the
+window mode rollback paired with the old HIK package so the fullscreen shortcut
+cannot bypass the old guard. The HIK package is shared by Windows and macOS.
+
+```sh
+cd scripts/distribution/macos-ui
+python3 -I -B switch_hik.py previous
+cd ../../..
+git -c core.autocrlf=false apply --check -R scripts/distribution/macos-ui/{activation,window-modes,menu-icon,package-modes,toolbar-test}.patch
+git -c core.autocrlf=false apply -R scripts/distribution/macos-ui/{activation,window-modes,menu-icon,package-modes,toolbar-test}.patch
+python3 -I -B scripts/distribution/macos-ui/switch_hik.py previous --apply
+```
+
+Use zsh or Bash for brace expansion. On Windows use the individual patch
+commands above and the local Python interpreter. To restore the update,
+run the script with `updated --apply` and apply the five patches forward.
+The helper verifies both trees, swaps the complete kit and updates only
+the kit revision and SHA in `app/Cargo.toml`. It retains the previous tree in the printed
+`.hik-new-…-previous` directory. It leaves `Cargo.lock`, profiles, credentials,
+Ticket Book and the sibling HIK repository untouched. Never apply `hik.patch`
+directly to the live dependency.
+
+## Verification and acceptance
+
+On Windows, each patch was reversed and reapplied in a disposable source copy.
+The combined rollback reproduced the previous HIK tree byte for byte. The
+rolled-back copy passed `cargo check --all-targets --offline --locked` on
+Windows. Reapplying reproduced the updated kit, app sources, manifest and
+packaging files byte for byte. Both Mac architectures resolved the expected
+HIK features offline.
+Shell syntax and dependency checks do not exercise AppKit.
+
+On a Mac, rebuild using the [packaging guide](../README.md) and test the
+bundle on an actual desktop before accepting the change.
+
+1. Check Normal, both Glass appearances and active/inactive toolbar tint. Toggle
+   the sidebar, change tabs and confirm the traffic lights and spacing stay put.
+2. Start from normal, zoomed, native fullscreen and simple fullscreen. Try the
+   More menu and ⌘⇧C, including a repeated keypress. Expand to the original
+   size on the original display. Repeat with a second display and different scale.
+3. Shrink while the pointer is outside the new frame. Verify hover clears,
+   Compact controls reappear on entry and the 480 × 270 minimum holds.
+4. Check player corners, Escape, F, subtitle drag, a trailer, and recovery.
+   Confirm there are no rounded insets in either fullscreen mode.
+5. Minimise to the menu bar. Check the template at 1× and 2×, light, dark,
+   highlighted, tooltip, VoiceOver and text fallback. Check Finder and Dock
+   separately. Launch a second copy and confirm only one player remains.
+6. Verify codesigning and launch from a second local account after mounting
+   the DMG. Repeat the affected checks after any rollback.

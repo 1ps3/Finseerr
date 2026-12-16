@@ -1,0 +1,400 @@
+use super::*;
+use std::collections::HashSet;
+
+const DISCOVERY_FIELDS: &str = "ProviderIds,Overview,DateCreated";
+const LAST_WATCHED_LIMIT: usize = 8;
+const DISCOVERY_MOVIES_LIMIT: usize = 20;
+const DISCOVERY_MOVIES_FETCH: usize = 24;
+type ProviderMap = std::collections::HashMap<(u64, bool), String>;
+#[derive(Default)]
+pub(crate) struct DiscoveryIndex(std::sync::OnceLock<Result<ProviderMap, String>>);
+
+impl Server {
+    fn discovery_items(&self, params: &[(&str, &str)]) -> Result<Value, String> {
+        let request = self.api.request(Method::GET, "Items").query(&[
+            ("UserId", self.user.as_str()),
+            ("Recursive", "true"),
+            ("CollapseBoxSetItems", "false"),
+            ("HasTmdbId", "true"),
+            ("Fields", DISCOVERY_FIELDS),
+            ("EnableUserData", "true"),
+            ("EnableImages", "true"),
+            ("EnableImageTypes", "Primary"),
+            ("ImageTypeLimit", "1"),
+        ]);
+        data(request.query(params))
+    }
+
+    // Jellyfin's Items controller can ignore AnyProviderIdEquals. Read only IDs
+    // once per account for Discovery so absence is never inferred from a truncated page.
+    fn discovery_ids(&self) -> Result<ProviderMap, String> {
+        let mut map = ProviderMap::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0;
+        for _ in 0..512 {
+            let raw = data(self.api.request(Method::GET, "Items").query(&[
+                ("UserId", self.user.as_str()),
+                ("IncludeItemTypes", "Movie,Series"),
+                ("Fields", "ProviderIds"),
+                ("Recursive", "true"),
+                ("CollapseBoxSetItems", "false"),
+                ("HasTmdbId", "true"),
+                ("EnableImages", "false"),
+                ("EnableUserData", "false"),
+                ("EnableTotalRecordCount", "true"),
+                ("SortBy", "SortName"),
+                ("StartIndex", &offset.to_string()),
+                ("Limit", "400"),
+            ]))?;
+            let items = raw["Items"].as_array().ok_or(INVALID)?;
+            let total = raw["TotalRecordCount"].as_u64().ok_or(INVALID)?;
+            if items.len() > 400 || (items.is_empty() && offset < total) {
+                return Err(INVALID.into());
+            }
+            let before = seen.len();
+            for item in items {
+                let tv = match field(item, "Type") {
+                    "Movie" => false,
+                    "Series" => true,
+                    _ => continue,
+                };
+                let id = field(item, "Id");
+                if !valid_id(id) {
+                    return Err(INVALID.into());
+                }
+                if seen.insert(id.to_string())
+                    && let Some(tmdb) = provider_tmdb(item)
+                {
+                    map.entry((tmdb, tv)).or_insert_with(|| id.to_string());
+                }
+            }
+            offset += items.len() as u64;
+            if !items.is_empty() && before == seen.len() {
+                return Err(INVALID.into());
+            }
+            if offset >= total {
+                return Ok(map);
+            }
+        }
+        Err("Jellyfin could not verify the full list of library IDs.".into())
+    }
+    pub fn discovery_matches(
+        &self,
+        index: &DiscoveryIndex,
+        ids: &[(u64, bool)],
+    ) -> Result<Vec<Movie>, String> {
+        let map = index
+            .0
+            .get_or_init(|| self.discovery_ids())
+            .as_ref()
+            .map_err(Clone::clone)?;
+        ids.iter().filter_map(|&(tmdb,tv)| {
+            let id=map.get(&(tmdb,tv))?;
+            Some(Movie::parse(&json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),&self.id))
+        }).collect()
+    }
+
+    pub fn last_watched_movie(&self) -> Result<Option<Movie>, String> {
+        let limit_text = LAST_WATCHED_LIMIT.to_string();
+        let reply = self.discovery_items(&[
+            ("IncludeItemTypes", "Movie"),
+            ("IsPlayed", "true"),
+            ("SortBy", "DatePlayed,SortName"),
+            ("SortOrder", "Descending,Ascending"),
+            ("EnableTotalRecordCount", "false"),
+            ("Limit", limit_text.as_str()),
+        ])?;
+        let items = reply["Items"].as_array().ok_or(INVALID)?;
+        let mut latest: Option<Movie> = None;
+        for item in items.iter().take(LAST_WATCHED_LIMIT) {
+            if field(item, "Type") != "Movie"
+                || item["UserData"]["Played"] != true
+                || provider_tmdb(item).is_none()
+            {
+                continue;
+            }
+            let Ok(movie) = Movie::parse(item, &self.id) else {
+                continue;
+            };
+            let newer = latest
+                .as_ref()
+                .is_none_or(|current| movie.last_played > current.last_played);
+            if newer {
+                latest = Some(movie);
+            }
+        }
+        Ok(latest)
+    }
+
+    pub fn discovery_movies(&self) -> Result<Vec<Movie>, String> {
+        let limit_text = DISCOVERY_MOVIES_FETCH.to_string();
+        let reply = self.discovery_items(&[
+            ("IncludeItemTypes", "Movie"),
+            ("SortBy", "DateCreated,SortName"),
+            ("SortOrder", "Descending,Ascending"),
+            ("EnableTotalRecordCount", "false"),
+            ("Limit", limit_text.as_str()),
+        ])?;
+        let items = reply["Items"].as_array().ok_or(INVALID)?;
+        let mut seen = HashSet::new();
+        let mut movies = Vec::new();
+        for item in items.iter().take(DISCOVERY_MOVIES_FETCH) {
+            if field(item, "Type") != "Movie" {
+                continue;
+            }
+            let Some(tmdb) = provider_tmdb(item) else {
+                continue;
+            };
+            let Ok(movie) = Movie::parse(item, &self.id) else {
+                continue;
+            };
+            if !seen.insert(tmdb) {
+                continue;
+            }
+            movies.push(movie);
+            if movies.len() >= DISCOVERY_MOVIES_LIMIT {
+                break;
+            }
+        }
+        Ok(movies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    type Traffic = std::thread::JoinHandle<Vec<(String, Value)>>;
+
+    fn connect(replies: Vec<(u16, Value)>) -> (Server, Traffic) {
+        let mut all = vec![
+            (200, crate::jellyfin::tests::credentials()),
+            (200, json!({"ServerName": "Home"})),
+        ];
+        all.extend(replies);
+        let (address, worker) = crate::jellyfin::tests::mock(all);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        (server, worker)
+    }
+
+    fn request_query(head: &str) -> (String, HashMap<String, String>) {
+        let first = head.lines().next().unwrap();
+        let target = first.split_whitespace().nth(1).unwrap();
+        let url = Url::parse(&format!("http://localhost{target}")).unwrap();
+        let params = url.query_pairs().into_owned().collect();
+        (url.path().to_owned(), params)
+    }
+
+    fn param<'a>(params: &'a HashMap<String, String>, key: &str) -> &'a str {
+        params.get(key).map_or("", String::as_str)
+    }
+
+    #[test]
+    fn index_is_paged_scoped_and_reused_across_feeds() {
+        let (server, worker) = connect(vec![
+            (
+                200,
+                json!({"TotalRecordCount":2,"Items":[{"Id":"m","Type":"Movie","ProviderIds":{"Tmdb":"8"}}]}),
+            ),
+            (
+                200,
+                json!({"TotalRecordCount":2,"Items":[{"Id":"t","Type":"Series","ProviderIds":{"Tmdb":"8"}}]}),
+            ),
+        ]);
+        let index = DiscoveryIndex::default();
+        assert_eq!(
+            server
+                .discovery_matches(&index, &[(8, false), (9, true)])
+                .unwrap()[0]
+                .id,
+            "m"
+        );
+        assert_eq!(
+            server.discovery_matches(&index, &[(8, true)]).unwrap()[0].id,
+            "t"
+        );
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        let (_, query) = request_query(&requests[3].0);
+        assert_eq!(param(&query, "StartIndex"), "1");
+        assert_eq!(param(&query, "EnableImages"), "false");
+        assert_eq!(param(&query, "Fields"), "ProviderIds");
+    }
+
+    #[test]
+    fn incomplete_index_does_not_report_missing() {
+        let (server, worker) = connect(vec![(200, json!({"TotalRecordCount":20,"Items":[]}))]);
+        assert!(
+            server
+                .discovery_matches(&DiscoveryIndex::default(), &[(1, false)])
+                .is_err()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn last_watched_movie_picks_most_recent_completed_movie_with_tmdb() {
+        let (server, worker) = connect(vec![
+            (
+                200,
+                json!({
+                    "Items": [
+                        {
+                            "Id": "ep",
+                            "Type": "Episode",
+                            "ProviderIds": {"Tmdb": "10"},
+                            "UserData": {"Played": true, "LastPlayedDate": "2026-12-16T00:00:00Z"}
+                        },
+                        {
+                            "Id": "wip",
+                            "Type": "Movie",
+                            "Name": "Halfway",
+                            "ProviderIds": {"Tmdb": "11"},
+                            "UserData": {
+                                "Played": false,
+                                "PlaybackPositionTicks": 50000000,
+                                "LastPlayedDate": "2026-12-16T00:00:00Z"
+                            }
+                        },
+                        {
+                            "Id": "no-tmdb",
+                            "Type": "Movie",
+                            "Name": "Home Video",
+                            "ProviderIds": {"Tmdb": "0"},
+                            "UserData": {"Played": true, "LastPlayedDate": "2026-12-15T00:00:00Z"}
+                        },
+                        {
+                            "Id": "older",
+                            "Type": "Movie",
+                            "Name": "Older",
+                            "ProviderIds": {"Tmdb": "12"},
+                            "UserData": {"Played": true, "LastPlayedDate": "2026-12-10T00:00:00Z"}
+                        },
+                        {
+                            "Id": "newest",
+                            "Type": "Movie",
+                            "Name": "Arrival",
+                            "Overview": "Linguist",
+                            "ProviderIds": {"Tmdb": "329865"},
+                            "UserData": {"Played": true, "LastPlayedDate": "2026-12-14T20:00:00Z"},
+                            "ImageTags": {"Primary": "art"}
+                        }
+                    ]
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "Items": [
+                        {
+                            "Id": "wip",
+                            "Type": "Movie",
+                            "ProviderIds": {"Tmdb": "11"},
+                            "UserData": {"Played": false}
+                        }
+                    ]
+                }),
+            ),
+        ]);
+        let movie = server.last_watched_movie().unwrap().unwrap();
+        assert_eq!(movie.id, "newest");
+        assert_eq!(movie.title, "Arrival");
+        assert_eq!(movie.overview, "Linguist");
+        assert_eq!(movie.tmdb(), Some(329865));
+        assert_eq!(movie.last_played, "2026-12-14T20:00:00Z");
+        assert!(movie.has_poster);
+        assert!(server.last_watched_movie().unwrap().is_none());
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        let (path, params) = request_query(&requests[2].0);
+        assert_eq!(path, "/base/Items");
+        assert_eq!(param(&params, "UserId"), "me");
+        assert_eq!(param(&params, "IncludeItemTypes"), "Movie");
+        assert_eq!(param(&params, "Recursive"), "true");
+        assert_eq!(param(&params, "CollapseBoxSetItems"), "false");
+        assert_eq!(param(&params, "IsPlayed"), "true");
+        assert_eq!(param(&params, "HasTmdbId"), "true");
+        assert_eq!(param(&params, "SortBy"), "DatePlayed,SortName");
+        assert_eq!(param(&params, "SortOrder"), "Descending,Ascending");
+        assert_eq!(param(&params, "EnableUserData"), "true");
+        assert_eq!(param(&params, "EnableTotalRecordCount"), "false");
+        assert_eq!(param(&params, "Limit"), "8");
+    }
+
+    #[test]
+    fn discovery_movies_returns_recent_tmdb_movies_capped_at_twenty() {
+        let many: Vec<Value> = (1..=22)
+            .map(|n| {
+                json!({
+                    "Id": format!("m-{n}"),
+                    "Type": "Movie",
+                    "Name": format!("Film {n}"),
+                    "ProviderIds": {"Tmdb": n.to_string()}
+                })
+            })
+            .collect();
+        let (server, worker) = connect(vec![
+            (
+                200,
+                json!({
+                    "Items": [
+                        {"Id": "show", "Type": "Series", "ProviderIds": {"Tmdb": "1"}},
+                        {"Id": "untagged", "Type": "Movie", "Name": "No TMDB"},
+                        {"Id": "../bad", "Type": "Movie", "ProviderIds": {"Tmdb": "100"}},
+                        {
+                            "Id": "m100",
+                            "Type": "Movie",
+                            "Name": "Film 100",
+                            "ProductionYear": 2025,
+                            "CommunityRating": 8.4,
+                            "Overview": "Synopsis",
+                            "DateCreated": "2026-12-15T00:00:00Z",
+                            "ProviderIds": {"Tmdb": "100"},
+                            "UserData": {"LastPlayedDate": "2026-12-15T01:00:00Z"},
+                            "ImageTags": {"Primary": "poster"}
+                        },
+                        {"Id": "m100-4k", "Type": "Movie", "ProviderIds": {"Tmdb": "100"}}
+                    ]
+                }),
+            ),
+            (200, json!({"Items": many})),
+        ]);
+        let filtered = server.discovery_movies().unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "m100");
+        assert_eq!(filtered[0].title, "Film 100");
+        assert_eq!(filtered[0].year, "2025");
+        assert_eq!(filtered[0].score(), Some(8.4));
+        assert_eq!(filtered[0].overview, "Synopsis");
+        assert_eq!(filtered[0].added, "2026-12-15T00:00:00Z");
+        assert_eq!(filtered[0].tmdb(), Some(100));
+        assert_eq!(filtered[0].last_played, "2026-12-15T01:00:00Z");
+        assert!(filtered[0].has_poster);
+
+        let recent = server.discovery_movies().unwrap();
+        assert_eq!(recent.len(), DISCOVERY_MOVIES_LIMIT);
+        assert_eq!(recent[0].tmdb(), Some(1));
+        assert_eq!(recent[DISCOVERY_MOVIES_LIMIT - 1].tmdb(), Some(20));
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        let (path, params) = request_query(&requests[2].0);
+        assert_eq!(path, "/base/Items");
+        assert_eq!(param(&params, "UserId"), "me");
+        assert_eq!(param(&params, "IncludeItemTypes"), "Movie");
+        assert_eq!(param(&params, "Recursive"), "true");
+        assert_eq!(param(&params, "CollapseBoxSetItems"), "false");
+        assert_eq!(param(&params, "HasTmdbId"), "true");
+        assert_eq!(param(&params, "SortBy"), "DateCreated,SortName");
+        assert_eq!(param(&params, "SortOrder"), "Descending,Ascending");
+        assert_eq!(param(&params, "Fields"), DISCOVERY_FIELDS);
+        assert_eq!(param(&params, "EnableUserData"), "true");
+        assert_eq!(param(&params, "EnableImages"), "true");
+        assert_eq!(param(&params, "EnableImageTypes"), "Primary");
+        assert_eq!(param(&params, "ImageTypeLimit"), "1");
+        assert_eq!(param(&params, "EnableTotalRecordCount"), "false");
+        assert_eq!(param(&params, "Limit"), "24");
+    }
+}

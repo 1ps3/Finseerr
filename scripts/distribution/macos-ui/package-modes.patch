@@ -1,0 +1,19 @@
+--- a/scripts/distribution/package-macos.sh
++++ b/scripts/distribution/package-macos.sh
+@@ -221,6 +221,7 @@
+ OUTPUT_DIR="$(cd -P -- "$OUTPUT_DIR" && pwd)"
+ 
+ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/finseerr-macos-pkg.XXXXXX")"
++chmod 0700 "$WORK_DIR"
+ DMG_APP_LINK=""
+ cleanup() {
+     if [[ -n "$DMG_APP_LINK" && -L "$DMG_APP_LINK" ]]; then
+@@ -489,6 +490,8 @@
+ chmod 0644 "$APP_STAGE/Contents/Info.plist"
+ /usr/bin/xattr -cr "$APP_STAGE"
+ 
++# Keep staging private, but let every user read signatures and mounted files.
++umask 022
+ sign_macho() {
+     local target="$1"
+     local entitlements="${2:-}"

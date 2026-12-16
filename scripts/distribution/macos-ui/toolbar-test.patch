@@ -1,0 +1,13 @@
+--- a/app/src/tests.rs
++++ b/app/src/tests.rs
+@@ -63,7 +63,9 @@
+ fn close_can_be_cancelled_and_compact_preserves_the_form(cx: &mut TestAppContext) {
+     let (view, cx) = setup(cx);
+     #[cfg(debug_assertions)]
+-    assert!(cx.debug_bounds("window-app-icon").is_some());
++    assert_eq!(cx.debug_bounds("window-app-icon").is_some(), cfg!(windows));
++    #[cfg(all(target_os = "macos", debug_assertions))]
++    assert!(cx.debug_bounds("window-toolbar").is_some());
+     cx.simulate_input("https://my-server.local");
+     cx.update(|w, app| {
+         assert!(!Lifecycle::should_close(w, app));

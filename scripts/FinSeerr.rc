@@ -1,0 +1,24 @@
+1 ICON "FinSeerr.ico"
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "FinSeerr"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "InternalName", "com.1ps3.finseerr"
+      VALUE "OriginalFilename", "finseerr.exe"
+      VALUE "ProductName", "FinSeerr"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

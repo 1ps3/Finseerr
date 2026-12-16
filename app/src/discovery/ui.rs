@@ -1,0 +1,489 @@
+use super::*;
+use gpui::Div;
+pub(super) const PREV: &[u8] = include_bytes!("../../../artwork/phosphor/caret-left.svg");
+pub(super) const NEXT: &[u8] = include_bytes!("../../../artwork/phosphor/caret-right.svg");
+const SPIN: &[u8] = include_bytes!("../../../artwork/phosphor/dice-five.svg");
+const SHOWDOWN: &[u8] = include_bytes!("../../../artwork/phosphor/sword.svg");
+const TIME: &[u8] = include_bytes!("../../../artwork/phosphor/clock.svg");
+const FILTER: &[u8] = include_bytes!("../../../artwork/phosphor/sliders-horizontal.svg");
+const RELOAD: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-clockwise.svg");
+pub(super) const PAUSE: &[u8] = include_bytes!("../../../artwork/phosphor/pause-fill.svg");
+pub(super) const PLAY: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg");
+
+pub(super) fn icon(
+    id: impl Into<gpui::SharedString>,
+    label: &'static str,
+    data: &'static [u8],
+) -> HikButton {
+    HikButton::new(id, label)
+        .icon(data)
+        .tooltip(HikTooltip::new(label))
+}
+pub(super) fn meta(view: &Session, e: &Entry) -> String {
+    let c = &e.item.credit;
+    let mut parts = vec![if c.tv {
+        "TV".to_string()
+    } else {
+        "Movie".to_string()
+    }];
+    if let Some(year) = c.date.get(..4) {
+        parts.push(year.into())
+    }
+    if let Some(score) = view.rating_badge(
+        (!c.tv).then_some(c.tmdb),
+        e.owned.as_ref().map(|(_, m)| m.as_ref()),
+        c.score,
+    ) {
+        parts.push(score)
+    }
+    parts.join("  ·  ")
+}
+fn badge(e: &Entry) -> Option<String> {
+    if e.item
+        .status
+        .as_deref()
+        .is_some_and(|s| s.starts_with("Partial"))
+    {
+        e.item.status.clone()
+    } else if e.owned.is_some() {
+        Some("In library".into())
+    } else if !e.checked {
+        Some("Unverified".into())
+    } else {
+        e.item.status.clone()
+    }
+}
+
+impl Session {
+    pub(crate) fn browse_status(&self) -> Option<&'static str> {
+        if self.displayed_page() == PageId::Library {
+            self.library.search_status()
+        } else {
+            self.discovery.search_note
+        }
+    }
+
+    pub(crate) fn browse_toolbar(&self, t: &HikTheme, w: &Window, cx: &Context<Self>) -> Div {
+        let d = &self.discovery;
+        let library = self.displayed_page() == PageId::Library;
+        if !library && let Some(game) = &d.showdown {
+            return self.showdown_toolbar(game, cx);
+        }
+        let multiple = !library && self.catalog.connections.len() > 1;
+        let width = d.width;
+        let stack = width
+            < if multiple {
+                730.
+            } else if library {
+                550.
+            } else {
+                610.
+            };
+        let narrow = width < 805.;
+        let filters = if library {
+            &d.local_filters
+        } else {
+            &d.applied
+        };
+        let open = if library { d.local_editing } else { d.editing };
+        let mut left = div().flex().items_center().gap(px(9.)).min_w_0();
+        let selector = if library {
+            self.library.selector.clone()
+        } else {
+            d.jelly.clone()
+        };
+        let server_width = if narrow { 146. } else { 183. };
+        left = left.child(div().w(px(server_width)).min_w(px(104.)).child(selector));
+        if multiple {
+            left = left.child(
+                div()
+                    .w(px(server_width))
+                    .min_w(px(94.))
+                    .child(d.seerr.clone()),
+            );
+        }
+        let refresh = if library {
+            icon("refresh", "Refresh Library", RELOAD)
+                .disabled(self.busy)
+                .on_click(cx.listener(|v, _, w, cx| v.load(0, w, cx)))
+        } else {
+            icon("reload-discovery", "Refresh Discovery", RELOAD).on_click(cx.listener(
+                |v, _, w, cx| {
+                    v.discovery.indexes.clear();
+                    v.fetch_discovery(1, false, w, cx)
+                },
+            ))
+        };
+        left = left.child(refresh);
+        let mut right = div().flex().items_center().gap(px(8.)).min_w_0();
+        if !library {
+            right = right
+                .child(
+                    icon("movie-showdown", "Movie Showdown", SHOWDOWN)
+                        .disabled(self.busy || !d.loading.is_empty() || d.search_note.is_some())
+                        .on_click(cx.listener(|v, _, w, cx| v.start_showdown(w, cx))),
+                )
+                .child(
+                    icon("time-machine", "Time Machine", TIME)
+                        .when(d.machine.active(), |b| b.variant(ButtonVariant::Active))
+                        .on_click(cx.listener(|v, _, w, cx| v.toggle_machine(w, cx))),
+                );
+            right = right.child(
+                icon("surprise", "Surprise Me", SPIN)
+                    .disabled(
+                        self.busy
+                            || (!d.loading.is_empty() && !d.editing)
+                            || d.search_note.is_some(),
+                    )
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        if v.discovery.editing {
+                            v.apply_filters(true, w, cx)
+                        } else {
+                            v.spin(w, cx)
+                        }
+                    })),
+            );
+        }
+        let mut trigger = icon(
+            if library {
+                "library-filters"
+            } else {
+                "discovery-filters"
+            },
+            "Genres and filters",
+            FILTER,
+        )
+        .on_click(cx.listener(move |v, _, _, cx| {
+            if library {
+                v.discovery.local_editing = !v.discovery.local_editing;
+            } else {
+                v.discovery.editing = !v.discovery.editing;
+            }
+            v.error = None;
+            cx.notify();
+        }));
+        if filters.active() || open {
+            trigger = trigger.variant(ButtonVariant::Active);
+        }
+        if filters.active() {
+            trigger = trigger.tooltip(HikTooltip::new(filters.summary()));
+        }
+        let search = if library {
+            self.library.search.clone()
+        } else {
+            d.search.clone()
+        };
+        right = right.child(self.filter_trigger(trigger, t, w, cx)).child(
+            div()
+                .min_w_0()
+                .w(px(if narrow { 170. } else { 222. }))
+                .debug_selector(|| "browse-search-container".into())
+                .when(stack, |el| el.flex_1())
+                .child(search),
+        );
+        let bar = div()
+            .w_full()
+            .flex()
+            .gap(px(9.))
+            .when(stack, |el| el.flex_col())
+            .when(!stack, |el| el.items_center().justify_between())
+            .child(left)
+            .child(right);
+        if !library && d.machine.active() {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .w_full()
+                .child(bar)
+                .child(self.machine_toolbar(t, cx))
+        } else {
+            bar
+        }
+    }
+    pub(super) fn discovery_action(
+        &self,
+        pos: Position,
+        e: &Entry,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> HikButton {
+        let play = e.owned.is_some() && !e.item.credit.tv;
+        let request = e.checked && e.owned.is_none() && e.item.status.is_none();
+        HikButton::new(
+            id,
+            if play && e.owned.as_ref().is_some_and(|(_, m)| m.resume > 0.) {
+                "Resume"
+            } else if play {
+                "Play now"
+            } else if request {
+                "Review & request"
+            } else {
+                "View details"
+            },
+        )
+        .variant(ButtonVariant::PrimaryCta)
+        .disabled(self.busy)
+        .on_click(cx.listener(move |v, _, w, cx| v.discovery_play(pos, w, cx)))
+    }
+    pub(super) fn discovery_card(
+        &self,
+        pos: Position,
+        e: &Entry,
+        width: f32,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let d = &self.discovery;
+        let c = &e.item.credit;
+        let height = (width * 1.43).round();
+        let id = format!("discover-{}-{}", pos.0, pos.1);
+        let poster = d.artwork(e.poster());
+        let media = match poster {
+            Some(p) => p.media(),
+            None => CardMedia::element(
+                div()
+                    .size_full()
+                    .rounded_t(px(9.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.bg_well)
+                    .child(logo::mark(42.)),
+            ),
+        };
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(c.title.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(t.text_secondary)
+                    .child(meta(self, e)),
+            );
+        let card = HikInteractiveCard::new(id.clone(), px(width))
+            .height(px(height + 56.))
+            .media(media.height(px(height)))
+            .footer(footer)
+            .on_click(cx.listener(move |v, _, w, cx| v.select_discovery_card(pos, w, cx)));
+        let mut card = artwork::finish_card(
+            &self.preferences.snapshot(),
+            card,
+            poster,
+            &id,
+            format!(
+                "{} · {} · {}",
+                c.title,
+                meta(self, e),
+                badge(e).unwrap_or_default()
+            ),
+            e.owned
+                .as_ref()
+                .and_then(|(i, m)| self.library.watch_progress(*i, m)),
+        );
+        if let Some((focus, _)) = d.focus.get(&pos) {
+            card = card.track_focus(focus);
+        }
+        if let Some(label) = badge(e) {
+            card = card.top_left_badge(crate::availability::badge(&label));
+        }
+        div().child(
+            div()
+                .id(format!("hover-{id}"))
+                .debug_selector(move || format!("poster-{}-{}", pos.0, pos.1))
+                .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
+                    if v.discovery.showdown.is_some() {
+                        if *hovered {
+                            v.preview_contender(pos, cx);
+                        }
+                    } else {
+                        v.hover_discovery(pos, *hovered, cx);
+                    }
+                }))
+                .child(card),
+        )
+    }
+
+    pub(super) fn discovery_row(
+        &self,
+        index: usize,
+        row: &Shelf,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let d = &self.discovery;
+        let count = row.entries.len();
+        let (columns, width) = d.card_layout();
+        let start = row.start.min(count.saturating_sub(columns));
+        let mut title = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(self.shelf_arrows(index, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(19.))
+                    .line_height(px(26.))
+                    .child(row.name.clone()),
+            );
+        if count > columns {
+            let mut arrows = div().flex().gap(px(6.));
+            for (direction, label, asset, next, disabled) in [
+                (
+                    "previous",
+                    "Previous titles",
+                    PREV,
+                    start.saturating_sub(columns),
+                    start == 0,
+                ),
+                (
+                    "next",
+                    "Next titles",
+                    NEXT,
+                    (start + columns).min(count - columns),
+                    start + columns >= count,
+                ),
+            ] {
+                arrows = arrows.child(
+                    icon(format!("row-{index}-{direction}"), label, asset)
+                        .small(true)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(row) = v.discovery.rows.get_mut(index) {
+                                row.start = next;
+                            }
+                            v.preview_discovery((index, next), cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            title = title.child(arrows);
+        }
+        let mut section = div().flex().flex_col().gap(px(11.)).w_full().child(title);
+        if d.loading.contains(&index) {
+            return section.child(HikSpinner::new(
+                format!("fetch-row-{index}"),
+                "Loading titles",
+            ));
+        }
+        if let Some(note) = &row.note {
+            section = section.child(
+                div()
+                    .text_color(t.text_secondary)
+                    .text_size(px(13.))
+                    .child(note.clone()),
+            );
+        }
+        if count == 0 && row.note.is_none() {
+            section = section.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(t.text_secondary)
+                    .child("No titles available."),
+            );
+        }
+        let cards = div().w_full().flex().gap(px(14.)).children(
+            row.entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(columns)
+                .map(|(i, e)| self.discovery_card((index, i), e, width, t, cx)),
+        );
+        section.child(cards)
+    }
+    pub fn discovery_body(&self, t: &HikTheme, w: &Window, cx: &Context<Self>) -> Div {
+        let d = &self.discovery;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(14.))
+            .text_color(t.text_primary);
+        if self.catalog.current().is_none() {
+            return body.child(HikEmptyState::new("discovery-setup","Connect Seerr for Discovery")
+                .description("Choose a Seerr account in Settings to explore movies and shows beyond your library."))
+                .child(Page::row().child(HikButton::new("connect-discovery","Open Settings")
+                    .variant(ButtonVariant::PrimaryCta).on_click(cx.listener(|v,_,w,cx|{
+                        v.connection_settings(w,cx);
+                    }))));
+        }
+        if self.reel.active() {
+            return self.reel_panel(t, w, cx);
+        }
+        if let Some(game) = &d.showdown {
+            return self.browse_frame(
+                self.showdown_body(game, t, cx),
+                Some(&game.scroll),
+                t,
+                w,
+                cx,
+            );
+        }
+        if d.grid() {
+            body = body.children(self.warning(cx));
+            if let Some(row) = d.rows.first() {
+                body = body.child(self.discovery_results(row, t, cx));
+            }
+            self.browse_frame(body, Some(&d.scroll), t, w, cx)
+        } else {
+            self.browse_frame(self.discovery_deck(t, w, cx), None, t, w, cx)
+        }
+    }
+
+    pub fn discovery_screen(
+        &self,
+        t: &HikTheme,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> ShellContent<'static> {
+        let content = ShellContent::new(self.discovery_body(t, w, cx));
+        self.remember_sidebar(w, cx);
+        content.sidebar(self.discovery_sidebar(t, cx))
+    }
+    pub(crate) fn discovery_sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> Div {
+        let d = &self.discovery;
+        let Some((pos, e)) = d.focused.and_then(|p| d.entry(p).map(|e| (p, e))) else {
+            return self.sidebar(t, cx).track_focus(&self.rail_presence);
+        };
+        let c = &e.item.credit;
+        let movie = e.owned.as_ref().map(|(_, m)| m.as_ref());
+        let preview = crate::library::rail::Preview {
+            poster: d.artwork(e.poster()),
+            title: &c.title,
+            date: &c.date,
+            runtime: movie.map_or("", |m| m.runtime.as_str()),
+            score: self.rating_badge(d.rating_id(), movie, c.score),
+            status: badge(e),
+            action: self.discovery_action(pos, e, "discovery-action", cx),
+            synopsis: &c.overview,
+        }
+        .render(t);
+        let rail = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .track_focus(&self.rail_presence)
+            .child(preview);
+        self.with_continuing(rail, t, cx)
+    }
+}
