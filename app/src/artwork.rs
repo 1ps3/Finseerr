@@ -60,6 +60,30 @@ impl Artwork {
         })
     }
 
+    /// Use the transparent network wordmark as a mask in HIK's button ink.
+    pub(crate) fn tinted_mark(mut self, color: u32) -> Option<Self> {
+        let [r, g, b, a] = color.to_be_bytes();
+        let size = self.image.size(0);
+        let mut pixels = image::RgbaImage::from_raw(
+            size.width.0 as u32,
+            size.height.0 as u32,
+            self.image.as_bytes(0)?.to_vec(),
+        )?;
+        for pixel in pixels.pixels_mut() {
+            // GPUI stores decoded image channels in BGRA order.
+            pixel.0 = [
+                b,
+                g,
+                r,
+                ((u16::from(pixel.0[3]) * u16::from(a)) / 255) as u8,
+            ];
+        }
+        self.image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            pixels
+        )]));
+        Some(self)
+    }
+
     pub fn media(&self) -> CardMedia {
         self.fitted(0.5)
     }
@@ -315,7 +339,11 @@ pub(super) fn cover_bounds(
     Bounds::new(origin, gpui::size(width, height))
 }
 
-fn contained_size(image_size: Size<DevicePixels>, width: f32, height: f32) -> (f32, f32) {
+pub(crate) fn contained_size(
+    image_size: Size<DevicePixels>,
+    width: f32,
+    height: f32,
+) -> (f32, f32) {
     let ratio = image_size.width.0.max(1) as f32 / image_size.height.0.max(1) as f32;
     (
         width.min(height * ratio),

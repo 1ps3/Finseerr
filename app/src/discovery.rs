@@ -176,6 +176,18 @@ impl Discovery {
         })
         .detach();
         let search = Self::search_input(window, cx);
+        let controls = Controls::new(shell, cx);
+        cx.subscribe_in(
+            &controls.selectors[0].1,
+            window,
+            |v, _, event: &SelectChanged, _, cx| {
+                if event.0.value != "tv" {
+                    v.discovery.controls.network = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Self {
             scroll: gpui::ScrollHandle::new(),
             height: 630.,
@@ -191,7 +203,7 @@ impl Discovery {
             nav,
             jelly,
             seerr,
-            controls: Controls::new(shell, cx),
+            controls,
             applied: Filters::default(),
             editing: false,
             local_controls: Controls::new(shell, cx),
@@ -491,6 +503,14 @@ impl Session {
     pub(crate) fn discovery_art(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.discovery;
         let mut artwork = Vec::new();
+        if d.editing && !d.machine.active() {
+            let tint = gpui::Rgba::from(HikUiState::snapshot(cx).theme.ctrl_text);
+            artwork.extend(
+                filters::NETWORKS
+                    .iter()
+                    .map(|&(_, _, path)| Art::Network(path, tint.into())),
+            );
+        }
         if let Some(game) = &d.showdown {
             artwork.extend(
                 game.visible()

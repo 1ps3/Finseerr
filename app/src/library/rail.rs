@@ -82,7 +82,7 @@ impl Preview<'_> {
                             .text_color(crate::ratings::gold(false))
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(label)
+                            .child(crate::ratings::score_text(label, false))
                     })))
                     .children(self.status.as_deref().map(crate::availability::badge)),
             );

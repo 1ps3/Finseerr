@@ -1,5 +1,5 @@
 //! Native HIK Series screen: hero backdrop + portrait poster, episode-resume CTA,
-//! responsive season picker and spoiler-guarded episode cards.
+//! season dropdown and a featured episode and compact queue.
 use super::*;
 use gpui::{
     AnyElement, Bounds, Div, Pixels, SharedString, Toggled, black, linear_color_stop,
@@ -115,7 +115,6 @@ fn poster_fallback(width: f32, height: f32, t: &HikTheme) -> Div {
 fn episode_thumbnail(
     art: Option<&artwork::Artwork>,
     hidden: bool,
-    badge: &str,
     progress_pct: Option<f64>,
     width: Option<f32>,
     height: f32,
@@ -150,13 +149,6 @@ fn episode_thumbnail(
                         .data(LOCK)
                         .size(px(if compact_thumb { 15. } else { 18. }))
                         .text_color(t.text_muted),
-                )
-                .child(
-                    div()
-                        .text_size(px(if compact_thumb { 11. } else { 12. }))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_secondary)
-                        .child(badge.to_owned()),
                 )
                 .when(!compact_thumb, |el| {
                     el.child(
@@ -376,6 +368,8 @@ impl Session {
         } else {
             bleed
         };
+        let poster_top = top_bleed + 32. + if narrow { 10. } else { 16. };
+        let viewport = w.viewport_size().height.as_f32();
 
         let poster = match poster_art {
             Some(photo) => photo.portrait(poster_w, poster_h, true, t),
@@ -398,10 +392,7 @@ impl Session {
             &genres,
         ]);
         let rating = [
-            scene
-                .series
-                .score()
-                .map(|n| format!("Community  {n:.1}/10")),
+            scene.series.score().map(|n| format!("★ {n:.1}")),
             scene
                 .series
                 .critic_score
@@ -595,25 +586,14 @@ impl Session {
                     .left(px(-bleed))
                     .right(px(-bleed))
                     .bottom_0()
+                    .min_h(px(viewport))
                     .child(
                         artwork::Backdrop::new(
                             rgba(0x171920ff),
                             artwork::canvas_inner_radius(t, compact),
                         )
                         .image(backdrop_art)
-                        .scrim(artwork::Scrim::horizontal(
-                            black().opacity(0.89),
-                            black().opacity(if narrow { 0.68 } else { 0.22 }),
-                        ))
-                        .scrim(artwork::Scrim::bottom_up(
-                            black().opacity(0.58),
-                            black().opacity(0.10),
-                        ))
-                        .scrim(artwork::Scrim::bottom_band(
-                            56.,
-                            t.bg_canvas,
-                            t.bg_canvas.opacity(0.),
-                        ))
+                        .detail_fade(poster_top, t)
                         .render(),
                     ),
             )
@@ -632,9 +612,8 @@ impl Session {
             )
     }
 
-    fn season_header(&self, scene: &SeriesScene, t: &HikTheme, cx: &Context<Self>) -> Div {
+    fn season_header(&self, scene: &SeriesScene, t: &HikTheme) -> Div {
         let compact = self.shell.is_compact();
-        let selected_id = scene.selected_season.as_deref();
         let counts = scene
             .selected_episodes()
             .map(model::season_watch_counts)
@@ -676,35 +655,6 @@ impl Session {
                 HikStatusPill::new("single-season", model::season_label(&scene.seasons[0]))
                     .into_any_element(),
             )
-        } else if scene.seasons.len() >= 2
-            && scene.seasons.len() <= 6
-            && !compact
-            && scene.width >= 560.
-        {
-            let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
-            for season in &scene.seasons {
-                let id = season.id.clone();
-                let label = model::season_label(season);
-                let active = selected_id == Some(season.id.as_str());
-                row = row.child(
-                    HikButton::new(format!("season-tab-{}", season.id), label)
-                        .small(true)
-                        .variant(if active {
-                            ButtonVariant::Active
-                        } else {
-                            ButtonVariant::Default
-                        })
-                        .aria_toggled(if active {
-                            Toggled::True
-                        } else {
-                            Toggled::False
-                        })
-                        .on_click(
-                            cx.listener(move |v, _, w, cx| v.select_season(&id, true, w, cx)),
-                        ),
-                );
-            }
-            Some(row.into_any_element())
         } else if scene.seasons.len() > 1
             && let Some(select) = &self.tv.season_select
         {
@@ -748,7 +698,7 @@ impl Session {
         is_up_next: bool,
         t: &HikTheme,
         cx: &Context<Self>,
-    ) -> HikCard {
+    ) -> Div {
         let compact = self.shell.is_compact();
         let width = scene.width;
         let generation = self.tv.generation;
@@ -757,12 +707,113 @@ impl Session {
         let code = model::episode_code(season, ep);
         let title = model::episode_title(ep);
         let progress_pct = model::episode_progress_percent(ep);
+        let air_date = model::format_air_date(if ep.premiere.is_empty() {
+            &ep.year
+        } else {
+            &ep.premiere
+        });
+        let score = self.rating_badge(None, Some(ep), None).unwrap_or_default();
+        let rating_len = score.len();
+        let meta = join_meta(&[&air_date, &ep.runtime, &score]);
+        let expanded = scene.revealed.contains(&ep.id);
+        let sid = season_id.to_owned();
+        let play_aria = if ep.resume > 0.0 {
+            format!("Resume {code} {title} at {}", watch::time(ep.resume))
+        } else {
+            format!("Play {code} {title}")
+        };
+        let play_id = format!("ep-play-{generation}-{}", ep.id);
+        let toggle_id = format!("ep-reveal-{generation}-{}", ep.id);
+        let ep_id = ep.id.clone();
+        let toggle = cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id, cx));
+        if !is_up_next && !expanded {
+            let label = if ep.played {
+                "Show episode details"
+            } else {
+                "Reveal spoilers"
+            };
+            let status = if ep.resume > 0. {
+                watch::time(ep.resume)
+            } else if ep.played {
+                "✓".into()
+            } else {
+                String::new()
+            };
+            return div()
+                .debug_selector(move || format!("queue-episode-{index}"))
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(if width < 500. { 6. } else { 12. }))
+                .py(px(7.))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .text_size(px(12.))
+                .text_color(t.text_secondary)
+                .child(div().flex_none().child(badge))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(title.to_owned()),
+                )
+                .when(!status.is_empty(), |row| {
+                    row.child(div().flex_none().child(status))
+                })
+                .when(width >= 475., |row| {
+                    row.child(div().flex_none().child(ep.runtime.clone()))
+                })
+                .when(width >= 390. && !score.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .w(px(54.))
+                            .flex_none()
+                            .child(ratings::score_text(score, t.id.is_light())),
+                    )
+                })
+                .child(
+                    icon_button(
+                        toggle_id,
+                        label,
+                        if ep.played {
+                            include_bytes!("../../../artwork/phosphor/caret-down.svg")
+                        } else {
+                            include_bytes!("../../../artwork/phosphor/lock-simple-open.svg")
+                        },
+                    )
+                    .small(true)
+                    .aria_label(format!("{label} for {code} {title}"))
+                    .on_click(toggle),
+                )
+                .child(
+                    icon_button(
+                        play_id,
+                        "Play",
+                        include_bytes!("../../../artwork/phosphor/play-fill.svg"),
+                    )
+                    .small(true)
+                    .aria_label(play_aria)
+                    .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid, index, w, cx))),
+                );
+        }
+
         let thumb_art = (!hidden)
             .then(|| scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone())))
             .flatten();
 
-        let (horizontal, thumb_w, thumb_h, compact_thumb) = if !compact && width >= 720. {
+        let (horizontal, thumb_w, thumb_h, compact_thumb) = if hidden && !compact && width >= 520. {
             (true, Some(176.), 99., false)
+        } else if !compact && width >= 720. {
+            (
+                true,
+                Some((width * 0.35).min(300.)),
+                (width * 0.35).min(300.) * 9. / 16.,
+                false,
+            )
         } else if !compact && width >= 520. {
             (true, Some(144.), 81., false)
         } else if compact && width >= 360. {
@@ -775,25 +826,12 @@ impl Session {
         let thumb = episode_thumbnail(
             thumb_art,
             hidden,
-            &badge,
             progress_pct,
             thumb_w,
             thumb_h,
             compact_thumb,
             t,
         );
-
-        let air_date = model::format_air_date(if ep.premiere.is_empty() {
-            &ep.year
-        } else {
-            &ep.premiere
-        });
-        let meta = join_meta(&[&air_date, &ep.runtime, &ep.rating]);
-        let rating_len = if ep.score().is_some() || ep.critic_score.is_some() {
-            ep.rating.len()
-        } else {
-            0
-        };
 
         let status_pill = if ep.resume > 0.0 {
             Some(
@@ -818,10 +856,12 @@ impl Session {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(HikStatusPill::new(
-                format!("ep-num-{generation}-{}", ep.id),
-                badge,
-            ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child(badge),
+            )
             .child(
                 div()
                     .flex_1()
@@ -843,33 +883,30 @@ impl Session {
         } else {
             "Play".into()
         };
-        let play_aria = if ep.resume > 0.0 {
-            format!("Resume {code} {title} at {}", watch::time(ep.resume))
-        } else {
-            format!("Play {code} {title}")
-        };
         let play_variant = if ep.resume > 0.0 || is_up_next {
             ButtonVariant::PrimaryCta
         } else {
             ButtonVariant::Default
         };
-        let sid = season_id.to_owned();
-        let play_button = HikButton::new(format!("ep-play-{generation}-{}", ep.id), play_label)
+        let play_button = HikButton::new(play_id, play_label)
             .small(true)
             .variant(play_variant)
             .aria_label(play_aria)
             .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid, index, w, cx)));
 
-        let reveal_button = (!ep.played).then(|| {
-            let ep_id = ep.id.clone();
-            let reveal_aria = if hidden {
+        let reveal_button = (!ep.played || !is_up_next).then(|| {
+            let reveal_aria = if ep.played {
+                format!("Collapse {code} {title}")
+            } else if hidden {
                 format!("Reveal summary and thumbnail for {code} {title}")
             } else {
                 format!("Hide summary and thumbnail for {code} {title}")
             };
             HikButton::new(
-                format!("ep-reveal-{generation}-{}", ep.id),
-                if hidden {
+                toggle_id,
+                if ep.played {
+                    "Collapse"
+                } else if hidden {
                     "Reveal spoilers"
                 } else {
                     "Hide spoilers"
@@ -882,21 +919,23 @@ impl Session {
             } else {
                 Toggled::True
             })
-            .on_click(cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id, cx)))
+            .on_click(toggle)
         });
 
-        let summary_el = if !ep.overview.trim().is_empty() {
-            div()
-                .text_size(px(13.))
-                .line_height(px(19.5))
-                .text_color(t.text_secondary)
-                .child(ep.overview.trim().to_owned())
-        } else {
-            div()
-                .text_size(px(12.5))
-                .line_height(px(18.))
-                .text_color(t.text_muted)
-                .child("No episode summary available.")
+        let summary_el = || {
+            if !ep.overview.trim().is_empty() {
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(19.5))
+                    .text_color(t.text_secondary)
+                    .child(ep.overview.trim().to_owned())
+            } else {
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(t.text_muted)
+                    .child("No episode summary available.")
+            }
         };
 
         let mut details_col = div()
@@ -916,23 +955,25 @@ impl Session {
                 )
             });
 
-        details_col = details_col.when(!hidden, |el| el.child(summary_el)).child(
-            div()
-                .w_full()
-                .pt(px(2.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(play_button)
-                .children(reveal_button),
-        );
+        details_col = details_col
+            .when(!hidden, |el| el.child(summary_el()))
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(2.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(play_button)
+                    .children(reveal_button),
+            );
 
         let body = if horizontal {
             div()
                 .w_full()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap(px(if compact { 12. } else { 16. }))
                 .child(thumb)
                 .child(details_col)
@@ -946,13 +987,12 @@ impl Session {
                 .child(details_col)
         };
 
-        let mut card = HikCard::new(format!("episode-card-{generation}-{}", ep.id))
-            .aria_label(format!("{code} — {title}"))
-            .child(body);
-        if ep.resume > 0.0 || is_up_next {
-            card = card.glow(CardGlow::Accent);
-        }
-        card
+        body.debug_selector(move || format!("expanded-episode-{index}"))
+            .flex_none()
+            .py(px(10.))
+            .when(!is_up_next, |body| {
+                body.border_t_1().border_color(t.border_subtle)
+            })
     }
 
     fn episodes_section(&self, scene: &SeriesScene, t: &HikTheme, cx: &Context<Self>) -> Div {
@@ -998,7 +1038,7 @@ impl Session {
             );
         }
 
-        section = section.child(self.season_header(scene, t, cx));
+        section = section.child(self.season_header(scene, t));
 
         let Some(season_id) = scene.selected_season.as_deref() else {
             return section;
@@ -1052,11 +1092,21 @@ impl Session {
         }
 
         let preferred_idx = model::pick_preferred_episode(episodes);
-        let mut list = div().w_full().flex().flex_col().gap(px(12.));
-        for (idx, ep) in episodes.iter().enumerate() {
-            let is_up_next = preferred_idx == Some(idx);
-            list =
-                list.child(self.episode_card(scene, season, season_id, idx, ep, is_up_next, t, cx));
+        let mut list = div().w_full().flex().flex_col();
+        for idx in preferred_idx
+            .into_iter()
+            .chain((0..episodes.len()).filter(|i| Some(*i) != preferred_idx))
+        {
+            list = list.child(self.episode_card(
+                scene,
+                season,
+                season_id,
+                idx,
+                &episodes[idx],
+                Some(idx) == preferred_idx,
+                t,
+                cx,
+            ));
         }
         section.child(list)
     }

@@ -5,7 +5,7 @@ use gpui::Div;
 pub(super) struct TimeMachine {
     stepper: Entity<HikStepper>,
     year: Option<u32>,
-    previous: (String, u32, u32),
+    previous: (String, u32, u32, Option<u32>),
 }
 
 impl TimeMachine {
@@ -43,13 +43,15 @@ impl TimeMachine {
     pub(super) fn constrain(&self, filters: &mut Filters) {
         if let Some(year) = self.year {
             filters.kind = "movie".into();
+            filters.network = None;
             filters.from = year;
             filters.until = year;
         }
     }
     fn restore(&mut self, filters: &mut Filters) {
         if self.year.take().is_some() {
-            (filters.kind, filters.from, filters.until) = std::mem::take(&mut self.previous);
+            (filters.kind, filters.from, filters.until, filters.network) =
+                std::mem::take(&mut self.previous);
         }
     }
 }
@@ -85,7 +87,12 @@ impl Session {
             return;
         }
         if !d.machine.active() {
-            d.machine.previous = (d.applied.kind.clone(), d.applied.from, d.applied.until);
+            d.machine.previous = (
+                d.applied.kind.clone(),
+                d.applied.from,
+                d.applied.until,
+                d.applied.network,
+            );
         }
         d.machine.year = Some(year);
         d.machine.constrain(&mut d.applied);

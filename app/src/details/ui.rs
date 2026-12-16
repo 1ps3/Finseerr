@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Div, black, linear_color_stop, linear_gradient, rgba, white};
+use gpui::{Div, linear_color_stop, linear_gradient, rgba, white};
 use hik_gpui::{layout::ShellLayout, tokens::with_alpha};
 
 const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
@@ -333,6 +333,9 @@ impl Session {
             } else {
                 bleed
             };
+            let poster_top = top_bleed + 32. + if narrow { 16. } else { 24. };
+            let viewport = w.viewport_size().height.as_f32();
+
             header = header.child(
                 div()
                     .absolute()
@@ -340,25 +343,14 @@ impl Session {
                     .left(px(-bleed))
                     .right(px(-bleed))
                     .bottom_0()
+                    .min_h(px(viewport))
                     .child(
                         artwork::Backdrop::new(
                             rgba(0x171920ff),
                             artwork::canvas_inner_radius(t, compact),
                         )
                         .image(background)
-                        .scrim(artwork::Scrim::horizontal(
-                            black().opacity(0.89),
-                            black().opacity(if narrow { 0.65 } else { 0.18 }),
-                        ))
-                        .scrim(artwork::Scrim::bottom_up(
-                            black().opacity(0.55),
-                            black().opacity(0.08),
-                        ))
-                        .scrim(artwork::Scrim::bottom_band(
-                            56.,
-                            t.bg_canvas,
-                            t.bg_canvas.opacity(0.),
-                        ))
+                        .detail_fade(poster_top, t)
                         .render(),
                     ),
             );
@@ -422,7 +414,7 @@ impl Session {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(15.))
-                        .child(rating),
+                        .child(ratings::score_text(rating, false)),
                 )
             });
         if !view.description.is_empty() {

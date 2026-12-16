@@ -30,7 +30,7 @@ pub(crate) enum Scrim {
     Horizontal { from: Hsla, to: Hsla },
     BottomUp { from: Hsla, to: Hsla },
     TopDown { from: Hsla, to: Hsla },
-    BottomBand { height: f32, from: Hsla, to: Hsla },
+    PosterFade { offset: f32, from: Hsla, to: Hsla },
 }
 
 impl Scrim {
@@ -55,9 +55,9 @@ impl Scrim {
         }
     }
 
-    pub(crate) fn bottom_band(height: f32, from: impl Into<Hsla>, to: impl Into<Hsla>) -> Self {
-        Self::BottomBand {
-            height,
+    pub(crate) fn poster_fade(offset: f32, from: impl Into<Hsla>, to: impl Into<Hsla>) -> Self {
+        Self::PosterFade {
+            offset,
             from: from.into(),
             to: to.into(),
         }
@@ -99,13 +99,13 @@ impl Scrim {
                 let end = (f32::from(source.bottom()) - top) / height;
                 Some((180., from, start, to, end))
             }
-            Self::BottomBand { height, from, to } => {
+            Self::PosterFade { offset, from, to } => {
                 let paint_height = f32::from(paint.size.height);
-                if paint_height <= 0. || height <= 0. {
+                if paint_height <= 0. {
                     return None;
                 }
                 let band_bottom = f32::from(source.bottom());
-                let band_top = band_bottom - height;
+                let band_top = f32::from(source.top()) + offset;
                 if band_top >= f32::from(paint.bottom()) && to.a <= 0. {
                     return None;
                 }
@@ -167,6 +167,18 @@ impl Backdrop {
     pub(crate) fn scrim(mut self, scrim: Scrim) -> Self {
         self.scrims.push(scrim);
         self
+    }
+
+    pub(crate) fn detail_fade(self, poster_top: f32, theme: &HikTheme) -> Self {
+        let dark = gpui::black();
+        self.scrim(Scrim::horizontal(dark.opacity(0.77), dark.opacity(0.04)))
+            .scrim(Scrim::bottom_up(dark.opacity(0.95), dark.opacity(0.04)))
+            .scrim(Scrim::top_down(dark.opacity(0.54), dark.opacity(0.)))
+            .scrim(Scrim::poster_fade(
+                poster_top,
+                theme.bg_canvas,
+                theme.bg_canvas.opacity(0.),
+            ))
     }
 
     pub(crate) fn render(self) -> Div {
@@ -450,7 +462,7 @@ mod tests {
         let hero = rect(176., -357., 996., 410.);
         let paint = rect(224., 45., 900., 24.);
         let (angle, _, start, _, end) =
-            Scrim::bottom_band(56., gpui::black(), gpui::black().opacity(0.))
+            Scrim::poster_fade(354., gpui::black(), gpui::black().opacity(0.))
                 .stops(hero, paint)
                 .unwrap();
         // hero.bottom() = 53, paint.bottom() = 69, paint.height = 24

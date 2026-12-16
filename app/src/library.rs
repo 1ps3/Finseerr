@@ -2195,6 +2195,11 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join("  ·  ")
         };
+        let score = self.rating_badge(
+            if is_series { None } else { movie.tmdb() },
+            Some(movie),
+            None,
+        );
         let footer = div()
             .pb(px(6.))
             .w_full()
@@ -2211,11 +2216,19 @@ impl Session {
             )
             .child(
                 div()
-                    .truncate()
-                    .text_size(px(12.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(t.text_secondary)
-                    .child(subtitle),
+                    .child(div().min_w_0().truncate().child(subtitle))
+                    .children(score.map(|score| {
+                        div()
+                            .flex_none()
+                            .child(ratings::score_text(score, t.id.is_light()))
+                    })),
             );
         let id = format!("movie-{}-{index}", self.library.generation);
         let card = HikInteractiveCard::new(id.clone(), px(card_width))

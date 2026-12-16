@@ -692,13 +692,7 @@ impl Session {
         .detach();
     }
 
-    fn select_season(
-        &mut self,
-        season_id: &str,
-        sync_select: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_season(&mut self, season_id: &str, w: &mut Window, cx: &mut Context<Self>) {
         let should_fetch = {
             let Some(scene) = &mut self.tv.active else {
                 return;
@@ -717,9 +711,6 @@ impl Session {
             }
             !cached
         };
-        if sync_select && let Some(select) = self.tv.season_select.clone() {
-            select.update(cx, |s, cx| s.set_by_value(season_id, cx));
-        }
         if should_fetch {
             self.fetch_season_episodes(season_id.to_owned(), false, w, cx);
         } else {
@@ -984,7 +975,7 @@ impl Session {
         });
         cx.subscribe_in(&select, w, |v, _, e: &SelectChanged, w, cx| {
             if v.page == PageId::Series {
-                v.select_season(&e.0.value, false, w, cx);
+                v.select_season(&e.0.value, w, cx);
             }
         })
         .detach();
@@ -1039,8 +1030,12 @@ impl Session {
             if let Some(season_id) = scene.selected_season.as_deref()
                 && let Some(eps) = scene.episodes.get(season_id)
             {
-                for ep in eps {
-                    if ep.has_poster && !model::is_spoiler_hidden(ep, &scene.revealed) {
+                let preferred = model::pick_preferred_episode(eps);
+                for (idx, ep) in eps.iter().enumerate() {
+                    if ep.has_poster
+                        && (scene.revealed.contains(&ep.id)
+                            || (Some(idx) == preferred && ep.played))
+                    {
                         enqueue(ArtKey::EpisodeThumb(ep.id.clone()));
                     }
                 }

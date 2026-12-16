@@ -151,6 +151,7 @@ impl Session {
                 v.discovery.local_editing = !v.discovery.local_editing;
             } else {
                 v.discovery.editing = !v.discovery.editing;
+                v.discovery_art(cx);
             }
             v.error = None;
             cx.notify();

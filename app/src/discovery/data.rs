@@ -223,6 +223,15 @@ pub(super) fn search(
     let mut results = seerr.search_titles(text, page)?;
     let mut row = Shelf::empty("Search results");
     row.more = results.more;
+    if let Some(network) = f.network {
+        let mut matches = Vec::new();
+        for item in results.items {
+            if item.credit.tv && f.accepts(&item) && seerr.on_network(item.credit.tmdb, network)? {
+                matches.push(item);
+            }
+        }
+        results.items = matches;
+    }
     if f.min > 0 || f.max > 0 {
         results.items.retain(|item| {
             f.accepts(item)

@@ -256,3 +256,42 @@ The local DMG passed checksum and signature checks. The packaged app opened
 with the title icon hidden by default and visible when enabled. Four native
 tests using the bundled libraries passed for audio, streaming, episode
 resume and advancement, and subtitle selection.
+
+## Episode queue, ratings and network filters after 5cc9e9a
+
+The chosen layout is B. The selected season's resume or next episode appears
+once at the top. The remaining rows keep episode order and original playback
+indices. Reveal expands one row and loads its artwork. Watched rows can
+expand and collapse. The HIK season select is used for all multi-season
+shows. A single season keeps its label. Movie and series artwork extends
+through the viewport, blending into the canvas from the poster row.
+
+Library and Discovery use compact star scores. Confirmed Rotten Tomatoes
+scores use a red tomato from 60% and a green starburst below. Unattributed
+Jellyfin critic percentages stay separate. Check the light and dark themes,
+narrow cards, missing scores and the preferred rating setting.
+
+Discovery offers one original TV network at a time. Selecting a network
+switches Media to TV shows. Select again to clear it. Reset clears all
+filters. Verify Disney+, Apple TV+, Prime Video, Netflix, Hulu and HBO.
+The network IDs and TMDB artwork paths follow Seerr's NetworkSlider. Logos
+load through the normal artwork cache and take their foreground colour
+from HIK. Names remain available when images fail. Discovery uses Seerr's
+TV network query. Text search checks networks on matching TV details and
+can take longer. This filter does not indicate regional availability.
+
+Mac checks included a GPUI test with 42 seasons, selecting and switching
+network controls, mock Seerr network metadata, and native captures with
+synthetic data for the Library cards, Glass series page and selected Disney+
+filter. Verify live series data, scrolling through a long season, network
+results and keyboard focus on the target computers before distribution.
+
+To roll back, quit the preview and open the prior local build or rebuild
+5cc9e9a in a clean checkout with its pinned HIK. These changes require
+no settings migration. Keep the ad-hoc preview private under the existing
+redistribution restrictions.
+
+On Apple Silicon the preview passed 330 active Rust tests, strict Clippy,
+formatting, four mock server tests and four additional native playback
+tests with the packaged libraries. The app launched with both title icon
+settings. The ad-hoc signature and DMG checksum verified locally.

@@ -262,6 +262,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn network_buttons_choose_tv_swap_and_clear(cx: &mut TestAppContext) {
+        let (view, cx) = super::super::tests::populated(cx);
+        draw(cx);
+        click(cx, "discovery-filters");
+        draw(cx);
+        click(cx, "network-2739");
+        let filters = view.read_with(cx, |v, app| v.discovery.controls.read(app).unwrap());
+        assert_eq!(filters.kind, "tv");
+        assert!(filters.query(false, 1).is_none());
+        assert_eq!(filters.query(true, 2).unwrap().network, Some(2739));
+        assert!(filters.summary().contains("Disney+"));
+        click(cx, "network-2552");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.discovery.controls.network),
+            Some(2552)
+        );
+        click(cx, "network-2552");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.discovery.controls.network),
+            None
+        );
+    }
+
+    #[gpui::test]
     fn genre_and_decimal_stepper_actions_keep_the_panel_open(cx: &mut TestAppContext) {
         let (view, cx) = setup(cx);
         let p = cx.debug_bounds("genre-10").unwrap().center();

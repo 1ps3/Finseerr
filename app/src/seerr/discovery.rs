@@ -37,6 +37,7 @@ pub struct Query {
     pub max_votes: u32,
     pub language: String,
     pub genre: String,
+    pub network: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -63,6 +64,17 @@ impl Seerr {
         }
         let raw = data(send(request)?)?;
         parse_results(&raw, feed, query.page)
+    }
+
+    // Seerr's text search has no network parameter. Check the original
+    // networks on matching TV results only, never regional availability.
+    pub fn on_network(&self, tmdb: u64, id: u32) -> Result<bool, String> {
+        let show = self.get(&format!("tv/{tmdb}"))?;
+        Ok(show["networks"]
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .any(|n| n["id"].as_u64() == Some(u64::from(id))))
     }
 
     pub fn search_titles(&self, text: &str, page: u32) -> Result<Results, String> {
@@ -137,6 +149,9 @@ fn query_params(feed: Feed, query: &Query) -> Vec<(&'static str, String)> {
         Feed::Tv => true,
         Feed::Trending | Feed::Upcoming | Feed::Recommendations(_) => return params,
     };
+    if tv && let Some(id) = query.network {
+        params.push(("network", id.to_string()));
+    }
     if let Some(sort) = sort_param(&query.sort, tv) {
         params.push(("sortBy", sort.to_owned()));
     }
@@ -259,6 +274,32 @@ mod tests {
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect()
+    }
+
+    #[test]
+    fn search_uses_original_network_not_current_streaming_service() {
+        let (url, worker) = mock(vec![
+            (200, "", json!({"initialized":true})),
+            (
+                200,
+                "Set-Cookie: connect.sid=test; HttpOnly\r\n",
+                json!({"id":5}),
+            ),
+            (200, "", json!({"id":5})),
+            (200, "", json!({"networks":[{"id":213},{"id":2739}]})),
+            (
+                200,
+                "",
+                json!({"networks":[{"id":213}],"watchProviders":[{"id":2739}]}),
+            ),
+        ]);
+        let client = Seerr::login(&url, "tester", "test", false).unwrap();
+        assert!(client.on_network(1, 2739).unwrap());
+        assert!(!client.on_network(2, 2739).unwrap());
+        assert_eq!(
+            request_target(&worker.join().unwrap()[3].0),
+            "/seerr/api/v1/tv/1"
+        );
     }
 
     #[test]
@@ -395,6 +436,7 @@ mod tests {
             max_votes: 5000,
             language: "ja".into(),
             genre: "28,12".into(),
+            network: Some(2739),
         };
 
         assert_eq!(
@@ -418,6 +460,7 @@ mod tests {
             query_params(Feed::Tv, &full),
             [
                 ("page", "2".into()),
+                ("network", "2739".into()),
                 ("sortBy", "first_air_date.desc".into()),
                 ("firstAirDateGte", "2020-01-01".into()),
                 ("firstAirDateLte", "2025-12-31".into()),
@@ -632,6 +675,7 @@ mod tests {
                     max_votes: 0,
                     language: "en".into(),
                     genre: "878,18".into(),
+                    network: None,
                 },
             )
             .unwrap();

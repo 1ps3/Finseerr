@@ -2,6 +2,17 @@ use super::*;
 use crate::seerr::discovery::Query;
 use genre::{Choice, GENRES};
 
+// Seerr's NetworkSlider uses TMDB network IDs and public artwork paths.
+// A network identifies a show's original broadcaster, independent of region.
+pub(super) const NETWORKS: &[(u32, &str, &str)] = &[
+    (213, "Netflix", "/wwemzKWzjKYJFfCeiB57q3r4Bcm.png"),
+    (2739, "Disney+", "/gJ8VX6JSu3ciXHuC2dDGAo2lvwM.png"),
+    (1024, "Prime Video", "/ifhbNuuVnlwYy5oXA5VIb2YR8AZ.png"),
+    (2552, "Apple TV+", "/4KAy34EHvRM25Ih8wb82AuGU7zJ.png"),
+    (453, "Hulu", "/pqUTCleNUiTLAVlelGxUgWn1ELh.png"),
+    (49, "HBO", "/tuomPhY2UtuPTqqFnKMVHvSb724.png"),
+];
+
 const MOVIE: [u32; 24] = [
     28, 12, 16, 35, 80, 99, 18, 10751, 14, 36, 27, 10402, 9648, 10749, 878, 53, 10752, 37, 10770,
     0, 0, 0, 0, 0,
@@ -14,6 +25,7 @@ const TV: [u32; 24] = [
 #[derive(Default, Clone, PartialEq)]
 pub(crate) struct Filters {
     pub genres: [Choice; 24],
+    pub network: Option<u32>,
     pub kind: String,
     pub availability: String,
     pub sort: String,
@@ -64,6 +76,9 @@ impl Filters {
             } {
                 parts.push(label.into());
             }
+        }
+        if let Some((_, name, _)) = NETWORKS.iter().find(|(id, _, _)| self.network == Some(*id)) {
+            parts.push((*name).into());
         }
         if let Some(rating) = self.rating {
             parts.push(format!("Above {}", rating as f64 / 100.));
@@ -144,7 +159,7 @@ impl Filters {
             && self.matches_genres(&item.genres, c.tv)
     }
     pub fn query(&self, tv: bool, page: u32) -> Option<Query> {
-        if !self.kind.is_empty() && (self.kind == "tv") != tv {
+        if (!tv && self.network.is_some()) || (!self.kind.is_empty() && (self.kind == "tv") != tv) {
             return None;
         }
         let mut required = Vec::new();
@@ -173,6 +188,7 @@ impl Filters {
         };
         Some(Query {
             page,
+            network: self.network,
             genre,
             sort: self.sort.clone(),
             language: self.language.clone(),
@@ -196,6 +212,7 @@ impl Filters {
 
 pub(super) struct Controls {
     pub genres: [Choice; 24],
+    pub network: Option<u32>,
     pub rating: crate::decimal_stepper::DecimalStepper,
     pub selectors: Vec<(&'static str, Entity<HikSelect>)>,
     pub bounds: Vec<(&'static str, Entity<HikTextInput>)>,
@@ -284,6 +301,7 @@ impl Controls {
         .collect();
         Self {
             genres: [Choice::Off; 24],
+            network: None,
             rating: crate::decimal_stepper::DecimalStepper::new(
                 "discover-rating",
                 "Rating above",
@@ -329,6 +347,7 @@ impl Controls {
         }
         Ok(Filters {
             genres: self.genres,
+            network: self.network.filter(|_| value(0) == "tv"),
             kind: value(0),
             availability: value(1),
             sort: value(2),
@@ -340,7 +359,8 @@ impl Controls {
             max,
         })
     }
-    pub(super) fn sync_scope(&self, filters: &Filters, cx: &mut Context<Session>) {
+    pub(super) fn sync_scope(&mut self, filters: &Filters, cx: &mut Context<Session>) {
+        self.network = filters.network;
         let kind = if filters.kind.is_empty() {
             "any"
         } else {
@@ -359,6 +379,7 @@ impl Controls {
         }
     }
     pub fn reset(&mut self, cx: &mut Context<Session>) {
+        self.network = None;
         self.genres.fill(Choice::Off);
         self.rating.set("", cx);
         for (_, s) in &self.selectors {
@@ -380,6 +401,94 @@ impl Session {
         controls.genres[index] = choice;
         cx.notify();
     }
+    fn network_choices(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
+        let controls = &self.discovery.controls;
+        let selected = controls.network.filter(|_| {
+            controls.selectors[0]
+                .1
+                .read(cx)
+                .selected()
+                .is_some_and(|item| item.value == "tv")
+        });
+        let buttons = NETWORKS.iter().map(|&(id, name, path)| {
+            let active = selected == Some(id);
+            let logo = self.discovery.image(Some(Art::Network(
+                path,
+                gpui::Rgba::from(t.ctrl_text).into(),
+            )));
+            let button = HikButton::new(
+                format!("network-{id}"),
+                if logo.is_some() { " " } else { name },
+            )
+            .width(px(86.))
+            .aria_label(name)
+            .tooltip(HikTooltip::new(name))
+            .aria_toggled(if active {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .when(active, |b| b.variant(ButtonVariant::Active))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                let controls = &mut v.discovery.controls;
+                controls.network = (!active).then_some(id);
+                if !active {
+                    controls.selectors[0]
+                        .1
+                        .update(cx, |s, cx| s.set_by_value("tv", cx));
+                }
+                cx.notify();
+            }));
+            div()
+                .relative()
+                .flex_none()
+                .child(button)
+                .when_some(logo, |el, image| {
+                    let (width, height) = artwork::contained_size(
+                        image.size(0),
+                        53.,
+                        if id == 2739 { 25. } else { 19. },
+                    );
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(gpui::img(image).w(px(width)).h(px(height)))
+                            .when(active, |frame| {
+                                frame.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(2.))
+                                        .w(px(24.))
+                                        .h(px(2.))
+                                        .rounded_full()
+                                        .bg(t.slider_accent),
+                                )
+                            }),
+                    )
+                })
+        });
+        let current = NETWORKS
+            .iter()
+            .find(|(id, _, _)| selected == Some(*id))
+            .map_or("Any", |(_, name, _)| *name);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child(format!("Original TV network  ·  {current}")),
+            )
+            .child(Page::row().gap(px(7.)).children(buttons))
+    }
+
     pub(crate) fn filters_panel(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
         let local = self.page == PageId::Library;
         let time = !local && self.discovery.machine.active();
@@ -466,6 +575,7 @@ impl Session {
             )
             .child(Page::row().gap(px(7.)).children(genres))
             .child(hik_divider(t))
+            .when(!local && !time, |el|el.child(self.network_choices(t,cx)))
             .child(fields)
             .when_some(
                 self.error.as_ref().filter(|_| controls.read(cx).is_err()),

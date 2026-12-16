@@ -145,7 +145,7 @@ impl Session {
             34 => {
                 let scores = self.ratings.details(page().rating_id(), &loaded().rating);
                 assert!(
-                    scores.contains("IMDb  7.6/10") && scores.contains("Rotten Tomatoes  91%"),
+                    scores.contains("★ 7.6") && scores.contains("🍅 91%"),
                     "{scores}"
                 );
                 capture("outside-library");

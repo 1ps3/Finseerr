@@ -799,3 +799,78 @@ fn formatting_helpers_cover_codes_specials_and_air_dates() {
     assert_eq!(model::format_air_date("2024"), "2024");
     assert_eq!(model::format_air_date(""), "");
 }
+
+#[gpui::test]
+fn long_season_picker_and_featured_resume_keep_original_episode_indices(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = crate::tests::setup(cx);
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.go(PageId::Series, cx);
+            let mut scene = SeriesScene::new(
+                "srv:me".into(),
+                "Home".into(),
+                "show-1".into(),
+                make_series("srv:me", "show-1", "Signal"),
+                PageId::Library,
+                None,
+                960.,
+            );
+            scene.loading_series = false;
+            scene.seasons = (1..=42)
+                .map(|n| SeasonEntry {
+                    id: format!("s{n}"),
+                    number: n,
+                    name: format!("Season {n}"),
+                })
+                .collect();
+            scene.selected_season = Some("s40".into());
+            scene.episodes.insert(
+                "s40".into(),
+                (1..=4)
+                    .map(|n| {
+                        make_episode(
+                            "srv:me",
+                            "show-1",
+                            &format!("e{n}"),
+                            "Episode",
+                            Some(40),
+                            Some(n),
+                            2400.,
+                            if n == 3 { 20. } else { 0. },
+                            false,
+                            "",
+                        )
+                    })
+                    .collect(),
+            );
+            v.tv.active = Some(scene);
+            v.ensure_season_select(w, cx);
+            v.sync_season_select(w, cx);
+            cx.notify();
+        })
+    });
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    draw(cx);
+    assert!(view.read_with(cx, |v, app| {
+        v.tv.season_select
+            .as_ref()
+            .unwrap()
+            .read(app)
+            .selected()
+            .unwrap()
+            .value
+            == "s40"
+    }));
+    assert!(
+        cx.debug_bounds("expanded-episode-2").unwrap().top()
+            < cx.debug_bounds("queue-episode-0").unwrap().top()
+    );
+    assert!(cx.debug_bounds("queue-episode-2").is_none());
+    cx.update(|_, app| view.update(app, |v, cx| v.toggle_reveal("e1", cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("expanded-episode-0").is_some());
+    assert!(cx.debug_bounds("queue-episode-1").is_some());
+}

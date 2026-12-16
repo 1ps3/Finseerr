@@ -15,6 +15,7 @@ pub(super) enum Target {
 pub(crate) enum Art {
     Jellyfin(usize, String, &'static str, u32),
     Seerr(String, u32),
+    Network(&'static str, u32),
 }
 
 impl Art {
@@ -33,6 +34,10 @@ impl Art {
         let bytes = match self {
             Self::Jellyfin(i, id, kind, width) => servers.get(*i)?.art(id, kind, *width).ok()?,
             Self::Seerr(path, width) => catalog?.art(path, *width).ok()?,
+            Self::Network(path, tint) => {
+                let image = artwork::Artwork::decode(catalog?.art(path, 185).ok()?, renderer)?;
+                return image.tinted_mark(*tint);
+            }
         };
         artwork::Artwork::decode(bytes, renderer)
     }
@@ -128,7 +133,7 @@ fn local(i: usize, movie: &Movie, server: &Server) -> Result<View, String> {
     };
     let genres = info.genres.join("  /  ");
     let rating = [
-        m.score().map(|n| format!("Community  {n:.1}/10")),
+        m.score().map(|n| format!("★ {n:.1}")),
         m.critic_score.map(|n| format!("Critics  {n:.0}%")),
     ]
     .into_iter()
@@ -235,9 +240,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
         ]),
         description: m.overview,
         byline: String::new(),
-        rating: m
-            .score
-            .map_or(String::new(), |s| format!("TMDB  {s:.1}/10")),
+        rating: m.score.map_or(String::new(), |s| format!("★ {s:.1}")),
         photo: Art::remote(&m.poster, 500),
         background: Art::remote(&info.backdrop, 1600),
         action,

@@ -1,4 +1,4 @@
-//! Only fetch provenance-labelled ratings for a settled selection, never for a whole grid.
+//! Only fetch external ratings for a settled selection, never for a whole grid.
 use super::*;
 use std::{
     collections::VecDeque,
@@ -23,21 +23,17 @@ impl Scores {
     }
     fn badge(self, rotten: bool, local: Option<&Movie>, tmdb: Option<f64>) -> Option<String> {
         let critics = || {
-            self.rotten.map(|n| format!("RT  {n:.0}%")).or_else(|| {
+            self.rotten.map(tomatometer).or_else(|| {
                 local
                     .and_then(|m| m.critic_score)
-                    .map(|n| format!("Critics  {n:.0}%"))
+                    .map(|n| format!("{n:.0}%"))
             })
         };
         let audience = || {
             self.imdb
-                .map(|n| format!("IMDb  {n:.1}"))
-                .or_else(|| {
-                    local
-                        .and_then(Movie::score)
-                        .map(|n| format!("Community  {n:.1}"))
-                })
-                .or_else(|| tmdb.map(|n| format!("TMDB  {n:.1}")))
+                .map(|n| format!("★ {n:.1}"))
+                .or_else(|| local.and_then(Movie::score).map(|n| format!("★ {n:.1}")))
+                .or_else(|| tmdb.map(|n| format!("★ {n:.1}")))
         };
         if rotten {
             critics().or_else(audience)
@@ -50,9 +46,14 @@ impl Scores {
         if self.imdb.is_none() && self.rotten.is_none() {
             return fallback.to_string();
         }
-        let imdb = self.imdb.map_or("—".into(), |n| format!("{n:.1}/10"));
-        let rt = self.rotten.map_or("—".into(), |n| format!("{n:.0}%"));
-        format!("IMDb  {imdb}   ·   Rotten Tomatoes  {rt}")
+        [
+            self.imdb.map(|n| format!("★ {n:.1}")),
+            self.rotten.map(tomatometer),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("   ·   ")
     }
 }
 
@@ -162,7 +163,7 @@ fn combined_scores_use_the_current_seerr_account() {
     ]);
     let client = crate::seerr::Seerr::login(&url, "test", "test", false).unwrap();
     let scores = client.ratings(99).unwrap();
-    assert_eq!(scores.both(""), "IMDb  8.1/10   ·   Rotten Tomatoes  0%");
+    assert_eq!(scores.both(""), "★ 8.1   ·   ✹ 0%");
     assert!(client.ratings(98).is_none());
     let calls = server.join().unwrap();
     assert!(
@@ -173,16 +174,18 @@ fn combined_scores_use_the_current_seerr_account() {
     assert!(calls[3].0.contains("connect.sid=rating-test"));
 }
 #[test]
-fn genuine_scores_keep_their_source_and_scale() {
+fn compact_scores_preserve_scale_and_tomatometer_threshold() {
+    assert_eq!(tomatometer(59.), "✹ 59%");
+    assert_eq!(tomatometer(60.), "🍅 60%");
     let pair =
         Scores::parse(&serde_json::json!({"imdb":{"criticsScore":7.4},"rt":{"criticsScore":88}}));
-    assert_eq!(pair.badge(false, None, None).unwrap(), "IMDb  7.4");
-    assert_eq!(pair.badge(true, None, None).unwrap(), "RT  88%");
-    assert_eq!(pair.both(""), "IMDb  7.4/10   ·   Rotten Tomatoes  88%");
+    assert_eq!(pair.badge(false, None, None).unwrap(), "★ 7.4");
+    assert_eq!(pair.badge(true, None, None).unwrap(), "🍅 88%");
+    assert_eq!(pair.both(""), "★ 7.4   ·   🍅 88%");
     let invalid =
         Scores::parse(&serde_json::json!({"imdb":{"criticsScore":74},"rt":{"criticsScore":-1}}));
-    assert_eq!(invalid.badge(false, None, Some(7.1)).unwrap(), "TMDB  7.1");
-    assert_eq!(invalid.both("Community  7.1"), "Community  7.1");
+    assert_eq!(invalid.badge(false, None, Some(7.1)).unwrap(), "★ 7.1");
+    assert_eq!(invalid.both("★ 7.1"), "★ 7.1");
 }
 
 /// Warm gold on dark artwork, darker ochre on light cards for legibility.
@@ -190,17 +193,39 @@ pub(crate) fn gold(light: bool) -> gpui::Hsla {
     gpui::rgb(if light { 0x815600 } else { 0xffd36b }).into()
 }
 
+fn tomatometer(score: f64) -> String {
+    let icon = if score >= 60. { "🍅" } else { "✹" };
+    format!("{icon} {score:.0}%")
+}
+
 pub(crate) fn highlighted(text: String, score_len: usize, light: bool) -> gpui::StyledText {
-    let end = text.len();
-    let highlight = (score_len > 0).then(|| {
-        (
-            end - score_len..end,
-            gpui::HighlightStyle {
-                color: Some(gold(light)),
-                font_weight: Some(FontWeight::SEMIBOLD),
-                ..Default::default()
-            },
-        )
-    });
-    gpui::StyledText::new(text).with_highlights(highlight)
+    let offset = text.len() - score_len;
+    let mut spans = Vec::new();
+    let mut start = offset;
+    for part in text[offset..].split("   ·   ") {
+        let color = if part.starts_with('✹') {
+            gpui::rgb(if light { 0x27702d } else { 0x91da79 }).into()
+        } else if part.starts_with('🍅') {
+            gpui::rgb(if light { 0xb32824 } else { 0xff8982 }).into()
+        } else {
+            gold(light)
+        };
+        if !part.is_empty() {
+            spans.push((
+                start..start + part.len(),
+                gpui::HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            ));
+        }
+        start += part.len() + "   ·   ".len();
+    }
+    gpui::StyledText::new(text).with_highlights(spans)
+}
+
+pub(crate) fn score_text(text: String, light: bool) -> gpui::StyledText {
+    let len = text.len();
+    highlighted(text, len, light)
 }
