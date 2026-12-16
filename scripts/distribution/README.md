@@ -186,4 +186,40 @@ Confirm only `app-shell`, `desktop` (`desktop-actions`, `lifecycle`, `preference
 
 ## Update checks
 
-Set FINSEERR_GITHUB_REPOSITORY to owner/repo before building to enable manual checks against GitHub Releases. Use stable vMAJOR.MINOR.PATCH tags. No credentials are embedded. Private repositories may require opening Releases in a signed-in browser.
+The Cargo package repository sets the public GitHub Releases feed. Settings
+offers manual checks and opt-in launch checks with a 24-hour cooldown. The
+Windows x64 portable build accepts only newer stable releases matching the
+reviewed tag, product, target, Ed25519 signature, file size and SHA-256.
+Development builds, macOS and Inno installations use the release links.
+
+### Publish a portable release
+
+1. Update the package version, lockfile and Windows version resource together.
+   Use a fresh stable `vMAJOR.MINOR.PATCH` tag for each release.
+2. From the repository root on the signing PC, build the final executable.
+   Apply Authenticode first if available. The manifest covers the final bytes.
+
+   ```powershell
+   .\scripts\build-portable.ps1
+   $out = New-Item -ItemType Directory -Path target\release-assets
+   Copy-Item target\portable\FinSeerr.exe (Join-Path $out.FullName 'FinSeerr-windows-x86_64.exe')
+   cargo run --manifest-path app/Cargo.toml --locked --offline --example sign-release -- sign $out.FullName
+   ```
+
+3. Attach that EXE and `FinSeerr-windows-x86_64.exe.update.json` to the
+   same GitHub draft release. Check uploaded sizes and hashes, then publish
+   as the latest stable release. Test the public feed with
+   `cargo test --manifest-path app/Cargo.toml --locked updater::tests::published_download -- --ignored`.
+   This downloads and verifies the asset without launching it.
+
+The signing command reads the signing user's local Windows Credential Manager
+entry `com.1ps3.finseerr:release:ed25519:v1`. Only the public key belongs
+in `app/update-public-key.hex`. Protect that Windows account and keep the
+credential when migrating machines. Losing it requires a manually distributed
+trust update. The one-time `init` command refuses to overwrite an existing
+key or pin. This signature is independent of Windows publisher signing.
+
+The installer stages beside the writable portable EXE and retains a uniquely
+named `FinSeerr-previous-v*.exe`. Replacement or process creation failure
+triggers restoration. If startup fails after process creation, quit the new
+copy and open the previous EXE manually. Neither operation replaces profile data.

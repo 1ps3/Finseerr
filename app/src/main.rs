@@ -28,6 +28,7 @@ mod timeline;
 mod trailers;
 mod transport;
 mod tv;
+mod updater;
 mod watch;
 
 use gpui::{

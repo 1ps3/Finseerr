@@ -208,13 +208,27 @@ impl Profile {
         let profile = root
             .ok_or_else(|| io::Error::other("No application data folder"))?
             .join(ID.product);
-        let placement = match Lifecycle::open(&profile) {
-            Ok(placement) => placement,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                platform::show_existing()?;
-                return Ok(None);
+        // Only the replacement process waits for the old process to flush its
+        // profile and release the single-instance lock.
+        let restarting =
+            std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--finish-update"));
+        let started = std::time::Instant::now();
+        let placement = loop {
+            match Lifecycle::open(&profile) {
+                Ok(placement) => break placement,
+                Err(e)
+                    if restarting
+                        && e.kind() == io::ErrorKind::WouldBlock
+                        && started.elapsed().as_secs() < 60 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    platform::show_existing()?;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         Ok(Some(Self {
             placement: Some(placement),

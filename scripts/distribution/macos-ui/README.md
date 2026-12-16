@@ -4,6 +4,22 @@ This is the change and rollback record for the HIK update. Keep it with the sour
 All paths below start at the FinSeerr root. The Mac layout still needs a visual
 check on a Mac. No macOS build was signed or distributed in this pass.
 
+## 0.1.1 · General settings and GitHub Releases
+
+In `app/src/preferences/tools/updates.rs`, the existing General settings now
+resolve the repository from Cargo. The previous unconfigured message gives
+way to Check for updates, release notes and GitHub links. A missing release
+shows a status message. Launch checks are still opt-in. The download,
+cancel and restart buttons are exclusive to Windows portable builds.
+No changes to AppKit, traffic lights, window geometry, Glass or menus.
+
+To restore the prior Mac appearance independently, return `None` from
+`configured_repo()` under `#[cfg(target_os = "macos")]` and keep the current
+expression under `#[cfg(not(target_os = "macos"))]`. Adjust the repository
+assertion in the startup test accordingly. On a Mac, check General with
+launch checks off and on, keyboard focus through the links and narrow
+settings windows. Confirm no install button appears. Mac checks are pending.
+
 ## What should stay the same
 
 - In Normal, the native traffic lights come first. The sidebar toggle follows

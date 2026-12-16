@@ -1600,11 +1600,12 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "finseerr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "embed-resource",
  "gpui",
  "gpui_platform_windows",
+ "hex",
  "hik-gpui",
  "image",
  "libloading",
@@ -1613,9 +1614,11 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "resvg",
+ "ring",
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -2541,12 +2544,15 @@ dependencies = [
  "block2 0.6.2",
  "gpui",
  "gpui_platform",
+ "hex",
  "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "raw-window-handle",
+ "ring",
+ "semver",
  "serde",
  "serde_json",
  "smallvec",

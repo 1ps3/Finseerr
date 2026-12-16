@@ -9,6 +9,21 @@ and request titles or missing seasons.
   a release year with Time Machine.
 - Watch in a normal window, fullscreen or Compact mode. Press `?` for shortcuts.
 
+## Windows download
+
+[Download FinSeerr for Windows x64](https://github.com/1ps3/Finseerr/releases/latest/download/FinSeerr-windows-x86_64.exe)
+or [review the release notes](https://github.com/1ps3/Finseerr/releases/latest).
+Save the EXE in a writable folder of your own. Windows may show **Unknown
+publisher**. The accompanying JSON file is for the updater.
+
+If you have the original preview, quit it and download the new EXE once.
+Under **Settings → General**, choose **Check for updates** or turn on
+**Check for updates on launch**. Launch checks run at most once a day.
+Review the notes, choose **Download update**, then **Install and restart**.
+FinSeerr verifies a signed manifest and the EXE before replacing your copy.
+It keeps the previous executable beside it for rollback. Quit FinSeerr and
+open that previous copy to go back. Your profile and tickets stay in place.
+
 ## Building from source
 
 The application lives in `app/`. Its UI depends on

@@ -1,4 +1,5 @@
 use super::*;
+use crate::updater;
 use gpui::Role;
 use reqwest::{
     StatusCode,
@@ -6,12 +7,15 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
     redirect::Policy,
 };
+use std::sync::{Arc, atomic::Ordering};
 use std::{
     io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const REPO: Option<&str> = option_env!("FINSEERR_GITHUB_REPOSITORY");
+fn configured_repo() -> Option<&'static str> {
+    repository(env!("CARGO_PKG_REPOSITORY").strip_prefix("https://github.com/"))
+}
 const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
 const MAX_TAG_BYTES: usize = 64;
@@ -33,6 +37,7 @@ struct ReleaseInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CheckOutcome {
+    NoRelease,
     UpToDate,
     Available(ReleaseInfo),
 }
@@ -42,6 +47,9 @@ pub(super) struct State {
     status: String,
     release: Option<ReleaseInfo>,
     checking: bool,
+    progress: Option<Arc<updater::Progress>>,
+    ready: Option<updater::Ready>,
+    installing: bool,
     startup_checked: bool,
     generation: u64,
     _task: Option<gpui::Task<()>>,
@@ -88,7 +96,10 @@ fn version(tag: &str) -> Option<[u64; 3]> {
     let mut parts = raw.split('.');
     let mut next = || {
         let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         part.parse().ok()
@@ -172,6 +183,9 @@ fn check_endpoint_for(repo: &str, endpoint: &str, current: &str) -> Option<Check
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .ok()?;
+    if res.status() == StatusCode::NOT_FOUND {
+        return Some(CheckOutcome::NoRelease);
+    }
     if res.status() != StatusCode::OK {
         return None;
     }
@@ -674,9 +688,110 @@ fn sanitize_notes(raw: Option<&str>) -> String {
     out
 }
 
+impl State {
+    fn busy(&self) -> bool {
+        self.checking || self.installing || self.progress.is_some()
+    }
+}
+
 impl Session {
+    fn update_action(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.tools.updates;
+        if self.quitting || state.installing || state.checking || !updater::enabled() {
+            return;
+        }
+        if let Some(p) = &state.progress {
+            p.cancelled.store(true, Ordering::Relaxed);
+            state.status = "Cancelling download…".into();
+            self.refresh_tools(cx);
+            return;
+        }
+        if let Some(ready) = state.ready.take() {
+            state.installing = true;
+            state.status = "Verifying and restarting…".into();
+            let work = cx
+                .background_executor()
+                .spawn(async move { ready.install() });
+            state._task = Some(cx.spawn(async move |weak, cx| {
+                let ok = work.await.is_ok();
+                let _ = weak.update(cx, |view, cx| {
+                    if ok {
+                        let owner = cx.weak_entity();
+                        cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+                    } else {
+                        view.tools.updates.installing = false;
+                        view.tools.updates.status =
+                            "Could not install. Download the EXE from Releases.".into();
+                        view.refresh_tools(cx);
+                    }
+                });
+            }));
+            self.refresh_tools(cx);
+            return;
+        }
+        let Some(info) = &state.release else { return };
+        let tag = info.tag.clone();
+        let progress = Arc::new(updater::Progress::default());
+        state.progress = Some(progress.clone());
+        state.status = "Checking the release signature…".into();
+        let monitor = progress.clone();
+        cx.spawn(async move |weak, cx| {
+            let mut previous = 0;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let percent = monitor.percent.load(Ordering::Relaxed);
+                if !weak
+                    .update(cx, |view, cx| {
+                        let state = &mut view.tools.updates;
+                        if !state
+                            .progress
+                            .as_ref()
+                            .is_some_and(|p| Arc::ptr_eq(&monitor, p))
+                            || monitor.cancelled.load(Ordering::Relaxed)
+                        {
+                            return false;
+                        }
+                        if previous != percent {
+                            previous = percent;
+                            state.status = format!("Downloading update · {percent}%");
+                            view.refresh_tools(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let worker = progress.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { updater::download(&tag, &worker) });
+        state._task = Some(cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |view, cx| {
+                let state = &mut view.tools.updates;
+                state.progress = None;
+                state.status = if progress.cancelled.load(Ordering::Relaxed) {
+                    "Download cancelled.".into()
+                } else if let Ok(ready) = result {
+                    state.ready = Some(ready);
+                    "Verified. Restarting keeps a copy of this version.".into()
+                } else {
+                    "Download or verification failed. Check for updates again.".into()
+                };
+                view.refresh_tools(cx);
+            });
+        }));
+        self.refresh_tools(cx);
+    }
+
     pub(crate) fn start_update_check(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = repository(REPO) else {
+        let Some(repo) = configured_repo() else {
             return;
         };
         let Some(endpoint) = latest_endpoint(repo) else {
@@ -710,7 +825,7 @@ impl Session {
     }
 
     fn check_updates_now(&mut self, repo: &'static str, cx: &mut Context<Self>) {
-        if self.quitting || self.tools.updates.checking {
+        if self.quitting || self.tools.updates.busy() {
             return;
         }
         let Some(endpoint) = latest_endpoint(repo) else {
@@ -726,9 +841,11 @@ impl Session {
         automatic: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.quitting || self.tools.updates.checking {
+        if self.quitting || self.tools.updates.busy() {
             return;
         }
+        self.tools.updates.ready = None;
+        self.tools.updates.release = None;
         self.tools.updates.checking = true;
         self.tools.updates.generation = self.tools.updates.generation.wrapping_add(1);
         let generation = self.tools.updates.generation;
@@ -784,6 +901,10 @@ impl Session {
                     });
                 }
             }
+            Some(CheckOutcome::NoRelease) => {
+                self.tools.updates.status = "No public stable release found on GitHub.".into();
+                self.tools.updates.release = None;
+            }
             Some(CheckOutcome::UpToDate) => {
                 if !automatic && checked_at > 0 {
                     self.edit_preferences(|s| s.last_update_check = checked_at, cx);
@@ -820,7 +941,7 @@ pub(crate) fn automatic_updates(choices: &Choices, cx: &mut Context<Session>) ->
         cx.notify();
     })
     .detach();
-    let description = if repository(REPO).is_some() {
+    let description = if configured_repo().is_some() {
         "Check GitHub Releases once on launch, at most once every 24 hours. Never downloads or installs automatically."
     } else {
         "Check GitHub Releases once on launch, at most once every 24 hours. No release repository is configured in this build."
@@ -834,7 +955,7 @@ pub(crate) fn automatic_updates(choices: &Choices, cx: &mut Context<Session>) ->
 }
 
 pub(crate) fn updates(cx: &mut Context<Session>) -> SettingsRow {
-    updates_for(repository(REPO), cx)
+    updates_for(configured_repo(), cx)
 }
 
 fn updates_for(repo: Option<&'static str>, cx: &mut Context<Session>) -> SettingsRow {
@@ -860,10 +981,16 @@ fn updates_for(repo: Option<&'static str>, cx: &mut Context<Session>) -> Setting
         };
         let owner = owner.clone();
         let check = cx.focus_handle().tab_stop(true);
+        let action = cx.focus_handle().tab_stop(true);
         let open_release = cx.focus_handle().tab_stop(true);
         let open = cx.focus_handle().tab_stop(true);
         SettingsControl::custom(
-            [check.clone(), open_release.clone(), open.clone()],
+            [
+                check.clone(),
+                action.clone(),
+                open_release.clone(),
+                open.clone(),
+            ],
             move |_, cx| {
                 let t = HikUiState::snapshot(cx).theme;
                 let mut el = div().flex().flex_col().items_end().gap(px(6.)).max_w_full();
@@ -871,7 +998,7 @@ fn updates_for(repo: Option<&'static str>, cx: &mut Context<Session>) -> Setting
                     return el;
                 };
                 let v = view.read(cx);
-                let checking = v.tools.updates.checking;
+                let checking = v.tools.updates.busy();
                 let status = v.tools.updates.status.clone();
                 let release = v.tools.updates.release.clone();
                 let handle = owner.clone();
@@ -944,6 +1071,27 @@ fn updates_for(repo: Option<&'static str>, cx: &mut Context<Session>) -> Setting
                             .child(notes_text),
                     );
                     el = el.child(card);
+                    if Some(repo) == configured_repo() && updater::enabled() {
+                        let state = &v.tools.updates;
+                        let label = if state.installing {
+                            "Installing…"
+                        } else if state.ready.is_some() {
+                            "Install and restart"
+                        } else if state.progress.is_some() {
+                            "Cancel download"
+                        } else {
+                            "Download update"
+                        };
+                        let handle = owner.clone();
+                        el = el.child(
+                            HikButton::new("install-update", label)
+                                .track_focus(&action)
+                                .disabled(state.installing || state.checking)
+                                .on_click(move |_, _, cx| {
+                                    let _ = handle.update(cx, |v, cx| v.update_action(cx));
+                                }),
+                        );
+                    }
                 }
                 let mut links = div().flex().flex_wrap().justify_end().gap(px(6.));
                 if let Some(info) = release
@@ -975,7 +1123,7 @@ fn updates_for(repo: Option<&'static str>, cx: &mut Context<Session>) -> Setting
         )
     })
     .description(format!(
-        "Version {}. Review verified GitHub releases before downloading. No automatic downloads.",
+        "Version {}. Review stable releases before downloading. No automatic downloads.",
         env!("CARGO_PKG_VERSION")
     ))
 }
@@ -1068,7 +1216,10 @@ mod tests {
         assert!(check_endpoint("org/FinSeerr", &url).is_none());
         assert!(check_endpoint("org/FinSeerr", &url).is_none());
         assert!(check_endpoint("org/FinSeerr", &url).is_none());
-        assert!(check_endpoint("org/FinSeerr", &url).is_none());
+        assert_eq!(
+            check_endpoint("org/FinSeerr", &url),
+            Some(CheckOutcome::NoRelease)
+        );
         assert!(check_endpoint("org/FinSeerr", &url).is_none());
         assert!(check_endpoint("org/FinSeerr", &url).is_none());
 
@@ -1356,20 +1507,7 @@ mod tests {
             assert_eq!(v.alerts.host.read(cx).active_count(), 0);
         });
 
-        // 3. Opted in and unconfigured build: start_update_check makes no network call.
-        if repository(REPO).is_none() {
-            vcx.update(|_, app| {
-                view.update(app, |v, cx| {
-                    v.edit_preferences(|s| s.last_update_check = 0, cx);
-                    v.start_update_check(cx);
-                });
-            });
-            settle(vcx);
-            view.read_with(vcx, |v, _| {
-                assert_eq!(v.preferences.snapshot().last_update_check, 0);
-                assert!(!v.tools.updates.startup_checked);
-            });
-        }
+        assert_eq!(configured_repo(), Some("1ps3/Finseerr"));
 
         // 4. Opted in and due: single-shot startup check runs once, sanitizes notes,
         //    verifies release URL, stamps last_update_check, and posts a non-intrusive toast.
