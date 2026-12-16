@@ -63,12 +63,11 @@ impl Screening {
             self.light = Default::default();
         }
     }
-    pub(super) fn preview_light(&self) -> Option<[gpui::Hsla; 4]> {
+    pub(super) fn preview_light(&self) -> Option<ambient::Edges> {
         self.still.as_ref().map(|_| {
-            self.light.edges().map(|c| gpui::Hsla {
-                a: c.a * self.fade,
-                ..c
-            })
+            self.light
+                .edges()
+                .map(|edge| edge.map(|c| c.opacity(self.fade)))
         })
     }
     pub(super) fn preview_playing(&self) -> bool {
@@ -148,6 +147,9 @@ impl Session {
     ) {
         let epoch = self.watch.screening_id;
         if movie.is_episode() {
+            self.watch
+                .seek
+                .update(cx, |s, cx| s.set_intermission(None, cx));
             self.watch.screening = Screening::default();
             return;
         }
@@ -174,6 +176,9 @@ impl Session {
             .detach();
         }
         let at = cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options);
+        self.watch
+            .seek
+            .update(cx, |s, cx| s.set_intermission(at, cx));
         if at.is_some() && options.background == "blur" {
             let id = movie.id.clone();
             let worker = cx.background_executor().clone();
@@ -448,6 +453,7 @@ impl Playback {
         let left = at - state.position;
         if left <= 0. {
             s.at = None;
+            self.seek.update(cx, |s, cx| s.set_intermission(None, cx));
             if left >= -1.
                 && self.state.position < at
                 && !state.ended
@@ -696,6 +702,9 @@ impl Session {
                                 .small(true)
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.watch.screening.at = None;
+                                    v.watch
+                                        .seek
+                                        .update(cx, |s, cx| s.set_intermission(None, cx));
                                     cx.notify();
                                 })),
                         ),

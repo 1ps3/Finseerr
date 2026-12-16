@@ -1,4 +1,5 @@
 use super::*;
+use ambient::{Edges, ZONES};
 use gpui::{Bounds, Hsla, Pixels, canvas, fill, point, size};
 
 type Rect = Bounds<Pixels>;
@@ -17,7 +18,7 @@ impl PlayerCorners {
             .min(bounds.size.width * 0.5)
             .min(bounds.size.height * 0.5);
         // Match the midpoint of a fourth-power superellipse with a cubic
-        // tangent to both edges. Extend the outside past the clip for AA.
+        // tangent to both edges. Stay inside the clip to avoid painting the shell glow twice.
         let handle = r * 0.090_943;
         let paths = [
             (bounds.origin, 1., 1.),
@@ -30,9 +31,7 @@ impl PlayerCorners {
             let mut path = gpui::PathBuilder::fill();
             path.move_to(at(r, px(0.)));
             path.cubic_bezier_to(at(px(0.), r), at(handle, px(0.)), at(px(0.), handle));
-            path.line_to(at(-px(1.), r));
-            path.line_to(at(-px(1.), -px(1.)));
-            path.line_to(at(r, -px(1.)));
+            path.line_to(at(px(0.), px(0.)));
             path.close();
             path.build().expect("finite player bounds")
         });
@@ -55,49 +54,131 @@ fn picture(b: Rect, aspect: f32) -> Rect {
     )
 }
 
-// Draw only outside the inner rectangle. No hit targets, image copies or timers.
-fn illuminate(w: &mut Window, outer: Rect, inner: Rect, colors: [Hsla; 4], shell: bool) {
-    let x = outer.left();
-    let y = outer.top();
-    let width = outer.size.width;
+fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
+    let a = a.to_rgb();
+    let b = b.to_rgb();
+    let channel = |x: f32, y: f32| x + (y - x) * amount;
+    gpui::Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: channel(a.a, b.a),
+    }
+    .into()
+}
+
+fn corner_colors([top, right, bottom, left]: Edges) -> [Hsla; 4] {
+    let last = ZONES - 1;
+    [
+        mix(left[0], top[0], 0.5),
+        mix(top[last], right[0], 0.5),
+        mix(right[last], bottom[last], 0.5),
+        mix(bottom[0], left[last], 0.5),
+    ]
+}
+
+// Each pair of edges shares one corner colour, including the exposed
+// squircle. Narrow bands approximate a two-axis gradient with native quads.
+fn illuminate(w: &mut Window, outer: Rect, inner: Rect, colors: Edges, shell: bool) {
     let (near, far) = if shell {
         (SHELL_EDGE_OPACITY, 0.13)
     } else {
         (0.93, 0.42)
     };
-    for ((left, top, width, height, angle), color) in [
-        (x, y, width, inner.top() - y, 0.),
-        (
-            inner.right(),
-            inner.top(),
-            outer.right() - inner.right(),
-            inner.size.height,
-            90.,
-        ),
-        (
-            x,
-            inner.bottom(),
-            width,
-            outer.bottom() - inner.bottom(),
-            180.,
-        ),
-        (x, inner.top(), inner.left() - x, inner.size.height, 270.),
-    ]
-    .into_iter()
-    .zip(colors)
-    {
-        if width <= px(0.) || height <= px(0.) {
+    let margins = [
+        inner.top() - outer.top(),
+        outer.right() - inner.right(),
+        outer.bottom() - inner.bottom(),
+        inner.left() - outer.left(),
+    ];
+    let corners = corner_colors(colors);
+    let mut paint = |rect: Rect, angle: f32, a: Hsla, b: Hsla| {
+        if rect.size.width > px(0.) && rect.size.height > px(0.) {
+            w.paint_quad(fill(
+                rect,
+                linear_gradient(angle, linear_color_stop(a, 0.), linear_color_stop(b, 1.)),
+            ));
+        }
+    };
+    for i in 0..4 {
+        let depth = margins[i];
+        if depth <= px(0.) {
             continue;
         }
-        let gradient = linear_gradient(
-            angle,
-            linear_color_stop(color.opacity(near), 0.),
-            linear_color_stop(color.opacity(far), 1.),
-        );
-        w.paint_quad(fill(
-            Bounds::new(point(left, top), size(width, height)),
-            gradient,
-        ));
+        let horizontal = i % 2 == 0;
+        let length = if horizontal {
+            inner.size.width
+        } else {
+            inner.size.height
+        };
+        let (start, end) = if i < 2 {
+            (i, (i + 1) % 4)
+        } else {
+            ((i + 1) % 4, i)
+        };
+        // Interpolate between the centres of adjacent picture zones, with
+        // a shared endpoint on each corner. Preserve the outward falloff.
+        let stop = |j: usize| match j {
+            0 => (px(0.), corners[start]),
+            j if j > ZONES => (length, corners[end]),
+            j => (length * ((j as f32 - 0.5) / ZONES as f32), colors[i][j - 1]),
+        };
+        let layers = (depth.as_f32().ceil() as usize).clamp(1, 12);
+        for n in 0..layers {
+            let a = depth * (n as f32 / layers as f32);
+            let b = depth * ((n + 1) as f32 / layers as f32);
+            let alpha = near + (far - near) * (n as f32 + 0.5) / layers as f32;
+            for j in 0..=ZONES {
+                let (u, first) = stop(j);
+                let (v, last) = stop(j + 1);
+                let rect = match i {
+                    0 => Bounds::new(point(inner.left() + u, inner.top() - b), size(v - u, b - a)),
+                    1 => Bounds::new(
+                        point(inner.right() + a, inner.top() + u),
+                        size(b - a, v - u),
+                    ),
+                    2 => Bounds::new(
+                        point(inner.left() + u, inner.bottom() + a),
+                        size(v - u, b - a),
+                    ),
+                    _ => Bounds::new(point(inner.left() - b, inner.top() + u), size(b - a, v - u)),
+                };
+                paint(
+                    rect,
+                    if horizontal { 90. } else { 180. },
+                    first.opacity(alpha),
+                    last.opacity(alpha),
+                );
+            }
+        }
+        if !horizontal {
+            continue;
+        }
+        // Match both edge falloffs at the outer corners. The outermost
+        // point receives less light than either straight edge.
+        for (side, corner) in [(3, start), (1, end)] {
+            let width = margins[side];
+            if width <= px(0.) {
+                continue;
+            }
+            let top = if i == 0 { outer.top() } else { inner.bottom() };
+            for n in 0..12 {
+                let u = width * (n as f32 / 12.);
+                let v = width * ((n + 1) as f32 / 12.);
+                let left = if side == 3 {
+                    inner.left() - v
+                } else {
+                    inner.right() + u
+                };
+                let fade = 1. - (1. - far / near) * (n as f32 + 0.5) / 12.;
+                paint(
+                    Bounds::new(point(left, top), size(v - u, depth)),
+                    90. * i as f32,
+                    corners[corner].opacity(near * fade),
+                    corners[corner].opacity(far * fade),
+                );
+            }
+        }
     }
 }
 
@@ -136,7 +217,7 @@ impl Playback {
         &self,
         frame: f32,
         aspect: f32,
-        colors: [Hsla; 4],
+        colors: Edges,
     ) -> impl IntoElement + use<> {
         let surface = self.surface.clone();
         let bars = self.glow == Glow::Heavy;
@@ -173,17 +254,8 @@ impl Playback {
                     illuminate(w, bounds, video, colors, true);
                     // Continue the shell lighting into the four exposed corners.
                     if let Some(edge) = corners.borrow().as_ref().filter(|c| c.bounds == video) {
-                        for (i, path) in edge.paths.iter().enumerate() {
-                            let a = colors[(i + 3) % 4];
-                            let b = colors[i];
-                            w.paint_path(
-                                path.clone(),
-                                linear_gradient(
-                                    90. * i as f32 + 45.,
-                                    linear_color_stop(a.opacity(SHELL_EDGE_OPACITY), 0.),
-                                    linear_color_stop(b.opacity(SHELL_EDGE_OPACITY), 1.),
-                                ),
-                            );
+                        for (path, color) in edge.paths.iter().zip(corner_colors(colors)) {
+                            w.paint_path(path.clone(), color.opacity(SHELL_EDGE_OPACITY));
                         }
                     }
                 }
@@ -256,4 +328,14 @@ mod tests {
             Bounds::new(point(px(210.), px(30.)), size(px(400.), px(400.)))
         );
     }
+}
+
+#[test]
+fn adjacent_edges_share_the_same_corner_even_with_opposite_hues() {
+    let top: Hsla = gpui::rgb(0x0000ff).into();
+    let side: Hsla = gpui::rgb(0xff0000).into();
+    let join = mix(top, side, 0.5).to_rgb();
+    assert_eq!(join, mix(side, top, 0.5).to_rgb());
+    assert!((join.r - 0.5).abs() < 0.001 && (join.b - 0.5).abs() < 0.001);
+    assert!(join.g < 0.001);
 }

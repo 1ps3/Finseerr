@@ -17,7 +17,6 @@ pub mod settings;
 pub struct Connection {
     pub client: Seerr,
     pub label: String,
-    key: (String, String, bool),
 }
 #[cfg(all(test, debug_assertions))]
 impl Connection {
@@ -36,7 +35,6 @@ impl Connection {
         Self {
             client,
             label: "Fixture".into(),
-            key: (url, "tester".into(), false),
         }
     }
 }
@@ -63,6 +61,11 @@ pub struct Catalog {
     pub user: Entity<HikTextInput>,
     pub password: Entity<PasswordField>,
     auth: Entity<HikSelect>,
+    stay: Entity<HikSwitch>,
+    restoring: bool,
+    unavailable: Vec<(String, u64)>,
+    vault_error: bool,
+    saving: bool,
     destination: Entity<HikSelect>,
     pub jellyfin: connect::Form,
     active_server: Entity<HikSelect>,
@@ -167,6 +170,23 @@ impl Catalog {
             }),
             password: cx.new(|cx| PasswordField::new("seerr-password", cx)),
             auth,
+            stay: cx.new(|cx| {
+                let state = SwitchState::new(false);
+                HikSwitch::new(
+                    "seerr-stay",
+                    "Stay signed in",
+                    if connect::platform_vault_supported() {
+                        state
+                    } else {
+                        state.disabled()
+                    },
+                    cx,
+                )
+            }),
+            restoring: false,
+            unavailable: vec![],
+            vault_error: false,
+            saving: false,
             destination,
         }
     }

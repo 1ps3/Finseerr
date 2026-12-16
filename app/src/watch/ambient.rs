@@ -36,8 +36,12 @@ const BAR_PROBES: usize = 16;
 /// Coarse probe steps across the maximum bar depth before binary refinement.
 const BAR_COARSE_STEPS: usize = 16;
 
-/// Subsampling grid per edge strip (24 x 4 = 96 pixels per edge, 384 total).
-const SAMPLES_ALONG: usize = 24;
+// Keep the original budget of 384 pixels, distributed across 32 zones.
+// Horizontal edges run left to right and vertical edges run top to bottom.
+pub(super) const ZONES: usize = 8;
+pub(super) type Edges = [[Hsla; ZONES]; 4];
+type Samples = [[[f32; 3]; ZONES]; 4];
+const SAMPLES_ALONG: usize = 3;
 const SAMPLES_ACROSS: usize = 4;
 
 /// Soft ambient colour ceilings so bright or neon edges yield a calm cinema wash.
@@ -45,9 +49,9 @@ const MAX_LIGHTNESS: f32 = 0.46;
 const MAX_SATURATION: f32 = 0.48;
 
 pub(super) struct Ambient {
-    current: [[f32; 3]; 4],
-    target: [[f32; 3]; 4],
-    edges: [Hsla; 4],
+    current: Samples,
+    target: Samples,
+    edges: Edges,
     last_sample: Option<Instant>,
     last_step: Option<Instant>,
 }
@@ -55,9 +59,9 @@ pub(super) struct Ambient {
 impl Default for Ambient {
     fn default() -> Self {
         Self {
-            current: [[0.; 3]; 4],
-            target: [[0.; 3]; 4],
-            edges: [black(); 4],
+            current: [[[0.; 3]; ZONES]; 4],
+            target: [[[0.; 3]; ZONES]; 4],
+            edges: [[black(); ZONES]; 4],
             last_sample: None,
             last_step: None,
         }
@@ -72,7 +76,7 @@ impl Ambient {
     }
 
     /// Current smoothed opaque edge colours in `[top, right, bottom, left]` order.
-    pub(super) fn edges(&self) -> [Hsla; 4] {
+    pub(super) fn edges(&self) -> Edges {
         self.edges
     }
 
@@ -108,69 +112,61 @@ impl Ambient {
 
         let alpha = 1. - (-dt / ADAPTATION_TAU).exp();
         for i in 0..4 {
-            let mut peak = 0.0_f32;
-            for c in 0..3 {
-                let next = self.current[i][c] + (self.target[i][c] - self.current[i][c]) * alpha;
-                let next = if self.target[i][c] == 0. && next < 0.001 {
-                    0.
+            for zone in 0..ZONES {
+                let mut peak = 0.0_f32;
+                for c in 0..3 {
+                    let next = self.current[i][zone][c]
+                        + (self.target[i][zone][c] - self.current[i][zone][c]) * alpha;
+                    let next = if self.target[i][zone][c] == 0. && next < 0.001 {
+                        0.
+                    } else {
+                        next.clamp(0., 1.)
+                    };
+                    self.current[i][zone][c] = next;
+                    peak = peak.max(next);
+                }
+                self.edges[i][zone] = if peak < 0.001 {
+                    black()
                 } else {
-                    next.clamp(0., 1.)
+                    let [r, g, b] = self.current[i][zone];
+                    let mut color = Hsla::from(Rgba { r, g, b, a: 1. });
+                    color.a = 1.;
+                    color
                 };
-                self.current[i][c] = next;
-                peak = peak.max(next);
             }
-            self.edges[i] = if peak < 0.001 {
-                black()
-            } else {
-                let [r, g, b] = self.current[i];
-                let mut color = Hsla::from(Rgba { r, g, b, a: 1. });
-                color.a = 1.;
-                color
-            };
         }
     }
 }
 
-fn sample_edges(width: usize, height: usize, pixels: &[u8]) -> [[f32; 3]; 4] {
+fn sample_edges(width: usize, height: usize, pixels: &[u8]) -> Samples {
     let (x0, y0, x1, y1) = active_bounds(width, height, pixels);
     let active_w = x1 - x0;
     let active_h = y1 - y0;
 
     let band_y = (active_h / 10).max(1);
     let band_x = (active_w / 10).max(1);
-    let margin_x = active_w / 10;
-    let margin_y = active_h / 10;
-
-    let top = sample_region(
-        pixels,
-        width,
-        (x0 + margin_x)..(x1 - margin_x),
-        y0..(y0 + band_y),
-        (SAMPLES_ALONG, SAMPLES_ACROSS),
-    );
-    let right = sample_region(
-        pixels,
-        width,
-        (x1 - band_x)..x1,
-        (y0 + margin_y)..(y1 - margin_y),
-        (SAMPLES_ACROSS, SAMPLES_ALONG),
-    );
-    let bottom = sample_region(
-        pixels,
-        width,
-        (x0 + margin_x)..(x1 - margin_x),
-        (y1 - band_y)..y1,
-        (SAMPLES_ALONG, SAMPLES_ACROSS),
-    );
-    let left = sample_region(
-        pixels,
-        width,
-        x0..(x0 + band_x),
-        (y0 + margin_y)..(y1 - margin_y),
-        (SAMPLES_ACROSS, SAMPLES_ALONG),
-    );
-
-    [top, right, bottom, left].map(soften_rgb)
+    let zone = |origin: usize, length: usize, i: usize| {
+        let start = origin + i * length / ZONES;
+        start..(origin + (i + 1) * length / ZONES).max(start + 1)
+    };
+    std::array::from_fn(|side| {
+        std::array::from_fn(|i| {
+            let xs = zone(x0, active_w, i);
+            let ys = zone(y0, active_h, i);
+            let (xs, ys) = match side {
+                0 => (xs, y0..y0 + band_y),
+                1 => (x1 - band_x..x1, ys),
+                2 => (xs, y1 - band_y..y1),
+                _ => (x0..x0 + band_x, ys),
+            };
+            let grid = if side % 2 == 0 {
+                (SAMPLES_ALONG, SAMPLES_ACROSS)
+            } else {
+                (SAMPLES_ACROSS, SAMPLES_ALONG)
+            };
+            soften_rgb(sample_region(pixels, width, xs, ys, grid))
+        })
+    })
 }
 
 fn active_bounds(width: usize, height: usize, pixels: &[u8]) -> (usize, usize, usize, usize) {
@@ -405,10 +401,34 @@ mod tests {
     }
 
     #[test]
+    fn zones_follow_the_picture_in_screen_order_inside_black_bars() {
+        let (w, h) = (160, 100);
+        let mut frame = solid_bgra(w, h, [0, 0, 0, 255]);
+        for (xs, ys, color) in [
+            (0..80, 12..50, [255, 0, 0, 255]),
+            (80..160, 12..50, [0, 0, 255, 255]),
+            (0..80, 50..88, [0, 255, 0, 255]),
+            (80..160, 50..88, [0, 255, 255, 255]),
+        ] {
+            fill_rect(&mut frame, w, xs, ys, color);
+        }
+        let mut ambient = Ambient::default();
+        settle(&mut ambient, w, h, &frame, Instant::now());
+        let [top, right, bottom, left] = ambient.edges();
+        assert!(top[0].to_rgb().b > top[0].to_rgb().r + 0.2);
+        assert!(top[ZONES - 1].to_rgb().r > top[ZONES - 1].to_rgb().b + 0.2);
+        assert_eq!(top[0], left[0]);
+        assert_eq!(top[ZONES - 1], right[0]);
+        assert_eq!(bottom[0], left[ZONES - 1]);
+        assert_eq!(bottom[ZONES - 1], right[ZONES - 1]);
+        assert_ne!(bottom[0], bottom[ZONES - 1]);
+    }
+
+    #[test]
     fn default_edges_are_opaque_black() {
         let ambient = Ambient::default();
-        assert_eq!(ambient.edges(), [black(); 4]);
-        for edge in ambient.edges() {
+        assert_eq!(ambient.edges(), [[black(); ZONES]; 4]);
+        for edge in ambient.edges().into_iter().flatten() {
             assert_eq!(edge.a, 1.);
             assert_eq!(edge.l, 0.);
         }
@@ -427,7 +447,7 @@ mod tests {
 
         let mut ambient = Ambient::default();
         let t = settle(&mut ambient, w, h, &frame, Instant::now());
-        let [top, right, bottom, left] = ambient.edges();
+        let [top, right, bottom, left] = ambient.edges().map(|edge| edge[ZONES / 2]);
 
         for edge in [top, right, bottom, left] {
             assert_eq!(edge.a, 1.);
@@ -449,7 +469,7 @@ mod tests {
 
         let white = solid_bgra(w, h, [255, 255, 255, 255]);
         settle(&mut ambient, w, h, &white, t);
-        for edge in ambient.edges() {
+        for edge in ambient.edges().into_iter().flatten() {
             assert_eq!(edge.a, 1.);
             assert!(edge.s < 0.01);
             assert!(edge.l > 0.35 && edge.l <= MAX_LIGHTNESS + 0.001);
@@ -468,7 +488,7 @@ mod tests {
 
         // First valid frame starts adapting from black without snapping.
         ambient.update_at(w, h, &red, t0);
-        let first = ambient.edges()[0];
+        let first = ambient.edges()[0][ZONES / 2];
         assert_eq!(first.a, 1.);
         assert!(first.l > 0.02 && first.l < 0.20);
         assert!(first.to_rgb().r > first.to_rgb().b);
@@ -476,23 +496,23 @@ mod tests {
         // Within the throttle interval, a new frame is not sampled yet while
         // temporal smoothing keeps easing toward the previous red target.
         ambient.update_at(w, h, &blue, t0 + Duration::from_millis(20));
-        let throttled = ambient.edges()[0];
+        let throttled = ambient.edges()[0][ZONES / 2];
         assert!(throttled.to_rgb().r > first.to_rgb().r);
         assert!(throttled.to_rgb().r > throttled.to_rgb().b);
 
         // Once the sample interval elapses, blue is sampled and blended smoothly.
         ambient.update_at(w, h, &blue, t0 + SAMPLE_INTERVAL);
-        let mid = ambient.edges()[0];
+        let mid = ambient.edges()[0][ZONES / 2];
         assert!(mid.to_rgb().b > throttled.to_rgb().b + 0.04);
         assert!(mid.to_rgb().r > mid.to_rgb().b);
 
         let t = settle(&mut ambient, w, h, &blue, t0 + SAMPLE_INTERVAL * 2);
-        let settled = ambient.edges()[0];
+        let settled = ambient.edges()[0][ZONES / 2];
         assert!(settled.to_rgb().b > settled.to_rgb().r + 0.25);
 
         // Fading to black returns cleanly to exact opaque black.
         settle(&mut ambient, w, h, &dark, t);
-        assert_eq!(ambient.edges(), [black(); 4]);
+        assert_eq!(ambient.edges(), [[black(); ZONES]; 4]);
     }
 
     #[test]
@@ -508,7 +528,7 @@ mod tests {
 
         let mut ambient = Ambient::default();
         settle(&mut ambient, w, h, &letterboxed, t0);
-        let [top, _, bottom, _] = ambient.edges();
+        let [top, _, bottom, _] = ambient.edges().map(|edge| edge[ZONES / 2]);
         assert!(top.l > 0.2 && top.to_rgb().r > top.to_rgb().b + 0.2);
         assert!(bottom.l > 0.2 && bottom.to_rgb().b > bottom.to_rgb().r + 0.2);
 
@@ -520,7 +540,7 @@ mod tests {
 
         let mut ambient = Ambient::default();
         settle(&mut ambient, w, h, &pillarboxed, t0);
-        let [_, right, _, left] = ambient.edges();
+        let [_, right, _, left] = ambient.edges().map(|edge| edge[ZONES / 2]);
         assert!(left.l > 0.2 && left.to_rgb().g > left.to_rgb().r + 0.2);
         assert!(right.l > 0.2 && right.to_rgb().r > right.to_rgb().g + 0.2);
 
@@ -530,7 +550,7 @@ mod tests {
 
         let mut ambient = Ambient::default();
         settle(&mut ambient, w, h, &night_sky, t0);
-        let [top, _, bottom, _] = ambient.edges();
+        let [top, _, bottom, _] = ambient.edges().map(|edge| edge[ZONES / 2]);
         assert_eq!(top, black());
         assert!(bottom.l > 0.2 && bottom.to_rgb().r > bottom.to_rgb().b + 0.2);
 
@@ -538,7 +558,7 @@ mod tests {
         let dark = solid_bgra(w, h, [0, 0, 0, 255]);
         let mut ambient = Ambient::default();
         settle(&mut ambient, w, h, &dark, t0);
-        assert_eq!(ambient.edges(), [black(); 4]);
+        assert_eq!(ambient.edges(), [[black(); ZONES]; 4]);
     }
 
     #[test]
@@ -549,10 +569,10 @@ mod tests {
         ambient.update(10, 0, &[]);
         ambient.update(10, 10, &[255; 100]);
         ambient.update(u32::MAX, u32::MAX, &[255; 16]);
-        assert_eq!(ambient.edges(), [black(); 4]);
+        assert_eq!(ambient.edges(), [[black(); ZONES]; 4]);
 
         ambient.update(1, 1, &[0, 255, 0, 255]);
-        for edge in ambient.edges() {
+        for edge in ambient.edges().into_iter().flatten() {
             assert_eq!(edge.a, 1.);
             assert!(edge.l > 0.02);
             let rgb = edge.to_rgb();

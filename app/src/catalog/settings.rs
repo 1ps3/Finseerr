@@ -1,6 +1,7 @@
 //! Account management stays in the native sheet so browsing survives cancellation.
 use super::*;
 use crate::jellyfin::Pairing;
+use crate::seerr::saved;
 
 const SEERR: &str = "connections";
 const JELLYFIN: &str = "jellyfin";
@@ -70,7 +71,7 @@ fn sign_in(id: &'static str, jellyfin: bool, cx: &mut Context<Session>) -> Setti
         let owner = owner.clone();
         let submit = cx.focus_handle().tab_stop(true);
         let quick = cx.focus_handle().tab_stop(true);
-        let ring = std::iter::once(submit.clone()).chain(jellyfin.then(|| quick.clone()));
+        let ring = [submit.clone(), quick.clone()];
         SettingsControl::custom(ring, move |_, cx| {
             let mut content = div()
                 .flex()
@@ -135,8 +136,30 @@ fn sign_in(id: &'static str, jellyfin: bool, cx: &mut Context<Session>) -> Setti
                         Session::connect_seerr,
                     )
                     .variant(ButtonVariant::PrimaryCta)
-                    .disabled(v.busy),
+                    .disabled(v.busy || v.catalog.restoring || v.catalog.saving),
                 );
+                if v.catalog.restoring {
+                    content = content.child("Restoring Seerr…");
+                } else if v.catalog.vault_error {
+                    content = content
+                        .child("Could not access saved sessions. Check your credential store.");
+                } else if !v.catalog.unavailable.is_empty() {
+                    content = content
+                        .child(format!(
+                            "{} saved session(s) unavailable. Check the server or sign in again.",
+                            v.catalog.unavailable.len()
+                        ))
+                        .child(
+                            action(
+                                "seerr-forget-offline",
+                                "Forget unavailable sessions",
+                                &quick,
+                                &owner,
+                                Session::forget_unavailable_seerr,
+                            )
+                            .disabled(v.busy || v.catalog.saving),
+                        );
+                }
             }
             if !v.catalog.message.is_empty() {
                 content = content.child(v.catalog.message.clone());
@@ -365,6 +388,7 @@ pub fn jellyfin_settings(
 pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsCategory {
     let owner = cx.weak_entity();
     let select = catalog.active_server.clone();
+    let stay = catalog.stay.clone();
     SettingsCategory::new(SEERR, "Seerr")
         .row(field("seerr-url", "Server address", &catalog.address).initial_focus())
         .row(field("seerr-method", "Sign in with", &catalog.auth))
@@ -375,6 +399,15 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
             Session::connect_seerr,
             cx,
         ))
+        .row(
+            SettingsRow::new("seerr-stay", "Stay signed in", move |_, _, cx| {
+                SettingsControl::focusable(stay.clone(), cx)
+            })
+            .description(format!(
+                "Save this session in {}. Disconnect to forget it. Passwords are never saved.",
+                connect::platform_vault_name()
+            )),
+        )
         .row(sign_in("seerr-login", false, cx))
         .row(
             SettingsRow::new("seerr-servers", "Active account", move |_, _, cx| {
@@ -407,7 +440,7 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
                                 &owner,
                                 Session::disconnect_seerr,
                             )
-                            .disabled(v.busy || !v.can_manage_accounts()),
+                            .disabled(v.busy || v.catalog.saving || !v.can_manage_accounts()),
                         )
                     },
                 )
@@ -447,6 +480,7 @@ impl Session {
         self.catalog.clear_secret(cx);
         self.catalog.jellyfin.pair = None;
         self.catalog.jellyfin.reset_stay_signed_in(cx);
+        self.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
         self.catalog.message.clear();
         if panel == Some(SEERR) {
             self.sync_seerr_accounts(w, cx);
@@ -596,13 +630,89 @@ impl Session {
         self.forget_remembered_address(selected.value.to_string(), true, w, cx);
     }
 
+    fn forget_unavailable_seerr(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.catalog.saving || self.catalog.unavailable.is_empty() {
+            return;
+        }
+        self.catalog.saving = true;
+        let vault = self.auth.store.vault();
+        let unavailable = self.catalog.unavailable.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { saved::forget_unavailable(vault.as_ref(), &unavailable) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.catalog.saving = false;
+                if result.is_ok() {
+                    v.catalog.unavailable.clear();
+                }
+                v.catalog.vault_error = result.is_err();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn restore_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.auth.store.vault_supported() {
+            return;
+        }
+        self.catalog.restoring = true;
+        let vault = self.auth.store.vault();
+        let task = cx
+            .background_executor()
+            .spawn(async move { saved::restore(vault.as_ref()) });
+        cx.spawn_in(w, async move |this, cx| {
+            let restored = task.await;
+            let _ = cx.update(|w, cx| {
+                this.update(cx, |v, cx| {
+                    v.catalog.restoring = false;
+                    if v.quitting {
+                        return;
+                    }
+                    v.catalog.vault_error = restored.vault_error;
+                    v.catalog.unavailable = restored.unavailable;
+                    for (client, username) in restored.accounts {
+                        let label = format!("{}  ·  {}", client.name, username);
+                        v.catalog.connections.push(Connection { client, label });
+                    }
+                    if !v.catalog.connections.is_empty() {
+                        v.sync_seerr_accounts(w, cx);
+                        v.refresh_alerts(cx);
+                        v.discovery.invalidate(cx);
+                        if v.catalog.panel.is_some() {
+                            v.catalog.changed = true;
+                        } else if v.page == PageId::Discovery {
+                            v.return_discovery(w, cx);
+                        } else if v.page == PageId::Details {
+                            v.reload_detail(w, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
     fn sync_seerr_accounts(&self, w: &mut Window, cx: &mut Context<Self>) {
         let options = self
             .catalog
             .connections
             .iter()
             .enumerate()
-            .map(|(i, c)| SelectItem::new(i.to_string(), c.label.clone()))
+            .map(|(i, c)| {
+                SelectItem::new(
+                    i.to_string(),
+                    if c.client.saved {
+                        format!("{} · Saved", c.label)
+                    } else {
+                        c.label.clone()
+                    },
+                )
+            })
             .collect();
         self.catalog.active_server.update(cx, |select, cx| {
             select
@@ -614,7 +724,7 @@ impl Session {
     }
 
     pub(super) fn select_account(&mut self, cx: &mut Context<Self>) {
-        if !self.can_manage_accounts() || self.catalog.panel != Some(SEERR) {
+        if self.catalog.saving || !self.can_manage_accounts() || self.catalog.panel != Some(SEERR) {
             return;
         }
         if let Some(i) = self
@@ -634,10 +744,39 @@ impl Session {
     }
 
     fn disconnect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.catalog.current().is_none() || !self.can_manage_accounts() {
+        if self.busy
+            || self.catalog.saving
+            || self.catalog.current().is_none()
+            || !self.can_manage_accounts()
+        {
             return;
         }
         let i = self.catalog.active;
+        let client = self.catalog.connections[i].client.clone();
+        if client.saved {
+            let vault = self.auth.store.vault();
+            self.catalog.saving = true;
+            let task = cx
+                .background_executor()
+                .spawn(async move { saved::update(vault.as_ref(), &client, None) });
+            cx.spawn_in(w, async move |this,cx| {
+                let result = task.await;
+                let _ = cx.update(|w,cx| this.update(cx, |v,cx| {
+                    v.catalog.saving = false;
+                    if result.is_err() {
+                        v.settings_notice("Could not remove the saved Seerr session. Unlock your credential store and retry.",cx);
+                    } else {
+                        v.remove_seerr(i,w,cx);
+                    }
+                }));
+            }).detach();
+            cx.notify();
+        } else {
+            self.remove_seerr(i, w, cx);
+        }
+    }
+
+    fn remove_seerr(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let removed = self.catalog.connections.remove(i);
         self.refresh_alerts(cx);
         self.catalog.sent = self
@@ -659,7 +798,12 @@ impl Session {
     }
 
     pub fn connect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || !self.can_manage_accounts() || self.catalog.panel != Some(SEERR) {
+        if self.busy
+            || self.catalog.restoring
+            || self.catalog.saving
+            || !self.can_manage_accounts()
+            || self.catalog.panel != Some(SEERR)
+        {
             return;
         }
         let form = &self.catalog;
@@ -682,7 +826,8 @@ impl Session {
             self.settings_notice("Enter the Seerr address, account and password.", cx);
             return;
         }
-        let key = (address.clone(), username.clone(), local);
+        let stay = form.stay.read(cx).value();
+        let form_user = username.clone();
         let generation = form.generation;
         self.settings_notice("Connecting…", cx);
         self.run(
@@ -702,38 +847,96 @@ impl Session {
                     Ok(client) => client,
                     Err(message) => return v.settings_notice(message, cx),
                 };
-                let label = format!("{}  ·  {}", client.name, key.1);
-                let idx = v
-                    .catalog
-                    .connections
-                    .iter()
-                    .position(|c| c.key == key)
-                    .unwrap_or(v.catalog.connections.len());
-                let entry = Connection { client, label, key };
-                v.details.forget_catalog_history(cx);
-                if idx == v.catalog.connections.len() {
-                    v.catalog.connections.push(entry);
-                } else {
-                    let old = std::mem::replace(&mut v.catalog.connections[idx], entry);
-                    cx.background_executor()
-                        .spawn(async move { old.client.logout() })
-                        .detach();
+                let username = form_user;
+                let existing = v.catalog.connections.iter().position(|c| c.client.same_account(&client));
+                let needs_update = stay || v.catalog.vault_error || v.catalog.unavailable.contains(&client.account_key()) || existing.is_some_and(|i| v.catalog.connections[i].client.saved);
+                if !needs_update {
+                    v.accept_seerr(client,username,false,w,cx);
+                    return;
                 }
-                v.catalog.active = idx;
-                v.refresh_alerts(cx);
-                v.catalog.changed = true;
-                v.sync_seerr_accounts(w, cx);
-                for field in [&v.catalog.address, &v.catalog.user] {
-                    field.update(cx, |s, cx| s.set_text("", cx));
-                }
-                v.settings_notice("Connected to Seerr.", cx);
-                if matches!(v.page, PageId::Details | PageId::Discovery) {
-                    v.settings.update(cx, |sheet, cx| sheet.close(w, cx));
-                } else {
-                    w.focus(&v.catalog.address.focus_handle(cx), cx);
-                }
+                let vault = v.auth.store.vault();
+                let mut client = client;
+                v.catalog.saving = true;
+                let task = cx.background_executor().spawn(async move {
+                    let result = saved::update(vault.as_ref(),&client,stay.then_some(username.as_str()));
+                    client.saved = result.is_ok() && stay;
+                    (client,username,result)
+                });
+                cx.spawn_in(w, async move |this,cx| {
+                    let (client,username,result) = task.await;
+                    let _ = cx.update(|w,cx| this.update(cx, |v,cx| {
+                        v.catalog.saving = false;
+                        v.catalog.vault_error = result.is_err();
+                        if result.is_ok() {
+                            let account = client.account_key();
+                            v.catalog.unavailable.retain(|k| k != &account);
+                        } else if let Some(i) = existing && v.catalog.connections[i].client.saved {
+                            if !v.catalog.connections[i].client.same_session(&client) {
+                                cx.background_executor().spawn(async move {client.logout()}).detach();
+                            }
+                            v.settings_notice("Could not change the saved session. Your previous connection is still active.", cx);
+                            return;
+                        }
+                        v.accept_seerr(client,username,result.is_err(),w,cx);
+                    }));
+                }).detach();
             },
         );
+    }
+
+    fn accept_seerr(
+        &mut self,
+        client: Seerr,
+        username: String,
+        failed: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("{}  ·  {}", client.name, username);
+        let idx = self
+            .catalog
+            .connections
+            .iter()
+            .position(|c| c.client.same_account(&client))
+            .unwrap_or(self.catalog.connections.len());
+        let entry = Connection { client, label };
+        self.details.forget_catalog_history(cx);
+        if idx == self.catalog.connections.len() {
+            self.catalog.connections.push(entry);
+        } else {
+            let old = std::mem::replace(&mut self.catalog.connections[idx], entry);
+            if !old
+                .client
+                .same_session(&self.catalog.connections[idx].client)
+            {
+                cx.background_executor()
+                    .spawn(async move { old.client.logout() })
+                    .detach();
+            }
+        }
+        self.catalog.active = idx;
+        self.refresh_alerts(cx);
+        self.catalog.changed = true;
+        self.sync_seerr_accounts(w, cx);
+        for field in [&self.catalog.address, &self.catalog.user] {
+            field.update(cx, |s, cx| s.set_text("", cx));
+        }
+
+        self.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
+        if self.catalog.panel != Some(SEERR) {
+            cx.notify();
+            return;
+        }
+        if failed {
+            self.settings_notice("Connected for now. Could not update saved Seerr sessions. Check your credential store.",cx);
+            return;
+        }
+        self.settings_notice("Connected to Seerr.", cx);
+        if matches!(self.page, PageId::Details | PageId::Discovery) {
+            self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
+        } else {
+            w.focus(&self.catalog.address.focus_handle(cx), cx);
+        }
     }
 
     fn quick_connect_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -805,4 +1008,69 @@ impl Session {
             None => Server::login(&address, &username, &password).map(Some),
         });
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn seerr_settings_remember_restore_and_disconnect(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    let (url, server) = crate::seerr::tests::mock(vec![
+        (200, "", json!({"initialized":true})),
+        (
+            200,
+            "Set-Cookie: connect.sid=s%3Asample\r\n",
+            json!({"id":1}),
+        ),
+        (200, "", json!({"id":1})),
+        (200, "", json!({"initialized":true})),
+        (200, "", json!({"id":1})),
+        (200, "", json!({})),
+    ]);
+    let (view, cx) = crate::tests::setup(cx);
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.connection_panel_changed(Some(SEERR), w, cx);
+            assert!(!v.catalog.stay.read(cx).value());
+            v.catalog.stay.update(cx, |s, cx| s.set_value(true, cx));
+            v.catalog.address.update(cx, |s, cx| s.set_text(url, cx));
+            v.catalog.user.update(cx, |s, cx| s.set_text("demo", cx));
+            v.catalog
+                .password
+                .update(cx, |s, cx| s.set_text("disposable", cx));
+            v.connect_seerr(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.catalog.current().unwrap().client.saved);
+            assert!(v.catalog.password.read(cx).text().is_empty());
+            v.catalog.connections.clear();
+            v.restore_seerr(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert!(v.catalog.current().unwrap().client.saved);
+            v.disconnect_seerr(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.catalog.connections.is_empty());
+            assert!(
+                v.auth
+                    .store
+                    .vault()
+                    .load_token(&connect::vault::VaultKey::Seerr)
+                    .unwrap()
+                    .is_none()
+            );
+        })
+    });
+    assert!(server.join().unwrap()[5].0.contains("auth/logout"));
 }

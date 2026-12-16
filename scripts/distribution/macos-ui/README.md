@@ -307,3 +307,47 @@ with a disposable password, including Command-V, keyboard activation of
 the eye, switching apps, and cancelling Settings. Confirm VoiceOver never
 reads the password. To roll back, rebuild 6c5cb65. That build shows
 passwords as typed. No saved account migration is needed.
+
+## Local changes after 98c07c3 · 16 December 2026
+
+- Settings → Seerr has an opt-in **Stay signed in** switch for each login.
+  The OS credential store holds the original server address, account ID,
+  username and signed session cookie. Startup obtains fresh CSRF values and
+  checks the account with Seerr before enabling it. The most recently saved
+  account is tried first. Disconnect removes that saved login. If the server
+  is unavailable, retry on the next launch or use **Forget unavailable
+  sessions** to remove the unavailable logins locally.
+- The Ticket Book remains local to this device and filters by connected
+  Jellyfin server and user IDs. Sign back into the same Jellyfin account to
+  see its tickets. Seerr has no role in awarding or filtering tickets.
+  The 90% rule is unchanged. Each checkpoint now writes an atomic primary
+  file and a recovery copy in the tickets directory. Quit drains outstanding
+  writes. Older standard backgrounds are softened in memory. Missing artwork
+  falls back to a plain ticket with the original text and serial number.
+- The amber timeline marker shows a scheduled ice cream break and clears
+  when the player crosses or skips it. The ambient light samples eight zones
+  on each edge of the active picture, ignoring paired black bars. Adjacent
+  edges share their corner colours. The existing sampling cadence, pixel
+  budget and temporal smoothing remain unchanged.
+
+Apple Silicon checks included 340 active tests, strict Clippy and formatting.
+A disposable Seerr server and memory vault covered sign-in, restart,
+account mismatch, outages, expired sessions and disconnect. A native
+synthetic frame verified the changing colours across the top of the window
+and the break marker. The separate nine-ticket preview preloads its plates
+for the first frame. The app decodes them in the background. Test a live
+account, Keychain access across app upgrades, and Windows separately.
+
+To roll back, disconnect saved Seerr accounts and forget any unavailable
+sessions before quitting. Back up the tickets directory under
+`~/Library/Application Support/com.1ps3.finseerr/` and reopen a build of
+98c07c3. That version still reads the primary ledger and existing PNG files.
+It ignores the recovery copy. Preserve both copies if recovering a damaged
+ledger. The preview app uses a different bundle ID and contains no real
+accounts. No HIK changes or public release are required.
+
+The local Apple Silicon app and DMG passed ad-hoc signature and checksum
+checks. Four additional tests passed with the packaged playback libraries
+and a local fixture, covering intro audio, streaming, episode resume and
+advancement, and subtitle selection. The live trailer and public Windows
+updater tests were skipped.

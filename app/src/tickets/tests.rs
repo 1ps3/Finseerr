@@ -62,7 +62,11 @@ fn persisted_resume_preserves_edition_and_repeat_has_a_distinct_serial() {
         assert!(!book.ledger.issued[1].cinema);
     }
     assert_eq!(read_ledger(&dir).unwrap().issued.len(), 2);
+    fs::write(dir.join("book-v1.json"), b"{").unwrap();
+    assert_eq!(read_ledger(&dir).unwrap().issued.len(), 2);
     fs::remove_file(dir.join("book-v1.json")).unwrap();
+    assert_eq!(read_ledger(&dir).unwrap().issued.len(), 2);
+    fs::remove_file(dir.join("book-v1.backup")).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 #[test]
@@ -79,4 +83,26 @@ fn invalid_local_records_are_preserved() {
     assert_eq!(fs::read(&file).unwrap(), b"bad");
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn quitting_immediately_after_an_award_flushes_and_restores_the_stub() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(Some(dir.path().to_owned()));
+    book.start("server:user", &film(), false, "1080p".into(), None);
+    assert_eq!(watch(&mut book, 0, 90), 1);
+    book.finish_writes().unwrap().join().unwrap();
+    let reopened = Book::open(Some(dir.path().to_owned()));
+    assert_eq!(reopened.ledger.issued.len(), 1);
+    let ticket = &reopened.ledger.issued[0];
+    assert_eq!(ticket.account, "server:user");
+    assert_eq!(ticket.title, "The Last Tram");
+    // Test mode skips artwork generation. A missing cache file still renders
+    // a complete background from the ticket without rewriting the collection.
+    let image = plate::load(
+        &plate::path(dir.path(), ticket.serial),
+        ticket.serial,
+        ticket.cinema,
+    );
+    assert_eq!(image.size(0).width.0, 1440);
 }

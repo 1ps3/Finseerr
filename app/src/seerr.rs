@@ -12,12 +12,14 @@ use std::{collections::HashMap, io::Read, time::Duration};
 
 pub mod discovery;
 pub mod profiles;
+pub(crate) mod saved;
 
 const INVALID: &str = "Unexpected Seerr response. Check the server address.";
 
 #[derive(Clone)]
 pub struct Seerr {
     user_id: u64,
+    pub(crate) saved: bool,
     permissions: u64,
     pub(crate) rating_scope: uuid::Uuid,
     pub name: String,
@@ -151,6 +153,18 @@ fn cookie<'a>(headers: &'a HeaderMap, key: &str, https: bool) -> Result<Option<&
     Ok(None)
 }
 
+enum SignIn<'a> {
+    Password {
+        username: &'a str,
+        password: &'a str,
+        local: bool,
+    },
+    Resume {
+        sid: &'a str,
+        user_id: u64,
+    },
+}
+
 impl Seerr {
     pub fn login(
         address: &str,
@@ -158,11 +172,22 @@ impl Seerr {
         password: &str,
         local: bool,
     ) -> Result<Self, String> {
-        let base = server_base(address).map_err(|error| error.replace("Jellyfin", "Seerr"))?;
         let username = username.trim();
         if username.is_empty() || password.is_empty() {
             return Err("Enter your Seerr sign-in details.".into());
         }
+        Self::connect(
+            address,
+            SignIn::Password {
+                username,
+                password,
+                local,
+            },
+        )
+    }
+
+    fn connect(address: &str, sign_in: SignIn<'_>) -> Result<Self, String> {
+        let base = server_base(address).map_err(|error| error.replace("Jellyfin", "Seerr"))?;
         // Distinct ports and reverse-proxy prefixes can point to different servers.
         let name = base.as_str().trim_end_matches('/').to_owned();
         let client = Client::builder()
@@ -189,34 +214,44 @@ impl Seerr {
             Some(false) => return Err("Finish setting up Seerr before connecting.".into()),
             None => return Err(INVALID.into()),
         }
-        let (path, body) = if local {
-            (
-                "api/v1/auth/local",
-                json!({"email": username, "password": password}),
-            )
-        } else {
-            (
-                "api/v1/auth/jellyfin",
-                json!({"username": username, "password": password}),
-            )
+        let (sid, id) = match sign_in {
+            SignIn::Resume { sid, user_id } => (sid.to_owned(), user_id),
+            SignIn::Password {
+                username,
+                password,
+                local,
+            } => {
+                let (path, body) = if local {
+                    (
+                        "api/v1/auth/local",
+                        json!({"email": username, "password": password}),
+                    )
+                } else {
+                    (
+                        "api/v1/auth/jellyfin",
+                        json!({"username": username, "password": password}),
+                    )
+                };
+                let mut login = client.post(endpoint(&base, path)).json(&body);
+                if let Some(token) = &xsrf {
+                    login = login
+                        .header(COOKIE, sensitive(&csrf)?)
+                        .header("X-XSRF-TOKEN", token);
+                }
+                let response = send(login)?;
+                let sid = cookie(response.headers(), "connect.sid", https)?
+                    .ok_or("Seerr did not return a session. Check your sign-in method.")?;
+                (sid.to_owned(), id(&data(response)?).ok_or(INVALID)?)
+            }
         };
-        let mut login = client.post(endpoint(&base, path)).json(&body);
-        if let Some(token) = &xsrf {
-            login = login
-                .header(COOKIE, sensitive(&csrf)?)
-                .header("X-XSRF-TOKEN", token);
-        }
-        let response = send(login)?;
-        let sid = cookie(response.headers(), "connect.sid", https)?
-            .ok_or("Seerr did not return a session. Check your sign-in method.")?;
         let mut session = format!("connect.sid={sid}");
         if xsrf.is_some() {
             session.push_str("; ");
             session.push_str(&csrf);
         }
-        let id = id(&data(response)?).ok_or(INVALID)?;
         let mut server = Self {
             user_id: id,
+            saved: matches!(sign_in, SignIn::Resume { .. }),
             permissions: 0,
             rating_scope: uuid::Uuid::new_v4(),
             base,
@@ -232,6 +267,20 @@ impl Seerr {
         }
         server.permissions = me["permissions"].as_u64().unwrap_or(0);
         Ok(server)
+    }
+
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.same_account(other)
+            && self.cookie.as_bytes().split(|b| *b == b';').next()
+                == other.cookie.as_bytes().split(|b| *b == b';').next()
+    }
+
+    pub(crate) fn account_key(&self) -> (String, u64) {
+        (self.name.clone(), self.user_id)
+    }
+
+    pub(crate) fn same_account(&self, other: &Self) -> bool {
+        self.base == other.base && self.user_id == other.user_id
     }
 
     pub(crate) fn recent_requests(&self) -> Result<Vec<(u64, u8)>, String> {

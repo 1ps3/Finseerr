@@ -166,15 +166,10 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
 
 fn attach(view: &Entity<Session>, cx: &mut VisualTestContext, url: &str, label: &str) {
     let client = Seerr::login(url, "tester", "test", false).unwrap();
-    let url = url.to_owned();
     let label = label.to_owned();
     cx.update(|_, app| {
         view.update(app, |v, _| {
-            v.catalog.connections.push(Connection {
-                client,
-                label,
-                key: (url, "tester".into(), false),
-            });
+            v.catalog.connections.push(Connection { client, label });
         })
     });
 }

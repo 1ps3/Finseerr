@@ -140,8 +140,8 @@ fn profile() -> Option<PathBuf> {
     Some(root.join(ID.product).join("tickets"))
 }
 
-fn read_ledger(dir: &Path) -> io::Result<Ledger> {
-    match fs::read(dir.join("book-v1.json")) {
+fn read_copy(path: &Path) -> io::Result<Ledger> {
+    match fs::read(path) {
         Ok(bytes) => {
             let book: Ledger = serde_json::from_slice(&bytes)?;
             if book
@@ -158,18 +158,36 @@ fn read_ledger(dir: &Path) -> io::Result<Ledger> {
             }
             Ok(book)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Ledger::default()),
         Err(e) => Err(e),
     }
 }
+fn read_ledger(dir: &Path) -> io::Result<Ledger> {
+    match read_copy(&dir.join("book-v1.json")) {
+        Ok(book) => Ok(book),
+        Err(primary) => match read_copy(&dir.join("book-v1.backup")) {
+            Ok(book) => Ok(book),
+            Err(backup)
+                if primary.kind() == io::ErrorKind::NotFound
+                    && backup.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(Ledger::default())
+            }
+            Err(_) => Err(primary),
+        },
+    }
+}
+
 fn save_ledger(dir: &Path, book: &Ledger) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let temp = dir.join("book-v1.tmp");
-    let mut file = fs::File::create(&temp)?;
-    serde_json::to_writer(&mut file, book)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temp, dir.join("book-v1.json"))
+    // Commit the primary first. A failed mirror write must never replace the
+    // last good backup with a truncated file.
+    for name in ["book-v1.json", "book-v1.backup"] {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(file.as_file_mut(), book)?;
+        file.as_file().sync_all()?;
+        file.persist(dir.join(name))?;
+    }
+    Ok(())
 }
 impl Book {
     pub(crate) fn new() -> Self {
@@ -282,6 +300,11 @@ impl Book {
         awarded
     }
 
+    pub(crate) fn finish_writes(&mut self) -> Option<JoinHandle<()>> {
+        self.stop();
+        self.writer.take()
+    }
+
     pub(crate) fn stop(&mut self) {
         if self.active.as_ref().is_some_and(|s| s.dirty) {
             self.save(None);
@@ -334,8 +357,7 @@ impl Book {
 }
 impl Drop for Book {
     fn drop(&mut self) {
-        self.stop();
-        if let Some(job) = self.writer.take() {
+        if let Some(job) = self.finish_writes() {
             let _ = job.join();
         }
     }

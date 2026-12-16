@@ -306,9 +306,12 @@ impl Session {
                 view.auth.unsaved_servers(view.library.servers())
             };
             let mut stops = std::mem::take(&mut view.pending_stops);
-            view.tickets.stop();
+            let tickets = view.tickets.finish_writes();
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
+                if let Some(writer) = tickets {
+                    let _ = writer.join();
+                }
                 for finish in stops {
                     finish.finish();
                 }
@@ -363,6 +366,7 @@ impl Session {
             hide_override: None,
         };
         session.begin_startup_auth(window, cx);
+        session.restore_seerr(window, cx);
         session.start_update_check(cx);
         session
     }
@@ -427,7 +431,7 @@ impl Session {
         // request here, before control passes to the platform.
         #[cfg(test)]
         self.quit_requests.set(self.quit_requests.get() + 1);
-        if self.ready_to_quit || self.library.is_empty() {
+        if self.ready_to_quit {
             self.auth.cancel_pending();
             return true;
         }
@@ -435,11 +439,11 @@ impl Session {
             return false;
         }
         self.auth.cancel_pending();
-        self.tickets.stop();
+        let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
         let servers = self.auth.unsaved_servers(self.library.servers());
-        if stops.is_empty() && servers.is_empty() {
+        if tickets.is_none() && stops.is_empty() && servers.is_empty() {
             self.ready_to_quit = true;
             return true;
         }
@@ -447,6 +451,9 @@ impl Session {
         self.quitting_flag.set(true);
         self.epoch += 1;
         let cleanup = cx.background_executor().spawn(async move {
+            if let Some(writer) = tickets {
+                let _ = writer.join();
+            }
             for finish in stops {
                 finish.finish();
             }

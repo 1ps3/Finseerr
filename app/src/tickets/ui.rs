@@ -5,6 +5,53 @@ use std::collections::HashMap;
 const WHITE: u32 = 0xfff0cc;
 const GOLD: u32 = 0xe7c78c;
 
+// Decode off the UI thread. A missing plate can be rebuilt from the ledger
+// without replacing either the original file or the ticket itself.
+#[derive(gpui::IntoElement)]
+struct TicketPlate {
+    path: PathBuf,
+    serial: usize,
+    cinema: bool,
+}
+
+impl RenderOnce for TicketPlate {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let image = window.use_keyed_state(
+            ("ticket-art", self.serial),
+            cx,
+            |window, cx: &mut Context<Option<Arc<gpui::RenderImage>>>| {
+                let work = cx
+                    .background_executor()
+                    .spawn(async move { plate::load(&self.path, self.serial, self.cinema) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let image = work.await;
+                    let _ = cx.update(|window, cx| {
+                        let _ = this.update(cx, |slot, cx| {
+                            *slot = Some(image);
+                            cx.notify();
+                        });
+                        window.refresh();
+                    });
+                })
+                .detach();
+                cx.on_release(|slot, cx| {
+                    if let Some(art) = slot.take() {
+                        cx.drop_image(art, None);
+                    }
+                })
+                .detach();
+                None
+            },
+        );
+        div()
+            .absolute()
+            .inset_0()
+            .when_some(image.read(cx).as_ref(), |el, art| {
+                el.child(img(art.clone()).size_full())
+            })
+    }
+}
+
 impl Ticket {
     fn caption(&self) -> String {
         format!(
@@ -179,7 +226,13 @@ impl Ticket {
                     .rounded(px(6.)),
             );
         surface
-            .when_some(path, |el, path| el.child(img(path).absolute().size_full()))
+            .when_some(path, |el, path| {
+                el.child(TicketPlate {
+                    path,
+                    serial: ticket.serial,
+                    cinema: ticket.cinema,
+                })
+            })
             .child(
                 canvas(
                     |_, _, _| (),

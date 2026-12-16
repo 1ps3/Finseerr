@@ -4,7 +4,7 @@ use jellyfin::Pairing;
 mod store;
 #[cfg(test)]
 mod tests;
-mod vault;
+pub(crate) mod vault;
 
 pub(crate) use vault::{platform_vault_name, platform_vault_supported};
 

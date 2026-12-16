@@ -26,6 +26,7 @@ pub struct Timeline {
     state: SliderState,
     focus: FocusHandle,
     chapters: Vec<(f64, String)>,
+    intermission: Option<f64>,
     preview: Option<f64>,
     previews: PreviewController,
     drag_origin: f64,
@@ -62,6 +63,7 @@ impl Timeline {
             state,
             focus: cx.focus_handle().tab_stop(volume),
             chapters: Vec::new(),
+            intermission: None,
             preview: None,
             previews: PreviewController::new(),
             drag_origin: 0.,
@@ -99,6 +101,20 @@ impl Timeline {
         }
     }
 
+    pub fn set_intermission(&mut self, at: Option<f64>, cx: &mut Context<Self>) {
+        let at = at.filter(|v| !self.volume && v.is_finite() && *v > 0.);
+        if self.intermission != at {
+            self.intermission = at;
+            cx.notify();
+        }
+    }
+
+    fn break_fraction(&self) -> Option<f32> {
+        self.intermission
+            .filter(|at| self.enabled && *at < self.state.max)
+            .map(|at| (at / self.state.max) as f32)
+    }
+
     pub fn set_chapters(&mut self, mut chapters: Vec<(f64, String)>, cx: &mut Context<Self>) {
         chapters.retain(|(at, _)| at.is_finite() && *at >= 0.);
         chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -128,6 +144,15 @@ impl Timeline {
     fn describe(&self, value: f64) -> String {
         if self.volume {
             return format!("{value:.0}%");
+        }
+        if let Some(at) = self
+            .intermission
+            .filter(|_| self.break_fraction().is_some())
+        {
+            let width = (f32::from(self.state.last_bounds.get().size.width) - 14.).max(1.);
+            if (at - value).abs() <= (self.state.max * 5. / f64::from(width)).min(60.) {
+                return format!("{}  ·  Ice cream break 🍦", time(value));
+            }
         }
         let stamp = time(value);
         let number = self.chapters.partition_point(|(at, _)| *at <= value);
@@ -248,6 +273,7 @@ impl Render for Timeline {
         let id = self.id;
         let max = state.max;
         let step = if self.volume { 1. } else { 5. };
+        let intermission = self.break_fraction();
         let ticks: Vec<_> = self
             .chapters
             .iter()
@@ -295,6 +321,15 @@ impl Render for Timeline {
                         bar(7. + (width - 14.) * fraction - 0.75, 1.5, 8.),
                         rgba(0x17181ccd),
                     ));
+                }
+                if let Some(fraction) = intermission {
+                    let at = 7. + (width - 14.) * fraction;
+                    window.paint_quad(
+                        fill(bar(at - 3.5, 7., 16.), rgba(0x151419d9)).corner_radii(px(3.5)),
+                    );
+                    window.paint_quad(
+                        fill(bar(at - 2., 4., 13.), rgba(0xffca72ff)).corner_radii(px(2.)),
+                    );
                 }
                 let radius = if dragging || focused { 7. } else { 5.5 };
                 window.paint_quad(
@@ -463,6 +498,27 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use std::{cell::RefCell, rc::Rc};
+
+    #[gpui::test]
+    fn break_marker_tracks_duration_and_clears_without_changing_chapters(cx: &mut TestAppContext) {
+        cx.update(|cx| hik_gpui::init(cx, Default::default()));
+        let (track, cx) = cx.add_window_view(|_, cx| Timeline::new("break", "Seek", false, cx));
+        cx.update(|_, app| {
+            track.update(app, |s, cx| {
+                s.set_chapters(vec![(90., "Chapter".into())], cx);
+                s.set_intermission(Some(90.), cx);
+                assert_eq!(s.break_fraction(), None);
+                s.sync(30., 180., true, cx);
+                assert_eq!(s.break_fraction(), Some(0.5));
+                assert!(s.describe(90.).contains("Ice cream break"));
+                s.sync(30., 360., true, cx);
+                assert_eq!(s.break_fraction(), Some(0.25));
+                s.set_intermission(None, cx);
+                assert_eq!(s.break_fraction(), None);
+                assert!(s.describe(90.).ends_with("Chapter"));
+            })
+        });
+    }
 
     #[gpui::test]
     fn timeline_commits_once_and_preserves_a_drag_across_player_updates(cx: &mut TestAppContext) {

@@ -1,17 +1,12 @@
-//! OS credential store adapter for Jellyfin session tokens.
-//! Only validated Jellyfin access tokens may be persisted here; passwords are
-//! never stored. Tests are strictly isolated from real OS vaults.
-
+//! OS credential store for Jellyfin tokens and Seerr sessions. Tests use a memory vault.
 use std::{io, sync::Arc};
 
 const MAX_LABEL_CHARS: usize = 128;
 
-/// Deterministic, validated lookup key derived exclusively from the app ID and
-/// Jellyfin `(server_id, user_id)`. Never controlled by arbitrary user input.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct VaultKey {
-    server_id: String,
-    user_id: String,
+pub(crate) enum VaultKey {
+    Jellyfin { server_id: String, user_id: String },
+    Seerr,
 }
 
 impl VaultKey {
@@ -22,24 +17,22 @@ impl VaultKey {
                 "Invalid Jellyfin account identifier",
             ));
         }
-        Ok(Self {
+        Ok(Self::Jellyfin {
             server_id: server_id.to_owned(),
             user_id: user_id.to_owned(),
         })
     }
 
     pub(crate) fn account_id(&self) -> String {
-        format!("{}:{}", self.server_id, self.user_id)
+        match self {
+            Self::Jellyfin { server_id, user_id } => format!("{server_id}:{user_id}"),
+            Self::Seerr => "seerr:sessions:v1".into(),
+        }
     }
 
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn windows_target(&self) -> String {
-        format!(
-            "{}:jellyfin:{}:{}",
-            crate::ID.product,
-            self.server_id,
-            self.user_id
-        )
+        format!("{}:{}", crate::ID.product, self.macos_account())
     }
 
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -47,14 +40,16 @@ impl VaultKey {
         crate::ID.product
     }
 
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn macos_account(&self) -> String {
-        format!("jellyfin:{}:{}", self.server_id, self.user_id)
+        match self {
+            Self::Jellyfin { .. } => format!("jellyfin:{}", self.account_id()),
+            Self::Seerr => self.account_id(),
+        }
     }
 }
 
 pub(crate) trait Vault: Send + Sync {
-    /// Persist only a validated Jellyfin session token (never a password).
+    /// Persist session data only, never a password.
     fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()>;
 
     /// Load a previously stored Jellyfin session token, or `Ok(None)` if absent.
@@ -109,7 +104,10 @@ pub(crate) fn default_vault() -> Arc<dyn Vault> {
     }
 }
 
-pub(super) fn validate_token(token: &str) -> io::Result<()> {
+pub(super) fn validate_token(key: &VaultKey, token: &str) -> io::Result<()> {
+    if matches!(key, VaultKey::Seerr) {
+        return crate::seerr::saved::validate(token);
+    }
     if !crate::jellyfin::valid_id(token) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -212,11 +210,11 @@ pub(super) mod windows_vault {
                     "Windows Credential Manager is disabled in tests",
                 ));
             }
-            validate_token(token)?;
+            validate_token(key, token)?;
             let mut target = to_wide_nul(&key.windows_target());
             let label = sanitize_label(account_label, &key.account_id());
             let mut user = to_wide_nul(&label);
-            let mut comment = to_wide_nul("FinSeerr Jellyfin session token");
+            let mut comment = to_wide_nul("FinSeerr session");
             let mut blob = token.as_bytes().to_vec();
             let blob_len = u32::try_from(blob.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Session token is too large")
@@ -291,7 +289,7 @@ pub(super) mod windows_vault {
                     )
                 })?
                 .to_owned();
-            validate_token(&token)?;
+            validate_token(key, &token)?;
             Ok(Some(token))
         }
 
@@ -512,7 +510,7 @@ pub(super) mod macos_vault {
                     "macOS Keychain is disabled in tests",
                 ));
             }
-            validate_token(token)?;
+            validate_token(key, token)?;
             let mut add = base_query(key)?;
             let label_text = format!(
                 "FinSeerr ({})",
@@ -613,7 +611,7 @@ pub(super) mod macos_vault {
                     )
                 })?
                 .to_owned();
-            validate_token(&token)?;
+            validate_token(key, &token)?;
             Ok(Some(token))
         }
 
@@ -699,7 +697,7 @@ impl Vault for MemoryVault {
         if self.fail_writes.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::other("Simulated vault write failure"));
         }
-        validate_token(token)?;
+        validate_token(key, token)?;
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -711,7 +709,7 @@ impl Vault for MemoryVault {
         let Some(token) = self.get_raw(key) else {
             return Ok(None);
         };
-        validate_token(&token)?;
+        validate_token(key, &token)?;
         Ok(Some(token))
     }
 

@@ -13,6 +13,10 @@ fn blend(a: Colour, b: Colour, t: f32) -> Colour {
     let t = t.clamp(0., 1.);
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8)
 }
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
 fn stops(stops: &[f32], p: f32) -> f32 {
     let z = p.clamp(0., 1.) * (stops.len() - 1) as f32;
     let i = (z as usize).min(stops.len() - 2);
@@ -70,12 +74,10 @@ fn colour(x: f32, y: f32, art: Option<&Poster<'_>>, cinema: bool) -> Colour {
         if x < 150. {
             return base;
         }
-        let opacity = stops(&[0., 0.08, 0.44, 0.97, 0.92], (x - 150.) / 390.);
-        return blend(
-            blend(base, art.pixel(x, y), opacity),
-            [4, 10, 22],
-            0.35 * (y - 100.) / 140.,
-        );
+        // Fade the shaded poster, so the shade itself never cuts into the paper.
+        let opacity = 0.96 * smooth((x - 150.) / 300.) * smooth((540. - x) / 64.);
+        let shaded = blend(art.pixel(x, y), [4, 10, 22], 0.35 * (y - 100.) / 140.);
+        return blend(base, shaded, opacity);
     }
     // Carve out the central field, leaving the frame and stub untouched.
     let dx = x.min(540. - x);
@@ -275,6 +277,44 @@ fn render(serial: usize, cinema: bool, art: Option<&artwork::Artwork>) -> RgbaIm
     }
     image.0
 }
+// Normalize older cached standard plates in memory. The previous renderer
+// shaded even fully transparent artwork at the left boundary. Never rewrite
+// an earned ticket just to change its presentation.
+fn soften_legacy(image: &mut RgbaImage) {
+    let paper = [11, 23, 38];
+    if image.get_pixel(300, 420).0[..3] == paper {
+        return;
+    }
+    for y in 0..480 {
+        for x in (300..510).chain(952..1079) {
+            let pixel = image.get_pixel_mut(x, y);
+            if pixel[3] == 0 || (y.abs_diff(326) <= 1 && x < 556) {
+                continue;
+            }
+            let opacity = smooth((x as f32 - 300.) / 210.) * smooth((1079. - x as f32) / 127.);
+            let rgb = blend(paper, [pixel[0], pixel[1], pixel[2]], opacity);
+            pixel.0[..3].copy_from_slice(&rgb);
+        }
+    }
+}
+
+pub(super) fn load(path: &Path, serial: usize, cinema: bool) -> Arc<gpui::RenderImage> {
+    let mut pixels = image::open(path)
+        .ok()
+        .filter(|i| i.width() == 1440 && i.height() == 480)
+        .map(|i| i.into_rgba8())
+        .unwrap_or_else(|| render(serial, cinema, None));
+    if !cinema {
+        soften_legacy(&mut pixels);
+    }
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+        image::Frame::new(pixels)
+    ]))
+}
+
 pub(super) fn path(dir: &Path, serial: usize) -> PathBuf {
     dir.join(format!("stub-{serial}.png"))
 }
@@ -300,4 +340,31 @@ fn printable_plates_preserve_perforations_and_edition() {
         assert_eq!(image.get_pixel(600, 240)[3], 255);
         assert_eq!(image.get_pixel(400, 28)[0] > 140, cinema);
     }
+}
+
+#[test]
+fn standard_plate_fades_to_paper_even_at_the_darkened_bottom() {
+    let bytes = [240, 235, 230, 255];
+    let poster = Poster {
+        bytes: &bytes,
+        width: 1,
+        height: 1,
+        scale: 1.,
+        offset: (0., 0.),
+    };
+    for x in [149.5, 150., 150.5, 539.5, 540.] {
+        let edge = colour(x, 220., Some(&poster), false);
+        for (actual, expected) in edge.into_iter().zip([11, 23, 38]) {
+            assert!(actual.abs_diff(expected) <= 1);
+        }
+    }
+    assert!(colour(445., 220., Some(&poster), false)[0] > 120);
+}
+
+#[test]
+fn legacy_shading_is_softened_without_touching_the_stub() {
+    let mut image = RgbaImage::from_pixel(1440, 480, Rgba([90, 40, 24, 255]));
+    soften_legacy(&mut image);
+    assert_eq!(image.get_pixel(300, 420).0, [11, 23, 38, 255]);
+    assert_eq!(image.get_pixel(1200, 420).0, [90, 40, 24, 255]);
 }
