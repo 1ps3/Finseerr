@@ -203,21 +203,22 @@ Development builds, macOS and Inno installations use the release links.
    .\scripts\build-portable.ps1
    $out = New-Item -ItemType Directory -Path target\release-assets
    Copy-Item target\portable\FinSeerr.exe (Join-Path $out.FullName 'FinSeerr-windows-x86_64.exe')
-   cargo run --manifest-path app/Cargo.toml --locked --offline --example sign-release -- sign $out.FullName
+   $ver = python -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])'
+   cargo run --manifest-path kit/Cargo.toml --target-dir target\hik-signer --locked --offline --no-default-features --features updater --bin hik-release-sign -- `
+     sign --product com.1ps3.finseerr --version $ver --stem FinSeerr --pin app/update-public-key.hex --dir $out.FullName --keychain
    ```
 
 3. Attach that EXE and `FinSeerr-windows-x86_64.exe.update.json` to the
    same GitHub draft release. Check uploaded sizes and hashes, then publish
-   as the latest stable release. Test the public feed with
-   `cargo test --manifest-path app/Cargo.toml --locked updater::tests::published_download -- --ignored`.
-   This downloads and verifies the asset without launching it.
+   as the latest stable release.
 
-The signing command reads the signing user's local Windows Credential Manager
-entry `com.1ps3.finseerr:release:ed25519:v1`. Only the public key belongs
-in `app/update-public-key.hex`. Protect that Windows account and keep the
-credential when migrating machines. Losing it requires a manually distributed
-trust update. The one-time `init` command refuses to overwrite an existing
-key or pin. This signature is independent of Windows publisher signing.
+The signing command uses HIK's built-in `hik-release-sign` tool (reading the
+local OS credential store via `--keychain`, or `HIK_UPDATE_KEY_BASE64` /
+`FINSEERR_UPDATE_KEY_BASE64` in CI). Only the public key belongs
+in `app/update-public-key.hex`. Protect the signing key and keep a backup when
+migrating machines; losing it requires a manually distributed trust update. The
+one-time `init` command refuses to overwrite an existing key or pin. This
+signature is independent of Windows publisher signing.
 
 The installer stages beside the writable portable EXE and retains a uniquely
 named `FinSeerr-previous-v*.exe`. Replacement or process creation failure

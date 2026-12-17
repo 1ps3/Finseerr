@@ -10,14 +10,13 @@ publish = false
 [package.metadata.hik]
 policy = 2
 repository = "https://github.com/1ps3/HIK"
-rev = "4e41c17a55485c717b7bc48e54b3152ac6009fc6"
-kit-sha256 = "c1f28c5628d0a0de8c879d4bb46b8f98708da23c12b3f0f3684c7be34f3740c2"
+rev = "4a2702c6e7412d80e7e4616011f6d569903200d0"
+kit-sha256 = "fd6bdbff1e5306cc3d2457e5fd10d14849c318716b10dd351a51c29157a495f7"
 
 [dependencies]
 gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4" }
 hik-gpui = { path = "../kit", default-features = false, features = ["app-shell","desktop","settings-ui","updater"] }
 tempfile = "3.27"
-hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "http2", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,7 +39,6 @@ objc2-app-kit = {version="0.3.2",default-features=false,features=["NSView","NSWi
 objc2-foundation = {version="0.3.2",default-features=false,features=["NSGeometry"]}
 
 [dev-dependencies]
-ring = "0.17.14"
 gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4", features = ["test-support"] }
 
 [profile.release]

@@ -186,12 +186,14 @@ jobs:
           (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg > SHA256SUMS-macos-aarch64.txt)
 
       - name: Sign macOS updater manifest (optional)
-        if: ${{ secrets.FINSEERR_UPDATE_KEY_BASE64 != '' }}
+        if: ${{ secrets.HIK_UPDATE_KEY_BASE64 != '' || secrets.FINSEERR_UPDATE_KEY_BASE64 != '' }}
         env:
-          FINSEERR_UPDATE_KEY_BASE64: ${{ secrets.FINSEERR_UPDATE_KEY_BASE64 }}
+          HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
         run: |
           set -euo pipefail
-          cargo run --manifest-path app/Cargo.toml --locked --offline --example sign-release -- sign "$RUNNER_TEMP/release-assets"
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')"
+          cargo run --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --offline --no-default-features --features updater --bin hik-release-sign -- \
+            sign --product "com.1ps3.finseerr" --version "$VERSION" --stem "FinSeerr" --pin "app/update-public-key.hex" --dir "$RUNNER_TEMP/release-assets"
           (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg FinSeerr-macos-aarch64.dmg.update.json > SHA256SUMS-macos-aarch64.txt)
 
       - name: Upload workflow artifacts

@@ -3,14 +3,24 @@ use hik_gpui::backend::system;
 use std::io::Write;
 
 mod updates;
-pub(super) use updates::{automatic_updates, updates};
+pub(super) use updates::update_controller;
 
-#[derive(Default)]
 pub(crate) struct Tools {
     report: Option<String>,
     message: String,
     saving: bool,
-    updates: updates::State,
+    updates: Entity<hik_gpui::settings::UpdateController>,
+}
+
+impl Tools {
+    pub(crate) fn new(updates: Entity<hik_gpui::settings::UpdateController>) -> Self {
+        Self {
+            report: None,
+            message: String::new(),
+            saving: false,
+            updates,
+        }
+    }
 }
 
 pub(super) fn quality(

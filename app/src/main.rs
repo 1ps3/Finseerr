@@ -32,7 +32,6 @@ mod timeline;
 mod trailers;
 mod transport;
 mod tv;
-mod updater;
 mod watch;
 
 use gpui::{
@@ -185,8 +184,13 @@ impl Session {
         let catalog = catalog::Catalog::new(&shell, window, cx);
         let auth = connect::AuthState::new(&shell, cx);
         let media = watch::MediaControls::new(&shell, &preferences.snapshot(), window, cx);
-        let (shell, settings, close_select, mac_storage_select) =
-            preferences::configure(shell, &preferences, &catalog, &auth, &media, window, cx);
+        let preferences::SettingsBindings {
+            shell,
+            sheet: settings,
+            close_select,
+            mac_storage_select,
+            tools,
+        } = preferences::configure(shell, &preferences, &catalog, &auth, &media, window, cx);
         // A second launch or a Dock activation can restore the owner without
         // going through the tray's Show handler.
         // The OS can show a window without granting foreground activation.
@@ -343,7 +347,7 @@ impl Session {
             settings,
             close_select,
             mac_storage_select,
-            tools: Default::default(),
+            tools,
             alerts: notifications::Alerts::new(cx),
             preferences,
             rail_presence: cx.focus_handle(),

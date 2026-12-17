@@ -475,6 +475,14 @@ fn close_action_row(
     (row, select)
 }
 
+pub(crate) struct SettingsBindings {
+    pub shell: HikAppShell<Session>,
+    pub sheet: Entity<hik_gpui::settings::SettingsSheet>,
+    pub close_select: Entity<HikSelect>,
+    pub mac_storage_select: Option<Entity<HikSelect>>,
+    pub tools: Tools,
+}
+
 pub fn configure(
     shell: HikAppShell<Session>,
     store: &Store,
@@ -483,12 +491,7 @@ pub fn configure(
     controls: &watch::MediaControls,
     window: &mut Window,
     cx: &mut Context<Session>,
-) -> (
-    HikAppShell<Session>,
-    Entity<hik_gpui::settings::SettingsSheet>,
-    Entity<HikSelect>,
-    Option<Entity<HikSelect>>,
-) {
+) -> SettingsBindings {
     let choices = store.snapshot();
     let shell = shell.sidebar_state(SidebarState::new(choices.sidebar_collapsed));
     let label = "Keep playing while hidden";
@@ -665,6 +668,9 @@ pub fn configure(
             (base, None)
         }
     };
+    let updates = tools::update_controller(&choices, cx);
+    let [auto_updates, github_releases] =
+        hik_gpui::settings::updater_rows(updates.clone(), cx);
     let plan = SettingsPlan::new([
         SettingsCategory::new("playback", "Playback")
             .row(row)
@@ -753,8 +759,8 @@ pub fn configure(
             ),
         general
             .row(tools::notifications(&choices, window, cx))
-            .row(tools::automatic_updates(&choices,cx))
-            .row(tools::updates(cx)),
+            .row(auto_updates)
+            .row(github_releases),
         tools::diagnostics(&choices, cx),
     ])
     .expect("Unique settings preferences");
@@ -767,12 +773,13 @@ pub fn configure(
         view.connection_panel_changed(category, w, cx);
     })
     .detach();
-    (
-        shell.settings(sheet.clone(), cx),
+    SettingsBindings {
+        shell: shell.settings(sheet.clone(), cx),
         sheet,
         close_select,
         mac_storage_select,
-    )
+        tools: Tools::new(updates),
+    }
 }
 
 impl Session {
