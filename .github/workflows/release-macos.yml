@@ -51,11 +51,12 @@ jobs:
           workspaces: app
 
       - name: Configure optional HIK repository access
-        if: ${{ secrets.HIK_REPO_TOKEN != '' }}
         env:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
         run: |
-          git config --global url."https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK".insteadOf "https://github.com/1ps3/HIK"
+          if [[ -n "${HIK_REPO_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK".insteadOf "https://github.com/1ps3/HIK"
+          fi
 
       - name: Prepare pinned HIK kit
         run: |
@@ -117,15 +118,19 @@ jobs:
 
       - name: Import Apple Developer ID certificate (optional)
         id: cert
-        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
           MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
           MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            echo "No Developer ID certificate secrets configured; falling back to ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN="$RUNNER_TEMP/finseerr-build.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
@@ -186,11 +191,14 @@ jobs:
           (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg > SHA256SUMS-macos-aarch64.txt)
 
       - name: Sign macOS updater manifest (optional)
-        if: ${{ secrets.HIK_UPDATE_KEY_BASE64 != '' || secrets.FINSEERR_UPDATE_KEY_BASE64 != '' }}
         env:
           HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
         run: |
           set -euo pipefail
+          if [[ -z "${HIK_UPDATE_KEY_BASE64:-}" ]]; then
+            echo "No updater signing key secret configured; skipping .update.json signing."
+            exit 0
+          fi
           VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')"
           cargo run --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --offline --no-default-features --features updater --bin hik-release-sign -- \
             sign --product "com.1ps3.finseerr" --version "$VERSION" --stem "FinSeerr" --pin "app/update-public-key.hex" --dir "$RUNNER_TEMP/release-assets"
