@@ -470,7 +470,11 @@ mod tests {
                 )
             }
         }
-        cx.update(|app| hik_gpui::init(app, Default::default()));
+        cx.update(|app| {
+            hik_gpui::init(app, Default::default());
+            HikUiState::set_reduced_motion(app, false);
+            app.global_mut::<HikUiState>().os_reduced_motion = false;
+        });
         let (_, cx) = cx.add_window_view(|_, _| {
             Poster(Artwork {
                 image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
@@ -487,6 +491,7 @@ mod tests {
         assert!(cx.debug_bounds("poster-zoomed").is_none());
         cx.simulate_mouse_move(point(px(80.), px(110.)), None, Default::default());
         draw(cx);
+        std::thread::sleep(Duration::from_millis(20));
         draw(cx);
         assert!(cx.debug_bounds("poster-zoomed").is_some());
     }
