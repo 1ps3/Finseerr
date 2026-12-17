@@ -12,7 +12,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -191,20 +191,6 @@ jobs:
           cp "$DMG_SRC" "$RUNNER_TEMP/release-assets/FinSeerr-macos-aarch64.dmg"
           (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg > SHA256SUMS-macos-aarch64.txt)
 
-      - name: Sign macOS updater manifest (optional)
-        env:
-          HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${HIK_UPDATE_KEY_BASE64:-}" ]]; then
-            echo "No updater signing key secret configured; skipping .update.json signing."
-            exit 0
-          fi
-          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')"
-          cargo run --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --offline --no-default-features --features updater --bin hik-release-sign -- \
-            sign --product "com.1ps3.finseerr" --version "$VERSION" --stem "FinSeerr" --pin "app/update-public-key.hex" --dir "$RUNNER_TEMP/release-assets"
-          (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg FinSeerr-macos-aarch64.dmg.update.json > SHA256SUMS-macos-aarch64.txt)
-
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -281,28 +267,6 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  FinSeerr-windows-x86_64.exe" | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS-windows-x86_64.txt') -Encoding ascii
 
-      - name: Sign Windows updater manifest (optional)
-        env:
-          HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:HIK_UPDATE_KEY_BASE64) {
-            Write-Host "No updater signing key secret configured; skipping .update.json signing."
-            exit 0
-          }
-          $version = (python -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])').Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $releaseDir = Join-Path $env:RUNNER_TEMP 'release-assets'
-          $signerTarget = Join-Path $env:RUNNER_TEMP 'hik-signer'
-          cargo run --manifest-path kit/Cargo.toml --target-dir $signerTarget --locked --offline --no-default-features --features updater --bin hik-release-sign -- `
-            sign --product "com.1ps3.finseerr" --version $version --stem "FinSeerr" --pin "app/update-public-key.hex" --dir $releaseDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $lines = foreach ($name in @('FinSeerr-windows-x86_64.exe', 'FinSeerr-windows-x86_64.exe.update.json')) {
-            $h = (Get-FileHash -LiteralPath (Join-Path $releaseDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$h  $name"
-          }
-          $lines | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS-windows-x86_64.txt') -Encoding ascii
-
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -313,9 +277,52 @@ jobs:
   publish-release:
     needs: [build-macos-arm64, build-windows-x64]
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
-    runs-on: ubuntu-latest
+    runs-on: macos-26
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.release_tag || github.ref_name }}
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Validate release tag and signing configuration
+        env:
+          HAS_KEY: ${{ secrets.HIK_UPDATE_KEY_BASE64 != '' || secrets.FINSEERR_UPDATE_KEY_BASE64 != '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')"
+          if [[ "$TAG" != "v$version" || "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Expected tag v$version pointing to $GITHUB_SHA"
+            exit 1
+          fi
+          if [[ "$HAS_KEY" != true ]]; then
+            echo "::error::Configure HIK_UPDATE_KEY_BASE64 to sign both updates, then rerun failed jobs."
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build pinned HIK release signer
+        env:
+          HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$HIK_REPO_TOKEN" ]]; then
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="url.https://x-access-token:$HIK_REPO_TOKEN@github.com/1ps3/HIK.insteadOf"
+            export GIT_CONFIG_VALUE_0="https://github.com/1ps3/HIK"
+          fi
+          python3 scripts/setup-hik.py
+          cargo build --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --no-default-features --features updater --bin hik-release-sign
+
       - name: Download macOS release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -328,19 +335,33 @@ jobs:
           name: finseerr-windows-x86_64
           path: ${{ runner.temp }}/release-assets
 
+      - name: Sign and verify both updater manifests
+        env:
+          HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/release-assets"
+          (cd "$assets" && shasum -a 256 -c SHA256SUMS-*.txt)
+          "$RUNNER_TEMP/hik-signer/debug/hik-release-sign" sign --product com.1ps3.finseerr --version "${TAG#v}" --stem FinSeerr --pin app/update-public-key.hex --dir "$assets"
+          cd "$assets"
+          for name in macos-aarch64.dmg windows-x86_64.exe; do
+            shasum -a 256 "FinSeerr-$name" "FinSeerr-$name.update.json" > "SHA256SUMS-${name%.*}.txt"
+          done
+
       - name: Publish GitHub Release with all assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.release_tag }}"
-          if [[ -z "$TAG" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          ASSETS=("$RUNNER_TEMP"/release-assets/*)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-            gh release edit "$TAG" --draft=false
+          assets=("$RUNNER_TEMP"/release-assets/*)
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $TAG is already public. Use a new version."
+              exit 1
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "${ASSETS[@]}" --title "FinSeerr $TAG" --generate-notes
+            gh release create "$TAG" "${assets[@]}" --verify-tag --draft --title "FinSeerr $TAG" --generate-notes
           fi
+          gh release edit "$TAG" --draft=false --latest

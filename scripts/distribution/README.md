@@ -188,9 +188,22 @@ Confirm only `app-shell`, `desktop` (`desktop-actions`, `lifecycle`, `preference
 
 The Cargo package repository sets the public GitHub Releases feed. Settings
 offers manual checks and opt-in launch checks with a 24-hour cooldown. The
-Windows x64 portable build accepts only newer stable releases matching the
+Windows x64 portable build and Apple Silicon app bundle accept only newer stable releases matching the
 reviewed tag, product, target, Ed25519 signature, file size and SHA-256.
-Development builds, macOS and Inno installations use the release links.
+Unbundled macOS builds and Inno installations use the release links.
+
+### Publish both platforms from GitHub Actions
+
+Push a stable version tag matching the Cargo version. After both builds pass,
+the publish job checks the tag, verifies both checksums, and signs both
+downloads with the same key. It publishes the release as latest only after
+uploading both packages, signed manifests and checksum files.
+
+Configure the repository secret `HIK_UPDATE_KEY_BASE64` (legacy name
+`FINSEERR_UPDATE_KEY_BASE64`) with the base64 PKCS#8 Ed25519 key matching
+`app/update-public-key.hex`. The separate `HIK_REPO_TOKEN` only grants read
+access to the private framework. If signing configuration is missing, add
+the secret and rerun failed jobs while the build artifacts are still available.
 
 ### Publish a portable release
 
