@@ -11,6 +11,11 @@ on:
         required: false
         default: ""
 
+      source_run:
+        description: "Optional original tag run ID to retry signing and publishing its two completed builds"
+        required: false
+        default: ""
+
 permissions:
   contents: read
 
@@ -20,6 +25,7 @@ concurrency:
 
 jobs:
   build-macos-arm64:
+    if: ${{ !inputs.source_run }}
     runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -204,6 +210,7 @@ jobs:
           security delete-keychain "$KEYCHAIN_PATH" || true
 
   build-windows-x64:
+    if: ${{ !inputs.source_run }}
     runs-on: windows-latest
     defaults:
       run:
@@ -276,12 +283,16 @@ jobs:
 
   publish-release:
     needs: [build-macos-arm64, build-windows-x64]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
+    if: >-
+      ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') &&
+          (inputs.source_run != '' || (needs.build-macos-arm64.result == 'success' && needs.build-windows-x64.result == 'success')) }}
     runs-on: macos-26
     permissions:
       contents: write
+      actions: read
     env:
       TAG: ${{ inputs.release_tag || github.ref_name }}
+      SOURCE_RUN: ${{ inputs.source_run }}
 
     steps:
       - uses: actions/checkout@v4
@@ -298,9 +309,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          expected="$GITHUB_SHA"
+          if [[ -n "$SOURCE_RUN" ]]; then
+            [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$GITHUB_REF" == refs/heads/main ]]
+            source="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq '
+              select(.event == "push" and .path == ".github/workflows/release.yml" and
+                     .status == "completed") | [.head_branch, .head_sha] | @tsv')"
+            read -r branch expected <<< "$source"
+            [[ "$branch" == "$TAG" && -n "$expected" ]]
+            builds="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/jobs" --jq '
+              [.jobs[] | select(.conclusion == "success" and
+                (.name == "build-macos-arm64" or .name == "build-windows-x64")) | .name] | unique | length')"
+            [[ "$builds" == 2 ]]
+          fi
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')"
-          if [[ "$TAG" != "v$version" || "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$GITHUB_SHA" ]]; then
-            echo "::error::Expected tag v$version pointing to $GITHUB_SHA"
+          if [[ "$TAG" != "v$version" || "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$expected" ]]; then
+            echo "::error::Expected tag v$version pointing to $expected"
             exit 1
           fi
           if [[ "$HAS_KEY" != true ]]; then
@@ -326,12 +350,16 @@ jobs:
       - name: Download macOS release artifacts
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run || github.run_id }}
           name: finseerr-macos-aarch64
           path: ${{ runner.temp }}/release-assets
 
       - name: Download Windows release artifacts
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run || github.run_id }}
           name: finseerr-windows-x86_64
           path: ${{ runner.temp }}/release-assets
 
@@ -341,7 +369,9 @@ jobs:
         run: |
           set -euo pipefail
           assets="$RUNNER_TEMP/release-assets"
-          (cd "$assets" && shasum -a 256 -c SHA256SUMS-*.txt)
+          # PowerShell writes CRLF. Normalize checksum text only, never the packages.
+          (cd "$assets" && tr -d '\r' < SHA256SUMS-windows-x86_64.txt | shasum -a 256 -c -)
+          (cd "$assets" && shasum -a 256 -c SHA256SUMS-macos-aarch64.txt)
           "$RUNNER_TEMP/hik-signer/debug/hik-release-sign" sign --product com.1ps3.finseerr --version "${TAG#v}" --stem FinSeerr --pin app/update-public-key.hex --dir "$assets"
           cd "$assets"
           for name in macos-aarch64.dmg windows-x86_64.exe; do
