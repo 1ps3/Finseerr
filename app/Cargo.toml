@@ -11,7 +11,7 @@ publish = false
 policy = 2
 repository = "https://github.com/1ps3/HIK"
 rev = "4a2702c6e7412d80e7e4616011f6d569903200d0"
-kit-sha256 = "fd6bdbff1e5306cc3d2457e5fd10d14849c318716b10dd351a51c29157a495f7"
+kit-sha256 = "ec75381c4477e8e9f7cd749f0818463a473596480209ead382b90dea7b2d83eb"
 
 [dependencies]
 gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4" }
