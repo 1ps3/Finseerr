@@ -1,0 +1,135 @@
+name: Build & Release Windows (x64)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub release tag to attach assets to (e.g. v0.1.8). Leave blank to build workflow artifacts only."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout FinSeerr
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Configure optional HIK repository access
+        env:
+          HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
+        run: |
+          if ($env:HIK_REPO_TOKEN) {
+            git config --global "url.https://x-access-token:$($env:HIK_REPO_TOKEN)@github.com/1ps3/HIK.insteadOf" "https://github.com/1ps3/HIK"
+          }
+
+      - name: Prepare pinned HIK kit
+        run: |
+          python scripts/setup-hik.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch locked Cargo dependencies
+        run: |
+          cargo fetch --manifest-path app/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --manifest-path kit/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows unit tests & strict Clippy
+        run: |
+          cargo test --manifest-path app/Cargo.toml --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path app/Cargo.toml --all-targets --locked --offline -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build portable Windows x64 FinSeerr.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & scripts/build-portable.ps1 -Fetch
+          $releaseDir = Join-Path $env:RUNNER_TEMP 'release-assets'
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+          $dest = Join-Path $releaseDir 'FinSeerr-windows-x86_64.exe'
+          Copy-Item -LiteralPath 'target/portable/FinSeerr.exe' -Destination $dest -Force
+          $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  FinSeerr-windows-x86_64.exe" | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS-windows-x86_64.txt') -Encoding ascii
+
+      - name: Sign Windows updater manifest (optional)
+        env:
+          HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:HIK_UPDATE_KEY_BASE64) {
+            Write-Host "No updater signing key secret configured; skipping .update.json signing."
+            exit 0
+          }
+          $version = (python -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])').Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releaseDir = Join-Path $env:RUNNER_TEMP 'release-assets'
+          $signerTarget = Join-Path $env:RUNNER_TEMP 'hik-signer'
+          cargo run --manifest-path kit/Cargo.toml --target-dir $signerTarget --locked --offline --no-default-features --features updater --bin hik-release-sign -- `
+            sign --product "com.1ps3.finseerr" --version $version --stem "FinSeerr" --pin "app/update-public-key.hex" --dir $releaseDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lines = foreach ($name in @('FinSeerr-windows-x86_64.exe', 'FinSeerr-windows-x86_64.exe.update.json')) {
+            $h = (Get-FileHash -LiteralPath (Join-Path $releaseDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $name"
+          }
+          $lines | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS-windows-x86_64.txt') -Encoding ascii
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: finseerr-windows-x86_64
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+      - name: Attach assets to GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ inputs.release_tag }}"
+          if (-not $tag) {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --draft --title "FinSeerr $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              gh release view $tag *> $null
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+            }
+          }
+          $files = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-assets') -File | ForEach-Object { $_.FullName })
+          gh release upload $tag @files --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
