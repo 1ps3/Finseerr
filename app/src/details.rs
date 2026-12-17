@@ -5,8 +5,8 @@ mod layout;
 #[cfg(test)]
 mod tests;
 mod ui;
-pub(crate) use data::Art;
-use data::{Action, Target, Tile, View};
+pub(crate) use data::{Art, Target};
+use data::{Action, Tile, View};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -159,6 +159,7 @@ fn compare(a: &Tile, b: &Tile, sort: &str) -> Ordering {
 
 pub struct Details {
     pages: Vec<Scene>,
+    forward_pages: Vec<Scene>,
     library_offset: Option<Offset>,
     artwork_generation: u64,
     back: FocusHandle,
@@ -242,6 +243,7 @@ impl Details {
         .detach();
         Self {
             pages: vec![],
+            forward_pages: vec![],
             library_offset: None,
             artwork_generation: 0,
             back: cx.focus_handle().tab_stop(true),
@@ -253,8 +255,14 @@ impl Details {
     pub fn is_open(&self) -> bool {
         !self.pages.is_empty()
     }
+    pub(crate) fn current_target(&self) -> Option<Target> {
+        self.pages.last().map(|scene| scene.target.clone())
+    }
     pub fn clear(&mut self, cx: &mut App) -> Option<Offset> {
         for mut page in self.pages.drain(..) {
+            page.release_images(cx);
+        }
+        for mut page in self.forward_pages.drain(..) {
             page.release_images(cx);
         }
         self.library_offset.take()
@@ -287,6 +295,10 @@ impl Session {
         let target = local.map_or(Target::Title(id, tv), |(i, m)| Target::Film(i, m));
         self.open_target(target, w, cx);
     }
+    pub(super) fn open_star(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        self.details.clear(cx);
+        self.open_target(Target::Star(id), w, cx);
+    }
     pub fn open_movie(&mut self, i: usize, movie: Movie, w: &mut Window, cx: &mut Context<Self>) {
         self.details.clear(cx);
         self.details.library_offset = Some(self.library.scroll.offset());
@@ -298,7 +310,7 @@ impl Session {
             scene.focus = w.focused(cx);
         }
     }
-    fn open_target(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_target(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
         if let Target::Film(i, movie) = &target
             && movie.is_series()
         {
@@ -306,12 +318,50 @@ impl Session {
             return;
         }
         self.remember_scene(w, cx);
+        for mut page in self.details.forward_pages.drain(..) {
+            page.release_images(cx);
+        }
         // Keep a short trail so going Back doesn't re-fetch a whole filmography.
         if self.details.pages.len() >= 8 {
             self.details.pages.remove(0).release_images(cx);
         }
         self.details.pages.push(Scene::new(target));
         self.reload_detail(w, cx);
+    }
+
+    pub(crate) fn step_detail_cached(
+        &mut self,
+        target: &Target,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.details.pages.len() >= 2
+            && self.details.pages[self.details.pages.len() - 2]
+                .target
+                .same_target(target)
+        {
+            if let Some(current) = self.details.pages.pop() {
+                if self.details.forward_pages.len() >= 8 {
+                    self.details.forward_pages.remove(0).release_images(cx);
+                }
+                self.details.forward_pages.push(current);
+            }
+            self.resume_detail(w, cx);
+            return true;
+        }
+        if self
+            .details
+            .forward_pages
+            .last()
+            .is_some_and(|scene| scene.target.same_target(target))
+        {
+            if let Some(next) = self.details.forward_pages.pop() {
+                self.details.pages.push(next);
+            }
+            self.resume_detail(w, cx);
+            return true;
+        }
+        false
     }
 
     pub fn reload_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -326,7 +376,12 @@ impl Session {
         let servers = self.library.servers();
         let client = self.catalog.current().map(|s| s.client.clone());
         self.go(PageId::Details, cx);
-        w.focus(&self.details.back, cx);
+        let target_focus = if self.shell.is_compact() {
+            self.details.back.clone()
+        } else {
+            self.shell.focus_handle(cx)
+        };
+        w.focus(&target_focus, cx);
         self.run(
             w,
             cx,
@@ -379,7 +434,12 @@ impl Session {
         self.go(PageId::Details, cx);
         self.restore_filters(cx);
         self.shell.canvas_scroll().set_offset(offset);
-        w.focus(focus.as_ref().unwrap_or(&self.details.back), cx);
+        let fallback_focus = if self.shell.is_compact() {
+            self.details.back.clone()
+        } else {
+            self.shell.focus_handle(cx)
+        };
+        w.focus(focus.as_ref().unwrap_or(&fallback_focus), cx);
         self.load_art(cx);
     }
     pub fn detail_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {

@@ -134,15 +134,16 @@ impl Session {
                 .with_priority(1),
             );
         }
-        let surface = div()
-            .absolute()
-            .inset_0()
-            .top(px(covered))
-            .flex()
-            .flex_col();
         if let Some(scroll) = scroll {
             let page = self.displayed_page();
-            let floating = matches!(page, PageId::Library | PageId::Discovery);
+            let floating = matches!(page, PageId::Library | PageId::Discovery | PageId::Details);
+            let glass_scroll = floating && layout.glass && !compact;
+            let surface = div()
+                .absolute()
+                .inset_0()
+                .when(!glass_scroll, |el| el.top(px(covered)))
+                .flex()
+                .flex_col();
             let stack_at = if page == PageId::Discovery {
                 if self.discovery.showdown_active() {
                     555.
@@ -151,6 +152,8 @@ impl Session {
                 } else {
                     710.
                 }
+            } else if page == PageId::Details {
+                390.
             } else {
                 730.
             };
@@ -169,20 +172,52 @@ impl Session {
             } + extra_row
                 + if compact { 10. } else { 29. };
             let grid = HikScrollArea::new("browse-results", scroll)
-                .fade_bg(t.bg_canvas)
                 .corner_radius(px(layout.canvas_radius))
-                .padding_trbl(
-                    px(10. + if floating { toolbar_height } else { 0. }),
-                    px(inset),
-                    px(24.),
-                    px(inset),
-                )
+                .map(|area| {
+                    if glass_scroll {
+                        area.covered_edges(px(covered), px(0.)).padding_trbl(
+                            px(covered + 10. + toolbar_height),
+                            px(inset),
+                            px(24.),
+                            px(inset),
+                        )
+                    } else {
+                        area.fade_bg(t.bg_canvas).padding_trbl(
+                            px(10. + if floating { toolbar_height } else { 0. }),
+                            px(inset),
+                            px(24.),
+                            px(inset),
+                        )
+                    }
+                })
                 .content(body);
             if floating {
+                let mut surface = surface.child(grid);
+                if glass_scroll {
+                    let browse_scroll = scroll.clone();
+                    let shell_scroll = self.shell.canvas_scroll().clone();
+                    surface = surface.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |_, _, _, _| {
+                                let y = browse_scroll.offset().y;
+                                if shell_scroll.offset().y != y {
+                                    shell_scroll.set_offset(gpui::point(px(0.), y));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .size_0(),
+                    );
+                }
                 return stage.child(
-                    surface
-                        .child(grid)
-                        .child(header.absolute().top_0().left_0().right_0()),
+                    surface.child(
+                        header
+                            .absolute()
+                            .top(px(if glass_scroll { covered } else { 0. }))
+                            .left_0()
+                            .right_0(),
+                    ),
                 );
             }
             stage = stage.child(

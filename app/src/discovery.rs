@@ -194,17 +194,24 @@ impl Discovery {
         .detach();
         let search = Self::search_input(window, cx);
         let controls = Controls::new(shell, cx);
-        cx.subscribe_in(
-            &controls.selectors[0].1,
-            window,
-            |v, _, event: &SelectChanged, _, cx| {
-                if event.0.value != "tv" {
+        let local_controls = Controls::new(shell, cx);
+        for (idx, (_, selector)) in controls.selectors.iter().enumerate() {
+            cx.subscribe_in(selector, window, move |v, _, event: &SelectChanged, w, cx| {
+                if idx == 0 && event.0.value != "tv" {
                     v.discovery.controls.network = None;
-                    cx.notify();
                 }
-            },
-        )
-        .detach();
+                v.schedule_filter_auto_apply(w, cx);
+                cx.notify();
+            })
+            .detach();
+        }
+        for (_, selector) in &local_controls.selectors {
+            cx.subscribe_in(selector, window, |v, _, _: &SelectChanged, w, cx| {
+                v.schedule_filter_auto_apply(w, cx);
+                cx.notify();
+            })
+            .detach();
+        }
         Self {
             scroll: gpui::ScrollHandle::new(),
             height: 630.,
@@ -223,7 +230,7 @@ impl Discovery {
             controls,
             applied: Filters::default(),
             editing: false,
-            local_controls: Controls::new(shell, cx),
+            local_controls,
             local_filters: Filters::default(),
             local_editing: false,
             rows: vec![],
@@ -268,7 +275,7 @@ impl Discovery {
         self.applied.active() || !self.query.is_empty()
     }
     pub(super) fn grid(&self) -> bool {
-        self.show_grid
+        self.show_grid || self.applied.kind == "person"
     }
     pub(super) fn active_grid_row(&self) -> usize {
         if self.rows.is_empty() || self.single_feed() {
@@ -320,6 +327,12 @@ impl Discovery {
     }
     fn artwork(&self, art: Option<Art>) -> Option<&artwork::Artwork> {
         self.images.get(&art?)
+    }
+    fn sidebar_artwork(&self, entry: &Entry) -> Option<&artwork::Artwork> {
+        if let Some(banner) = entry.banner() {
+            return self.images.get(&banner);
+        }
+        self.artwork(entry.poster())
     }
     fn image(&self, art: Option<Art>) -> Option<Arc<gpui::RenderImage>> {
         self.artwork(art).map(|a| a.image.clone())
@@ -390,6 +403,71 @@ impl Session {
         }
     }
 
+    pub(super) fn apply_filters_in_place(
+        &mut self,
+        report_errors: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discovery.menu.cancel_auto_apply();
+        if self.page == PageId::Library {
+            let filters = match self.discovery.local_controls.read(cx) {
+                Ok(f) => f,
+                Err(e) => {
+                    if report_errors {
+                        self.fail(e, cx);
+                    }
+                    return;
+                }
+            };
+            if self.discovery.local_filters == filters {
+                return;
+            }
+            self.error = None;
+            self.discovery.local_filters = filters;
+            self.load(0, w, cx);
+            return;
+        }
+        if self.page != PageId::Discovery {
+            return;
+        }
+        let mut filters = match self.discovery.controls.read(cx) {
+            Ok(f) => f,
+            Err(e) => {
+                if report_errors {
+                    self.fail(e, cx);
+                }
+                return;
+            }
+        };
+        self.discovery.machine.constrain(&mut filters);
+        if self.discovery.applied == filters {
+            return;
+        }
+        self.error = None;
+        self.discovery.applied = filters;
+        self.fetch_discovery(1, false, w, cx);
+    }
+
+    pub(super) fn schedule_filter_auto_apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.filters_open() {
+            return;
+        }
+        let seq = self.discovery.menu.bump_auto_apply();
+        let delay = cx.background_executor().timer(Duration::from_millis(400));
+        cx.spawn_in(w, async move |this, cx| {
+            delay.await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if v.discovery.menu.auto_apply_seq() == seq {
+                        v.apply_filters_in_place(false, w, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     fn apply_filters(&mut self, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.page == PageId::Library {
             let filters = match self.discovery.local_controls.read(cx) {
@@ -423,6 +501,11 @@ impl Session {
         }
         self.discovery.applied = filters;
         self.fetch_discovery(1, spin, w, cx);
+    }
+
+    pub(crate) fn reload_discovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.discovery.indexes.clear();
+        self.fetch_discovery(1, false, w, cx);
     }
 
     fn fetch_discovery(&mut self, page: u32, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -836,13 +919,18 @@ impl Session {
             return;
         };
         let (id, tv) = entry.key();
+        let is_person = entry.item.person;
         let local = entry.owned.clone();
         if self.page == PageId::Discovery {
             self.discovery.offset = self.discovery.scroll.offset();
         }
         self.discovery.spun = spin.then_some((id, tv));
         self.discovery.focused = Some(pos);
-        self.open_pick(id, tv, local, w, cx);
+        if is_person {
+            self.open_star(id, w, cx);
+        } else {
+            self.open_pick(id, tv, local, w, cx);
+        }
     }
     pub fn can_spin_again(&self) -> bool {
         !data::candidates(

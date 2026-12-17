@@ -4,11 +4,23 @@ use crate::{catalog::Request, seerr::Seerr};
 use std::collections::HashMap;
 
 #[derive(Clone)]
-pub(super) enum Target {
+pub(crate) enum Target {
     Film(usize, Arc<Movie>),
     Person(usize, String),
     Title(u64, bool),
     Star(u64),
+}
+
+impl Target {
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Film(a_i, a_m), Self::Film(b_i, b_m)) => a_i == b_i && a_m.id == b_m.id,
+            (Self::Person(a_i, a_id), Self::Person(b_i, b_id)) => a_i == b_i && a_id == b_id,
+            (Self::Title(a_id, a_tv), Self::Title(b_id, b_tv)) => a_id == b_id && a_tv == b_tv,
+            (Self::Star(a_id), Self::Star(b_id)) => a_id == b_id,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -465,7 +477,7 @@ fn profile(
 }
 
 impl Target {
-    pub fn load(&self, servers: &[Server], catalog: Option<&Seerr>) -> Result<View, String> {
+    pub(super) fn load(&self, servers: &[Server], catalog: Option<&Seerr>) -> Result<View, String> {
         match self {
             Self::Film(i, movie) => local(*i, movie, &servers[*i], None, catalog),
             Self::Person(i, id) => profile(Some((*i, id)), None, servers, catalog),

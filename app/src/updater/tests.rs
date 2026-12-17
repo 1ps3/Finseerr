@@ -14,16 +14,17 @@ impl Fetch for Mock {
     fn get(&mut self, url: &str, _: u64, sink: &mut dyn io::Write) -> io::Result<()> {
         self.requests += 1;
         let root = "https://github.com/1ps3/Finseerr/releases";
+        let releases = channel().unwrap();
         if self.requests == 1 {
             assert_eq!(
                 url,
-                format!("{root}/latest/download/FinSeerr-windows-x86_64.exe.update.json")
+                format!("{root}/latest/download/{}", releases.feed_name())
             );
             sink.write_all(&self.envelope)
         } else {
             assert_eq!(
                 url,
-                format!("{root}/download/v1.1.1/FinSeerr-windows-x86_64.exe")
+                format!("{root}/download/v1.1.1/{}", releases.asset_name())
             );
             sink.write_all(&self.exe)
         }
@@ -182,8 +183,36 @@ fn replace_running_windows_image() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-#[ignore = "release smoke test, downloads the public Windows asset without launching it"]
+fn replace_macos_bundle_swaps_and_rolls_back_on_launch_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let current = dir.path().join("FinSeerr.app");
+    let staged = dir.path().join(".FinSeerr-update.app");
+    fs::create_dir_all(current.join("Contents/MacOS")).unwrap();
+    fs::create_dir_all(staged.join("Contents/MacOS")).unwrap();
+    fs::write(current.join("Contents/MacOS/finseerr"), b"old").unwrap();
+    fs::write(staged.join("Contents/MacOS/finseerr"), b"new").unwrap();
+
+    // Launch failure rolls back cleanly without losing current or staged.
+    let err = replace_bundle(&current, &staged, |_| Err(io::Error::other("launch failed")));
+    assert!(err.is_err());
+    assert_eq!(fs::read(current.join("Contents/MacOS/finseerr")).unwrap(), b"old");
+    assert_eq!(fs::read(staged.join("Contents/MacOS/finseerr")).unwrap(), b"new");
+
+    // Successful swap leaves the new bundle in place and retains a backup copy.
+    let previous = replace_bundle(&current, &staged, |bundle| {
+        assert_eq!(fs::read(bundle.join("Contents/MacOS/finseerr")).unwrap(), b"new");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(current.join("Contents/MacOS/finseerr")).unwrap(), b"new");
+    assert_eq!(fs::read(previous.join("Contents/MacOS/finseerr")).unwrap(), b"old");
+    assert!(!staged.exists());
+}
+
+#[test]
+#[ignore = "release smoke test, downloads the public release asset without launching it"]
 fn published_download() {
     let dir = tempfile::tempdir().unwrap();
     let tag = concat!("v", env!("CARGO_PKG_VERSION"));

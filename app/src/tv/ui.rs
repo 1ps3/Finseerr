@@ -8,7 +8,6 @@ use gpui::{
 use hik_gpui::{layout::ShellLayout, tokens::with_alpha};
 
 const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
-const REFRESH: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-clockwise.svg");
 const TELEVISION: &[u8] = include_bytes!("../../../artwork/phosphor/television.svg");
 const LOCK: &[u8] = include_bytes!("../../../artwork/phosphor/lock-simple.svg");
 
@@ -307,7 +306,10 @@ impl Session {
         .inset_0()
     }
 
-    fn series_navigation(&self, scene: &SeriesScene, cx: &Context<Self>) -> Div {
+    fn series_navigation(&self, scene: &SeriesScene, cx: &Context<Self>) -> Option<Div> {
+        if !self.shell.is_compact() {
+            return None;
+        }
         let back_label = match scene.origin {
             PageId::Details if self.details.is_open() => "Back to Details",
             PageId::Discovery => "Back to Discovery",
@@ -320,19 +322,17 @@ impl Session {
         if let Some(handle) = &self.tv.back_focus {
             back = back.track_focus(handle);
         }
-        let refresh = icon_button("series-refresh", "Refresh series", REFRESH)
-            .disabled(scene.loading_series)
-            .on_click(cx.listener(|v, _, w, cx| v.reload_series(w, cx)));
 
-        div()
-            .w_full()
-            .min_h(px(32.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(back)
-            .child(refresh)
+        Some(
+            div()
+                .w_full()
+                .min_h(px(32.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(back),
+        )
     }
 
     fn series_hero(
@@ -361,6 +361,7 @@ impl Session {
             .as_ref()
             .map(|(id, kind)| ArtKey::SeriesBackdrop(id.clone(), kind))
             .unwrap_or_else(|| ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"));
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
         let backdrop_art = scene
             .images
             .get(&backdrop_key)
@@ -368,7 +369,7 @@ impl Session {
                 let season_id = scene.selected_season.as_deref()?;
                 let eps = scene.episodes.get(season_id)?;
                 eps.iter()
-                    .find(|ep| ep.played || scene.revealed.contains(&ep.id))
+                    .find(|ep| !hide_spoilers || ep.played || scene.revealed.contains(&ep.id))
                     .and_then(|ep| scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone())))
             })
             .map(|art| art.image.clone());
@@ -382,7 +383,12 @@ impl Session {
         } else {
             15.
         };
-        let poster_top = top_bleed + 32. + if narrow { 10. } else { 16. };
+        let poster_top = top_bleed
+            + if compact {
+                32. + if narrow { 10. } else { 16. }
+            } else {
+                0.
+            };
         let viewport = w.viewport_size().height.as_f32();
         let canvas_h = if compact || layout.glass {
             viewport
@@ -617,7 +623,7 @@ impl Session {
                     ),
             )
             .debug_selector(|| "series-hero".into())
-            .child(self.series_navigation(scene, cx))
+            .children(self.series_navigation(scene, cx))
             .child(
                 div()
                     .relative()
@@ -721,7 +727,8 @@ impl Session {
         let compact = self.shell.is_compact();
         let width = scene.width;
         let generation = self.tv.generation;
-        let hidden = model::is_spoiler_hidden(ep, &scene.revealed);
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let hidden = hide_spoilers && model::is_spoiler_hidden(ep, &scene.revealed);
         let badge = model::short_episode_badge(season, ep);
         let code = model::episode_code(season, ep);
         let title = model::episode_title(ep);
@@ -734,7 +741,7 @@ impl Session {
         let score = self.rating_badge(None, Some(ep), None).unwrap_or_default();
         let rating_len = score.len();
         let meta = join_meta(&[&air_date, &ep.runtime, &score]);
-        let expanded = scene.revealed.contains(&ep.id);
+        let expanded = !hide_spoilers || scene.revealed.contains(&ep.id);
         let sid = season_id.to_owned();
         let play_aria = if ep.resume > 0.0 {
             format!("Resume {code} {title} at {}", watch::time(ep.resume))
@@ -911,7 +918,7 @@ impl Session {
             .aria_label(play_aria)
             .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid, index, w, cx)));
 
-        let reveal_button = (!ep.played || !is_up_next).then(|| {
+        let reveal_button = (hide_spoilers && (!ep.played || !is_up_next)).then(|| {
             let reveal_aria = if ep.played {
                 format!("Collapse {code} {title}")
             } else if hidden {
@@ -1032,12 +1039,11 @@ impl Session {
             .gap(px(12.));
 
         if scene.loading_series {
-            return section.child(
-                Page::row()
-                    .py(px(8.))
-                    .child(HikSpinner::new("series-loading", "Loading seasons"))
-                    .child("Loading seasons and episodes…"),
-            );
+            return section.child(crate::browse::loading_bar(
+                "series-loading",
+                "Loading seasons and episodes",
+                t,
+            ));
         }
 
         if let Some(err) = &scene.series_error {
@@ -1073,12 +1079,11 @@ impl Session {
         let season = scene.selected_season_entry();
 
         if scene.loading_season.as_deref() == Some(season_id) {
-            return section.child(
-                Page::row()
-                    .py(px(8.))
-                    .child(HikSpinner::new("season-loading", "Loading episodes"))
-                    .child("Loading episodes…"),
-            );
+            return section.child(crate::browse::loading_bar(
+                "season-loading",
+                "Loading episodes",
+                t,
+            ));
         }
 
         if let Some(err) = &scene.season_error {

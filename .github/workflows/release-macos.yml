@@ -1,0 +1,222 @@
+name: Build & Release macOS (Apple Silicon)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub release tag to attach assets to (e.g. v0.1.5). Leave blank to build workflow artifacts only."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      IINA_VERSION: "v1.5.2"
+      IINA_SHA256: "59f72c0ce3d70f929ced4e4343124705db55fb2aa1acf46d7c8dd1e5b7134b17"
+      YTDLP_VERSION: "2026.12.12"
+      YTDLP_SHA256: "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619"
+      DENO_VERSION: "v2.9.9"
+      DENO_SHA256: "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f"
+
+    steps:
+      - name: Checkout FinSeerr
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Rust (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Configure optional HIK repository access
+        if: ${{ secrets.HIK_REPO_TOKEN != '' }}
+        env:
+          HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK".insteadOf "https://github.com/1ps3/HIK"
+
+      - name: Prepare pinned HIK kit
+        run: |
+          python3 scripts/setup-hik.py
+
+      - name: Fetch locked Cargo dependencies
+        run: |
+          cargo fetch --manifest-path app/Cargo.toml --locked
+
+      - name: Run macOS unit tests & strict Clippy
+        run: |
+          cargo test --manifest-path app/Cargo.toml --locked --offline
+          cargo clippy --manifest-path app/Cargo.toml --all-targets --locked --offline -- -D warnings
+
+      - name: Fetch and verify pinned macOS runtime helpers
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mac-runtime/libs" "$RUNNER_TEMP/mac-runtime/iina-mnt"
+
+          curl -fsSL "https://github.com/iina/iina/releases/download/${IINA_VERSION}/IINA.${IINA_VERSION}.dmg" \
+            -o "$RUNNER_TEMP/mac-runtime/IINA.dmg"
+          echo "${IINA_SHA256}  $RUNNER_TEMP/mac-runtime/IINA.dmg" | shasum -a 256 -c -
+
+          curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_macos" \
+            -o "$RUNNER_TEMP/mac-runtime/yt-dlp_macos"
+          echo "${YTDLP_SHA256}  $RUNNER_TEMP/mac-runtime/yt-dlp_macos" | shasum -a 256 -c -
+          chmod 0755 "$RUNNER_TEMP/mac-runtime/yt-dlp_macos"
+
+          curl -fsSL "https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-aarch64-apple-darwin.zip" \
+            -o "$RUNNER_TEMP/mac-runtime/deno.zip"
+          echo "${DENO_SHA256}  $RUNNER_TEMP/mac-runtime/deno.zip" | shasum -a 256 -c -
+          unzip -q -o "$RUNNER_TEMP/mac-runtime/deno.zip" -d "$RUNNER_TEMP/mac-runtime"
+          chmod 0755 "$RUNNER_TEMP/mac-runtime/deno"
+
+          hdiutil attach -nobrowse -readonly -quiet -mountpoint "$RUNNER_TEMP/mac-runtime/iina-mnt" "$RUNNER_TEMP/mac-runtime/IINA.dmg"
+          trap 'hdiutil detach -quiet -force "$RUNNER_TEMP/mac-runtime/iina-mnt" || true' EXIT
+
+          for dylib in "$RUNNER_TEMP/mac-runtime/iina-mnt/IINA.app/Contents/Frameworks/"*.dylib; do
+            base="$(basename "$dylib")"
+            archs="$(lipo -archs "$dylib")"
+            if [[ "$archs" == *"arm64"* && "$archs" == *"x86_64"* ]]; then
+              lipo -thin arm64 "$dylib" -output "$RUNNER_TEMP/mac-runtime/libs/$base"
+            elif [[ "$archs" == *"arm64"* ]]; then
+              cp -L "$dylib" "$RUNNER_TEMP/mac-runtime/libs/$base"
+            fi
+          done
+          test -f "$RUNNER_TEMP/mac-runtime/libs/libmpv.2.dylib"
+
+          cat > "$RUNNER_TEMP/mac-runtime/mpv-notice" <<EOF
+          libmpv and media dependencies extracted from https://github.com/iina/iina/releases/tag/${IINA_VERSION} (arm64 slices).
+          Distributed under their respective GPL/LGPL and upstream open-source licenses.
+          EOF
+          cat > "$RUNNER_TEMP/mac-runtime/yt-notice" <<EOF
+          yt-dlp ${YTDLP_VERSION} (https://github.com/yt-dlp/yt-dlp) — Unlicense.
+          EOF
+          cat > "$RUNNER_TEMP/mac-runtime/deno-license" <<EOF
+          Deno ${DENO_VERSION} (https://github.com/denoland/deno) — MIT License.
+          EOF
+
+      - name: Import Apple Developer ID certificate (optional)
+        id: cert
+        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/finseerr-build.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "has_cert=true" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "${MACOS_NOTARY_APPLE_ID:-}" && -n "${MACOS_NOTARY_TEAM_ID:-}" && -n "${MACOS_NOTARY_PASSWORD:-}" ]]; then
+            xcrun notarytool store-credentials "finseerr-notary" \
+              --apple-id "$MACOS_NOTARY_APPLE_ID" \
+              --team-id "$MACOS_NOTARY_TEAM_ID" \
+              --password "$MACOS_NOTARY_PASSWORD" \
+              --keychain "$KEYCHAIN"
+            echo "has_notary=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and package Apple Silicon FinSeerr.app & DMG
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/dist"
+          PKG_ARGS=(
+            --arch arm64
+            --require-sdk-26
+            --libmpv "$RUNNER_TEMP/mac-runtime/libs/libmpv.2.dylib"
+            --libmpv-license "$RUNNER_TEMP/mac-runtime/mpv-notice"
+            --yt-dlp "$RUNNER_TEMP/mac-runtime/yt-dlp_macos"
+            --yt-dlp-license "$RUNNER_TEMP/mac-runtime/yt-notice"
+            --deno "$RUNNER_TEMP/mac-runtime/deno"
+            --deno-license "$RUNNER_TEMP/mac-runtime/deno-license"
+            --output-dir "$OUT"
+          )
+          if [[ "${{ steps.cert.outputs.has_cert }}" == "true" ]]; then
+            PKG_ARGS+=(
+              --sign-identity "$MACOS_SIGN_IDENTITY"
+              --helper-entitlements "scripts/distribution/macos-helper-entitlements.plist"
+            )
+            if [[ "${{ steps.cert.outputs.has_notary }}" == "true" ]]; then
+              PKG_ARGS+=(--notarize-profile "finseerr-notary")
+            fi
+          else
+            PKG_ARGS+=(--ad-hoc)
+          fi
+
+          bash scripts/distribution/package-macos.sh "${PKG_ARGS[@]}"
+
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          DMG_SRC="$(find "$OUT" -maxdepth 1 -name 'FinSeerr-*-macos-arm64*.dmg' | head -n 1)"
+          test -f "$DMG_SRC"
+          cp "$DMG_SRC" "$RUNNER_TEMP/release-assets/FinSeerr-macos-aarch64.dmg"
+          (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg > SHA256SUMS-macos-aarch64.txt)
+
+      - name: Sign macOS updater manifest (optional)
+        if: ${{ secrets.FINSEERR_UPDATE_KEY_BASE64 != '' }}
+        env:
+          FINSEERR_UPDATE_KEY_BASE64: ${{ secrets.FINSEERR_UPDATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path app/Cargo.toml --locked --offline --example sign-release -- sign "$RUNNER_TEMP/release-assets"
+          (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg FinSeerr-macos-aarch64.dmg.update.json > SHA256SUMS-macos-aarch64.txt)
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: finseerr-macos-aarch64
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+      - name: Attach assets to GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "FinSeerr $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" "$RUNNER_TEMP"/release-assets/* --clobber
+
+      - name: Clean up ephemeral keychain
+        if: always() && env.KEYCHAIN_PATH != ''
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" || true

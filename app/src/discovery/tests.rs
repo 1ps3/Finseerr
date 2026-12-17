@@ -39,6 +39,7 @@ pub(super) fn populated(
                         backdrop: String::new(),
                         votes: 0,
                         status: None,
+                        person: false,
                     };
                     row.entries.push(Entry {
                         item,
@@ -93,14 +94,11 @@ fn shelf_fills_canvas_while_controls_stay_pinned(cx: &mut gpui::TestAppContext) 
         assert!(cx.debug_bounds("discovery-filters").unwrap().right() <= header.left());
         let duel = cx.debug_bounds("movie-showdown").unwrap();
         let year = cx.debug_bounds("time-machine").unwrap();
-        let refresh = cx.debug_bounds("reload-discovery").unwrap();
+        assert!(cx.debug_bounds("toolbar-refresh").is_some());
+        assert!(cx.debug_bounds("reload-discovery").is_none());
         assert!(
             duel.right() <= year.left()
                 && year.right() <= cx.debug_bounds("surprise").unwrap().left()
-        );
-        assert!(
-            duel.left() >= refresh.right() || duel.top() >= refresh.bottom(),
-            "{size:?} {duel:?} {refresh:?}"
         );
     }
     let tools = cx.debug_bounds("browse-tools").unwrap();

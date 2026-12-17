@@ -258,7 +258,9 @@ pub(crate) struct AuthStore {
 
 impl AuthStore {
     pub(crate) fn open_default() -> Self {
-        Self::open_at(profile_dir(), vault::default_vault())
+        let dir = profile_dir();
+        let vault = vault::default_vault(dir.clone());
+        Self::open_at(dir, vault)
     }
 
     pub(crate) fn open_at(dir: Option<PathBuf>, vault: Arc<dyn Vault>) -> Self {
@@ -293,6 +295,10 @@ impl AuthStore {
 
     pub(crate) fn vault_name(&self) -> &'static str {
         self.vault.backend_name()
+    }
+
+    pub(crate) fn set_mac_local_file(&self, local: bool) {
+        self.vault.set_local_file(local);
     }
 
     pub(crate) fn take_load_error(&mut self) -> Option<String> {

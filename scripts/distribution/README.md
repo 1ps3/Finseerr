@@ -16,7 +16,7 @@ These scripts perform **no uploads**, **no certificate store or keychain modific
 | Permanent ID (AppUserModelID, Bundle ID, Installer `AppId`) | `com.1ps3.finseerr` |
 | Version source of truth | `app/Cargo.toml` `[package].version` (Windows also enforces exact match with `scripts/FinSeerr.rc`) |
 | Windows icon | `artwork/FinSeerr.svg` rendered at 15 sizes into `FinSeerr.exe` by `app/build.rs` and reused for `SetupIconFile` |
-| macOS icon | `artwork/originals/FinSeerr.jpg` (2000x2000) masked once with a macOS squircle into `FinSeerr.icns` (or `--icon-icns`) |
+| macOS icon | `artwork/FinSeerr.icon` compiled via `xcrun actool` into adaptive `Assets.car` (`CFBundleIconName`), plus `artwork/originals/FinSeerr.png` zoomed into a macOS 13–15 legacy `FinSeerr.icns` (or `--icon-icns`) |
 | Embedded notices | `artwork/phosphor/LICENSE.txt` (`PHOSPHOR-LICENSE.txt`), `kit/assets/fonts/OFL.txt` (`OFL.txt`), plus helper notices (`LICENSE.LGPL`, `YT-DLP-LICENSE.txt`, `DENO-LICENSE.txt`) |
 | Windows user profile & Ticket Book | `%LOCALAPPDATA%\com.1ps3.finseerr` (preserved on upgrade and uninstall) |
 | Windows portable unpacked runtime cache | `%LOCALAPPDATA%\com.1ps3.finseerr\runtime\0.42-2026.12.12-2.9.9` (cleaned on uninstall only) |

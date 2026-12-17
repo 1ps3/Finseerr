@@ -63,8 +63,12 @@ pub(crate) trait Vault: Send + Sync {
 
     /// Human-readable store name for UI copy.
     fn backend_name(&self) -> &'static str;
+
+    /// Switch between OS Keychain and profile-local file storage on macOS.
+    fn set_local_file(&self, _local: bool) {}
 }
 
+#[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]
 pub(crate) fn platform_vault_name() -> &'static str {
     #[cfg(windows)]
     {
@@ -80,27 +84,264 @@ pub(crate) fn platform_vault_name() -> &'static str {
     }
 }
 
+pub(crate) fn platform_storage_summary() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Keychain or your local app file"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        platform_vault_name()
+    }
+}
+
 pub(crate) fn platform_vault_supported() -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
 
-pub(crate) fn default_vault() -> Arc<dyn Vault> {
+pub(crate) fn default_vault(profile_dir: Option<std::path::PathBuf>) -> Arc<dyn Vault> {
     #[cfg(test)]
     {
+        let _ = profile_dir;
         // Never touch the real Windows Credential Manager or macOS Keychain in tests.
         Arc::new(MemoryVault::new())
     }
     #[cfg(all(not(test), windows))]
     {
+        let _ = profile_dir;
         Arc::new(windows_vault::WindowsVault)
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {
-        Arc::new(macos_vault::MacKeychainVault)
+        Arc::new(macos_adaptive::MacAdaptiveVault::new(profile_dir))
     }
     #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
     {
+        let _ = profile_dir;
         Arc::new(UnsupportedVault)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod local_file_vault {
+    use super::{Vault, VaultKey, validate_token};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        io::{self, Write},
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    const FILE_NAME: &str = "sessions-v1.json";
+    const MAX_BYTES: u64 = 256 * 1024;
+
+    pub(crate) struct LocalFileVault {
+        dir: Option<PathBuf>,
+        lock: Mutex<()>,
+    }
+
+    impl LocalFileVault {
+        pub(crate) fn new(dir: Option<PathBuf>) -> Self {
+            Self {
+                dir,
+                lock: Mutex::new(()),
+            }
+        }
+
+        fn read_map(&self, dir: &Path) -> io::Result<BTreeMap<String, String>> {
+            let path = dir.join(FILE_NAME);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid local session token file",
+                ));
+            }
+            let raw = fs::read_to_string(&path)?;
+            serde_json::from_str(&raw).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Corrupt local session token file")
+            })
+        }
+
+        fn write_map(&self, dir: &Path, map: &BTreeMap<String, String>) -> io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let dir_meta = fs::symlink_metadata(dir)?;
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Invalid FinSeerr profile directory",
+                ));
+            }
+            let path = dir.join(FILE_NAME);
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_symlink()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing to overwrite symlinked session file",
+                ));
+            }
+            if map.is_empty() {
+                return match fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+            }
+            let bytes = serde_json::to_vec_pretty(map)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+            let tmp = dir.join(format!(".{FILE_NAME}.{}.tmp", uuid::Uuid::new_v4().simple()));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            drop(file);
+            if let Err(err) = fs::rename(&tmp, &path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+
+    impl Vault for LocalFileVault {
+        fn save_token(&self, key: &VaultKey, _: &str, token: &str) -> io::Result<()> {
+            validate_token(key, token)?;
+            let Some(dir) = self.dir.as_deref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "FinSeerr profile folder unavailable",
+                ));
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.read_map(dir).unwrap_or_default();
+            map.insert(key.macos_account(), token.to_owned());
+            self.write_map(dir, &map)
+        }
+
+        fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(None);
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let map = self.read_map(dir)?;
+            let Some(token) = map.get(&key.macos_account()) else {
+                return Ok(None);
+            };
+            validate_token(key, token)?;
+            Ok(Some(token.clone()))
+        }
+
+        fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(());
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = match self.read_map(dir) {
+                Ok(m) => m,
+                Err(_) => return Ok(()),
+            };
+            if map.remove(&key.macos_account()).is_some() {
+                self.write_map(dir, &map)?;
+            }
+            Ok(())
+        }
+
+        fn supported(&self) -> bool {
+            self.dir.is_some()
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "FinSeerr local app file"
+        }
+    }
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+mod macos_adaptive {
+    use super::{Vault, VaultKey, local_file_vault::LocalFileVault, macos_vault::MacKeychainVault};
+    use std::{
+        io,
+        path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    pub(super) struct MacAdaptiveVault {
+        use_local_file: AtomicBool,
+        local: LocalFileVault,
+    }
+
+    impl MacAdaptiveVault {
+        pub(super) fn new(profile_dir: Option<PathBuf>) -> Self {
+            Self {
+                use_local_file: AtomicBool::new(false),
+                local: LocalFileVault::new(profile_dir),
+            }
+        }
+
+        fn is_local(&self) -> bool {
+            self.use_local_file.load(Ordering::Acquire)
+        }
+    }
+
+    impl Vault for MacAdaptiveVault {
+        fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()> {
+            if self.is_local() {
+                self.local.save_token(key, account_label, token)
+            } else {
+                MacKeychainVault.save_token(key, account_label, token)
+            }
+        }
+
+        fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
+            if self.is_local() {
+                self.local.load_token(key)
+            } else {
+                MacKeychainVault.load_token(key)
+            }
+        }
+
+        fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
+            if self.is_local() {
+                self.local.delete_token(key)
+            } else {
+                MacKeychainVault.delete_token(key)
+            }
+        }
+
+        fn supported(&self) -> bool {
+            if self.is_local() {
+                self.local.supported()
+            } else {
+                MacKeychainVault.supported()
+            }
+        }
+
+        fn backend_name(&self) -> &'static str {
+            if self.is_local() {
+                self.local.backend_name()
+            } else {
+                MacKeychainVault.backend_name()
+            }
+        }
+
+        fn set_local_file(&self, local: bool) {
+            self.use_local_file.store(local, Ordering::Release);
+        }
     }
 }
 

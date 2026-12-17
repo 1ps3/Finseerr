@@ -6,7 +6,7 @@ mod store;
 mod tests;
 pub(crate) mod vault;
 
-pub(crate) use vault::{platform_vault_name, platform_vault_supported};
+pub(crate) use vault::{platform_storage_summary, platform_vault_supported};
 
 enum PersistControl {
     Checkbox(Entity<HikCheckbox>),
@@ -342,6 +342,10 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
 
 impl Session {
     pub(super) fn begin_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auth.store.set_mac_local_file(
+            self.preferences.snapshot().mac_token_storage
+                == crate::preferences::MacTokenStorage::LocalFile,
+        );
         let supported = self.auth.store.vault_supported();
         self.form.set_stay_signed_in_enabled(supported, cx);
         self.catalog
@@ -416,6 +420,175 @@ impl Session {
         }
     }
 
+    #[cfg(all(not(test), target_os = "macos"))]
+    pub(crate) fn prompt_mac_token_storage(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_chosen: impl FnOnce(&mut Session, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        use crate::preferences::MacTokenStorage;
+        if self.preferences.snapshot().mac_token_storage != MacTokenStorage::Ask {
+            return false;
+        }
+        type OnChosen = std::rc::Rc<
+            std::cell::RefCell<Option<Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>>>,
+        >;
+        let callback: OnChosen = std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(on_chosen))));
+        let cancel = cx.focus_handle().tab_stop(true);
+        let local_focus = cx.focus_handle().tab_stop(true);
+        let keychain_focus = cx.focus_handle().tab_stop(true);
+        let overlays = self.shell.overlays().clone();
+        overlays.present(
+            hik_gpui::foundation::overlay::Layer::new(
+                hik_gpui::foundation::overlay::OverlayKind::Confirmation,
+                keychain_focus.clone(),
+                window.focused(cx),
+            ),
+            window,
+            cx,
+            move |_v, _, _w, cx| {
+                let t = &HikUiState::snapshot(cx).theme;
+                let bg = if t.id.is_glass() {
+                    t.bg_panel
+                } else {
+                    t.bg_card
+                };
+                let cb_local = std::rc::Rc::clone(&callback);
+                let cb_keychain = std::rc::Rc::clone(&callback);
+                let choose = |mode: MacTokenStorage, cb: OnChosen| {
+                    cx.listener(move |v, _, w, cx| {
+                        v.choose_mac_token_storage(mode, cx);
+                        v.shell.overlays().dismiss(w, cx);
+                        if let Some(run) = cb.borrow_mut().take() {
+                            run(v, w, cx);
+                        }
+                    })
+                };
+                let option_bg = if t.id.is_glass() {
+                    t.bg_card
+                } else {
+                    t.bg_canvas
+                };
+                let option_card = |title: &'static str, body: &'static str| {
+                    div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .bg(option_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.text_secondary)
+                                .child(body),
+                        )
+                };
+                let card = div()
+                    .id("mac-storage-dialog")
+                    .w(px(470.))
+                    .max_w(gpui::relative(0.92))
+                    .bg(bg)
+                    .text_color(t.text_primary)
+                    .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow(t.float_shadows())
+                    .p(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Where should FinSeerr save your sign-in?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .text_color(t.text_secondary)
+                            .child("FinSeerr only saves session tokens, never your password. You can change this anytime in Settings → General."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(option_card(
+                                "macOS Keychain (Recommended)",
+                                "Encrypted by macOS. Best for Developer ID releases; unsigned or dev rebuilds may ask for Keychain permission again.",
+                            ))
+                            .child(option_card(
+                                "Local app file",
+                                "Saved privately (0600) in FinSeerr’s Application Support folder so updates keep your sessions and never break app signing or show Keychain prompts.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pt(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                HikButton::new("storage-cancel", "Cancel")
+                                    .track_focus(&cancel)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.shell.overlays().dismiss(w, cx);
+                                    })),
+                            )
+                            .child(
+                                HikButton::new("storage-local", "Use local file")
+                                    .track_focus(&local_focus)
+                                    .on_click(choose(MacTokenStorage::LocalFile, cb_local)),
+                            )
+                            .child(
+                                HikButton::new("storage-keychain", "Use Keychain")
+                                    .variant(ButtonVariant::PrimaryCta)
+                                    .track_focus(&keychain_focus)
+                                    .on_click(choose(MacTokenStorage::Keychain, cb_keychain)),
+                            ),
+                    );
+                hik_gpui::foundation::overlay::Panel::new(
+                    card,
+                    hik_gpui::foundation::focus::FocusTrap::new(vec![
+                        cancel.clone(),
+                        local_focus.clone(),
+                        keychain_focus.clone(),
+                    ])
+                    .arrows(),
+                )
+            },
+        );
+        true
+    }
+
+    #[cfg(any(test, not(target_os = "macos")))]
+    pub(crate) fn prompt_mac_token_storage(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+        _on_chosen: impl FnOnce(&mut Session, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        false
+    }
+
     /// Authenticate with Jellyfin on a worker thread, persist the session token
     /// in the OS credential vault only when explicitly requested, remember the
     /// server address in profile-local metadata, and enter the library safely.
@@ -434,6 +607,37 @@ impl Session {
         {
             return;
         }
+        if stay_signed_in {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+            let slot_for_modal = std::sync::Arc::clone(&slot);
+            if self.prompt_mac_token_storage(window, cx, move |v, w, cx| {
+                if let Some(work) = slot_for_modal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    v.run_jellyfin_connect(true, from_settings, w, cx, work);
+                }
+            }) {
+                return;
+            }
+            let Some(work) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
+            self.run_jellyfin_connect_inner(true, from_settings, window, cx, work);
+            return;
+        }
+        self.run_jellyfin_connect_inner(false, from_settings, window, cx, work);
+    }
+
+    fn run_jellyfin_connect_inner(
+        &mut self,
+        stay_signed_in: bool,
+        from_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<Option<Server>, String> + Send + 'static,
+    ) {
         let Some(lease) = self.auth.begin_mutation() else {
             return;
         };
@@ -1146,13 +1350,18 @@ impl Session {
 
     fn stay_signed_in_block(&self, t: &HikTheme) -> impl IntoElement + use<> {
         let supported = self.auth.store.vault_supported();
-        let hint = if supported {
+        let hint = if !supported {
+            "Stay signed in requires Windows Credential Manager or macOS Keychain.".into()
+        } else if cfg!(target_os = "macos")
+            && self.preferences.snapshot().mac_token_storage
+                == crate::preferences::MacTokenStorage::Ask
+        {
+            "You’ll choose macOS Keychain or a local app file on first sign-in. Passwords are never saved.".into()
+        } else {
             format!(
                 "Saves a session token in {}. Passwords are never saved.",
                 self.auth.store.vault_name()
             )
-        } else {
-            "Stay signed in requires Windows Credential Manager or macOS Keychain.".into()
         };
         let mut block = div().flex().flex_col().gap(px(4.));
         if let Some(checkbox) = self.form.stay_signed_in_checkbox() {

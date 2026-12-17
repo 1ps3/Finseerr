@@ -401,8 +401,8 @@ pub fn button(
     t: &HikTheme,
     cx: &Context<crate::Session>,
 ) -> impl IntoElement + use<> {
-    let on_change: ChangeHandler = Rc::new(cx.listener(move |v, next: &Choice, _, cx| {
-        v.set_genre(index, *next, cx);
+    let on_change: ChangeHandler = Rc::new(cx.listener(move |v, next: &Choice, w, cx| {
+        v.set_genre(index, *next, w, cx);
     }));
     GenreChip {
         id: SharedString::from(format!("genre-{index}")),

@@ -219,6 +219,10 @@ pub struct Library {
     poster_queue: VecDeque<usize>,
     poster_in_flight: HashSet<usize>,
     poster_workers: usize,
+    rail_backdrops: PosterCache<Poster>,
+    rail_backdrop_queue: VecDeque<usize>,
+    rail_backdrop_in_flight: HashSet<usize>,
+    rail_backdrop_workers: usize,
     generation: u64,
     batch_seq: u64,
     initial_offset: usize,
@@ -235,6 +239,7 @@ pub struct Library {
     pub(crate) quality_prompt: Option<QualityPrompt>,
     pub(crate) quality_override: Option<jellyfin::QualityMode>,
     pub(crate) allow_conversion_once: bool,
+    pub(crate) restart_from_beginning: bool,
     source_layer: std::rc::Weak<()>,
     sign_in_fade: Option<(Tween<f32>, u64)>,
 }
@@ -312,6 +317,10 @@ impl Library {
             poster_queue: VecDeque::new(),
             poster_in_flight: HashSet::new(),
             poster_workers: 0,
+            rail_backdrops: PosterCache::new(MAX_CACHED_POSTERS),
+            rail_backdrop_queue: VecDeque::new(),
+            rail_backdrop_in_flight: HashSet::new(),
+            rail_backdrop_workers: 0,
             generation: 0,
             batch_seq: 0,
             initial_offset: 0,
@@ -328,6 +337,7 @@ impl Library {
             quality_prompt: None,
             quality_override: None,
             allow_conversion_once: false,
+            restart_from_beginning: false,
             source_layer: Default::default(),
             sign_in_fade: None,
         }
@@ -650,6 +660,54 @@ impl Library {
         self.posters.get(series_index)
     }
 
+    fn rail_artwork(&self, index: usize) -> Option<&Poster> {
+        if let Some(backdrop) = self.rail_backdrops.get(index) {
+            return Some(backdrop);
+        }
+        if let Some((account, movie)) = self.titles.get(index).and_then(|t| t.copies.first())
+            && movie.is_episode()
+            && let Some(series_id) = movie.series_id.as_deref().filter(|id| !id.is_empty())
+            && let Some(series_index) = self.titles.iter().position(|title| {
+                title
+                    .copies
+                    .iter()
+                    .any(|(s, m)| *s == *account && m.is_series() && m.id == series_id)
+            })
+            && let Some(backdrop) = self.rail_backdrops.get(series_index)
+        {
+            return Some(backdrop);
+        }
+        // Avoid flashing the vertical poster while a known horizontal backdrop is still loading.
+        if self.rail_backdrop_target(index).is_some() && !self.rail_backdrops.is_failed(index) {
+            return None;
+        }
+        self.poster_for(index)
+    }
+
+    fn rail_backdrop_target(&self, index: usize) -> Option<(usize, String, &'static str)> {
+        let title = self.titles.get(index)?;
+        if let Some((server_idx, (art_id, kind))) = title
+            .copies
+            .iter()
+            .find_map(|(server_idx, m)| Some((*server_idx, m.landscape_art()?)))
+        {
+            return Some((server_idx, art_id.to_owned(), kind));
+        }
+        let (account, movie) = title.copies.first()?;
+        if !movie.is_episode() {
+            return None;
+        }
+        let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
+        self.titles.iter().find_map(|candidate| {
+            candidate.copies.iter().find_map(|(s, m)| {
+                (*s == *account && m.is_series() && m.id == series_id)
+                    .then(|| m.landscape_art())
+                    .flatten()
+                    .map(|(art_id, kind)| (*s, art_id.to_owned(), kind))
+            })
+        })
+    }
+
     // Discovery can resolve a library ID before it has playback metadata.
     // Reuse the exact same server copy, never another account's position.
     pub(crate) fn watch_progress(&self, server: usize, movie: &Movie) -> Option<f64> {
@@ -776,6 +834,39 @@ impl Library {
             self.poster_workers = self.poster_workers.saturating_sub(1);
         }
     }
+
+    fn pop_rail_backdrop_job(
+        &mut self,
+        generation: u64,
+        page: PageId,
+    ) -> Option<(usize, Server, String, &'static str)> {
+        if self.generation != generation || page != PageId::Library {
+            return None;
+        }
+        while let Some(index) = self.rail_backdrop_queue.pop_front() {
+            if self.rail_backdrops.contains(index)
+                || self.rail_backdrops.is_failed(index)
+                || self.rail_backdrop_in_flight.contains(&index)
+            {
+                continue;
+            }
+            let Some((server_idx, art_id, kind)) = self.rail_backdrop_target(index) else {
+                continue;
+            };
+            let Some(server) = self.accounts.get(server_idx).cloned() else {
+                continue;
+            };
+            self.rail_backdrop_in_flight.insert(index);
+            return Some((index, server, art_id, kind));
+        }
+        None
+    }
+
+    fn finish_rail_backdrop_worker(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.rail_backdrop_workers = self.rail_backdrop_workers.saturating_sub(1);
+        }
+    }
 }
 
 impl Session {
@@ -871,6 +962,8 @@ impl Session {
         self.busy = false;
         let evicted = self.library.posters.clear();
         drop_posters(evicted, Some(w), cx);
+        let evicted_backdrops = self.library.rail_backdrops.clear();
+        drop_posters(evicted_backdrops, Some(w), cx);
 
         let selected = self
             .library
@@ -893,6 +986,9 @@ impl Session {
         library.poster_workers = 0;
         library.poster_queue.clear();
         library.poster_in_flight.clear();
+        library.rail_backdrop_workers = 0;
+        library.rail_backdrop_queue.clear();
+        library.rail_backdrop_in_flight.clear();
         library.account_filter = selected;
         library.initial_offset = offset;
         library.initial_pending = true;
@@ -1294,6 +1390,7 @@ impl Session {
         let plan = self.library.poster_plan();
         let evicted = self.library.posters.prune(&plan.retain, &plan.pinned);
         drop_posters(evicted, Some(w), cx);
+        self.sync_rail_backdrop(w, cx);
 
         self.library.poster_queue.clear();
         for index in plan.priority_fetch {
@@ -1393,6 +1490,108 @@ impl Session {
         }
     }
 
+    fn sync_rail_backdrop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        const MAX_RAIL_BACKDROP_WORKERS: usize = 4;
+        let plan = self.library.poster_plan();
+        let evicted = self.library.rail_backdrops.prune(&plan.retain, &plan.pinned);
+        drop_posters(evicted, Some(w), cx);
+
+        self.library.rail_backdrop_queue.clear();
+        for index in plan.priority_fetch {
+            if self.library.rail_backdrop_target(index).is_some()
+                && !self.library.rail_backdrops.contains(index)
+                && !self.library.rail_backdrops.is_failed(index)
+                && !self.library.rail_backdrop_in_flight.contains(&index)
+            {
+                self.library.rail_backdrop_queue.push_back(index);
+            }
+        }
+
+        if self.page != PageId::Library || self.library.rail_backdrop_queue.is_empty() {
+            return;
+        }
+
+        let generation = self.library.generation;
+        let to_spawn = MAX_RAIL_BACKDROP_WORKERS
+            .saturating_sub(self.library.rail_backdrop_workers)
+            .min(self.library.rail_backdrop_queue.len());
+        for _ in 0..to_spawn {
+            self.library.rail_backdrop_workers += 1;
+            let executor = cx.background_executor().clone();
+            let renderer = cx.svg_renderer();
+            cx.spawn_in(w, async move |this, cx| {
+                loop {
+                    let next = cx.update(|_, cx| {
+                        this.update(cx, |view, _| {
+                            view.library.pop_rail_backdrop_job(generation, view.page)
+                        })
+                    });
+                    let Ok(Ok(Some((index, server, art_id, kind)))) = next else {
+                        let _ = cx.update(|_, cx| {
+                            let _ = this.update(cx, |view, _| {
+                                view.library.finish_rail_backdrop_worker(generation);
+                            });
+                        });
+                        break;
+                    };
+                    let renderer = renderer.clone();
+                    let decoded = executor
+                        .spawn(async move {
+                            let bytes = server.art(&art_id, kind, 780).ok()?;
+                            Poster::decode(bytes, renderer)
+                        })
+                        .await;
+                    let committed = cx.update(|w, cx| {
+                        this.update(cx, |view, cx| {
+                            view.commit_rail_backdrop(generation, index, decoded, w, cx);
+                        })
+                    });
+                    if !matches!(committed, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn commit_rail_backdrop(
+        &mut self,
+        generation: u64,
+        index: usize,
+        decoded: Option<Poster>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.generation != generation {
+            if let Some(image) = decoded {
+                cx.drop_image(image.image, Some(w));
+            }
+            return;
+        }
+        self.library.rail_backdrop_in_flight.remove(&index);
+        let Some(image) = decoded else {
+            self.library.rail_backdrops.mark_failed(index);
+            if self.page == PageId::Library && self.library.selected == index {
+                cx.notify();
+            }
+            return;
+        };
+        let plan = self.library.poster_plan();
+        if !plan.retain.contains(&index) && !plan.pinned.contains(&index) {
+            cx.drop_image(image.image, Some(w));
+            return;
+        }
+        let evicted = self
+            .library
+            .rail_backdrops
+            .insert(index, image, &plan.retain, &plan.pinned);
+        drop_posters(evicted, Some(w), cx);
+        if self.page == PageId::Library && self.library.selected == index {
+            cx.notify();
+        }
+    }
+
     fn highlight(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.page != PageId::Library
             || index == self.library.selected
@@ -1428,9 +1627,12 @@ impl Session {
         })
     }
     fn proceed_to_play(&mut self, ci: usize, si: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, movie, _)) = self.library.source(ci, si) else {
+        let Some((_, mut movie, _)) = self.library.source(ci, si) else {
             return;
         };
+        if self.library.restart_from_beginning {
+            movie.resume = 0.;
+        }
         if !self.watch.retry.is_active()
             && should_prompt_cinema(self.preferences.snapshot().cinema.enabled, &movie)
         {
@@ -1503,6 +1705,7 @@ impl Session {
         self.library.quality_prompt = None;
         self.library.quality_override = None;
         self.library.allow_conversion_once = false;
+        self.library.restart_from_beginning = false;
         self.library.speed_generation += 1;
         self.library.throughput.cancel_measuring();
         self.restore_episode_selection();
@@ -1551,6 +1754,7 @@ impl Session {
         self.library.quality_prompt = None;
         self.library.quality_override = None;
         self.library.allow_conversion_once = false;
+        self.library.restart_from_beginning = false;
         if self.page == PageId::Discovery {
             self.discovery.offset = self.discovery.scroll.offset();
         }
@@ -1648,6 +1852,29 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.play_detail_mode(account, movie, image, false, w, cx);
+    }
+
+    pub(super) fn play_detail_from_start(
+        &mut self,
+        account: usize,
+        movie: Movie,
+        image: Option<Poster>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.play_detail_mode(account, movie, image, true, w, cx);
+    }
+
+    fn play_detail_mode(
+        &mut self,
+        account: usize,
+        movie: Movie,
+        image: Option<Poster>,
+        from_start: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let index = self.library.feed.upsert_detail(
             account,
             movie,
@@ -1668,6 +1895,7 @@ impl Session {
             drop_posters(evicted, Some(w), cx);
         }
         self.show_sources(index, w, cx);
+        self.library.restart_from_beginning = from_start;
     }
 
     fn measure(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -1964,7 +2192,7 @@ impl Session {
             if movie.is_series() {
                 rail = rail.child(
                     rail::Preview {
-                        poster: self.library.poster_for(preview_index),
+                        poster: self.library.rail_artwork(preview_index),
                         title: &movie.title,
                         date: if movie.premiere.is_empty() {
                             &movie.year
@@ -2014,7 +2242,7 @@ impl Session {
                 let label = if resume { "Resume" } else { "Play now" };
                 rail = rail.child(
                     rail::Preview {
-                        poster: self.library.poster_for(preview_index),
+                        poster: self.library.rail_artwork(preview_index),
                         title: &ep_title,
                         date: "",
                         runtime: &meta,
@@ -2037,7 +2265,7 @@ impl Session {
                 let label = if resume { "Resume" } else { "Play now" };
                 rail = rail.child(
                     rail::Preview {
-                        poster: self.library.poster_for(preview_index),
+                        poster: self.library.rail_artwork(preview_index),
                         title: &movie.title,
                         date: if movie.premiere.is_empty() {
                             &movie.year
@@ -2261,22 +2489,6 @@ impl Session {
                     .child(logo::mark(62.)),
             ),
         };
-        let subtitle = if is_series {
-            [
-                Some("TV"),
-                (!movie.year.is_empty()).then_some(movie.year.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("  ·  ")
-        } else {
-            [movie.year.as_str(), movie.runtime.as_str()]
-                .into_iter()
-                .filter(|f| !f.is_empty())
-                .collect::<Vec<_>>()
-                .join("  ·  ")
-        };
         let score = self.rating_badge(
             if is_series { None } else { movie.tmdb() },
             Some(movie),
@@ -2301,11 +2513,12 @@ impl Session {
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .justify_between()
+                    .gap(px(6.))
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(t.text_secondary)
-                    .child(div().min_w_0().truncate().child(subtitle))
+                    .child(div().min_w_0().truncate().child(movie.year.clone()))
                     .children(score.map(|score| {
                         div()
                             .flex_none()
@@ -2315,6 +2528,7 @@ impl Session {
         let card = HikInteractiveCard::new(id.clone(), px(card_width))
             .height(px(card_height))
             .media(media.height(px(poster_height)))
+            .top_right_badge(rail::media_tag(if is_series { "TV" } else { "MOVIE" }))
             .footer(footer)
             .on_click(cx.listener(move |v, _, w, cx| v.inspect_movie(index, 0, w, cx)));
         let resume = if is_series {
@@ -2935,12 +3149,17 @@ impl Session {
                             order.push(focus.clone());
                         }
                         count += 1;
-                        let resume = self
-                            .watch
-                            .retry
-                            .override_resume(server, movie)
-                            .unwrap_or(movie.resume);
-                        let label = if resume > 0. {
+                        let resume = if self.library.restart_from_beginning {
+                            0.
+                        } else {
+                            self.watch
+                                .retry
+                                .override_resume(server, movie)
+                                .unwrap_or(movie.resume)
+                        };
+                        let label = if self.library.restart_from_beginning {
+                            "Start from beginning".into()
+                        } else if resume > 0. {
                             format!("Resume {}", watch::time(resume))
                         } else {
                             "Play".into()

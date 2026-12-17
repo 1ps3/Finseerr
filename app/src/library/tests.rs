@@ -1040,14 +1040,11 @@ fn library_cards_fill_each_row_and_scroll_under_a_fixed_toolbar(cx: &mut TestApp
         assert!(pill.top() > first.bottom() - px(20.) && pill.bottom() < first.bottom());
         assert!(cx.debug_bounds("add").is_none());
         let left = cx.debug_bounds("servers").unwrap();
-        let refresh = cx.debug_bounds("refresh").unwrap();
+        assert!(cx.debug_bounds("toolbar-refresh").is_some());
+        assert!(cx.debug_bounds("refresh").is_none());
         let filter = cx.debug_bounds("library-filters").unwrap();
         let search = cx.debug_bounds("search").unwrap();
-        assert!(
-            left.right() <= refresh.left()
-                && refresh.right() < filter.left()
-                && filter.right() <= search.left()
-        );
+        assert!(left.right() < filter.left() && filter.right() <= search.left());
         assert!(first.top() > search.bottom());
     }
     let toolbar = cx.debug_bounds("browse-tools").unwrap();

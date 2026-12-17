@@ -602,3 +602,64 @@ fn vault_write_failure_keeps_connection_in_memory_and_warns(cx: &mut TestAppCont
     assert_eq!(vault.len(), 0);
     worker.join().unwrap();
 }
+
+#[test]
+fn local_file_vault_round_trip_permissions_and_symlink_safety() {
+    let dir = TempProfile::new();
+    let vault = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
+    assert!(vault.supported());
+
+    let jf = VaultKey::new("server-a", "user-1").unwrap();
+    let seerr_payload =
+        r#"[{"address":"https://seerr.example.com","user_id":1,"username":"alex","sid":"sid-123"}]"#;
+
+    assert_eq!(vault.load_token(&jf).unwrap(), None);
+    assert!(vault.save_token(&jf, "Alex", "not valid!").is_err());
+
+    vault.save_token(&jf, "Alex", "tok-alpha-123").unwrap();
+    vault
+        .save_token(&VaultKey::Seerr, "Seerr", seerr_payload)
+        .unwrap();
+    assert_eq!(
+        vault.load_token(&jf).unwrap().as_deref(),
+        Some("tok-alpha-123")
+    );
+    assert_eq!(
+        vault.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(seerr_payload)
+    );
+
+    let token_file = dir.path().join("sessions-v1.json");
+    assert!(token_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Update existing token and confirm persistence on a fresh instance.
+    vault.save_token(&jf, "Alex", "tok-beta-456").unwrap();
+    let reopened = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
+    assert_eq!(
+        reopened.load_token(&jf).unwrap().as_deref(),
+        Some("tok-beta-456")
+    );
+
+    // Deleting all tokens removes the file completely.
+    reopened.delete_token(&jf).unwrap();
+    assert!(token_file.exists());
+    reopened.delete_token(&VaultKey::Seerr).unwrap();
+    assert!(!token_file.exists());
+    assert_eq!(reopened.load_token(&jf).unwrap(), None);
+
+    // Symlinked token file must be rejected on both load and save.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("outside.json");
+        fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &token_file).unwrap();
+        assert!(reopened.load_token(&jf).is_err());
+        assert!(reopened.save_token(&jf, "Alex", "tok-gamma-789").is_err());
+    }
+}

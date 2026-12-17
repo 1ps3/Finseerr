@@ -136,6 +136,16 @@ struct InitialSeriesLoad {
 }
 
 impl Tv {
+    pub(crate) fn current_series_info(&self) -> Option<(String, Movie)> {
+        self.active
+            .as_ref()
+            .map(|scene| (scene.server_account.clone(), scene.series.clone()))
+    }
+
+    pub(crate) fn is_loading_series(&self) -> bool {
+        self.active.as_ref().is_some_and(|scene| scene.loading_series)
+    }
+
     /// True when a series browser session is currently open (including while
     /// temporarily visiting Sources or Player from that series).
     pub fn is_open(&self) -> bool {
@@ -256,6 +266,25 @@ impl Session {
         self.open_series_on(server, movie, w, cx);
     }
 
+    pub(crate) fn open_series_by_account(
+        &mut self,
+        account_id: &str,
+        movie: jellyfin::Movie,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(server) = self
+            .library
+            .servers()
+            .into_iter()
+            .find(|s| s.id == account_id)
+        else {
+            return false;
+        };
+        self.open_series_on(server, movie, w, cx);
+        true
+    }
+
     fn open_series_on(
         &mut self,
         server: Server,
@@ -329,7 +358,12 @@ impl Session {
         self.sync_season_select(w, cx);
         self.go(PageId::Series, cx);
         self.tv.last_rendered_epoch.set(Some(self.epoch));
-        w.focus(&back_focus, cx);
+        let focus = if self.shell.is_compact() {
+            back_focus
+        } else {
+            self.shell.focus_handle(cx)
+        };
+        w.focus(&focus, cx);
         self.fetch_series_initial(server, target_season_number, fetch_details, None, w, cx);
     }
 
@@ -486,7 +520,7 @@ impl Session {
         cx.notify();
     }
 
-    fn reload_series(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reload_series(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some((account_id, preferred_season, fetch_details)) =
             self.tv.active.as_ref().map(|scene| {
                 (
@@ -1019,10 +1053,16 @@ impl Session {
         });
     }
 
+    pub(crate) fn refresh_series_art(&mut self, cx: &mut Context<Self>) {
+        if self.tv.active.is_some() {
+            self.load_series_art(cx);
+        }
+    }
+
     /// Bounded artwork loader for the series hero and currently visible
-    /// (watched or explicitly revealed) episode thumbnails. Never fetches
-    /// thumbnails for hidden unwatched episodes.
+    /// (watched or explicitly revealed, or all when spoiler hiding is off) episode thumbnails.
     fn load_series_art(&mut self, cx: &mut Context<Self>) {
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
         let Some((server_account, jobs)) = self.tv.active.as_mut().map(|scene| {
             let mut desired = HashSet::new();
             let mut jobs = Vec::new();
@@ -1048,7 +1088,8 @@ impl Session {
                 let preferred = model::pick_preferred_episode(eps);
                 for (idx, ep) in eps.iter().enumerate() {
                     if ep.has_poster
-                        && (scene.revealed.contains(&ep.id)
+                        && (!hide_spoilers
+                            || scene.revealed.contains(&ep.id)
                             || (Some(idx) == preferred && ep.played))
                     {
                         enqueue(ArtKey::EpisodeThumb(ep.id.clone()));

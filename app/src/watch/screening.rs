@@ -48,6 +48,7 @@ pub(super) struct Screening {
     pub(super) awarded: Option<Instant>,
     fade: f32,
     gain: f64,
+    gain_at: Option<Instant>,
     hidden: bool,
     prep: preparation::Preparation,
 }
@@ -538,6 +539,7 @@ impl Playback {
         let s = &mut self.screening;
         s.break_start = None;
         s.gain = 1.;
+        s.gain_at = None;
         s.fade = 0.;
         if let Some(player) = &self.engine {
             player.volume(self.volume.read(cx).value());
@@ -599,6 +601,7 @@ impl Playback {
         };
         if (s.gain - gain).abs() > 0.001 {
             s.gain = gain;
+            s.gain_at = (gain < 1.).then(Instant::now);
             if let Some(p) = &self.engine {
                 p.volume(gain * self.volume.read(cx).value());
             }
@@ -644,43 +647,171 @@ impl Session {
                 }
                 _ => {}
             }
-            let text = if s.options.minutes == 0 {
-                "Resume when ready".into()
+            let ui = HikUiState::snapshot(cx);
+            let t = &ui.theme;
+            let elapsed_secs = s
+                .break_start
+                .map_or(s.elapsed as f32, |started| started.elapsed().as_secs_f32());
+            let total_secs = u64::from(s.options.minutes).saturating_mul(60);
+            let timer_text = if total_secs > 0 {
+                let remaining = total_secs.saturating_sub(elapsed_secs.floor() as u64);
+                time(remaining as f64)
             } else {
-                format!("Auto-resume after {} min", s.options.minutes)
+                time(elapsed_secs.floor() as f64)
             };
-            return layer.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(17.))
-                    .bg(black().opacity(0.78))
-                    .p(px(19.))
-                    .child(
+            let progress = if total_secs > 0 {
+                (elapsed_secs / total_secs as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let intro_opacity = if ui.reduced_motion {
+                1.0
+            } else {
+                (elapsed_secs / 0.35).clamp(0.0, 1.0)
+            };
+            if !ui.reduced_motion
+                && w.is_visible()
+                && !hik_gpui::backend::system::resident(cx)
+            {
+                w.request_animation_frame();
+            }
+            let resume_at = time(self.watch.state.position.max(0.0));
+            let title_line = if self.watch.title.is_empty() {
+                format!("Resumes at {resume_at}")
+            } else {
+                format!("{}  ·  Resumes at {resume_at}", self.watch.title)
+            };
+            let hint_line = if s.options.minutes == 0 {
+                "Resume whenever you’re ready".into()
+            } else {
+                format!("Auto-resumes after {} min", s.options.minutes)
+            };
+            // Gentle floating ice cream emojis around the curtains.
+            let phase = if ui.reduced_motion {
+                0.0
+            } else {
+                elapsed_secs * 1.15
+            };
+            let floaters: [(&str, f32, f32, f32, f32, f32); 6] = [
+                ("🍦", 0.14, 0.22, 30., 0.34, 0.0),
+                ("🍨", 0.84, 0.20, 28., 0.30, 1.1),
+                ("🍧", 0.10, 0.72, 26., 0.26, 2.2),
+                ("🍦", 0.88, 0.70, 32., 0.32, 3.3),
+                ("🍨", 0.24, 0.84, 22., 0.22, 4.4),
+                ("🍧", 0.76, 0.82, 24., 0.24, 5.5),
+            ];
+            let mut backdrop_layer = layer;
+            for (glyph, rx, ry, size, alpha, offset) in floaters {
+                let bob = (phase + offset).sin() * 8.0;
+                backdrop_layer = backdrop_layer.child(
+                    div()
+                        .absolute()
+                        .left(gpui::relative(rx))
+                        .top(gpui::relative(ry))
+                        .mt(px(bob))
+                        .text_size(px(size))
+                        .opacity(alpha * intro_opacity)
+                        .child(glyph),
+                );
+            }
+            let card = div()
+                .w(px(348.))
+                .max_w(gpui::relative(0.9))
+                .opacity(intro_opacity)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(9.))
+                .rounded(px(18.))
+                .bg(gpui::rgba(0x121118d4))
+                .border_1()
+                .border_color(white().opacity(0.14))
+                .shadow(t.float_shadows())
+                .px(px(22.))
+                .pt(px(20.))
+                .pb(px(18.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(gpui::rgb(0xf6c453))
+                        .child("●  INTERMISSION  ·  ICE CREAM BREAK 🍦"),
+                )
+                .child(
+                    div()
+                        .font_family("Geist Mono")
+                        .text_size(px(40.))
+                        .line_height(px(44.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white())
+                        .child(timer_text),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(white().opacity(0.76))
+                        .child(title_line),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(white().opacity(0.55))
+                        .child(hint_line),
+                )
+                .when(total_secs > 0, |el| {
+                    el.child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(19.))
-                            .child("Ice cream break time 🍦"),
+                            .w_full()
+                            .h(px(4.))
+                            .my(px(4.))
+                            .rounded_full()
+                            .bg(white().opacity(0.12))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(progress))
+                                    .rounded_full()
+                                    .bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(gpui::rgb(0xf59e0b), 0.0),
+                                        linear_color_stop(gpui::rgb(0xfde68a), 1.0),
+                                    )),
+                            ),
                     )
-                    .child(div().text_size(px(30.)).child(time(s.elapsed as f64)))
-                    .child(div().text_size(px(13.)).child(text))
-                    .child(
-                        Page::row()
-                            .child(
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().child(
                                 HikButton::new("leave-break", "Back")
+                                    .full_width(true)
                                     .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
-                            )
-                            .child(
-                                HikButton::new("resume-feature", "Resume")
+                            ),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                HikButton::new("resume-feature", "Resume now")
                                     .variant(ButtonVariant::PrimaryCta)
+                                    .full_width(true)
                                     .on_click(
                                         cx.listener(|v, _, _, cx| v.watch.resume_feature(cx)),
                                     ),
                             ),
-                    ),
-            );
+                        ),
+                );
+            return backdrop_layer.child(card);
         }
         let compact = self.shell.is_compact();
         let prep_revealed = s.preparation_revealed(watch, w, cx);
@@ -1006,17 +1137,34 @@ impl Session {
         }
         layer
     }
-    pub(super) fn screening_notice(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn screening_notice(&self, w: &Window, cx: &Context<Self>) -> Option<Div> {
         let s = &self.watch.screening;
         if s.pre_show() || s.in_break() {
             return None;
         }
         if s.gain < 1. {
+            let live_gain = if !self.watch.state.paused
+                && let Some(updated) = s.gain_at
+            {
+                let speed = if self.watch.state.tracks.speed.is_finite()
+                    && self.watch.state.tracks.speed > 0.
+                {
+                    self.watch.state.tracks.speed
+                } else {
+                    1.
+                };
+                if w.is_visible() {
+                    w.request_animation_frame();
+                }
+                (s.gain - updated.elapsed().as_secs_f64() * speed).clamp(0., 1.)
+            } else {
+                s.gain
+            };
             return Some(
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(black().opacity(1. - s.gain as f32)),
+                    .bg(black().opacity(1. - live_gain as f32)),
             );
         }
         let banner = div()
@@ -1092,14 +1240,14 @@ mod tests {
     #[gpui::test]
     fn break_warning_manual_timed_and_seek(cx: &mut gpui::TestAppContext) {
         let (view, cx) = crate::tests::setup(cx);
-        cx.update(|_, app| {
+        cx.update(|w, app| {
             view.update(app, |v, cx| {
                 v.watch.screening.at = Some(4000.);
                 v.watch.screening.gain = 1.;
                 v.watch.state.position = 3950.;
-                assert!(v.screening_notice(cx).is_some());
+                assert!(v.screening_notice(w, cx).is_some());
                 v.watch.screening.options.warning = false;
-                assert!(v.screening_notice(cx).is_none());
+                assert!(v.screening_notice(w, cx).is_none());
                 let watch = &mut v.watch;
                 let state = Snapshot {
                     position: 4000.,

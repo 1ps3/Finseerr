@@ -229,6 +229,9 @@ enum AppShortcut {
     Settings,
     Compact,
     ShortcutsHelp,
+    Back,
+    Forward,
+    Refresh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,6 +291,22 @@ fn classify_app_shortcut(
             ("k", false) => Some(AppShortcut::Palette),
             (",", false) => Some(AppShortcut::Settings),
             ("c", true) => Some(AppShortcut::Compact),
+            ("r", false) => Some(AppShortcut::Refresh),
+            ("[", false) if mac => Some(AppShortcut::Back),
+            ("]", false) if mac => Some(AppShortcut::Forward),
+            _ => None,
+        };
+    }
+    if !mac
+        && !text_focused
+        && key.modifiers.alt
+        && !key.modifiers.control
+        && !key.modifiers.platform
+        && !key.modifiers.shift
+    {
+        return match key.key.as_str() {
+            "left" => Some(AppShortcut::Back),
+            "right" => Some(AppShortcut::Forward),
             _ => None,
         };
     }
@@ -447,7 +466,7 @@ fn next_audio_index(tracks: &[player::Track]) -> Option<usize> {
 
 impl Session {
     fn feature_active(&self) -> bool {
-        self.page == PageId::Player
+        self.showing_player()
             && !self.watch.screening.pre_show()
             && !self.watch.screening.in_break()
             && (self.watch.engine.is_some() || self.watch.image.is_some())
@@ -455,7 +474,7 @@ impl Session {
 
     fn media_active(&self) -> bool {
         self.feature_active()
-            || (self.page == PageId::Player && self.watch.screening.preview_engine().is_some())
+            || (self.showing_player() && self.watch.screening.preview_engine().is_some())
     }
 
     fn shortcut_toast(
@@ -610,6 +629,27 @@ impl Session {
                 self.open_shortcuts(w, cx);
                 true
             }
+            AppShortcut::Back => {
+                if top.is_some() || !self.can_go_back() {
+                    return false;
+                }
+                self.history_back(w, cx);
+                true
+            }
+            AppShortcut::Forward => {
+                if top.is_some() || !self.can_go_forward() {
+                    return false;
+                }
+                self.history_forward(w, cx);
+                true
+            }
+            AppShortcut::Refresh => {
+                if top.is_some() || !self.refresh_button_state().1 {
+                    return false;
+                }
+                self.refresh_active_page(w, cx);
+                true
+            }
         }
     }
 
@@ -709,7 +749,7 @@ impl Session {
             .on_key_down(cx.listener(|v, event: &KeyDownEvent, w, cx| {
                 if !event.is_held && is_question_mark(&event.keystroke) {
                     v.shell.overlays().dismiss(w, cx);
-                    if v.page == PageId::Player {
+                    if v.showing_player() {
                         v.watch.show();
                     }
                     cx.stop_propagation();
@@ -768,6 +808,8 @@ impl Session {
                     self.watch.show();
                     crate::platform::toggle_fullscreen(w);
                     cx.notify();
+                } else if self.shell.is_compact() {
+                    self.dispatch_shell_action(ShellAction::Compact, w, cx);
                 } else {
                     self.back_to_library(w, cx);
                 }
@@ -845,7 +887,7 @@ impl Session {
     }
 
     pub fn player_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page != PageId::Player || self.quitting {
+        if !self.showing_player() || self.quitting {
             return;
         }
         if self.handle_app_shortcut(event, w, cx) {
@@ -872,6 +914,12 @@ impl Session {
         else {
             return;
         };
+        if action != PlayerShortcut::Escape
+            && self.watch.engine.is_none()
+            && self.watch.image.is_none()
+        {
+            return;
+        }
         if !self.apply_player_shortcut(action, w, cx) {
             return;
         }

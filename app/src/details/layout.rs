@@ -342,12 +342,14 @@ mod tests {
         });
         draw(cx);
         draw(cx);
-        let servers = cx.debug_bounds("servers").unwrap();
-        let refresh = cx.debug_bounds("refresh").unwrap();
+        let filter_btn = cx.debug_bounds("library-filters").unwrap();
         // Align to the outside of the search control, not its inset text field.
         let search = cx.debug_bounds("browse-search-container").unwrap();
+        assert!(cx.debug_bounds("toolbar-back").is_some());
+        assert!(cx.debug_bounds("toolbar-forward").is_some());
+        assert!(cx.debug_bounds("toolbar-refresh").is_some());
 
-        // Loading details aligns with Library before content arrives.
+        // Loading details uses the titlebar Back/Forward/Refresh instead of an in-page Back button.
         cx.update(|_, app| {
             view.update(app, |v, cx| {
                 v.go(PageId::Details, cx);
@@ -357,11 +359,10 @@ mod tests {
         });
         draw(cx);
         draw(cx);
-        let loading_back = cx.debug_bounds("details-back").unwrap();
-        assert_eq!(loading_back.origin, servers.origin);
-        assert_eq!(loading_back.size, refresh.size);
+        assert!(cx.debug_bounds("details-back").is_none());
+        assert!(cx.debug_bounds("toolbar-back").is_some());
 
-        // Top-level Movie Details aligns with Library and shows HIK accents.
+        // Top-level Movie Details omits redundant in-page Back and shows HIK accents.
         cx.update(|_, app| {
             view.update(app, |v, cx| {
                 v.busy = false;
@@ -373,18 +374,12 @@ mod tests {
         });
         draw(cx);
         draw(cx);
-        let movie_back = cx.debug_bounds("details-back").unwrap();
-        assert_eq!(movie_back.origin, servers.origin);
-        assert_eq!(movie_back.size, refresh.size);
+        assert!(cx.debug_bounds("details-back").is_none());
         assert!(cx.debug_bounds("details-home").is_none());
         assert!(cx.debug_bounds("detail-status").is_some());
         assert!(cx.debug_bounds("detail-note").is_some());
-        cx.update(|w, _| {
-            let tree = w.debug_a11y_tree_json().unwrap();
-            assert!(tree.contains("Back to Library"));
-        });
 
-        // Nested Actor Profile keeps back and close grouped on the left.
+        // Nested Actor Profile uses titlebar Back/Forward and aligns credit tools cleanly.
         cx.update(|_, app| {
             view.update(app, |v, cx| {
                 v.details.pages.push(profile());
@@ -394,57 +389,16 @@ mod tests {
         });
         draw(cx);
         draw(cx);
-        let profile_back = cx.debug_bounds("details-back").unwrap();
-        let profile_home = cx.debug_bounds("details-home").unwrap();
-        assert_eq!(profile_back.origin, servers.origin);
-        assert_eq!(profile_back.size, refresh.size);
-        assert_eq!(profile_home.size, refresh.size);
-        assert_eq!(profile_home.top(), profile_back.top());
-        assert_eq!(profile_home.left(), profile_back.right() + px(8.));
+        assert!(cx.debug_bounds("details-back").is_none());
+        assert!(cx.debug_bounds("details-home").is_none());
         assert!(cx.debug_bounds("credit-count").is_some());
-        cx.update(|w, _| {
-            let tree = w.debug_a11y_tree_json().unwrap();
-            assert!(tree.contains("\"Back\""));
-            assert!(tree.contains("Return to Library"));
-        });
 
-        // Nested Movie Details matches Actor Profile left-grouped navigation.
-        cx.update(|_, app| {
-            view.update(app, |v, cx| {
-                v.details.pages.push(movie());
-                v.load_art(cx);
-                cx.notify();
-            });
-        });
-        draw(cx);
-        draw(cx);
-        assert_eq!(
-            cx.debug_bounds("details-back").unwrap().origin,
-            servers.origin
-        );
-        assert_eq!(
-            cx.debug_bounds("details-home").unwrap().origin,
-            profile_home.origin
-        );
-
-        // Nested Discovery details labels the close action for Discovery.
+        // Top-level Discovery spun Movie Details still shows Spin again right-aligned.
         cx.update(|_, app| {
             view.update(app, |v, cx| {
                 v.discovery
                     .nav
                     .update(cx, |nav, cx| nav.set_selected("discovery", cx));
-                cx.notify();
-            });
-        });
-        draw(cx);
-        cx.update(|w, _| {
-            let tree = w.debug_a11y_tree_json().unwrap();
-            assert!(tree.contains("Return to Discovery"));
-        });
-
-        // Top-level Discovery spun Movie Details aligns back left and spin right.
-        cx.update(|_, app| {
-            view.update(app, |v, cx| {
                 v.discovery.spun = Some((42, false));
                 v.details.pages.truncate(1);
                 v.load_art(cx);
@@ -453,15 +407,12 @@ mod tests {
         });
         draw(cx);
         draw(cx);
-        let disc_back = cx.debug_bounds("details-back").unwrap();
         let spin = cx.debug_bounds("spin-again").unwrap();
-        assert_eq!(disc_back.origin, servers.origin);
-        assert_eq!(spin.size, refresh.size);
-        assert_eq!(spin.top(), refresh.top());
+        assert_eq!(spin.size, filter_btn.size);
+        assert_eq!(spin.top(), filter_btn.top());
         assert_eq!(spin.right(), search.right());
         cx.update(|w, _| {
             let tree = w.debug_a11y_tree_json().unwrap();
-            assert!(tree.contains("Back to Discovery"));
             assert!(tree.contains("Spin again"));
         });
     }

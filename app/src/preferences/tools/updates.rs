@@ -721,7 +721,7 @@ impl Session {
                     } else {
                         view.tools.updates.installing = false;
                         view.tools.updates.status =
-                            "Could not install. Download the EXE from Releases.".into();
+                            "Could not install. Download the update from Releases.".into();
                         view.refresh_tools(cx);
                     }
                 });

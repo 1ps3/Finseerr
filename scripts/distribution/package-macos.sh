@@ -9,7 +9,8 @@ umask 077
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(cd -P -- "$SCRIPT_DIR/../.." && pwd)"
 CARGO_MANIFEST="$REPO_ROOT/app/Cargo.toml"
-ICON_SOURCE="$REPO_ROOT/artwork/originals/FinSeerr.jpg"
+ICON_BUNDLE="$REPO_ROOT/artwork/FinSeerr.icon"
+ICON_SOURCE="$REPO_ROOT/artwork/originals/FinSeerr.png"
 STATUS_SOURCE="$REPO_ROOT/artwork/originals/FinSeerr.png"
 PHOSPHOR_LICENSE="$REPO_ROOT/artwork/phosphor/LICENSE.txt"
 OFL_LICENSE="$REPO_ROOT/kit/assets/fonts/OFL.txt"
@@ -65,7 +66,7 @@ Build / input options:
   --x86_64-binary <path>       Prebuilt x86_64 slice for --arch universal
   --build-number <str>         CFBundleVersion (default: package version from app/Cargo.toml)
   --min-macos <ver>            LSMinimumSystemVersion (default: 13.0)
-  --icon-icns <path>           Pre-rendered FinSeerr.icns (default: generated from artwork/originals/FinSeerr.jpg)
+  --icon-icns <path>           Pre-rendered FinSeerr.icns (skips adaptive .icon compilation)
   --require-sdk-26             Fail if the active macOS SDK version is below 26.0 (HIK Glass guidance)
 
 Runtime helpers (offline local paths; no downloads):
@@ -296,16 +297,45 @@ for line in out.splitlines():
             raise SystemExit(f"Unexpected non-system dynamic dependency in finseerr binary: {dep}")
 PY
 
-# Prepare FinSeerr.icns (either pre-supplied or generated from artwork/originals/FinSeerr.jpg with one squircle mask).
+# Prepare macOS app icon:
+# 1) On Xcode 26+, compile artwork/FinSeerr.icon via actool into Assets.car (adaptive Light/Dark/Clear/Tinted Liquid Glass).
+# 2) Always generate a full multi-resolution legacy FinSeerr.icns (824 px HIG squircle) for macOS 13-15 fallback.
 STAGED_ICNS="$WORK_DIR/FinSeerr.icns"
+STAGED_ASSETS_CAR=""
 if [[ -n "$ICON_ICNS" ]]; then
     [[ -f "$ICON_ICNS" ]] || die "Specified --icon-icns not found: $ICON_ICNS"
     cp "$ICON_ICNS" "$STAGED_ICNS"
 else
+    if [[ -d "$ICON_BUNDLE" ]] && /usr/bin/xcrun --find actool >/dev/null 2>&1; then
+        ICON_BUILD_DIR="$WORK_DIR/icon-actool"
+        mkdir -p "$ICON_BUILD_DIR"
+        echo "Compiling adaptive macOS icon bundle (artwork/FinSeerr.icon) via actool..."
+        if /usr/bin/xcrun actool "$ICON_BUNDLE" \
+            --compile "$ICON_BUILD_DIR" \
+            --platform macosx \
+            --minimum-deployment-target "$MIN_MACOS" \
+            --target-device mac \
+            --app-icon FinSeerr \
+            --output-format human-readable-text \
+            --output-partial-info-plist "$ICON_BUILD_DIR/partial.plist" \
+            --include-all-app-icons \
+            --enable-on-demand-resources NO >/dev/null; then
+            if [[ -f "$ICON_BUILD_DIR/Assets.car" ]]; then
+                STAGED_ASSETS_CAR="$ICON_BUILD_DIR/Assets.car"
+            fi
+        elif [[ "$REQUIRE_SDK_26" -eq 1 ]]; then
+            die "xcrun actool failed to compile $ICON_BUNDLE under --require-sdk-26."
+        else
+            warn "xcrun actool could not compile $ICON_BUNDLE; falling back to legacy FinSeerr.icns only."
+        fi
+    elif [[ "$REQUIRE_SDK_26" -eq 1 ]]; then
+        die "Adaptive macOS 26+ icon requires $ICON_BUNDLE and Xcode actool under --require-sdk-26."
+    fi
+
     [[ -f "$ICON_SOURCE" ]] || die "Missing macOS artwork source: $ICON_SOURCE"
     [[ -x /usr/bin/sips && -x /usr/bin/iconutil ]] || die "sips and iconutil are required to generate FinSeerr.icns."
     MASTER_PNG="$WORK_DIR/FinSeerr-1024.png"
-    echo "Rendering macOS squircle icon from artwork/originals/FinSeerr.jpg..."
+    echo "Rendering legacy macOS squircle icon from artwork/originals/FinSeerr.png..."
     /usr/bin/xcrun swift - "$ICON_SOURCE" "$MASTER_PNG" <<'SWIFT'
 import Foundation
 import CoreGraphics
@@ -323,6 +353,16 @@ guard let src = CGImageSourceCreateWithURL(srcUrl as CFURL, nil),
       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
     fputs("Failed to read source image: \(args[1])\n", stderr)
     exit(1)
+}
+
+// Crop tightly to the transparent mark (alpha bbox 491..1507 x 450..1549 on 2000x2000 source)
+// when using the full-size original PNG so the mark fills ~73% of the 824 px HIG squircle.
+let drawImg: CGImage
+if img.width == 2000 && img.height == 2000,
+   let cropped = img.cropping(to: CGRect(x: 491, y: 450, width: 1017, height: 1100)) {
+    drawImg = cropped
+} else {
+    drawImg = img
 }
 
 let canvas: CGFloat = 1024.0
@@ -373,15 +413,21 @@ ctx.saveGState()
 let shadowColor = CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 0.28])!
 ctx.setShadow(offset: CGSize(width: 0.0, height: -10.0), blur: 20.0, color: shadowColor)
 ctx.addPath(squircle)
-ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 1.0])!)
+ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.96, 0.97, 0.99, 1.0])!)
 ctx.fillPath()
 ctx.restoreGState()
 
-// Draw artwork clipped once to the squircle.
+// Draw solid light tile + optically centered zoomed mark clipped once to the squircle.
 ctx.saveGState()
 ctx.addPath(squircle)
 ctx.clip()
-ctx.draw(img, in: CGRect(x: inset, y: inset, width: side, height: side))
+ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.975, 0.98, 0.992, 1.0])!)
+ctx.fill(CGRect(x: inset, y: inset, width: side, height: side))
+let markH = side * 0.73
+let markW = markH * (CGFloat(drawImg.width) / CGFloat(drawImg.height))
+let markX = cx - markW / 2.0 + 8.0
+let markY = cy - markH / 2.0 + 5.0
+ctx.draw(drawImg, in: CGRect(x: markX, y: markY, width: markW, height: markH))
 ctx.restoreGState()
 
 guard let outImage = ctx.makeImage(),
@@ -412,6 +458,9 @@ mkdir -p "$APP_STAGE/Contents/MacOS" "$APP_STAGE/Contents/Resources/licenses"
 cp "$STAGED_BIN" "$APP_STAGE/Contents/MacOS/$EXE_NAME"
 chmod 0755 "$APP_STAGE/Contents/MacOS/$EXE_NAME"
 cp "$STAGED_ICNS" "$APP_STAGE/Contents/Resources/FinSeerr.icns"
+if [[ -n "$STAGED_ASSETS_CAR" ]]; then
+    cp "$STAGED_ASSETS_CAR" "$APP_STAGE/Contents/Resources/Assets.car"
+fi
 # AppKit uses the transparent mark's alpha at 20 points, independently of
 # the full-colour Finder/Dock icon and the native window toolbar.
 STATUS_ICON="$APP_STAGE/Contents/Resources/HIKStatusTemplate.png"
@@ -423,10 +472,14 @@ STATUS_ICON="$APP_STAGE/Contents/Resources/HIKStatusTemplate.png"
 cp "$PHOSPHOR_LICENSE" "$APP_STAGE/Contents/Resources/licenses/PHOSPHOR-LICENSE.txt"
 cp "$OFL_LICENSE" "$APP_STAGE/Contents/Resources/licenses/OFL.txt"
 
-/usr/bin/python3 -I - "$APP_STAGE/Contents/Info.plist" "$APP_NAME" "$BUNDLE_ID" "$EXE_NAME" "$VERSION" "$BUILD_NUMBER" "$MIN_MACOS" <<'PY'
+HAS_ADAPTIVE_ICON=0
+if [[ -n "$STAGED_ASSETS_CAR" ]]; then
+    HAS_ADAPTIVE_ICON=1
+fi
+/usr/bin/python3 -I - "$APP_STAGE/Contents/Info.plist" "$APP_NAME" "$BUNDLE_ID" "$EXE_NAME" "$VERSION" "$BUILD_NUMBER" "$MIN_MACOS" "$HAS_ADAPTIVE_ICON" <<'PY'
 import plistlib, sys
 from pathlib import Path
-plist_path, app_name, bundle_id, exe_name, version, build_number, min_macos = sys.argv[1:8]
+plist_path, app_name, bundle_id, exe_name, version, build_number, min_macos, has_adaptive_icon = sys.argv[1:9]
 info = {
     "CFBundleName": app_name,
     "CFBundleDisplayName": app_name,
@@ -442,6 +495,8 @@ info = {
     "NSHighResolutionCapable": True,
     "NSSupportsAutomaticGraphicsSwitching": True,
 }
+if has_adaptive_icon == "1":
+    info["CFBundleIconName"] = "FinSeerr"
 Path(plist_path).write_bytes(plistlib.dumps(info))
 PY
 /usr/bin/plutil -lint "$APP_STAGE/Contents/Info.plist" >/dev/null

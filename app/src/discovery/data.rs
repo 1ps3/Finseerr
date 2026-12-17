@@ -122,6 +122,7 @@ fn library_row(accounts: &Accounts) -> Shelf {
                 backdrop: String::new(),
                 votes: 0,
                 status: None,
+                person: false,
             };
             row.entries.push(Entry {
                 item,
@@ -314,6 +315,21 @@ pub(super) fn search(
     seerr: &Seerr,
     accounts: &Accounts,
 ) -> Result<Shelf, String> {
+    if f.kind == "person" {
+        let results = seerr.search_people(text, page)?;
+        let mut row = Shelf::empty("Actors");
+        row.more = results.more;
+        row.entries = results
+            .items
+            .into_iter()
+            .map(|item| Entry {
+                item,
+                owned: None,
+                checked: true,
+            })
+            .collect();
+        return Ok(row);
+    }
     let mut results = seerr.search_titles(text, page)?;
     let mut row = Shelf::empty("Search results");
     row.more = results.more;
@@ -391,6 +407,11 @@ pub(super) fn fetch(
     seerr: &Seerr,
     accounts: &Accounts,
 ) -> Result<Shelf, String> {
+    if f.kind == "person" {
+        let mut row = Shelf::empty("Actors");
+        row.note = Some("Type an actor's name in Search to browse actors.".into());
+        return Ok(row);
+    }
     if !f.active() && index == 7 {
         return Ok(library_row(accounts));
     }
@@ -548,6 +569,7 @@ mod tests {
                 backdrop: String::new(),
                 votes: 0,
                 status: None,
+                person: false,
             };
             shelf.entries.push(Entry {
                 item,

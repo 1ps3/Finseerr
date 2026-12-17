@@ -147,6 +147,9 @@ impl Playback {
             self.surface.set(None);
         }
     }
+    pub(crate) fn is_active(&self) -> bool {
+        self.engine.is_some()
+    }
     pub(crate) fn has_lit_frame(&self) -> bool {
         self.glow != Glow::Off
             && (self.screening.preview_light().is_some()
@@ -324,7 +327,9 @@ impl Session {
         let Some((server, mut movie, source)) = self.library.source(copy, version) else {
             return;
         };
-        if let Some(at) = self.watch.retry.override_resume(&server, &movie) {
+        if self.library.restart_from_beginning {
+            movie.resume = 0.;
+        } else if let Some(at) = self.watch.retry.override_resume(&server, &movie) {
             movie.resume = at;
         }
         let cinema = cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
@@ -600,7 +605,7 @@ impl Session {
                         };
                         v.watch.awake.set(
                             running
-                                && v.page == PageId::Player
+                                && v.showing_player()
                                 && w.is_visible()
                                 && !hik_gpui::backend::system::resident(cx),
                         );
@@ -929,24 +934,8 @@ impl Session {
         }
     }
 
-    fn compact_aspect_pill(&self, w: &Window, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.shell.is_compact() || crate::platform::fullscreen(w) {
-            return None;
-        }
-        let hovered = if cfg!(target_os = "macos") {
-            let p = w.mouse_position();
-            let size = w.viewport_size();
-            p.x >= px(0.) && p.y >= px(0.) && p.x < size.width && p.y < size.height
-        } else {
-            w.is_window_hovered()
-        };
-        if !hovered && Instant::now() >= self.watch.controls_until {
-            return None;
-        }
+    pub(crate) fn compact_aspect_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = &HikUiState::snapshot(cx).theme;
-        // Dock immediately to the left of HIK's compact window pill (`Pin | Expand | [Min] | Close`).
-        let hik_pill_w = if w.is_minimizable() { 129. } else { 98. };
-        let right = 8. + hik_pill_w + 4.;
         let label = if self.locked {
             "Unlock aspect ratio"
         } else {
@@ -958,7 +947,7 @@ impl Session {
             icon!("lock-simple-open")
         };
         let hover = t.bg_hover;
-        let button = HikTooltip::new(label).attach(
+        HikTooltip::new(label).attach(
             div()
                 .id("aspect")
                 .debug_selector(|| "aspect".into())
@@ -995,23 +984,6 @@ impl Session {
                             t.text_secondary
                         }),
                 ),
-        );
-        Some(
-            div()
-                .id("compact-aspect-dock")
-                .absolute()
-                .top(px(8.))
-                .right(px(right))
-                .flex()
-                .items_center()
-                .p(px(2.))
-                .bg(t.bg_panel)
-                .rounded(px(9.))
-                .border_1()
-                .border_color(t.border_strong)
-                .shadow(t.canvas_shadows())
-                .occlude()
-                .child(button),
         )
     }
 
@@ -1045,17 +1017,24 @@ impl Session {
             return next.into_any_element();
         }
         if watch.engine.is_none() && watch.image.is_none() {
+            let t = HikUiState::snapshot(cx).theme;
             return div()
                 .id("player-empty")
+                .debug_selector(|| "player-empty".into())
                 .track_focus(&watch.area)
                 .relative()
                 .w_full()
-                .h((w.viewport_size().height - px(if compact { 0. } else { 120. })).max(px(140.)))
+                .h(if compact {
+                    w.viewport_size().height.max(px(120.))
+                } else {
+                    (w.viewport_size().height - px(120.)).max(px(140.))
+                })
+                .when(compact, |d| d.bg(black()))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(16.))
+                .gap(px(14.))
                 .when(compact, |d| {
                     d.child(
                         self.shell
@@ -1067,18 +1046,35 @@ impl Session {
                             .h(px(44.)),
                     )
                 })
-                .child(HikEmptyState::new("no-playback", "Nothing playing"))
                 .child(
-                    HikButton::new("player-library", "Browse Library")
-                        .variant(ButtonVariant::PrimaryCta)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.discovery
-                                .nav
-                                .update(cx, |nav, cx| nav.set_selected("library", cx));
-                            v.go(PageId::Library, cx);
-                            v.library_return(w, cx);
-                        })),
+                    div()
+                        .id("no-playback")
+                        .debug_selector(|| "no-playback".into())
+                        .accessibility_id("no-playback")
+                        .role(gpui::Role::Status)
+                        .aria_label("Nothing playing")
+                        .text_size(px(if compact { 14. } else { 15. }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if compact {
+                            white().opacity(0.68)
+                        } else {
+                            t.text_secondary
+                        })
+                        .child("Nothing playing"),
                 )
+                .when(!compact, |d| {
+                    d.child(
+                        HikButton::new("player-library", "Browse Library")
+                            .variant(ButtonVariant::PrimaryCta)
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.discovery
+                                    .nav
+                                    .update(cx, |nav, cx| nav.set_selected("library", cx));
+                                v.go(PageId::Library, cx);
+                                v.library_return(w, cx);
+                            })),
+                    )
+                })
                 .into_any_element();
         }
         let controls = self.media.open()
@@ -1088,25 +1084,29 @@ impl Session {
             || watch.seek.read(cx).dragging()
             || watch.volume.read(cx).dragging()
             || (HikUiState::snapshot(cx).focus_ring_visible && watch.area.contains_focused(w, cx));
-        let inset_player = !compact && !crate::platform::fullscreen(w);
+        let fullscreen = crate::platform::fullscreen(w);
+        let inset_player = !compact && !fullscreen;
+        let layout = hik_gpui::layout::ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+        let top_inset = if layout.glass && inset_player {
+            layout.toolbar
+        } else {
+            0.
+        };
         let mut video = div()
             .id("cinema-player")
             .debug_selector(|| "cinema-player".into())
             .track_focus(&watch.area)
             .role(gpui::Role::Group)
             .aria_label(watch.title.clone())
-            .relative()
-            .w_full()
+            .absolute()
+            .inset_0()
+            .when(top_inset > 0., |el| el.top(px(top_inset)))
             .flex()
             .items_center()
             .justify_center()
             .overflow_hidden()
             .bg(black())
             .text_color(white())
-            .when(!inset_player, |el| el.h_full())
-            .when(inset_player, |el| {
-                el.h((w.viewport_size().height - px(120.)).max(px(360.)))
-            })
             .when_some(watch.image.clone(), |el, image| {
                 el.child(img(image).size_full().object_fit(ObjectFit::Contain))
                     .when(watch.glow != Glow::Off, |el| el.child(watch.letterbox()))
@@ -1219,11 +1219,8 @@ impl Session {
         if let Some(skip) = self.segment_button(cx) {
             video = video.child(skip);
         }
-        if let Some(notice) = self.screening_notice(cx) {
+        if let Some(notice) = self.screening_notice(w, cx) {
             video = video.child(notice);
-        }
-        if let Some(aspect_pill) = self.compact_aspect_pill(w, cx) {
-            video = video.child(aspect_pill);
         }
         if let Some(message) = self.warning(cx) {
             video = video.child(

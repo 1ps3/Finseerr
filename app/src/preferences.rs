@@ -84,11 +84,50 @@ impl CloseAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacTokenStorage {
+    #[default]
+    Ask,
+    Keychain,
+    LocalFile,
+}
+
+impl MacTokenStorage {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Keychain, Self::LocalFile];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Keychain => "keychain",
+            Self::LocalFile => "local_file",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ask" => Some(Self::Ask),
+            "keychain" => Some(Self::Keychain),
+            "local_file" => Some(Self::LocalFile),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask on first sign-in",
+            Self::Keychain => "macOS Keychain",
+            Self::LocalFile => "Local app file",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Choices {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mac_title_bar_icon: bool,
+    pub mac_token_storage: MacTokenStorage,
     pub theme: String,
     pub close_action: CloseAction,
     pub glow: Glow,
@@ -118,6 +157,7 @@ pub struct Choices {
     pub play_hidden: bool,
     pub sidebar_collapsed: bool,
     pub sidebar_ticket: bool,
+    pub disable_episode_spoilers: bool,
 }
 
 impl Default for Choices {
@@ -125,6 +165,7 @@ impl Default for Choices {
         Self {
             theme: ThemeId::Obsidian.id_str().into(),
             mac_title_bar_icon: false,
+            mac_token_storage: MacTokenStorage::Ask,
             close_action: CloseAction::default(),
             glow: Glow::default(),
             original_quality: false,
@@ -152,6 +193,7 @@ impl Default for Choices {
             play_hidden: false,
             sidebar_collapsed: false,
             sidebar_ticket: true,
+            disable_episode_spoilers: false,
         }
     }
 }
@@ -445,6 +487,7 @@ pub fn configure(
     HikAppShell<Session>,
     Entity<hik_gpui::settings::SettingsSheet>,
     Entity<HikSelect>,
+    Option<Entity<HikSelect>>,
 ) {
     let choices = store.snapshot();
     let shell = shell.sidebar_state(SidebarState::new(choices.sidebar_collapsed));
@@ -534,6 +577,20 @@ pub fn configure(
         cx.notify();
     })
     .detach();
+    let episode_spoilers = cx.new(|cx| {
+        HikSwitch::new(
+            "hide-episode-spoilers",
+            "Hide unwatched episode spoilers",
+            SwitchState::new(!choices.disable_episode_spoilers),
+            cx,
+        )
+    });
+    cx.subscribe(&episode_spoilers, |v, _, e: &SwitchChanged, cx| {
+        v.edit_preferences(|p| p.disable_episode_spoilers = !e.on, cx);
+        v.refresh_series_art(cx);
+        cx.notify();
+    })
+    .detach();
     let appearance =
         SettingsCategory::new("appearance", "Appearance").row(theme_row(&shell, &choices, cx));
     let appearance = if cfg!(target_os = "macos") {
@@ -560,6 +617,54 @@ pub fn configure(
     } else {
         appearance
     };
+    let (general, mac_storage_select) = {
+        let base = SettingsCategory::new("general", "General").row(close_row);
+        if cfg!(target_os = "macos") {
+            let storage = cx.new(|cx| {
+                HikSelect::new(
+                    "mac-token-storage",
+                    "Saved sign-in storage",
+                    SelectState::new(
+                        MacTokenStorage::ALL
+                            .iter()
+                            .map(|m| SelectItem::new(m.id(), m.label()))
+                            .collect(),
+                        MacTokenStorage::ALL
+                            .iter()
+                            .position(|m| *m == choices.mac_token_storage)
+                            .unwrap_or(0),
+                    ),
+                    shell.overlays(),
+                    cx,
+                )
+            });
+            cx.subscribe(&storage, |v, _, e: &SelectChanged, cx| {
+                if let Some(mode) = MacTokenStorage::parse(&e.0.value) {
+                    v.auth
+                        .store
+                        .set_mac_local_file(mode == MacTokenStorage::LocalFile);
+                    v.edit_preferences(|p| p.mac_token_storage = mode, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            (
+                base.row(
+                    select_row(
+                        "mac-token-storage",
+                        "Saved sign-in storage",
+                        storage.clone(),
+                    )
+                    .description(
+                        "Choose macOS Keychain or a private local file in FinSeerr’s Application Support folder for saved sessions.",
+                    ),
+                ),
+                Some(storage),
+            )
+        } else {
+            (base, None)
+        }
+    };
     let plan = SettingsPlan::new([
         SettingsCategory::new("playback", "Playback")
             .row(row)
@@ -569,7 +674,15 @@ pub fn configure(
             .row(option("rewind-resume","Rewind five seconds on resume",|s|&mut s.disable_resume_rewind,&choices,cx).description("Retries always return to the exact position."))
             .row(SettingsRow::new("volume-levelling","Volume levelling",move |_,_,cx|SettingsControl::focusable(levelling.clone(),cx)).description("Balance quiet and loud audio in trailers and features from the next playback.")),
         SettingsCategory::new("television","TV")
-            .row(select_row("next-episode","Next episode",next).description("Choose how long to wait before playing the next episode.")),
+            .row(select_row("next-episode","Next episode",next).description("Choose how long to wait before playing the next episode."))
+            .row(
+                SettingsRow::new(
+                    "hide-episode-spoilers",
+                    "Hide unwatched episode spoilers",
+                    move |_, _, cx| SettingsControl::focusable(episode_spoilers.clone(), cx),
+                )
+                .description("Mask summaries and thumbnails for unwatched episodes until revealed."),
+            ),
         SettingsCategory::new("subtitles","Subtitles")
             .row(SettingsRow::new("subtitle-enabled","Show subtitles",move|_,_,cx|SettingsControl::focusable(subtitles.clone(),cx))
                 .description("Remember the last language you chose in Player. Prefer English if it’s missing."))
@@ -638,8 +751,7 @@ pub fn configure(
                 })
                 .description("Show your most recent movie ticket stub in the left sidebar."),
             ),
-        SettingsCategory::new("general", "General")
-            .row(close_row)
+        general
             .row(tools::notifications(&choices, window, cx))
             .row(tools::automatic_updates(&choices,cx))
             .row(tools::updates(cx)),
@@ -655,7 +767,12 @@ pub fn configure(
         view.connection_panel_changed(category, w, cx);
     })
     .detach();
-    (shell.settings(sheet.clone(), cx), sheet, close_select)
+    (
+        shell.settings(sheet.clone(), cx),
+        sheet,
+        close_select,
+        mac_storage_select,
+    )
 }
 
 impl Session {

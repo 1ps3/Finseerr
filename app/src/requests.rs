@@ -3,8 +3,6 @@ use super::*;
 use crate::seerr::RequestEntry;
 use std::collections::HashMap;
 
-const RELOAD_ICON: &[u8] = include_bytes!("../../artwork/phosphor/arrow-clockwise.svg");
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RequestFilter {
     #[default]
@@ -84,6 +82,10 @@ impl Requests {
             filter_control,
             canvas_width: 820.,
         }
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
     }
 
     pub(crate) fn invalidate(&mut self, cx: &mut App) {
@@ -381,31 +383,15 @@ impl Session {
         let toolbar = Page::row()
             .justify_between()
             .child(req.filter_control.clone())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(downloading_count > 0, |el| {
-                        el.child(
-                            HikStatusPill::new(
-                                "requests-dl-count",
-                                format!(
-                                    "{downloading_count} downloading"
-                                ),
-                            )
-                            .tone(StatusTone::Accent),
-                        )
-                    })
-                    .child(
-                        HikButton::new("refresh-requests", "Refresh requests")
-                            .icon(RELOAD_ICON)
-                            .tooltip(HikTooltip::new("Refresh requests"))
-                            .small(true)
-                            .disabled(req.loading)
-                            .on_click(cx.listener(|v, _, w, cx| v.refresh_requests(w, cx))),
-                    ),
-            );
+            .when(downloading_count > 0, |el| {
+                el.child(
+                    HikStatusPill::new(
+                        "requests-dl-count",
+                        format!("{downloading_count} downloading"),
+                    )
+                    .tone(StatusTone::Accent),
+                )
+            });
         root = root.child(toolbar);
 
         if let Some(err) = &req.error {
@@ -448,8 +434,12 @@ impl Session {
             return root.child(empty);
         }
 
-        let card_w = current_width.clamp(280., 960.).floor();
-        let mut list = div().w_full().flex().flex_col().gap(px(10.));
+        let cols = if current_width >= 660. { 2usize } else { 1usize };
+        let gap = 12.;
+        let card_w = ((current_width - gap * (cols - 1) as f32) / cols as f32)
+            .clamp(260., 680.)
+            .floor();
+        let mut cards = Vec::with_capacity(visible.len());
         for row in visible {
             let e = &row.entry;
             let (badge_label, tone) = status_badge(e);
@@ -600,7 +590,24 @@ impl Session {
             if let Some(accent) = poster.and_then(|p| p.accent) {
                 card = card.glow_accent(accent);
             }
-            list = list.child(card);
+            cards.push(card);
+        }
+
+        let mut list = div().w_full().flex().flex_col().gap(px(gap));
+        let mut iter = cards.into_iter();
+        loop {
+            let Some(first) = iter.next() else {
+                break;
+            };
+            if cols == 2 {
+                let mut grid_row = div().w_full().flex().items_start().gap(px(gap)).child(first);
+                if let Some(second) = iter.next() {
+                    grid_row = grid_row.child(second);
+                }
+                list = list.child(grid_row);
+            } else {
+                list = list.child(first);
+            }
         }
 
         root.child(list)

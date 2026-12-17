@@ -10,6 +10,7 @@ mod curtains;
 mod decimal_stepper;
 mod details;
 mod discovery;
+mod history;
 mod jellyfin;
 mod library;
 mod logo;
@@ -107,11 +108,13 @@ struct Session {
     spotlight: Entity<spotlight::Spotlight>,
     settings: Entity<hik_gpui::settings::SettingsSheet>,
     close_select: Entity<HikSelect>,
+    mac_storage_select: Option<Entity<HikSelect>>,
     preferences: preferences::Store,
     tools: preferences::Tools,
     alerts: notifications::Alerts,
     rail_presence: FocusHandle,
     page: PageId,
+    history: history::History,
     error: Option<String>,
     form: connect::Form,
     auth: connect::AuthState,
@@ -182,7 +185,7 @@ impl Session {
         let catalog = catalog::Catalog::new(&shell, window, cx);
         let auth = connect::AuthState::new(&shell, cx);
         let media = watch::MediaControls::new(&shell, &preferences.snapshot(), window, cx);
-        let (shell, settings, close_select) =
+        let (shell, settings, close_select, mac_storage_select) =
             preferences::configure(shell, &preferences, &catalog, &auth, &media, window, cx);
         // A second launch or a Dock activation can restore the owner without
         // going through the tray's Show handler.
@@ -339,11 +342,13 @@ impl Session {
             spotlight,
             settings,
             close_select,
+            mac_storage_select,
             tools: Default::default(),
             alerts: notifications::Alerts::new(cx),
             preferences,
             rail_presence: cx.focus_handle(),
             page: PageId::Connect,
+            history: Default::default(),
             form,
             auth,
             library,
@@ -397,6 +402,21 @@ impl Session {
         self.edit_preferences(|settings| settings.close_action = action, cx);
         self.close_select
             .update(cx, |select, cx| select.set_by_value(action.id(), cx));
+    }
+
+    #[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))]
+    pub(crate) fn choose_mac_token_storage(
+        &mut self,
+        mode: preferences::MacTokenStorage,
+        cx: &mut Context<Self>,
+    ) {
+        self.auth
+            .store
+            .set_mac_local_file(mode == preferences::MacTokenStorage::LocalFile);
+        self.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
+        if let Some(select) = &self.mac_storage_select {
+            select.update(cx, |select, cx| select.set_by_value(mode.id(), cx));
+        }
     }
 
     fn minimize_on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -486,6 +506,10 @@ impl Session {
         cx.notify();
     }
 
+    pub(crate) fn showing_player(&self) -> bool {
+        self.shell.is_compact() || self.page == PageId::Player
+    }
+
     fn go(&mut self, page: PageId, cx: &mut Context<Self>) {
         if self.reel.active() {
             self.reel.clear(cx);
@@ -493,6 +517,7 @@ impl Session {
         self.discovery.dismiss_filters();
         self.epoch += 1;
         self.page = page;
+        self.record_page_history(page, cx);
         self.error = None;
         self.busy = false;
         self.shell.canvas_scroll().set_offset(Default::default());
@@ -630,7 +655,9 @@ impl Render for Session {
             .aspect
             .update(
                 window,
-                compact && self.locked && self.page == PageId::Player,
+                compact
+                    && self.locked
+                    && (self.watch.engine.is_some() || self.watch.image.is_some()),
                 self.watch.aspect(),
             )
             .is_err()
@@ -644,6 +671,16 @@ impl Render for Session {
                     .child(HikSpinner::new("quitting", "Signing out"))
                     .child("Saving progress and signing out…"),
             )
+        } else if compact {
+            // Compact mode is always the dedicated mini-player, even when nothing
+            // is playing or when entered from a browsing page. Expanding returns
+            // to the preserved browsing page.
+            let content = ShellContent::new(self.player_screen(window, cx));
+            if self.watch.engine.is_some() || self.watch.image.is_some() {
+                content.compact_action(self.compact_aspect_button(cx))
+            } else {
+                content
+            }
         } else if opacity.is_none() {
             ShellContent::new(
                 div()
@@ -657,43 +694,8 @@ impl Render for Session {
                         &t,
                     )),
             )
-        } else if compact && displayed != PageId::Player {
-            // Compact has no canvas. Keep its controls clear of the scrollable task.
-            let body = match displayed {
-                PageId::Connect => self.connect_screen(&t, window, cx).into_any_element(),
-                PageId::Discovery => self.discovery_body(&t, window, cx).into_any_element(),
-                PageId::Requests => self.requests_body(&t, cx).into_any_element(),
-                PageId::Tickets => self.ticket_body(&t, cx).into_any_element(),
-                PageId::Library => self
-                    .compact_library(&t, window, cx)
-                    .opacity(opacity.unwrap_or(1.))
-                    .into_any_element(),
-                PageId::Details => self.details_screen(&t, window, cx).into_any_element(),
-                PageId::Series => self.series_screen(window, cx).into_any_element(),
-                PageId::Request | PageId::Player | PageId::Sources => unreachable!(),
-            };
-            ShellContent::new(
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .child(
-                        self.shell
-                            .compact_drag_area()
-                            .mr(px(160.))
-                            .h(px(44.))
-                            .flex_none(),
-                    )
-                    .child(
-                        div().flex_1().min_h_0().relative().child(
-                            HikScrollArea::new("compact-content", self.shell.canvas_scroll())
-                                .padding(px(16.), px(6.))
-                                .content(body),
-                        ),
-                    ),
-            )
         } else {
-            match displayed {
+            let content = match displayed {
                 PageId::Connect => ShellContent::new(self.connect_screen(&t, window, cx)),
                 PageId::Library => self
                     .library_screen(&t, opacity.unwrap_or(1.), window, cx)
@@ -729,6 +731,11 @@ impl Render for Session {
                 PageId::Sources => unreachable!(),
                 PageId::Player => ShellContent::new(self.player_screen(window, cx))
                     .navigation(&self.discovery.nav),
+            };
+            if displayed != PageId::Connect {
+                self.attach_titlebar_tools(content, cx)
+            } else {
+                content
             }
         };
         let ambient = self.page == PageId::Player
@@ -753,12 +760,12 @@ impl Render for Session {
                     logo::mark(20.)
                         .debug_selector(|| "mac-title-bar-mark".into())
                         .absolute()
-                        .left(px(144.))
+                        .left(px(if layout.glass { 276. } else { 236. }))
                         .top(px((layout.toolbar - 20.) / 2.)),
                 )
             })
             .child(self.alerts.host.clone())
-            .when(self.page != PageId::Player, |el| {
+            .when(!compact && self.page != PageId::Player, |el| {
                 el.on_key_down(cx.listener(|v, e, w, cx| {
                     if v.handle_app_shortcut(e, w, cx) {
                         cx.stop_propagation();
@@ -766,20 +773,21 @@ impl Render for Session {
                 }))
             })
             .when(ambient, |el| el.child(self.watch.window_glow()))
-            .when(self.page == PageId::Discovery, |el| {
+            .when(!compact && self.page == PageId::Discovery, |el| {
                 el.on_key_down(cx.listener(Self::discovery_keys))
             })
-            .when(self.page == PageId::Series, |el| {
+            .when(!compact && self.page == PageId::Series, |el| {
                 el.on_key_down(cx.listener(Self::series_key))
             })
-            .when(self.page == PageId::Player, |el| {
+            .when(compact || self.page == PageId::Player, |el| {
                 el.on_key_down(cx.listener(Self::player_key))
             })
             .when(
-                matches!(
-                    self.page,
-                    PageId::Details | PageId::Sources | PageId::Request
-                ),
+                !compact
+                    && matches!(
+                        self.page,
+                        PageId::Details | PageId::Sources | PageId::Request
+                    ),
                 |el| el.on_key_down(cx.listener(Self::detail_key)),
             )
             .into_any_element()

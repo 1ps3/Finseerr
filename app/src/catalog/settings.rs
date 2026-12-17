@@ -184,7 +184,7 @@ pub fn jellyfin_settings(
     let stay_desc = if connect::platform_vault_supported() {
         format!(
             "Save a session token in {}. Passwords are never saved.",
-            connect::platform_vault_name()
+            connect::platform_storage_summary()
         )
     } else {
         "Requires Windows Credential Manager or macOS Keychain.".into()
@@ -461,7 +461,7 @@ pub fn jellyfin_settings(
             })
             .description(format!(
                 "Session tokens in {}. Forget removes the saved token.",
-                connect::platform_vault_name()
+                connect::platform_storage_summary()
             )),
         )
         .row(
@@ -547,7 +547,7 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
             })
             .description(format!(
                 "Save this session in {}. Disconnect to forget it. Passwords are never saved.",
-                connect::platform_vault_name()
+                connect::platform_storage_summary()
             )),
         )
         .row(sign_in("seerr-login", false, cx))
@@ -1108,9 +1108,55 @@ impl Session {
             return;
         }
         let stay = form.stay.read(cx).value();
+        let generation = form.generation;
+        if stay {
+            let pending = std::rc::Rc::new(std::cell::RefCell::new(Some((
+                address.clone(),
+                username.clone(),
+                password.clone(),
+                nickname.clone(),
+            ))));
+            let pending_for_modal = std::rc::Rc::clone(&pending);
+            if self.prompt_mac_token_storage(w, cx, move |v, w, cx| {
+                if let Some((address, username, password, nickname)) =
+                    pending_for_modal.borrow_mut().take()
+                {
+                    v.start_seerr_login(
+                        address, username, password, nickname, local, true, generation, w, cx,
+                    );
+                }
+            }) {
+                return;
+            }
+        }
+        self.start_seerr_login(
+            address, username, password, nickname, local, stay, generation, w, cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_seerr_login(
+        &mut self,
+        address: String,
+        username: String,
+        password: String,
+        nickname: String,
+        local: bool,
+        stay: bool,
+        generation: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy
+            || self.catalog.restoring
+            || self.catalog.saving
+            || !self.can_manage_accounts()
+            || self.catalog.generation != generation
+        {
+            return;
+        }
         let form_user = username.clone();
         let form_nick = nickname.clone();
-        let generation = form.generation;
         self.settings_notice("Connecting…", cx);
         self.run(
             w,

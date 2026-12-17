@@ -177,6 +177,7 @@ mod tests {
             backdrop: String::new(),
             votes: 0,
             status: status.map(str::to_owned),
+            person: false,
         };
         super::super::Entry {
             item,

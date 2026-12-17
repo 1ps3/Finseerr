@@ -66,6 +66,7 @@ impl Filters {
             if let Some(label) = match value.as_str() {
                 "movie" => Some("Movies"),
                 "tv" => Some("TV shows"),
+                "person" => Some("Actors"),
                 "owned" => Some("In library"),
                 "missing" => Some("Missing"),
                 "requested" => Some("Requested"),
@@ -149,7 +150,11 @@ impl Filters {
     pub fn accepts(&self, item: &Item) -> bool {
         let c = &item.credit;
         let year = c.date.get(..4).and_then(|s| s.parse::<u32>().ok());
-        (self.kind.is_empty() || (self.kind == "tv") == c.tv)
+        if self.kind == "person" {
+            return item.person;
+        }
+        !item.person
+            && (self.kind.is_empty() || (self.kind == "tv") == c.tv)
             && (self.language.is_empty() || self.language == item.language)
             && (self
                 .rating
@@ -236,6 +241,7 @@ impl Controls {
                 ("any", "Movies & TV"),
                 ("movie", "Movies"),
                 ("tv", "TV shows"),
+                ("person", "Actors"),
             ]),
         );
         add(
@@ -392,13 +398,20 @@ impl Controls {
 }
 
 impl Session {
-    pub(super) fn set_genre(&mut self, index: usize, choice: Choice, cx: &mut Context<Self>) {
+    pub(super) fn set_genre(
+        &mut self,
+        index: usize,
+        choice: Choice,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let controls = if self.page == PageId::Library {
             &mut self.discovery.local_controls
         } else {
             &mut self.discovery.controls
         };
         controls.genres[index] = choice;
+        self.schedule_filter_auto_apply(w, cx);
         cx.notify();
     }
     fn network_choices(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
@@ -429,7 +442,7 @@ impl Session {
                 gpui::Toggled::False
             })
             .when(active, |b| b.variant(ButtonVariant::Active))
-            .on_click(cx.listener(move |v, _, _, cx| {
+            .on_click(cx.listener(move |v, _, w, cx| {
                 let controls = &mut v.discovery.controls;
                 controls.network = (!active).then_some(id);
                 if !active {
@@ -437,6 +450,7 @@ impl Session {
                         .1
                         .update(cx, |s, cx| s.set_by_value("tv", cx));
                 }
+                v.schedule_filter_auto_apply(w, cx);
                 cx.notify();
             }));
             div()
@@ -551,9 +565,6 @@ impl Session {
                 !(local || time) || MOVIE[*i] != 0 || controls.genres[*i] != Choice::Off
             })
             .map(|(i, _)| genre::button(i, controls.genres[i], t, cx));
-        let apply = HikButton::new("apply-filters", "Apply")
-            .variant(ButtonVariant::PrimaryCta)
-            .on_click(cx.listener(|v, _, w, cx| v.apply_from_menu(false, w, cx)));
         div()
             .flex()
             .flex_col()
@@ -571,7 +582,7 @@ impl Session {
                     .text_color(t.text_secondary)
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .child("Click once for Can have, twice for Must have. Right-click or Shift+Space to exclude. Titles must match at least half of your Can have genres."),
+                    .child("Click once for Can have, twice for Must have. Right-click or Shift+Space to exclude. Dropdowns and genres apply automatically; press Enter in number fields."),
             )
             .child(Page::row().gap(px(7.)).children(genres))
             .child(hik_divider(t))
@@ -581,16 +592,15 @@ impl Session {
                 self.error.as_ref().filter(|_| controls.read(cx).is_err()),
                 |el, message| el.child(div().text_size(px(13.)).text_color(t.text_primary).child(message.clone())),
             )
-            .child(
-                Page::row()
-                    .justify_end()
-                    .when(!local, |el| {
-                        el.child(HikButton::new("apply-spin", "Apply & spin").on_click(
-                            cx.listener(|v, _, w, cx| v.apply_from_menu(true, w, cx)),
-                        ))
-                    })
-                    .child(apply),
-            )
+            .when(!local, |el| {
+                el.child(
+                    Page::row().justify_end().child(
+                        HikButton::new("apply-spin", "Spin with filters")
+                            .variant(ButtonVariant::PrimaryCta)
+                            .on_click(cx.listener(|v, _, w, cx| v.apply_from_menu(true, w, cx))),
+                    ),
+                )
+            })
     }
 }
 

@@ -383,7 +383,7 @@ fn preferred(
 }
 impl Session {
     fn media_ready(&self) -> bool {
-        self.page == PageId::Player
+        self.showing_player()
             && !self.watch.screening.in_break()
             && ((self.watch.engine.is_some() && !self.watch.screening.pre_show())
                 || self.watch.screening.preview_engine().is_some())
@@ -458,7 +458,7 @@ impl Session {
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
                     v.media.switching_quality = false;
-                    if v.epoch != epoch || v.page != PageId::Player {
+                    if v.epoch != epoch || !v.showing_player() {
                         return;
                     }
                     match negotiated {

@@ -632,6 +632,65 @@ fn compact_movie_reveals_hik_actions_above_the_transport(cx: &mut TestAppContext
     });
 }
 
+#[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
+#[gpui::test]
+fn compact_mode_always_shows_player_and_restores_browsing_page(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|w, app| {
+            w.draw(app).clear(app);
+            w.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+    };
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.page = PageId::Library;
+            assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+        });
+    });
+    cx.simulate_resize(COMPACT_SIZE);
+    draw(cx);
+    // Compact mode from Library with nothing playing renders the idle mini-player text,
+    // without a Browse Library button or aspect-lock button.
+    assert!(cx.debug_bounds("player-empty").is_some());
+    assert!(cx.debug_bounds("no-playback").is_some());
+    assert!(cx.debug_bounds("player-library").is_none());
+    assert!(cx.debug_bounds("btnWinAspect").is_none());
+
+    // Expanding returns cleanly to Library without losing page state.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+        });
+    });
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(!v.shell.is_compact() && v.page == PageId::Library);
+    });
+
+    // Entering compact mode from Library while a frame is loaded shows the active player.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                image::Frame::new(image::RgbaImage::new(16, 9))
+            ])));
+            v.watch.state.paused = true;
+            v.watch.state.duration = 120.;
+            v.watch.state.seekable = true;
+            assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+        });
+    });
+    cx.simulate_resize(COMPACT_SIZE);
+    draw(cx);
+    assert!(cx.debug_bounds("cinema-player").is_some());
+    assert!(cx.debug_bounds("play-pause").is_some());
+    assert!(cx.debug_bounds("player-empty").is_none());
+}
+
 // This separate executable is never linked into a shipping build. Use the
 // project fixture and a real desktop renderer to inspect the composed scenes.
 #[cfg(windows)]

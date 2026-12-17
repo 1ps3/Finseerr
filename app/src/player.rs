@@ -442,6 +442,35 @@ impl Core<'_> {
         unsafe { CStr::from_ptr(guard.1) }.to_str().ok().map(parse)
     }
 }
+/// Disable every built-in mpv Lua script before `mpv_initialize`.
+/// `load-scripts=no` only skips user scripts; built-in scripts like `console`
+/// and `auto_profiles` still invoke LuaJIT and crash under macOS Hardened
+/// Runtime without `allow-jit`. Newer options absent in older libmpv builds
+/// return `MPV_ERROR_OPTION_NOT_FOUND` (-5) and are safely ignored.
+const MPV_ERROR_OPTION_NOT_FOUND: i32 = -5;
+const BUILTIN_SCRIPT_OPTIONS: [&CStr; 9] = [
+    c"osc",
+    c"load-auto-profiles",
+    c"load-commands",
+    c"load-console",
+    c"load-osd-console",
+    c"load-context-menu",
+    c"load-positioning",
+    c"load-select",
+    c"load-stats-overlay",
+];
+
+fn disable_builtin_scripts(api: &Api, handle: Ptr) -> bool {
+    for key in BUILTIN_SCRIPT_OPTIONS {
+        // SAFETY: `handle` is live and `key`/`"no"` are static NUL-terminated strings.
+        let status = unsafe { (api.set_option_string)(handle, key.as_ptr(), c"no".as_ptr()) };
+        if status < 0 && status != MPV_ERROR_OPTION_NOT_FOUND {
+            return false;
+        }
+    }
+    true
+}
+
 /// The original curtain cue is an in-memory WAV. A separate audio-only core
 /// never touches Jellyfin credentials, the video surface or playback reports.
 pub(crate) fn play_intro(cue: &CStr, stopped: &AtomicBool) -> Result<()> {
@@ -469,6 +498,9 @@ pub(crate) fn play_intro(cue: &CStr, stopped: &AtomicBool) -> Result<()> {
         if unsafe { (api.set_option_string)(handle, key.as_ptr(), val.as_ptr()) } < 0 {
             return Err(FAILED);
         }
+    }
+    if !disable_builtin_scripts(api, handle) {
+        return Err(FAILED);
     }
     unsafe {
         if (api.initialize)(handle) < 0 {
@@ -652,6 +684,9 @@ fn play(
         if unsafe { (api.set_option_string)(handle, key.as_ptr(), val.as_ptr()) } < 0 {
             return Err(INIT);
         }
+    }
+    if !disable_builtin_scripts(api, handle) {
+        return Err(INIT);
     }
     let mut target = c"finseerr://video".to_owned();
     if source.as_ref().is_some_and(|s| s.hold)

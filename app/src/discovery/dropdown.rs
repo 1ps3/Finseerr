@@ -16,6 +16,7 @@ pub(super) struct FilterMenu {
     scroll: ScrollHandle,
     open: Cell<bool>,
     leave: Cell<u64>,
+    auto_apply: Cell<u64>,
 }
 
 impl FilterMenu {
@@ -28,7 +29,22 @@ impl FilterMenu {
             scroll: ScrollHandle::new(),
             open: Cell::default(),
             leave: Cell::default(),
+            auto_apply: Cell::default(),
         }
+    }
+
+    pub(super) fn bump_auto_apply(&self) -> u64 {
+        let id = self.auto_apply.get().wrapping_add(1);
+        self.auto_apply.set(id);
+        id
+    }
+
+    pub(super) fn cancel_auto_apply(&self) {
+        self.auto_apply.set(self.auto_apply.get().wrapping_add(1));
+    }
+
+    pub(super) fn auto_apply_seq(&self) -> u64 {
+        self.auto_apply.get()
     }
 
     fn cancel_leave(&self) -> u64 {
@@ -44,7 +60,7 @@ impl FilterMenu {
 }
 
 impl Session {
-    fn filters_open(&self) -> bool {
+    pub(super) fn filters_open(&self) -> bool {
         match self.page {
             PageId::Library | PageId::Details => self.discovery.local_editing,
             PageId::Discovery => self.discovery.editing,
@@ -56,8 +72,12 @@ impl Session {
         if !self.filters_open() || self.shell.overlays().top(cx).is_some() {
             return;
         }
+        if matches!(self.page, PageId::Library | PageId::Discovery) {
+            self.apply_filters_in_place(false, w, cx);
+        }
         let menu = &self.discovery.menu;
         menu.cancel_leave();
+        menu.cancel_auto_apply();
         if menu.panel.contains_focused(w, cx) {
             w.focus(&menu.trigger, cx);
         }
@@ -178,6 +198,16 @@ impl Session {
             .text_color(t.text_primary)
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(Self::filter_hover))
+            .on_key_down(cx.listener(|v, event: &KeyDownEvent, w, cx| {
+                if event.keystroke.key == "enter"
+                    && !event.keystroke.modifiers.modified()
+                    && v.shell.overlays().top(cx).is_none()
+                    && matches!(v.page, PageId::Library | PageId::Discovery)
+                {
+                    v.apply_filters_in_place(true, w, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down_out(cx.listener(|v, _, w, cx| {
                 if !v.discovery.menu.anchor.get().contains(&w.mouse_position()) {
                     v.close_filter_menu(w, cx);

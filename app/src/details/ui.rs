@@ -221,16 +221,24 @@ impl Session {
         })
     }
 
-    fn details_navigation(&self, cx: &Context<Self>) -> Div {
-        div()
-            .w_full()
-            .min_h(px(32.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(self.details_nav_left(cx))
-            .children(self.spin_again_button(cx))
+    fn details_navigation(&self, cx: &Context<Self>) -> Option<Div> {
+        let compact = self.shell.is_compact();
+        let spin = self.spin_again_button(cx);
+        if !compact && spin.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .w_full()
+                .min_h(px(32.))
+                .flex()
+                .items_center()
+                .when(compact, |el| {
+                    el.justify_between().child(self.details_nav_left(cx))
+                })
+                .when(!compact, |el| el.justify_end())
+                .children(spin),
+        )
     }
 
     fn title_action(&self, scene: &Scene, view: &View, cx: &Context<Self>) -> Div {
@@ -238,14 +246,13 @@ impl Session {
         match &view.action {
             Action::Play(i, movie) => {
                 let (i, movie, image) = (*i, movie.clone(), scene.image(&view.photo).cloned());
+                let can_resume = movie.resume > 0.;
+                let restart_movie = movie.clone();
+                let restart_image = image.clone();
                 row.child(
                     HikButton::new(
                         "detail-play",
-                        if movie.resume > 0. {
-                            "Resume"
-                        } else {
-                            "Play now"
-                        },
+                        if can_resume { "Resume" } else { "Play now" },
                     )
                     .track_focus(&self.details.primary)
                     .variant(ButtonVariant::PrimaryCta)
@@ -255,6 +262,22 @@ impl Session {
                         v.play_detail(i, (*movie).clone(), image.clone(), w, cx);
                     })),
                 )
+                .when(can_resume, |el| {
+                    el.child(
+                        HikButton::new("detail-restart", "Start from beginning").on_click(
+                            cx.listener(move |v, _, w, cx| {
+                                v.remember_scene(w, cx);
+                                v.play_detail_from_start(
+                                    i,
+                                    (*restart_movie).clone(),
+                                    restart_image.clone(),
+                                    w,
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                })
             }
             Action::Request(request) => {
                 let requested = self.catalog.requested(request);
@@ -332,7 +355,13 @@ impl Session {
             } else {
                 15.
             };
-            let poster_top = top_bleed + 32. + if narrow { 16. } else { 24. };
+            let has_nav = compact || self.spin_again_button(cx).is_some();
+            let poster_top = top_bleed
+                + if has_nav {
+                    32. + if narrow { 16. } else { 24. }
+                } else {
+                    0.
+                };
             let viewport = w.viewport_size().height.as_f32();
             let canvas_h = if compact || layout.glass {
                 viewport
@@ -465,7 +494,7 @@ impl Session {
             copy = copy.child(self.title_action(scene, view, cx));
         }
         header
-            .when(!profile, |el| el.child(self.details_navigation(cx)))
+            .when(!profile, |el| el.children(self.details_navigation(cx)))
             .child(
                 div()
                     .relative()
@@ -639,20 +668,30 @@ impl Session {
         if self.discovery.local_editing || scene.filters != ["cast", "all", "any", "new"] {
             button = button.variant(ButtonVariant::Active);
         }
+        let compact = self.shell.is_compact();
         let stack = self.discovery.width < 390.;
         div()
             .w_full()
             .flex()
             .gap(px(9.))
             .when(stack, |el| el.flex_col())
-            .when(!stack, |el| el.items_center().justify_between())
-            .child(self.details_nav_left(cx))
+            .when(!stack && compact, |el| el.items_center().justify_between())
+            .when(!stack && !compact, |el| el.items_center().justify_end())
+            .when(compact, |el| {
+                el.child(
+                    self.details_nav_left(cx)
+                        .occlude()
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
+                    .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(self.spin_again_button(cx))
                     .child(self.filter_trigger(button, t, w, cx))
                     .child(
@@ -780,15 +819,15 @@ impl Session {
         let Some(view) = &scene.view else {
             body = self
                 .align_canvas(body, t)
-                .child(self.details_navigation(cx))
+                .children(self.details_navigation(cx))
                 .children(self.warning(cx));
             if self.busy {
                 return body
-                    .child(
-                        Page::row()
-                            .child(HikSpinner::new("detail-loading", "Loading details"))
-                            .child("Loading details…"),
-                    )
+                    .child(crate::browse::loading_bar(
+                        "detail-loading",
+                        "Loading details",
+                        t,
+                    ))
                     .into_any_element();
             }
             return body

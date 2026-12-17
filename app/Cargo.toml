@@ -2,7 +2,7 @@
 
 [package]
 name = "finseerr"
-version = "0.1.4"
+version = "0.1.5"
 repository = "https://github.com/1ps3/Finseerr"
 edition = "2024"
 publish = false
@@ -10,8 +10,8 @@ publish = false
 [package.metadata.hik]
 policy = 2
 repository = "https://github.com/1ps3/HIK"
-rev = "746ce8ab1b58d035cdee054072e6224f14d1340a"
-kit-sha256 = "bcd3bcf7eb641a273d02955719c1c8295d9dc3295ade026af02534d84cef25ba"
+rev = "4e41c17a55485c717b7bc48e54b3152ac6009fc6"
+kit-sha256 = "c1f28c5628d0a0de8c879d4bb46b8f98708da23c12b3f0f3684c7be34f3740c2"
 
 [dependencies]
 gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4" }

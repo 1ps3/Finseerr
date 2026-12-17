@@ -6,7 +6,6 @@ const SPIN: &[u8] = include_bytes!("../../../artwork/phosphor/dice-five.svg");
 const SHOWDOWN: &[u8] = include_bytes!("../../../artwork/phosphor/sword.svg");
 const TIME: &[u8] = include_bytes!("../../../artwork/phosphor/clock.svg");
 const FILTER: &[u8] = include_bytes!("../../../artwork/phosphor/sliders-horizontal.svg");
-const RELOAD: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-clockwise.svg");
 pub(super) const PAUSE: &[u8] = include_bytes!("../../../artwork/phosphor/pause-fill.svg");
 pub(super) const PLAY: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg");
 const DOWNLOAD: &[u8] = include_bytes!("../../../artwork/phosphor/download-simple.svg");
@@ -104,19 +103,6 @@ impl Session {
                     .child(d.seerr.clone()),
             );
         }
-        let refresh = if library {
-            icon("refresh", "Refresh Library", RELOAD)
-                .disabled(self.busy)
-                .on_click(cx.listener(|v, _, w, cx| v.load(0, w, cx)))
-        } else {
-            icon("reload-discovery", "Refresh Discovery", RELOAD).on_click(cx.listener(
-                |v, _, w, cx| {
-                    v.discovery.indexes.clear();
-                    v.fetch_discovery(1, false, w, cx)
-                },
-            ))
-        };
-        left = left.child(refresh);
         let mut right = div().flex().items_center().gap(px(8.)).min_w_0();
         if !library {
             right = right
@@ -216,8 +202,15 @@ impl Session {
             .gap(px(9.))
             .when(stack, |el| el.flex_col())
             .when(!stack, |el| el.items_center().justify_between())
-            .child(left)
-            .child(right);
+            .child(
+                left.occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                right
+                    .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            );
         if !library && d.machine.active() {
             div()
                 .flex()
@@ -225,7 +218,11 @@ impl Session {
                 .gap(px(10.))
                 .w_full()
                 .child(bar)
-                .child(self.machine_toolbar(t, cx))
+                .child(
+                    self.machine_toolbar(t, cx)
+                        .occlude()
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
         } else {
             bar
         }
@@ -295,7 +292,26 @@ impl Session {
                     .child(logo::mark(42.)),
             ),
         };
-        let (metadata, score_len) = meta(self, e);
+        let (metadata, _) = meta(self, e);
+        let subtitle_left = if e.item.person {
+            c.role.clone()
+        } else {
+            c.date.get(..4).unwrap_or("").to_owned()
+        };
+        let score = (!e.item.person).then(|| {
+            self.rating_badge(
+                (!c.tv).then_some(c.tmdb),
+                e.owned.as_ref().map(|(_, m)| m.as_ref()),
+                c.score,
+            )
+        }).flatten();
+        let tag = if e.item.person {
+            "ACTOR"
+        } else if c.tv {
+            "TV"
+        } else {
+            "MOVIE"
+        };
         let footer = div()
             .w_full()
             .flex()
@@ -312,19 +328,25 @@ impl Session {
             )
             .child(
                 div()
-                    .truncate()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(t.text_secondary)
-                    .child(ratings::highlighted(
-                        metadata.clone(),
-                        score_len,
-                        t.id.is_light(),
-                    )),
+                    .child(div().min_w_0().truncate().child(subtitle_left))
+                    .children(score.map(|score| {
+                        div()
+                            .flex_none()
+                            .child(ratings::score_text(score, t.id.is_light()))
+                    })),
             );
         let card = HikInteractiveCard::new(id.clone(), px(width))
             .height(px(height + 56.))
             .media(media.height(px(height)))
+            .top_right_badge(crate::library::rail::media_tag(tag))
             .footer(footer)
             .on_click(cx.listener(move |v, _, w, cx| v.select_discovery_card(pos, w, cx)));
         let mut card = artwork::finish_card(
@@ -345,7 +367,9 @@ impl Session {
         if let Some((focus, _)) = d.focus.get(&pos) {
             card = card.track_focus(focus);
         }
-        if let Some(label) = badge(e) {
+        if !e.item.person
+            && let Some(label) = badge(e)
+        {
             card = card.top_left_badge(crate::availability::badge(&label));
         }
         let hover_id = id.clone();
@@ -527,13 +551,23 @@ impl Session {
         let layout = hik_gpui::layout::ShellLayout::for_theme(t.id);
         let width = (layout.sidebar - if layout.glass { 24. } else { 19. }).max(140.);
         let preview = crate::library::rail::Preview {
-            poster: d.artwork(e.banner()).or_else(|| d.artwork(e.poster())),
+            poster: d.sidebar_artwork(e),
             title: &c.title,
-            date: &c.date,
-            runtime: movie.map_or("", |m| m.runtime.as_str()),
-            media_tag: Some(if c.tv { "TV" } else { "MOVIE" }),
-            score: self.rating_badge(d.rating_id(), movie, c.score),
-            status: badge(e),
+            date: if e.item.person { "" } else { &c.date },
+            runtime: if e.item.person {
+                c.role.as_str()
+            } else {
+                movie.map_or("", |m| m.runtime.as_str())
+            },
+            media_tag: Some(if e.item.person {
+                "ACTOR"
+            } else if c.tv {
+                "TV"
+            } else {
+                "MOVIE"
+            }),
+            score: (!e.item.person).then(|| self.rating_badge(d.rating_id(), movie, c.score)).flatten(),
+            status: (!e.item.person).then(|| badge(e)).flatten(),
             action: self.discovery_action(pos, e, "discovery-action", cx),
             synopsis: &c.overview,
             width,

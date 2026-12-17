@@ -13,6 +13,7 @@ pub struct Item {
     pub backdrop: String,
     pub votes: u64,
     pub status: Option<String>,
+    pub person: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +95,23 @@ impl Seerr {
         let request = self.client.get(url).header(COOKIE, &self.cookie);
         let raw = data(send(request)?)?;
         parse_results(&raw, Feed::Trending, page)
+    }
+
+    pub fn search_people(&self, text: &str, page: u32) -> Result<Results, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Results {
+                items: Vec::new(),
+                more: false,
+            });
+        }
+        let page = page.max(1);
+        let mut url = endpoint(&self.base, "api/v1/search");
+        let query = format!("query={}&page={page}", percent_encode(text));
+        url.set_query(Some(&query));
+        let request = self.client.get(url).header(COOKIE, &self.cookie);
+        let raw = data(send(request)?)?;
+        parse_people(&raw, page)
     }
 }
 
@@ -241,6 +259,75 @@ fn parse_results(raw: &Value, feed: Feed, requested_page: u32) -> Result<Results
             backdrop: field(entry, "backdropPath").into(),
             votes: entry["voteCount"].as_u64().unwrap_or(0),
             status: status(&entry["mediaInfo"]),
+            person: false,
+        });
+    }
+    let page = raw["page"]
+        .as_u64()
+        .filter(|&p| p > 0)
+        .unwrap_or(u64::from(requested_page.max(1)));
+    let total_pages = raw["totalPages"].as_u64().unwrap_or(0);
+    let more = !entries.is_empty() && page < total_pages;
+    Ok(Results { items, more })
+}
+
+fn parse_people(raw: &Value, requested_page: u32) -> Result<Results, String> {
+    let entries = raw["results"].as_array().ok_or(INVALID)?;
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut items = Vec::new();
+    for entry in entries {
+        if field(entry, "mediaType") != "person" {
+            continue;
+        }
+        let Some(id) = entry["id"].as_u64().filter(|&id| id > 0) else {
+            continue;
+        };
+        let name = field(entry, "name").trim();
+        if name.is_empty() || !seen.insert(id) {
+            continue;
+        }
+        let known_for: Vec<&str> = entry["knownFor"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| {
+                let t = field(k, "title").trim();
+                let n = field(k, "name").trim();
+                let pick = if !t.is_empty() { t } else { n };
+                (!pick.is_empty()).then_some(pick)
+            })
+            .take(3)
+            .collect();
+        let role = field(entry, "knownForDepartment").trim();
+        let popularity = entry["popularity"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        items.push(Item {
+            credit: super::Credit {
+                tmdb: id,
+                tv: false,
+                title: name.into(),
+                role: if role.is_empty() {
+                    "Actor".into()
+                } else {
+                    role.into()
+                },
+                crew_role: String::new(),
+                acting: false,
+                crew: false,
+                date: String::new(),
+                poster: field(entry, "profilePath").into(),
+                overview: known_for.join(", "),
+                score: None,
+            },
+            genres: Vec::new(),
+            language: String::new(),
+            popularity,
+            backdrop: String::new(),
+            votes: 0,
+            status: None,
+            person: true,
         });
     }
     let page = raw["page"]

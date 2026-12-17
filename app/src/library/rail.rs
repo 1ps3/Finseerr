@@ -26,6 +26,20 @@ fn release_dates_have_a_compact_year_fallback() {
     assert_eq!(release_date(""), "");
 }
 
+pub(crate) fn media_tag(tag: &'static str) -> Div {
+    div()
+        .rounded(px(6.))
+        .px(px(6.))
+        .py(px(2.))
+        .bg(gpui::black().opacity(0.76))
+        .border_1()
+        .border_color(gpui::white().opacity(0.14))
+        .text_color(gpui::white().opacity(0.92))
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(tag)
+}
+
 pub(crate) struct Preview<'a> {
     pub poster: Option<&'a Poster>,
     pub title: &'a str,
@@ -149,19 +163,7 @@ impl Preview<'_> {
         if let Some(status) = self.status.as_deref() {
             card = card.top_right_badge(crate::availability::badge(status));
         } else if let Some(tag) = self.media_tag {
-            card = card.top_right_badge(
-                div()
-                    .rounded(px(6.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .bg(gpui::black().opacity(0.76))
-                    .border_1()
-                    .border_color(gpui::white().opacity(0.14))
-                    .text_color(gpui::white().opacity(0.92))
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tag),
-            );
+            card = card.top_right_badge(media_tag(tag));
         }
         div()
             .w_full()
