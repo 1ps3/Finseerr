@@ -17,6 +17,68 @@ enum Phase {
     Feature,
 }
 
+struct BreakResume {
+    started: Instant,
+    elapsed_secs: f32,
+    curtains: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BreakResumeState {
+    card_opacity: f32,
+    curtain_open: f32,
+    curtain_light: f32,
+    veil_opacity: f32,
+    done: bool,
+}
+
+impl BreakResume {
+    const CURTAIN_TOTAL_SECS: f32 = 2.4;
+    const FADE_TOTAL_SECS: f32 = 1.35;
+
+    fn eval(elapsed: f32, curtains: bool) -> BreakResumeState {
+        let t = if elapsed.is_finite() {
+            elapsed.max(0.)
+        } else {
+            0.
+        };
+        let ease = |from: f32, to: f32| {
+            hik_gpui::motion::Curve::MaterialInOut.eval((t - from) / (to - from))
+        };
+        if curtains {
+            let card_opacity = 1. - ease(0., 0.45);
+            let curtain_open = ease(0.45, 2.0);
+            let curtain_light = ease(0., 0.55) * (1. - 0.5 * curtain_open);
+            let veil_opacity = 1. - ease(1.4, Self::CURTAIN_TOTAL_SECS);
+            BreakResumeState {
+                card_opacity,
+                curtain_open,
+                curtain_light,
+                veil_opacity,
+                done: t >= Self::CURTAIN_TOTAL_SECS,
+            }
+        } else {
+            let card_opacity = 1. - ease(0., 0.35);
+            let veil_opacity = 1. - ease(0.35, Self::FADE_TOTAL_SECS);
+            BreakResumeState {
+                card_opacity,
+                curtain_open: 1.,
+                curtain_light: 0.,
+                veil_opacity,
+                done: t >= Self::FADE_TOTAL_SECS,
+            }
+        }
+    }
+
+    fn state(&self, now: Instant) -> BreakResumeState {
+        Self::eval(now.saturating_duration_since(self.started).as_secs_f32(), self.curtains)
+    }
+
+    fn is_done(&self, now: Instant) -> bool {
+        self.state(now).done
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Screening {
     glow: Glow,
@@ -43,6 +105,7 @@ pub(super) struct Screening {
     notice: Option<(String, Instant)>,
     at: Option<f64>,
     break_start: Option<Instant>,
+    break_resume: Option<BreakResume>,
     elapsed: u64,
     art: Option<Arc<RenderImage>>,
     pub(super) awarded: Option<Instant>,
@@ -117,7 +180,10 @@ impl Screening {
         self.phase != Phase::Feature
     }
     pub(super) fn in_break(&self) -> bool {
-        self.break_start.is_some()
+        self.break_start.is_some() || self.break_resume.is_some()
+    }
+    pub(super) fn resuming_break(&self) -> bool {
+        self.break_resume.is_some()
     }
     pub(super) fn drop_images(&mut self, w: &mut Window, cx: &mut App) {
         for image in [self.art.take(), self.still.take()].into_iter().flatten() {
@@ -537,13 +603,33 @@ impl Playback {
     }
     pub(super) fn resume_feature(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
+        if s.break_resume.is_some() {
+            return;
+        }
+        let elapsed_secs = s
+            .break_start
+            .take()
+            .map_or(s.elapsed as f32, |started| started.elapsed().as_secs_f32());
+        let curtains = s.options.background == "curtains" && !HikUiState::snapshot(cx).reduced_motion;
+        s.break_resume = Some(BreakResume {
+            started: Instant::now(),
+            elapsed_secs,
+            curtains,
+        });
+        cx.notify();
+    }
+    fn finish_break_resume(&mut self, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
         s.break_start = None;
+        s.break_resume = None;
         s.gain = 1.;
         s.gain_at = None;
         s.fade = 0.;
         if let Some(player) = &self.engine {
             player.volume(self.volume.read(cx).value());
-            player.resume();
+            if !s.hidden {
+                player.resume();
+            }
         }
         self.show();
         cx.notify();
@@ -555,6 +641,17 @@ impl Playback {
         if s.awarded.is_some_and(|t| t.elapsed().as_secs() > 4) {
             s.awarded = None;
             cx.notify();
+        }
+        if let Some(resume) = &s.break_resume {
+            if !hik_gpui::backend::system::resident(cx) {
+                s.hidden = false;
+                if resume.is_done(Instant::now()) {
+                    self.finish_break_resume(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            return;
         }
         if let Some(start) = s.break_start {
             let elapsed = start.elapsed().as_secs();
@@ -631,27 +728,60 @@ impl Session {
             .flex()
             .gap(px(8.));
         if s.in_break() {
-            layer = layer.bg(black());
+            let ui = HikUiState::snapshot(cx);
+            let t = &ui.theme;
+            let now = Instant::now();
+            let resume_state = s.break_resume.as_ref().map(|resume| resume.state(now));
+            let elapsed_secs = if let Some(resume) = &s.break_resume {
+                resume.elapsed_secs
+            } else {
+                s.break_start
+                    .map_or(s.elapsed as f32, |started| started.elapsed().as_secs_f32())
+            };
+            let veil_opacity = resume_state.map_or(1.0, |st| st.veil_opacity);
+            let curtain_open = resume_state.map_or(0.0, |st| st.curtain_open);
+            let curtain_light = resume_state.map_or(0.0, |st| st.curtain_light);
+            if veil_opacity > 0.001 {
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(black().opacity(veil_opacity)),
+                );
+            }
             match s.options.background.as_str() {
-                "curtains" => layer = layer.child(curtains::stage(0., false)),
+                "curtains" => {
+                    if let Some(resume) = &s.break_resume {
+                        if resume.curtains {
+                            layer = layer.child(curtains::reopen(curtain_open, curtain_light));
+                        } else if veil_opacity > 0.001 {
+                            layer = layer.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .opacity(veil_opacity)
+                                    .child(curtains::stage(0., false)),
+                            );
+                        }
+                    } else {
+                        layer = layer.child(curtains::stage(0., false));
+                    }
+                }
                 "blur" => {
-                    if let Some(i) = &s.art {
+                    if veil_opacity > 0.001
+                        && let Some(i) = &s.art
+                    {
                         layer = layer.child(
                             img(i.clone())
                                 .absolute()
                                 .size_full()
                                 .object_fit(ObjectFit::Cover)
-                                .opacity(0.55),
+                                .opacity(0.55 * veil_opacity),
                         );
                     }
                 }
                 _ => {}
             }
-            let ui = HikUiState::snapshot(cx);
-            let t = &ui.theme;
-            let elapsed_secs = s
-                .break_start
-                .map_or(s.elapsed as f32, |started| started.elapsed().as_secs_f32());
             let total_secs = u64::from(s.options.minutes).saturating_mul(60);
             let timer_text = if total_secs > 0 {
                 let remaining = total_secs.saturating_sub(elapsed_secs.floor() as u64);
@@ -664,16 +794,21 @@ impl Session {
             } else {
                 0.0
             };
-            let intro_opacity = if ui.reduced_motion {
+            let intro_opacity = if let Some(st) = resume_state {
+                st.card_opacity
+            } else if ui.reduced_motion {
                 1.0
             } else {
                 (elapsed_secs / 0.35).clamp(0.0, 1.0)
             };
-            if !ui.reduced_motion
+            if (resume_state.is_some() || !ui.reduced_motion)
                 && w.is_visible()
                 && !hik_gpui::backend::system::resident(cx)
             {
                 w.request_animation_frame();
+            }
+            if intro_opacity <= 0.001 {
+                return layer;
             }
             let resume_at = time(self.watch.state.position.max(0.0));
             let title_line = if self.watch.title.is_empty() {
@@ -1261,13 +1396,58 @@ mod tests {
                 assert!(watch.screening.elapsed >= 61 && watch.screening.in_break());
                 watch.screening.options.minutes = 1;
                 watch.intermission_tick(&state, cx);
+                assert!(watch.screening.in_break());
+                assert!(watch.screening.resuming_break());
+                // Mid-transition stays in break so playback waits until fully faded back in.
+                watch.intermission_tick(&state, cx);
+                assert!(watch.screening.in_break());
+                if let Some(resume) = &mut watch.screening.break_resume {
+                    resume.started = Instant::now() - Duration::from_secs(3);
+                }
+                watch.intermission_tick(&state, cx);
                 assert!(!watch.screening.in_break());
+                assert!(!watch.screening.resuming_break());
                 watch.last_seek = Some(Instant::now());
                 watch.screening.at = Some(4000.);
                 watch.intermission_tick(&state, cx);
                 assert!(!watch.screening.in_break());
             })
         });
+    }
+
+    #[test]
+    fn break_resume_opens_curtains_and_waits_for_full_fade_in() {
+        let start = BreakResume::eval(0., true);
+        assert_eq!(start.card_opacity, 1.);
+        assert_eq!(start.curtain_open, 0.);
+        assert_eq!(start.veil_opacity, 1.);
+        assert!(!start.done);
+
+        let parting = BreakResume::eval(1.2, true);
+        assert_eq!(parting.card_opacity, 0.);
+        assert!(parting.curtain_open > 0. && parting.curtain_open < 1.);
+        assert_eq!(parting.veil_opacity, 1.);
+        assert!(!parting.done);
+
+        let fading_in = BreakResume::eval(2.05, true);
+        assert_eq!(fading_in.curtain_open, 1.);
+        assert!(fading_in.veil_opacity > 0. && fading_in.veil_opacity < 1.);
+        assert!(!fading_in.done);
+
+        let finished = BreakResume::eval(BreakResume::CURTAIN_TOTAL_SECS, true);
+        assert_eq!(finished.card_opacity, 0.);
+        assert_eq!(finished.curtain_open, 1.);
+        assert_eq!(finished.veil_opacity, 0.);
+        assert!(finished.done);
+
+        let fade_mid = BreakResume::eval(0.85, false);
+        assert_eq!(fade_mid.card_opacity, 0.);
+        assert!(fade_mid.veil_opacity > 0. && fade_mid.veil_opacity < 1.);
+        assert!(!fade_mid.done);
+
+        let fade_done = BreakResume::eval(BreakResume::FADE_TOTAL_SECS, false);
+        assert_eq!(fade_done.veil_opacity, 0.);
+        assert!(fade_done.done);
     }
 
     #[cfg(debug_assertions)]

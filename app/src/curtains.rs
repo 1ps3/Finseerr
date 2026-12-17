@@ -40,7 +40,31 @@ impl Cue {
 
 /// The last frame is fully transparent. Paint the prepared movie underneath.
 pub(crate) fn stage(progress: f32, branding: bool) -> Div {
-    let cue = Cue::at(progress, branding);
+    render_stage(Cue::at(progress, branding))
+}
+
+/// Part the velvet curtains smoothly without the pre-show logo or caption.
+/// `open` runs `0.0` (closed) to `1.0` (fully parted and transparent).
+pub(crate) fn reopen(open: f32, light: f32) -> Div {
+    let open = if open.is_finite() {
+        open.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let light = if light.is_finite() {
+        light.clamp(0., 1.)
+    } else {
+        0.
+    };
+    render_stage(Cue {
+        light,
+        logo: 0.,
+        caption: 0.,
+        open,
+    })
+}
+
+fn render_stage(cue: Cue) -> Div {
     let stage = div().absolute().inset_0().overflow_hidden();
     if cue.open >= 1. {
         return stage;

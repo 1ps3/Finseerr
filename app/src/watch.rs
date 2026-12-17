@@ -624,7 +624,10 @@ impl Session {
                             v.watch.screening.awarded = Some(Instant::now());
                             cx.notify();
                         }
-                        interval = if state.paused && !v.watch.screening.pre_show() {
+                        interval = if state.paused
+                            && !v.watch.screening.pre_show()
+                            && !v.watch.screening.resuming_break()
+                        {
                             100
                         } else {
                             16
