@@ -297,7 +297,7 @@ impl Session {
                 self.discovery.editing = true;
             }
             53 => {
-                self.set_genre(10, genre::Choice::Must, cx);
+                self.set_genre(10, genre::Choice::Must, w, cx);
                 self.discovery.controls.rating.set("7.5", cx);
                 self.apply_filters(false, w, cx);
             }
