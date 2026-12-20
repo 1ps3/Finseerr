@@ -1277,7 +1277,8 @@ impl Session {
         if s.pre_show() || s.in_break() {
             return None;
         }
-        if s.gain < 1. {
+        // Episodes have no scheduled break and leave the shared gain at zero.
+        if s.at.is_some() && s.gain < 1. {
             let live_gain = if !self.watch.state.paused
                 && let Some(updated) = s.gain_at
             {
@@ -1350,6 +1351,44 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn episode_playback_has_no_intermission_veil(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Episodes keep the default screening and never schedule a break.
+                v.watch.screening = Screening::default();
+                for paused in [false, true] {
+                    v.watch.state.paused = paused;
+                    assert!(v.screening_notice(w, cx).is_none());
+                }
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn movie_fade_requires_a_scheduled_break(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening.options.warning = false;
+                v.watch.screening.at = Some(4000.);
+                v.watch.screening.gain = 1.;
+                // Pause mid-fade so the veil stays at a fixed opacity.
+                let state = Snapshot {
+                    position: 3999.5,
+                    paused: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                v.watch.state = state;
+                assert!(v.screening_notice(w, cx).is_some());
+                v.watch.screening.at = None;
+                assert!(v.screening_notice(w, cx).is_none());
+            })
+        });
+    }
 
     #[gpui::test]
     fn failed_lookup_and_skip_preserve_intro(cx: &mut gpui::TestAppContext) {
