@@ -10,8 +10,8 @@ publish = false
 [package.metadata.hik]
 policy = 2
 repository = "https://github.com/1ps3/HIK"
-rev = "45b05488dcd14bead3ce93d27f16a8710129ee95"
-kit-sha256 = "4215769834c06fb0574aa9df9ccee4bfc23dac00ff33826921868aad19bac7cd"
+rev = "a7156c85b9118efb4cd31c3a7ef840d4a064574c"
+kit-sha256 = "e551715c173ed9ecb32cbe42d810609d59b032ec8966d3c2fb0d9cdcc588221d"
 
 [dependencies]
 gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615" }
