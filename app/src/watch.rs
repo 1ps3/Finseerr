@@ -744,6 +744,12 @@ impl Session {
             )
     }
 
+    fn volume_scroll(&mut self, event: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.watch
+            .volume
+            .update(cx, |slider, cx| slider.scroll_volume(event, cx));
+    }
+
     fn volume_control(
         &self,
         compact: bool,
@@ -771,6 +777,7 @@ impl Session {
             .child(volume.clone());
         div()
             .id("volume-controls")
+            .on_scroll(cx.listener(Self::volume_scroll))
             .flex()
             .items_center()
             .gap(px(4.))

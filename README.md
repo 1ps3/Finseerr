@@ -9,6 +9,10 @@ and request titles or missing seasons.
   a release year with Time Machine.
 - Watch in a normal window, fullscreen or Compact mode. Press `?` for shortcuts.
 
+Scroll over the speaker or volume slider to adjust volume in five-point steps.
+Use the mouse Back and Forward buttons to navigate page history. Reload the
+current page with Ctrl+R on Windows or Cmd+R on macOS.
+
 ## Windows download
 
 [Download FinSeerr for Windows x64](https://github.com/1ps3/Finseerr/releases/latest/download/FinSeerr-windows-x86_64.exe)

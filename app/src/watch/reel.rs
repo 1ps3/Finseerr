@@ -1304,17 +1304,24 @@ impl Session {
                     .on_click(cx.listener(|v, _, w, cx| v.skip_reel_trailer(w, cx))),
             )
             .child(
-                Transport::new(
-                    "reel-mute",
-                    if muted { "Unmute" } else { "Mute" },
-                    if muted { SPEAKER_SLASH } else { SPEAKER_HIGH },
-                )
-                .on_click(cx.listener(|v, _, _, cx| v.toggle_reel_mute(cx))),
-            )
-            .child(
                 div()
-                    .w(px(if narrow { 72. } else { 92. }))
-                    .child(volume.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(if narrow { 6. } else { 8. }))
+                    .on_scroll(cx.listener(Self::volume_scroll))
+                    .child(
+                        Transport::new(
+                            "reel-mute",
+                            if muted { "Unmute" } else { "Mute" },
+                            if muted { SPEAKER_SLASH } else { SPEAKER_HIGH },
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_reel_mute(cx))),
+                    )
+                    .child(
+                        div()
+                            .w(px(if narrow { 72. } else { 92. }))
+                            .child(volume.clone()),
+                    ),
             );
 
         if self.reel.duration.is_finite() && self.reel.duration > 0. {

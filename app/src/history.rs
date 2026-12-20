@@ -196,6 +196,28 @@ impl Session {
         self.page != PageId::Connect && self.history.can_forward(self.watch.is_active())
     }
 
+    pub(crate) fn history_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gpui::MouseButton::Navigate(direction) = event.button else {
+            return;
+        };
+        if self.quitting || self.shell.overlays().top(cx).is_some() {
+            return;
+        }
+        match direction {
+            gpui::NavigationDirection::Back if self.can_go_back() => self.history_back(w, cx),
+            gpui::NavigationDirection::Forward if self.can_go_forward() => {
+                self.history_forward(w, cx)
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
     pub(crate) fn history_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.quitting || self.page == PageId::Connect {
             return;
@@ -398,6 +420,54 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn mouse_history_and_reload_follow_toolbar_state(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            MouseButton::Navigate,
+            NavigationDirection::{Back, Forward},
+            point,
+        };
+        let (view, cx) = crate::tests::setup(cx);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Library, cx);
+                v.go(PageId::Tickets, cx);
+                w.focus(&v.shell.focus_handle(cx), cx);
+            })
+        });
+        draw(cx);
+        let pos = point(px(350.), px(240.));
+        for (direction, expected) in [
+            (Back, PageId::Library),
+            (Forward, PageId::Tickets),
+            (Back, PageId::Library),
+        ] {
+            cx.simulate_mouse_down(pos, Navigate(direction), Default::default());
+            cx.simulate_mouse_up(pos, Navigate(direction), Default::default());
+            draw(cx);
+            assert!(view.read_with(cx, |v, _| v.page == expected));
+        }
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                w.focus(&v.library.search.focus_handle(cx), cx);
+            })
+        });
+        draw(cx);
+        let reload = if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+        let before = view.read_with(cx, |v, _| v.epoch);
+        cx.simulate_keystrokes(reload);
+        assert_eq!(view.read_with(cx, |v, _| v.epoch), before + 1);
+        view.update(cx, |v, _| v.busy = true);
+        cx.simulate_keystrokes(reload);
+        assert_eq!(view.read_with(cx, |v, _| v.epoch), before + 1);
+    }
 
     #[test]
     fn history_tracks_deduplicates_truncates_and_skips_inactive_player() {

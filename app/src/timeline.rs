@@ -18,6 +18,8 @@ use preview::{PreviewController, preview_card_geometry};
 
 pub struct Changed(pub f64);
 
+pub(crate) const VOLUME_STEP: f64 = 5.;
+
 pub struct Timeline {
     id: &'static str,
     label: &'static str,
@@ -30,6 +32,7 @@ pub struct Timeline {
     preview: Option<f64>,
     previews: PreviewController,
     drag_origin: f64,
+    scroll_pixels: f32,
     capture: Option<[Subscription; 2]>,
 }
 
@@ -67,6 +70,7 @@ impl Timeline {
             preview: None,
             previews: PreviewController::new(),
             drag_origin: 0.,
+            scroll_pixels: 0.,
             capture: None,
         }
     }
@@ -170,6 +174,40 @@ impl Timeline {
             cx.emit(Changed(self.value()));
             cx.notify();
         }
+    }
+
+    pub(crate) fn scroll_volume(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        use gpui::{ScrollDelta, TouchPhase};
+        if !self.volume || !self.enabled || self.dragging() {
+            return;
+        }
+        if matches!(
+            event.touch_phase,
+            TouchPhase::Started | TouchPhase::Cancelled
+        ) {
+            self.scroll_pixels = 0.;
+        }
+        let delta = event.delta.pixel_delta(px(1.));
+        if event.touch_phase == TouchPhase::Cancelled || delta.y.abs() <= delta.x.abs() {
+            return;
+        }
+        cx.stop_propagation();
+        let y = delta.y.as_f32();
+        let steps = match event.delta {
+            // OS wheel settings can report several lines for a single notch.
+            ScrollDelta::Lines(_) => y.signum(),
+            ScrollDelta::Pixels(_) => {
+                const PIXELS_PER_STEP: f32 = 40.;
+                if self.scroll_pixels * y < 0. {
+                    self.scroll_pixels = 0.;
+                }
+                self.scroll_pixels += y;
+                let steps = (self.scroll_pixels / PIXELS_PER_STEP).trunc();
+                self.scroll_pixels %= PIXELS_PER_STEP;
+                steps
+            }
+        };
+        self.change(self.value() + f64::from(steps) * VOLUME_STEP, cx);
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {

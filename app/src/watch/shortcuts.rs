@@ -1,12 +1,11 @@
 //! Native playback and window keyboard shortcuts plus the HIK shortcut reference modal.
 use super::*;
+use crate::timeline::VOLUME_STEP;
 use gpui::{KeyDownEvent, Keystroke, Role, ScrollHandle};
 use hik_gpui::foundation::{
     focus::FocusTrap,
     overlay::{Layer, OverlayKind, Panel},
 };
-
-const VOLUME_STEP: f64 = 5.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShortcutEntry {
@@ -126,6 +125,10 @@ const APP_AND_WINDOW_WIN: &[ShortcutEntry] = &[
         keys: &["Ctrl+K"],
     },
     ShortcutEntry {
+        label: "Reload current page",
+        keys: &["Ctrl+R"],
+    },
+    ShortcutEntry {
         label: "Settings",
         keys: &["Ctrl+,"],
     },
@@ -163,6 +166,10 @@ const APP_AND_WINDOW_MAC: &[ShortcutEntry] = &[
     ShortcutEntry {
         label: "Quick search",
         keys: &["⌘K"],
+    },
+    ShortcutEntry {
+        label: "Reload current page",
+        keys: &["⌘R"],
     },
     ShortcutEntry {
         label: "Settings",
@@ -552,6 +559,18 @@ impl Session {
     fn step_speed(&mut self, delta: i8, cx: &mut Context<Self>) {
         let percent = next_speed_percent(self.watch.active_tracks().speed, delta);
         self.set_speed_percent(percent, cx);
+    }
+
+    // Route reload before a focused child control can consume the keystroke.
+    pub(crate) fn capture_refresh(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "r" && self.handle_app_shortcut(event, w, cx) {
+            cx.stop_propagation();
+        }
     }
 
     /// Handles window/app-level shortcuts (`?`, `Ctrl+Shift+C`/`Cmd+Shift+C`,
@@ -1094,6 +1113,18 @@ mod tests {
     }
 
     #[test]
+    fn reload_uses_the_platform_modifier_and_ignores_repeats() {
+        for (mac, key, other) in [(false, "ctrl-r", "cmd-r"), (true, "cmd-r", "ctrl-r")] {
+            assert_eq!(
+                classify_app_shortcut(&ks(key), false, mac, true),
+                Some(AppShortcut::Refresh)
+            );
+            assert_eq!(classify_app_shortcut(&ks(key), true, mac, false), None);
+            assert_eq!(classify_app_shortcut(&ks(other), false, mac, false), None);
+        }
+    }
+
+    #[test]
     fn app_shortcut_classification_respects_platform_and_text_fields() {
         assert_eq!(
             classify_app_shortcut(&ks("ctrl-k"), false, false, true),
@@ -1241,6 +1272,7 @@ mod tests {
             "I",
             "Esc",
             "Ctrl+K",
+            "Ctrl+R",
             "Ctrl+,",
             "Ctrl+B",
             "Ctrl+Shift+C",
@@ -1257,7 +1289,7 @@ mod tests {
             .into_iter()
             .flat_map(|g| g.entries.iter().flat_map(|e| e.keys.iter().copied()))
             .collect();
-        for required in ["⌘K", "⌘,", "⌘B", "⇧⌘C", "⇧←", "⇧→", "?"] {
+        for required in ["⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⇧←", "⇧→", "?"] {
             assert!(
                 mac_caps.contains(&required),
                 "missing macOS keycap {required}"
@@ -1309,6 +1341,32 @@ mod tests {
             });
         });
         draw(cx);
+
+        let wheel = |cx: &mut gpui::VisualTestContext, id: &'static str, delta, expected| {
+            let position = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_event(gpui::ScrollEvent {
+                position,
+                delta,
+                ..Default::default()
+            });
+            draw(cx);
+            assert_eq!(
+                view.read_with(cx, |v, app| v.watch.volume.read(app).value()),
+                expected
+            );
+        };
+        use gpui::{
+            ScrollDelta::{Lines, Pixels},
+            point,
+        };
+        wheel(cx, "volume", Lines(point(0., -3.)), 95.);
+        wheel(cx, "speaker", Lines(point(0., -1.)), 90.);
+        wheel(cx, "volume", Lines(point(1., 0.)), 90.);
+        wheel(cx, "cinema-player", Lines(point(0., -1.)), 90.);
+        wheel(cx, "volume", Pixels(point(px(0.), px(20.))), 90.);
+        wheel(cx, "volume", Pixels(point(px(0.), px(20.))), 95.);
+        wheel(cx, "volume", Lines(point(0., 1.)), 100.);
+        wheel(cx, "volume", Lines(point(0., 1.)), 100.);
 
         cx.simulate_keystrokes("down");
         draw(cx);

@@ -647,6 +647,7 @@ impl Render for Session {
                 .overlays()
                 .root(player, cx)
                 .child(self.alerts.host.clone())
+                .capture_any_mouse_down(cx.listener(Self::history_mouse_down))
                 .on_key_down(cx.listener(Self::player_key))
                 .into_any_element();
         }
@@ -756,6 +757,8 @@ impl Render for Session {
             && !self.shell.overlays().has_modal(cx);
         self.shell
             .render(TITLE, content, window, cx)
+            .capture_any_mouse_down(cx.listener(Self::history_mouse_down))
+            .capture_key_down(cx.listener(Self::capture_refresh))
             .when(show_mac_mark, |root| {
                 // HIK's app_icon is Windows-only. Keep this decorative mark
                 // outside native controls and out of the toolbar's layout.
