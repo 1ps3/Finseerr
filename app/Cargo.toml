@@ -9,7 +9,7 @@ publish = false
 
 [package.metadata.hik]
 policy = 2
-repository = "https://github.com/1ps3/HIK"
+repository = "https://github.com/1ps3/HIK-Archive"
 rev = "4a2702c6e7412d80e7e4616011f6d569903200d0"
 kit-sha256 = "ec75381c4477e8e9f7cd749f0818463a473596480209ead382b90dea7b2d83eb"
 

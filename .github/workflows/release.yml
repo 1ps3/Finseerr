@@ -61,7 +61,7 @@ jobs:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
         run: |
           if [[ -n "${HIK_REPO_TOKEN:-}" ]]; then
-            git config --global url."https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK".insteadOf "https://github.com/1ps3/HIK"
+            git config --global url."https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK-Archive".insteadOf "https://github.com/1ps3/HIK-Archive"
           fi
 
       - name: Prepare pinned HIK kit
@@ -241,7 +241,7 @@ jobs:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
         run: |
           if ($env:HIK_REPO_TOKEN) {
-            git config --global "url.https://x-access-token:$($env:HIK_REPO_TOKEN)@github.com/1ps3/HIK.insteadOf" "https://github.com/1ps3/HIK"
+            git config --global "url.https://x-access-token:$($env:HIK_REPO_TOKEN)@github.com/1ps3/HIK-Archive.insteadOf" "https://github.com/1ps3/HIK-Archive"
           }
 
       - name: Prepare pinned HIK kit
@@ -341,8 +341,8 @@ jobs:
           set -euo pipefail
           if [[ -n "$HIK_REPO_TOKEN" ]]; then
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="url.https://x-access-token:$HIK_REPO_TOKEN@github.com/1ps3/HIK.insteadOf"
-            export GIT_CONFIG_VALUE_0="https://github.com/1ps3/HIK"
+            export GIT_CONFIG_KEY_0="url.https://x-access-token:$HIK_REPO_TOKEN@github.com/1ps3/HIK-Archive.insteadOf"
+            export GIT_CONFIG_VALUE_0="https://github.com/1ps3/HIK-Archive"
           fi
           python3 scripts/setup-hik.py
           cargo build --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --no-default-features --features updater --bin hik-release-sign

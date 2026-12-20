@@ -31,7 +31,7 @@ open that previous copy to go back. Your profile and tickets stay in place.
 ## Building from source
 
 The application lives in `app/`. Its UI depends on
-[HIK at revision 746ce8a](https://github.com/1ps3/HIK/tree/746ce8ab1b58d035cdee054072e6224f14d1340a).
+[HIK at revision 4a2702c](https://github.com/1ps3/HIK-Archive/tree/4a2702c6e7412d80e7e4616011f6d569903200d0).
 The repository URL, revision and kit checksum are pinned in
 [`app/Cargo.toml`](app/Cargo.toml). You need read access to HIK.
 
