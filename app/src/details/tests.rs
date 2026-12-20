@@ -61,10 +61,7 @@ impl Session {
             if std::env::var_os("FINSEERR_REVIEW_IMAGES").is_none() {
                 return;
             }
-            w.render_to_image()
-                .unwrap()
-                .save(out.join(format!("{name}.png")))
-                .unwrap()
+            crate::tests::save_review_image(w, out.join(format!("{name}.png")))
         };
         let page = || self.details.pages.last().unwrap();
         let loaded = || {

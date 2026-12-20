@@ -38,9 +38,9 @@ pub(super) fn mark(side: f32) -> Img {
     .size(px(side))
 }
 
-#[test]
-fn mark_renders_with_smooth_edges_and_transparent_padding() {
-    let renderer = SvgRenderer::new(Arc::new(()));
+#[gpui::test]
+fn mark_renders_with_smooth_edges_and_transparent_padding(cx: &mut gpui::TestAppContext) {
+    let renderer = cx.update(|cx| cx.svg_renderer());
     for side in [16, 24, 32, 62, 82, 176, 220, 264, 352, 1200] {
         let mark = render_mark(&renderer, DevicePixels(side)).unwrap();
         assert_eq!(mark.size(0), size(DevicePixels(side), DevicePixels(side)));

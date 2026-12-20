@@ -31,14 +31,15 @@ open that previous copy to go back. Your profile and tickets stay in place.
 ## Building from source
 
 The application lives in `app/`. Its UI depends on
-[HIK at revision 4a2702c](https://github.com/1ps3/HIK-Archive/tree/4a2702c6e7412d80e7e4616011f6d569903200d0).
+[HIK at revision 45b0548](https://github.com/1ps3/HIK/tree/45b05488dcd14bead3ce93d27f16a8710129ee95).
 The repository URL, revision and kit checksum are pinned in
 [`app/Cargo.toml`](app/Cargo.toml). You need read access to HIK.
 
-With Git, Rust and Python 3.11 or later installed, run these commands from
-the repository root. Setup uses HIK's own packaging script, verifies the
+Install Git, Rust 1.95 or later and Python 3.11 or later. Run these commands
+from the repository root. Setup uses HIK's own packaging script, verifies the
 checksum and puts the dependency in the ignored `kit/` directory. If the
-kit is already installed, setup only checks its contents.
+kit is already installed, setup only checks its contents. When changing pins,
+move the previous ignored `kit/` aside before running setup again.
 
 ```sh
 python3 scripts/setup-hik.py

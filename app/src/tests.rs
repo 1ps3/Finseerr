@@ -769,6 +769,24 @@ fn native_review() {
 }
 
 #[cfg(windows)]
+pub(crate) fn save_review_image(window: &Window, path: std::path::PathBuf) {
+    let frame = window.render_to_image().unwrap();
+    let size = frame.size();
+    let mut rgba = frame.into_bytes();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    image::save_buffer(
+        path,
+        &rgba,
+        size.width.0 as u32,
+        size.height.0 as u32,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
 fn review_step(
     stage: &mut usize,
     out: &std::path::Path,
@@ -783,10 +801,7 @@ fn review_step(
         if std::env::var_os("FINSEERR_REVIEW_IMAGES").is_none() {
             return;
         }
-        w.render_to_image()
-            .unwrap()
-            .save(out.join(format!("{label}.png")))
-            .unwrap()
+        crate::tests::save_review_image(w, out.join(format!("{label}.png")))
     };
     let sign_in =
         |v: &mut Session, url: &str, pw: &str, w: &mut Window, cx: &mut Context<Session>| {

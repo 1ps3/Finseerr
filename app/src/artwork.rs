@@ -74,9 +74,9 @@ impl Artwork {
 
     fn decode_image(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
         let kind = match image::guess_format(&bytes).ok()? {
-            image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-            image::ImageFormat::Png => ImageFormat::Png,
-            image::ImageFormat::WebP => ImageFormat::Webp,
+            image::ImageFormat::Jpeg => ImageFormat::JPEG,
+            image::ImageFormat::Png => ImageFormat::PNG,
+            image::ImageFormat::WebP => ImageFormat::WEBP,
             _ => return None,
         };
         Image::from_bytes(kind, bytes).to_image_data(renderer).ok()

@@ -5,15 +5,20 @@ use std::io;
 
 // macOS can enter either fullscreen mode through native window controls.
 pub fn fullscreen(window: &Window) -> bool {
-    window.is_fullscreen() || window.is_simple_fullscreen()
+    #[cfg(target_os = "macos")]
+    if window.is_simple_fullscreen() {
+        return true;
+    }
+    window.is_fullscreen()
 }
 
 pub fn toggle_fullscreen(window: &mut Window) {
+    #[cfg(target_os = "macos")]
     if window.is_simple_fullscreen() {
         window.toggle_simple_fullscreen();
-    } else {
-        window.toggle_fullscreen();
+        return;
     }
+    window.toggle_fullscreen();
 }
 
 #[cfg(windows)]
@@ -100,8 +105,7 @@ impl AspectLock {
         self.apply(window, requested)?;
         self.active = requested;
         if let Some(ratio) = requested
-            && !window.is_fullscreen()
-            && !window.is_simple_fullscreen()
+            && !fullscreen(window)
             && !window.is_maximized()
         {
             let viewport = window.viewport_size();

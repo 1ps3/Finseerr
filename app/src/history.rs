@@ -1,6 +1,6 @@
 //! Browser-style Back/Forward navigation history and unified title-bar toolbar controls.
 use super::*;
-use hik_gpui::app::{ToolbarGroup, ToolbarItem};
+use hik_gpui::app::{AppCommand, ToolbarGroup};
 
 const MAX_ENTRIES: usize = 50;
 
@@ -376,42 +376,47 @@ impl Session {
                 )
             };
 
+        let back = AppCommand::new("toolbar-back", "Back", move |w, cx| {
+            let _ = weak_back.update(cx, |v, cx| v.history_back(w, cx));
+        })
+        .disabled(!self.can_go_back())
+        .shortcut(back_shortcut);
+        let forward = AppCommand::new("toolbar-forward", "Forward", move |w, cx| {
+            let _ = weak_forward.update(cx, |v, cx| v.history_forward(w, cx));
+        })
+        .disabled(!self.can_go_forward())
+        .shortcut(fwd_shortcut);
+        let refresh = AppCommand::new("toolbar-refresh", refresh_label, move |w, cx| {
+            let _ = weak_refresh.update(cx, |v, cx| v.refresh_active_page(w, cx));
+        })
+        .disabled(!refresh_enabled)
+        .shortcut(ref_shortcut);
+
         let history_group = ToolbarGroup::new(
             "history",
             [
-                ToolbarItem::new("toolbar-back", "Back", ARROW_LEFT)
+                back.toolbar_item(ARROW_LEFT)
                     .glass_svg(GLASS_BACK)
                     .sf_symbol("chevron.left")
-                    .shortcut(back_shortcut)
-                    .keyshortcuts(back_aria)
-                    .disabled(!self.can_go_back())
-                    .on_click(move |w, cx| {
-                        let _ = weak_back.update(cx, |v, cx| v.history_back(w, cx));
-                    }),
-                ToolbarItem::new("toolbar-forward", "Forward", ARROW_RIGHT)
+                    .keyshortcuts(back_aria),
+                forward
+                    .toolbar_item(ARROW_RIGHT)
                     .glass_svg(GLASS_FORWARD)
                     .sf_symbol("chevron.right")
-                    .shortcut(fwd_shortcut)
-                    .keyshortcuts(fwd_aria)
-                    .disabled(!self.can_go_forward())
-                    .on_click(move |w, cx| {
-                        let _ = weak_forward.update(cx, |v, cx| v.history_forward(w, cx));
-                    }),
+                    .keyshortcuts(fwd_aria),
             ],
         )
         .divided(true);
 
-        let refresh_item = ToolbarItem::new("toolbar-refresh", refresh_label, RELOAD)
+        let refresh_item = refresh
+            .toolbar_item(RELOAD)
             .glass_svg(GLASS_RELOAD)
             .sf_symbol("arrow.clockwise")
-            .shortcut(ref_shortcut)
-            .keyshortcuts(ref_aria)
-            .disabled(!refresh_enabled)
-            .on_click(move |w, cx| {
-                let _ = weak_refresh.update(cx, |v, cx| v.refresh_active_page(w, cx));
-            });
+            .keyshortcuts(ref_aria);
 
         content
+            .mouse_navigation(&back, &forward)
+            .reload_command(&refresh)
             .leading_group(history_group)
             .leading_action(refresh_item)
     }

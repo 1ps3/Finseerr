@@ -757,8 +757,11 @@ impl Render for Session {
             && !self.shell.overlays().has_modal(cx);
         self.shell
             .render(TITLE, content, window, cx)
-            .capture_any_mouse_down(cx.listener(Self::history_mouse_down))
-            .capture_key_down(cx.listener(Self::capture_refresh))
+            // Compact bypasses the standard shell's command bindings.
+            .when(compact, |root| {
+                root.capture_any_mouse_down(cx.listener(Self::history_mouse_down))
+                    .capture_key_down(cx.listener(Self::capture_refresh))
+            })
             .when(show_mac_mark, |root| {
                 // HIK's app_icon is Windows-only. Keep this decorative mark
                 // outside native controls and out of the toolbar's layout.

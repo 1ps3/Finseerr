@@ -9,12 +9,12 @@ publish = false
 
 [package.metadata.hik]
 policy = 2
-repository = "https://github.com/1ps3/HIK-Archive"
-rev = "4a2702c6e7412d80e7e4616011f6d569903200d0"
-kit-sha256 = "ec75381c4477e8e9f7cd749f0818463a473596480209ead382b90dea7b2d83eb"
+repository = "https://github.com/1ps3/HIK"
+rev = "45b05488dcd14bead3ce93d27f16a8710129ee95"
+kit-sha256 = "4215769834c06fb0574aa9df9ccee4bfc23dac00ff33826921868aad19bac7cd"
 
 [dependencies]
-gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4" }
+gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615" }
 hik-gpui = { path = "../kit", default-features = false, features = ["app-shell","desktop","settings-ui","updater"] }
 tempfile = "3.27"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "http2", "json", "rustls-tls"] }
@@ -39,7 +39,7 @@ objc2-app-kit = {version="0.3.2",default-features=false,features=["NSView","NSWi
 objc2-foundation = {version="0.3.2",default-features=false,features=["NSGeometry"]}
 
 [dev-dependencies]
-gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4", features = ["test-support"] }
+gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615", features = ["test-support"] }
 
 [profile.release]
 opt-level = 3
@@ -48,4 +48,4 @@ codegen-units = 1
 strip = "symbols"
 
 [target.'cfg(windows)'.dev-dependencies]
-gpui_platform_windows = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "4ddd94c8fbeb1ca1a6d384873ea5f39eae52bad4", features = ["test-support"] }
+gpui_platform_windows = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615", features = ["test-support"] }
