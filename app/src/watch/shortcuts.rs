@@ -546,12 +546,16 @@ impl Session {
     }
 
     pub(super) fn set_speed_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        self.apply_speed(percent, cx);
+        self.shortcut_toast("shortcut-speed", speed_toast_label(percent), cx);
+    }
+
+    pub(super) fn apply_speed(&mut self, percent: u16, cx: &mut Context<Self>) {
         let speed = f64::from(percent) / 100.;
         if let Some(engine) = self.watch.active_engine() {
             engine.speed(speed);
         }
         Arc::make_mut(self.watch.active_tracks_mut()).speed = speed;
-        self.shortcut_toast("shortcut-speed", speed_toast_label(percent), cx);
         self.watch.show();
         cx.notify();
     }
@@ -1362,7 +1366,8 @@ mod tests {
         wheel(cx, "volume", Lines(point(0., -3.)), 95.);
         wheel(cx, "speaker", Lines(point(0., -1.)), 90.);
         wheel(cx, "volume", Lines(point(1., 0.)), 90.);
-        wheel(cx, "cinema-player", Lines(point(0., -1.)), 90.);
+        wheel(cx, "cinema-player", Lines(point(0., -1.)), 85.);
+        wheel(cx, "cinema-player", Lines(point(0., 1.)), 90.);
         wheel(cx, "volume", Pixels(point(px(0.), px(20.))), 90.);
         wheel(cx, "volume", Pixels(point(px(0.), px(20.))), 95.);
         wheel(cx, "volume", Lines(point(0., 1.)), 100.);

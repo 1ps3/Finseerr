@@ -591,7 +591,13 @@ impl Session {
                         if v.sync_watch_stats() {
                             cx.notify();
                         }
+                        let previous = v.media.open().then(|| v.watch.active_tracks().clone());
                         let playing = v.watch.tick(w, cx);
+                        if let Some(previous) = previous
+                            && !Arc::ptr_eq(&previous, v.watch.active_tracks())
+                        {
+                            v.sync_track_select(w, cx);
+                        }
                         let watch = &v.watch;
                         let running = if watch.screening.pre_show() {
                             watch.screening.preview_playing()
@@ -777,7 +783,6 @@ impl Session {
             .child(volume.clone());
         div()
             .id("volume-controls")
-            .on_scroll(cx.listener(Self::volume_scroll))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -1105,6 +1110,34 @@ impl Session {
         let mut video = div()
             .id("cinema-player")
             .debug_selector(|| "cinema-player".into())
+            .on_scroll(cx.listener(Self::volume_scroll))
+            .when(self.media.open(), |el| {
+                // HIK's popup backdrop occludes the underlying video. Keep wheel
+                // input on the exposed picture, after the card has had first use.
+                let view = cx.entity().downgrade();
+                el.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, _| {
+                            w.on_mouse_event(move |event: &gpui::ScrollEvent, phase, w, cx| {
+                                if phase.bubble() && bounds.contains(&event.position) {
+                                    let _ = view.update(cx, |v, cx| {
+                                        if v.media.dialog.is_some()
+                                            && v.media.dialog == v.shell.overlays().instance(cx)
+                                            && !v.media.over_buttons(event.position)
+                                        {
+                                            v.volume_scroll(event, w, cx);
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+            })
             .track_focus(&watch.area)
             .role(gpui::Role::Group)
             .aria_label(watch.title.clone())
@@ -1212,7 +1245,7 @@ impl Session {
             video = video.child(caption::overlay(
                 &watch.state.tracks.text,
                 prefs.boxed_subtitles,
-                prefs.subtitle_scale,
+                self.media.size.read(cx).value().round() as u16,
                 &prefs.subtitle_color,
                 compact,
                 controls,
@@ -1264,7 +1297,7 @@ impl Playback {
     pub(super) fn active_engine(&self) -> Option<&Player> {
         self.screening.preview_engine().or(self.engine.as_ref())
     }
-    pub(super) fn active_tracks(&self) -> &player::Tracks {
+    pub(super) fn active_tracks(&self) -> &Arc<player::Tracks> {
         self.screening
             .preview_tracks()
             .unwrap_or(&self.state.tracks)

@@ -143,7 +143,7 @@ impl Screening {
             .then_some(self.trailer.as_ref())
             .flatten()
     }
-    pub(super) fn preview_tracks(&self) -> Option<&player::Tracks> {
+    pub(super) fn preview_tracks(&self) -> Option<&Arc<player::Tracks>> {
         (self.phase == Phase::Preview && self.trailer.is_some())
             .then_some(&self.preview_state.tracks)
     }
@@ -1081,7 +1081,7 @@ impl Session {
                     layer = layer.child(caption::overlay(
                         &s.preview_state.tracks.text,
                         prefs.boxed_subtitles,
-                        prefs.subtitle_scale,
+                        self.media.size.read(cx).value().round() as u16,
                         &prefs.subtitle_color,
                         compact,
                         trailer_controls,

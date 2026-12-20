@@ -10,7 +10,6 @@ pub(super) enum Menu {
     Audio,
     Speed,
     Timer,
-    Quality,
 }
 impl Menu {
     fn info(self) -> (&'static str, &'static str, &'static [u8], f32) {
@@ -18,22 +17,16 @@ impl Menu {
             Self::Captions => ("player-captions", "Captions", CC, 330.),
             Self::Audio => (
                 "player-audio",
-                "Audio",
+                "Audio & quality",
                 include_bytes!("../../../../artwork/phosphor/music-notes.svg"),
-                300.,
+                330.,
             ),
-            Self::Speed => ("player-speed", "Playback speed", SPEED, 252.),
+            Self::Speed => ("player-speed", "Playback speed", SPEED, 300.),
             Self::Timer => (
                 "player-timer",
                 "Sleep timer",
                 include_bytes!("../../../../artwork/phosphor/clock.svg"),
                 244.,
-            ),
-            Self::Quality => (
-                "player-quality",
-                "Quality",
-                include_bytes!("../../../../artwork/phosphor/gauge.svg"),
-                292.,
             ),
         }
     }
@@ -42,6 +35,7 @@ impl Menu {
 // Keep tab targets stable while the track list and timer status update.
 struct Popup {
     menu: Menu,
+    has_sources: bool,
     close: FocusHandle,
     scroll: ScrollHandle,
     handles: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
@@ -50,43 +44,42 @@ struct Popup {
 
 impl Session {
     pub(in crate::watch) fn media_buttons(&self, cx: &Context<Self>) -> Div {
-        let tracks = self
-            .watch
-            .screening
-            .preview_tracks()
-            .unwrap_or(&self.watch.state.tracks);
-        let in_trailer = self.watch.screening.preview_engine().is_some();
-        let menus: &[Menu] = if in_trailer {
-            &[Menu::Captions, Menu::Audio, Menu::Speed, Menu::Timer]
-        } else {
-            &[
-                Menu::Captions,
-                Menu::Audio,
-                Menu::Quality,
-                Menu::Speed,
-                Menu::Timer,
-            ]
-        };
-        div().flex().gap(px(2.)).flex_none().children(
-            menus.iter().copied().map(|menu| {
-                let (id, title, icon, _) = menu.info();
-                let active = (self.media.open() && self.media.current == Some(menu))
-                    || match menu {
-                        Menu::Captions => tracks.subtitles.iter().any(|track| track.selected),
-                        Menu::Audio => self.media.audio_delay_seconds != 0.,
-                        Menu::Quality => self.media.quality_tier != QualityTier::Auto,
-                        Menu::Speed => tracks.speed > 0. && (tracks.speed - 1.).abs() > 0.001,
-                        Menu::Timer => self.sleep_timer_active(),
-                    };
-                Transport::new(id, title, icon)
-                    .popup(self.media.anchors[menu as usize].clone(), active)
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        if v.media_ready() {
-                            v.show_media_panel(menu, w, cx);
-                        }
-                    }))
-            }),
-        )
+        let tracks = self.watch.active_tracks();
+        div()
+            .flex()
+            .gap(px(2.))
+            .flex_none()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .children(
+                [Menu::Captions, Menu::Audio, Menu::Speed, Menu::Timer]
+                    .into_iter()
+                    .map(|menu| {
+                        let (id, title, icon, _) = menu.info();
+                        let active = (self.media.open() && self.media.current == Some(menu))
+                            || match menu {
+                                Menu::Captions => {
+                                    tracks.subtitles.iter().any(|track| track.selected)
+                                }
+                                Menu::Audio => {
+                                    self.media.audio_delay_seconds != 0.
+                                        || (!self.watch.screening.pre_show()
+                                            && self.media.quality_tier != QualityTier::Auto)
+                                }
+                                Menu::Speed => {
+                                    tracks.speed > 0. && (tracks.speed - 1.).abs() > 0.001
+                                }
+                                Menu::Timer => self.sleep_timer_active(),
+                            };
+                        Transport::new(id, title, icon)
+                            .track_focus(&self.media.openers[menu as usize])
+                            .popup(self.media.anchors[menu as usize].clone(), active)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if v.media_ready() {
+                                    v.show_media_panel(menu, w, cx);
+                                }
+                            }))
+                    }),
+            )
     }
 
     pub(in crate::watch) fn open_media(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -95,12 +88,61 @@ impl Session {
         }
     }
 
+    pub(in crate::watch) fn sync_track_select(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let tracks = self.watch.active_tracks();
+        match self.media.current {
+            Some(Menu::Audio) => {
+                let (items, selected) = track_choices(&tracks.audio, &[], false);
+                sync_select(&self.media.audio, items, &selected, w, cx);
+            }
+            Some(Menu::Captions) => {
+                let external = if self.watch.screening.preview_engine().is_some() {
+                    &[][..]
+                } else {
+                    self.watch
+                        .external
+                        .as_ref()
+                        .map_or(&[][..], |s| s.external_subtitles.as_slice())
+                };
+                let (items, selected) = track_choices(&tracks.subtitles, external, true);
+                let selected = self
+                    .watch
+                    .loading_subtitle
+                    .map_or(selected, |id| format!("jf-{id}"));
+                sync_select(&self.media.captions, items, &selected, w, cx);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn show_media_panel(&mut self, menu: Menu, w: &mut Window, cx: &mut Context<Self>) {
         if self.shell.overlays().has_modal(cx) {
             return;
         }
         self.watch.show();
+        self.media.current = Some(menu);
+        self.sync_track_select(w, cx);
         let tracks = self.watch.active_tracks();
+        self.media
+            .speed
+            .update(cx, |s, cx| s.set_value(tracks.speed, cx));
+        let mut has_sources = false;
+        if menu == Menu::Audio && !self.watch.screening.pre_show() {
+            self.media.quality.update(cx, |s, cx| {
+                s.set_by_value(self.media.quality_tier.value(), cx);
+                s.set_disabled(self.media.switching_quality, w, cx);
+            });
+            if let Some((_, movie, source, _)) = self.watch.retry.active_target()
+                && movie.sources.len() > 1
+            {
+                let items = movie
+                    .sources
+                    .into_iter()
+                    .map(|s| SelectItem::new(s.id, s.quality))
+                    .collect();
+                has_sources = sync_select(&self.media.source, items, &source.id, w, cx);
+            }
+        }
         self.media
             .timing
             .update(cx, |s, cx| s.set_value(tracks.delay, cx));
@@ -111,26 +153,21 @@ impl Session {
         self.sync_sleep_timer_on_open();
         let popup = Popup {
             menu,
+            has_sources,
             close: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             handles: Default::default(),
             _marker: Rc::new(()),
         };
         self.media.layer = Rc::downgrade(&popup._marker);
-        self.media.current = Some(menu);
         let bounds = self.media.anchors[menu as usize].clone();
-        // For keyboard activation HIK waits a frame for the newly revealed footer.
-        // Tests invoking the popup directly have no mounted footer.
-        #[cfg(test)]
-        if bounds.get().is_empty() {
-            let size = w.viewport_size();
-            bounds.set(gpui::Bounds::new(
-                gpui::point(size.width - px(68.), size.height - px(44.)),
-                gpui::size(px(32.), px(32.)),
-            ));
-        }
-        let layer = Layer::new(OverlayKind::ContextMenu, popup.close.clone(), w.focused(cx))
-            .anchored(Anchor::Trigger(bounds), menu.info().3, 346.);
+        let layer = Layer::anchored_panel(
+            popup.close.clone(),
+            self.media.openers[menu as usize].clone(),
+            bounds,
+            menu.info().3,
+            396.,
+        );
         self.shell
             .overlays()
             .clone()
@@ -139,6 +176,24 @@ impl Session {
             });
         self.media.dialog = self.shell.overlays().instance(cx);
     }
+}
+
+fn sync_select(
+    select: &Entity<HikSelect>,
+    items: Vec<SelectItem>,
+    selected: &str,
+    w: &mut Window,
+    cx: &mut Context<Session>,
+) -> bool {
+    select.update(cx, |s, cx| {
+        if s.replace_items(items, w, cx).is_err() {
+            s.set_disabled(true, w, cx);
+            return false;
+        }
+        s.set_disabled(false, w, cx);
+        s.set_by_value(selected, cx);
+        true
+    })
 }
 
 impl Popup {
@@ -150,7 +205,25 @@ impl Popup {
             t.bg_card
         };
         let mut order = vec![self.close.clone()];
-        let mut body = div().flex().flex_col().w_full().gap(px(8.));
+        let mut body = div().flex().flex_col().w_full().gap(px(12.));
+        let dropdown =
+            |label: &'static str, select: &Entity<HikSelect>, order: &mut Vec<FocusHandle>| {
+                if !select.read(cx).is_disabled() {
+                    order.push(select.focus_handle(cx));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(label),
+                    )
+                    .child(select.clone())
+            };
         let choices =
             |id: &'static str,
              items: Vec<SelectItem>,
@@ -184,7 +257,11 @@ impl Popup {
                             apply(v, item.value.as_str(), w, cx);
                             cx.notify();
                         }));
-                    row = row.child(div().max_w_full().min_w_0().child(button));
+                    row = if self.menu == Menu::Speed {
+                        row.child(div().flex_1().min_w_0().child(button.full_width(true)))
+                    } else {
+                        row.child(div().max_w_full().min_w_0().child(button))
+                    };
                 }
                 row
             };
@@ -193,20 +270,24 @@ impl Popup {
         let tracks = v.watch.active_tracks();
         match self.menu {
             Menu::Speed => {
-                let speed = format!("{:.0}", tracks.speed * 100.);
+                order.push(m.speed.focus_handle(cx));
+                body = body.child(m.speed.clone());
+                let speed = format!("{:.0}", m.speed.read(cx).value() * 100.);
                 body = body.child(choices(
                     "speed",
-                    SPEEDS
+                    [50, 100, 150, 200]
                         .iter()
                         .map(|n| SelectItem::new(n.to_string(), rate(*n)))
                         .collect(),
                     &speed,
                     &mut order,
-                    |v, value, w, cx| {
-                        if let Ok(percent) = value.parse() {
-                            v.set_speed_percent(percent, cx);
+                    |v, value, _, cx| {
+                        if let Ok(percent) = value.parse::<u16>() {
+                            v.media
+                                .speed
+                                .update(cx, |s, cx| s.set_value(f64::from(percent) / 100., cx));
+                            v.apply_speed(percent, cx);
                         }
-                        v.shell.overlays().dismiss(w, cx);
                     },
                 ));
             }
@@ -237,25 +318,23 @@ impl Popup {
                 ));
             }
             Menu::Audio => {
-                let (items, selected) = track_choices(&tracks.audio, &[], false);
-                body = body.child(choices(
-                    "audio",
-                    items,
-                    &selected,
-                    &mut order,
-                    |v, value, _, _| {
-                        if let Ok(id) = value.parse()
-                            && v.watch
-                                .active_tracks()
-                                .audio
-                                .iter()
-                                .any(|track| track.id == id)
-                            && let Some(p) = v.watch.active_engine()
-                        {
-                            p.select_audio(id);
-                        }
-                    },
-                ));
+                if !in_trailer {
+                    body = body.child(dropdown("Video quality", &m.quality, &mut order));
+                    if self.has_sources {
+                        body = body.child(dropdown("Source file", &m.source, &mut order));
+                    }
+                    if m.switching_quality {
+                        body = body.child(
+                            HikProgressBar::new("quality-switch", "Switching quality")
+                                .indeterminate(true),
+                        );
+                    }
+                }
+                if m.audio.read(cx).is_disabled() {
+                    body = body.child(div().text_color(t.text_secondary).child("No audio tracks"));
+                } else {
+                    body = body.child(dropdown("Audio quality", &m.audio, &mut order));
+                }
                 order.push(m.audio_delay.focus_handle(cx));
                 body = body.child(m.audio_delay.clone());
             }
@@ -271,68 +350,28 @@ impl Popup {
                         .tone(BannerTone::Warn),
                     );
                 }
-                let external = if in_trailer {
-                    &[][..]
-                } else {
-                    v.watch
-                        .external
-                        .as_ref()
-                        .map_or(&[][..], |s| s.external_subtitles.as_slice())
-                };
-                let (items, selected) = track_choices(&tracks.subtitles, external, true);
-                body = body.child(choices(
-                    "captions",
-                    items,
-                    &selected,
-                    &mut order,
-                    |v, value, _, cx| v.choose_subtitle(value, cx),
-                ));
+                body = body.child(dropdown("Subtitle language", &m.captions, &mut order));
                 order.push(m.timing.focus_handle(cx));
                 body = body.child(m.timing.clone());
                 if tracks.subtitles.iter().any(|t| t.selected && t.bitmap) {
                     body = body.child("Image subtitles keep their original styling and position.");
                 } else {
-                    let prefs = v.preferences.snapshot();
-                    body = body
-                        .child(choices(
-                            "style",
-                            vec![
-                                SelectItem::new("plain", "Text only"),
-                                SelectItem::new("box", "HIK box"),
-                            ],
-                            if prefs.boxed_subtitles {
-                                "box"
-                            } else {
-                                "plain"
-                            },
-                            &mut order,
-                            |v, value, _, cx| {
-                                v.edit_preferences(|p| p.boxed_subtitles = value == "box", cx);
-                                v.media.style.update(cx, |s, cx| s.set_by_value(value, cx));
-                            },
-                        ))
-                        .child(choices(
-                            "size",
-                            SUBTITLE_SIZES
-                                .iter()
-                                .map(|n| SelectItem::new(n.to_string(), format!("{n}%")))
-                                .collect(),
-                            &prefs.subtitle_scale.to_string(),
-                            &mut order,
-                            |v, value, _, cx| {
-                                if let Ok(size) = value.parse() {
-                                    v.edit_preferences(|p| p.subtitle_scale = size, cx);
-                                    v.media.size.update(cx, |s, cx| s.set_by_value(value, cx));
-                                }
-                            },
-                        ));
+                    order.push(m.size.focus_handle(cx));
+                    order.push(m.show_box.focus_handle(cx));
+                    body = body.child(m.size.clone()).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("Show box")
+                            .child(m.show_box.clone()),
+                    );
                     let reset = self
                         .handles
                         .borrow_mut()
                         .entry("reset-caption".into())
                         .or_insert_with(|| cx.focus_handle().tab_stop(true))
                         .clone();
-                    order.push(reset.clone());
                     let mut swatches = div().flex().items_center().flex_wrap().gap(px(8.));
                     for (hex, name) in SUBTITLE_COLOR_PRESETS {
                         if let Some(color) = caption::parse_hex_color(hex) {
@@ -358,6 +397,7 @@ impl Popup {
                             );
                         }
                     }
+                    order.push(reset.clone());
                     body = body
                         .child(
                             div()
@@ -384,64 +424,12 @@ impl Popup {
                         );
                 }
             }
-            Menu::Quality => {
-                if m.switching_quality {
-                    body = body.child(
-                        div()
-                            .py(px(6.))
-                            .child(HikProgressBar::new("quality-switch", "Switching quality").indeterminate(true)),
-                    );
-                }
-                let tier_items: Vec<SelectItem> = QualityTier::ALL
-                    .into_iter()
-                    .map(|tier| SelectItem::new(tier.value(), tier.label()))
-                    .collect();
-                body = body.child(choices(
-                    "quality-tier",
-                    tier_items,
-                    m.quality_tier.value(),
-                    &mut order,
-                    |v, value, w, cx| {
-                        if let Some(tier) = QualityTier::from_value(value) {
-                            v.shell.overlays().dismiss(w, cx);
-                            v.switch_quality(tier, None, w, cx);
-                        }
-                    },
-                ));
-                if let Some((_, movie, current_source, _)) = v.watch.retry.active_target()
-                    && movie.sources.len() > 1
-                {
-                    let version_items: Vec<SelectItem> = movie
-                        .sources
-                        .iter()
-                        .map(|s| SelectItem::new(s.id.clone(), s.quality.clone()))
-                        .collect();
-                    body = body
-                        .child(
-                            div()
-                                .pt(px(4.))
-                                .text_size(px(11.5))
-                                .text_color(t.text_secondary)
-                                .child("Source file"),
-                        )
-                        .child(choices(
-                            "quality-source",
-                            version_items,
-                            &current_source.id,
-                            &mut order,
-                            |v, value, w, cx| {
-                                let tier = v.media.quality_tier;
-                                v.shell.overlays().dismiss(w, cx);
-                                v.switch_quality(tier, Some(value.to_owned()), w, cx);
-                            },
-                        ));
-                }
-            }
         }
         let title = self.menu.info().1;
         let card = div()
             .id("media-panel")
             .debug_selector(|| "media-panel".into())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .role(gpui::Role::Group)
             .aria_label(title)
             .flex()
@@ -489,15 +477,10 @@ impl Popup {
 #[cfg(all(test, debug_assertions))]
 #[gpui::test]
 fn compact_controls_open_separate_anchored_popups(cx: &mut gpui::TestAppContext) {
-    let (view, cx) = crate::tests::setup(cx);
+    let (view, cx) = setup_player(cx);
     let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
     cx.update(|w, app| {
         view.update(app, |v, cx| {
-            v.page = PageId::Player;
-            v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-                image::Frame::new(image::RgbaImage::new(16, 9))
-            ])));
-            v.watch.state.paused = true;
             assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
         })
     });
@@ -510,9 +493,9 @@ fn compact_controls_open_separate_anchored_popups(cx: &mut gpui::TestAppContext)
     );
     let mut edge = cx.debug_bounds("speaker").unwrap().right();
     for (menu, option) in [
-        (Menu::Captions, "captions-off"),
+        (Menu::Captions, "media-captions"),
         (Menu::Audio, "media-audio-delay"),
-        (Menu::Speed, "speed-125"),
+        (Menu::Speed, "speed-150"),
         (Menu::Timer, "timer-15"),
     ] {
         let trigger = cx.debug_bounds(menu.info().0).unwrap();
@@ -527,11 +510,136 @@ fn compact_controls_open_separate_anchored_popups(cx: &mut gpui::TestAppContext)
         let choice = cx.debug_bounds(option).unwrap();
         if menu == Menu::Speed {
             cx.simulate_click(choice.center(), Default::default());
-            assert_eq!(view.read_with(cx, |v, _| v.watch.state.tracks.speed), 1.25);
+            assert_eq!(view.read_with(cx, |v, _| v.watch.state.tracks.speed), 1.5);
+        }
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("media-panel").is_none());
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn speed_steps_presets_and_wheel_input_stay_in_their_regions(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = setup_player(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    let wheel = |cx: &mut gpui::VisualTestContext, id: &'static str, expected| {
+        let position = cx.debug_bounds(id).unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, app| v.watch.volume.read(app).value()),
+            expected,
+            "{id}"
+        );
+    };
+    wheel(cx, "player-speed", 100.);
+    wheel(cx, "cinema-player", 95.);
+    cx.update(|w, app| view.update(app, |v, cx| v.show_media_panel(Menu::Speed, w, cx)));
+    draw(cx);
+    wheel(cx, "media-speed", 95.);
+    wheel(cx, "media-done", 95.);
+    wheel(cx, "player-speed", 95.);
+    wheel(cx, "cinema-player", 90.);
+    let slider = cx.debug_bounds("media-speed").unwrap();
+    for (id, speed) in [
+        ("speed-50", 0.5),
+        ("speed-100", 1.),
+        ("speed-150", 1.5),
+        ("speed-200", 2.),
+    ] {
+        let button = cx.debug_bounds(id).unwrap();
+        assert!(button.top() >= slider.bottom());
+        cx.simulate_click(button.center(), Default::default());
+        draw(cx);
+        view.read_with(cx, |v, app| {
+            assert_eq!(v.watch.state.tracks.speed, speed);
+            assert_eq!(v.media.speed.read(app).value(), speed);
+        });
+    }
+    cx.update(|w, app| w.focus(&view.read(app).media.speed.focus_handle(app), app));
+    for (key, speed) in [("home", 0.25), ("right", 0.30), ("end", 3.)] {
+        cx.simulate_keystrokes(key);
+        draw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.watch.state.tracks.speed), speed);
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn player_selects_keep_the_panel_open_and_restore_focus(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = setup_player(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            let track = player::Track {
+                id: 2,
+                label: "English · AAC · Stereo".into(),
+                language: "eng".into(),
+                english: true,
+                bitmap: false,
+                selected: true,
+            };
+            let tracks = Arc::make_mut(&mut v.watch.state.tracks);
+            tracks.audio.push(track.clone());
+            tracks.subtitles.push(player::Track {
+                label: "English".into(),
+                selected: false,
+                ..track
+            });
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("player-quality").is_none());
+    for (menu, id, label) in [
+        (Menu::Audio, "media-audio", "English · AAC · Stereo"),
+        (Menu::Audio, "media-quality", "Auto"),
+        (Menu::Captions, "media-captions", "Off"),
+    ] {
+        cx.update(|w, app| view.update(app, |v, cx| v.show_media_panel(menu, w, cx)));
+        draw(cx);
+        let pos = cx.debug_bounds(id).unwrap().center();
+        if menu == Menu::Audio {
+            assert!(cx.debug_bounds("media-audio-delay").is_some());
+            assert!(cx.debug_bounds("media-quality").is_some());
+            assert!(cx.debug_bounds("media-audio").is_some());
+        }
+        cx.update(|w, _| assert!(w.debug_a11y_tree_json().unwrap().contains(label)));
+        cx.simulate_click(pos, Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("selectMenuCard").is_some());
+        assert!(cx.debug_bounds("media-panel").is_some());
+        if menu == Menu::Captions {
+            cx.simulate_keystrokes("down enter");
+            draw(cx);
+            assert_eq!(
+                view.read_with(cx, |v, app| v.media.captions.read(app).selected_label()),
+                "English"
+            );
+            cx.simulate_click(pos, Default::default());
+            draw(cx);
+            cx.simulate_keystrokes("home enter");
+            draw(cx);
+            assert_eq!(
+                view.read_with(cx, |v, app| v.media.captions.read(app).selected_label()),
+                "Off"
+            );
         } else {
             cx.simulate_keystrokes("escape");
         }
         draw(cx);
+        assert!(cx.debug_bounds("selectMenuCard").is_none());
+        assert!(cx.debug_bounds("media-panel").is_some());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
         assert!(cx.debug_bounds("media-panel").is_none());
+        cx.update(|w, app| assert!(view.read(app).media.openers[menu as usize].is_focused(w)));
     }
 }

@@ -9,7 +9,13 @@ and request titles or missing seasons.
   a release year with Time Machine.
 - Watch in a normal window, fullscreen or Compact mode. Press `?` for shortcuts.
 
-Scroll over the speaker or volume slider to adjust volume in five-point steps.
+Scroll over the video to adjust volume in five-point steps. Scrolling over
+player settings stays within those controls. Press `P` for a speed slider
+from 0.25× to 3× and presets for 0.5×, 1×, 1.5× and 2×. Audio & quality
+groups video quality, available audio tracks and audio delay. Captions
+includes Off, language selection, timing, text size (50–200%, default
+100%) and a Show box switch. Image subtitles keep their original styling.
+
 Use the mouse Back and Forward buttons to navigate page history. Reload the
 current page with Ctrl+R on Windows or Cmd+R on macOS.
 

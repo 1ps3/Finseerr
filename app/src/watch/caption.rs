@@ -23,8 +23,6 @@ use std::{cell::Cell, rc::Rc};
 
 const RESET_ICON: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-counter-clockwise.svg");
 
-const MIN_SCALE: u16 = 60;
-const MAX_SCALE: u16 = 200;
 const DEFAULT_POS: NormalizedPos = NormalizedPos { x: 0.5, y: 1.0 };
 const DRAG_THRESHOLD_PX: f32 = 2.0;
 const NUDGE_STEP: f32 = 0.05;
@@ -155,7 +153,7 @@ fn interpret_key(key: &str, shift: bool, dragging: bool) -> Option<CaptionKey> {
 }
 
 fn clamp_scale(scale: u16) -> u16 {
-    scale.clamp(MIN_SCALE, MAX_SCALE)
+    scale.clamp(*super::SUBTITLE_SIZES.start(), *super::SUBTITLE_SIZES.end())
 }
 
 fn base_insets(container_w: f32, container_h: f32, compact: bool) -> Insets {
@@ -459,9 +457,7 @@ fn font_size_px(container_h: f32, scale: u16, compact: bool) -> f32 {
     } else {
         (h * 0.030).clamp(18.0, 34.0)
     };
-    let min_px = if compact { 8.0 } else { 10.5 };
-    let max_px = if compact { 32.0 } else { 68.0 };
-    (base * factor).clamp(min_px, max_px)
+    base * factor
 }
 
 fn normalize_caption_text(raw: &str) -> String {
@@ -1570,14 +1566,14 @@ mod tests {
     }
 
     #[test]
-    fn scale_clamps_to_60_200_and_grows_monotonically_across_modes() {
-        assert_eq!(clamp_scale(0), 60);
-        assert_eq!(clamp_scale(59), 60);
+    fn scale_clamps_to_50_200_and_grows_monotonically_across_modes() {
+        assert_eq!(clamp_scale(0), 50);
+        assert_eq!(clamp_scale(49), 50);
         assert_eq!(clamp_scale(100), 100);
         assert_eq!(clamp_scale(200), 200);
         assert_eq!(clamp_scale(400), 200);
 
-        let steps = [60, 75, 90, 100, 110, 125, 150, 175, 200];
+        let steps = [50, 60, 75, 90, 100, 110, 125, 150, 175, 200];
         for (height, compact) in [
             (180.0, true),
             (270.0, true),

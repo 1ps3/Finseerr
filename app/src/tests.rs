@@ -773,7 +773,7 @@ pub(crate) fn save_review_image(window: &Window, path: std::path::PathBuf) {
     let frame = window.render_to_image().unwrap();
     let size = frame.size();
     let mut rgba = frame.into_bytes();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     image::save_buffer(

@@ -296,7 +296,7 @@ mod tests {
     fn sleep_timer_arms_shows_remaining_on_reopen_cancels_and_guards_stale_screening(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (view, cx) = crate::tests::setup(cx);
+        let (view, cx) = crate::watch::media::setup_player(cx);
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
         let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
             let pos = cx
@@ -380,7 +380,7 @@ mod tests {
     fn audio_delay_slider_tracks_steps_and_resets_in_cancel_sleep_timer(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (view, cx) = crate::tests::setup(cx);
+        let (view, cx) = crate::watch::media::setup_player(cx);
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
         cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
         draw(cx);
@@ -430,8 +430,13 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn playback_options_remain_scrollable_at_compact_480x270(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = crate::tests::setup(cx);
+        let (view, cx) = crate::watch::media::setup_player(cx);
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx))
+            })
+        });
         cx.simulate_resize(COMPACT_SIZE);
         draw(cx);
         cx.update(|w, app| {

@@ -1119,6 +1119,10 @@ impl Session {
             );
 
         let mut stage = div()
+            .debug_selector(|| "reel-video".into())
+            .when(self.reel.frame.is_some(), |stage| {
+                stage.on_scroll(cx.listener(Self::volume_scroll))
+            })
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1699,6 +1703,16 @@ mod tests {
             }
         });
 
+        let position = vcx.debug_bounds("reel-video").unwrap().center();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+            ..Default::default()
+        });
+        assert_eq!(
+            session.read_with(vcx, |v, app| v.watch.volume.read(app).value()),
+            95.
+        );
         let pause = vcx.debug_bounds("reel-play-pause").unwrap().center();
         vcx.simulate_click(pause, Default::default());
         draw(vcx);

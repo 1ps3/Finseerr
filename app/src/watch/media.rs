@@ -1,16 +1,14 @@
-//! Direct choices in transient player popups. HIK allows one popup at a time,
-//! so the panels never open nested selects that could displace their parent.
+//! Shared playback settings and controls for the anchored player panels.
 use super::*;
 use gpui::ScrollHandle;
 use hik_gpui::foundation::{
     focus::FocusTrap,
-    overlay::{Layer, OverlayKind, Panel},
-    positioning::Anchor,
+    overlay::{Layer, Panel},
 };
 
 mod sleep;
 
-pub(crate) const SUBTITLE_SIZES: [u16; 9] = [60, 75, 90, 100, 110, 125, 150, 175, 200];
+pub(crate) const SUBTITLE_SIZES: std::ops::RangeInclusive<u16> = 50..=200;
 pub(super) const SPEEDS: [u16; 12] = [25, 50, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300];
 pub(super) const SUBTITLE_COLOR_PRESETS: [(&str, &str); 5] = [
     ("#FFFFFF", "White"),
@@ -90,10 +88,16 @@ impl QualityTier {
 
 pub(crate) struct MediaControls {
     pub enabled: Entity<HikSwitch>,
-    pub style: Entity<HikSelect>,
-    pub size: Entity<HikSelect>,
+    pub show_box: Entity<HikSwitch>,
+    pub size: Entity<HikSlider>,
+    speed: Entity<HikSlider>,
+    audio: Entity<HikSelect>,
+    captions: Entity<HikSelect>,
+    quality: Entity<HikSelect>,
+    source: Entity<HikSelect>,
+    openers: [FocusHandle; 4],
     pub color: Entity<HikColorPicker>,
-    anchors: [Rc<Cell<gpui::Bounds<gpui::Pixels>>>; 5],
+    anchors: [Rc<Cell<gpui::Bounds<gpui::Pixels>>>; 4],
     current: Option<Menu>,
     sleep: sleep::SleepTimer,
     audio_delay: Entity<HikSlider>,
@@ -105,51 +109,95 @@ pub(crate) struct MediaControls {
     pub(super) dialog: Option<u64>,
 }
 fn rate(percent: u16) -> String {
-    if percent == 100 {
-        return "Normal · 1×".into();
-    }
     format!("{}×", percent as f32 / 100.)
 }
 impl MediaControls {
     pub(crate) fn new(
         shell: &HikAppShell<Session>,
         prefs: &preferences::Choices,
-        _w: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Session>,
     ) -> Self {
-        let mut select =
-            |id: &'static str, title: &'static str, items: Vec<SelectItem>, idx: usize| {
-                cx.new(|cx| {
-                    HikSelect::new(
-                        id,
-                        title,
-                        SelectState::new(items, idx),
-                        shell.overlays(),
-                        cx,
-                    )
-                })
-            };
-        let style = select(
-            "subtitle-style",
-            "Subtitle style",
-            vec![
-                SelectItem::new("plain", "Text only"),
-                SelectItem::new("box", "HIK box"),
-            ],
-            prefs.boxed_subtitles as usize,
-        );
-        let size = select(
-            "subtitle-size",
-            "Subtitle size",
-            SUBTITLE_SIZES
-                .iter()
-                .map(|n| SelectItem::new(n.to_string(), format!("{n}%")))
+        let mut select = |id: &'static str, title: &'static str, items: Vec<SelectItem>| {
+            cx.new(|cx| HikSelect::new(id, title, SelectState::new(items, 0), shell.overlays(), cx))
+        };
+        let captions = select("media-captions", "Subtitle language", vec![]);
+        let audio = select("media-audio", "Audio quality", vec![]);
+        let source = select("media-source", "Source file", vec![]);
+        let quality = select(
+            "media-quality",
+            "Video quality",
+            QualityTier::ALL
+                .into_iter()
+                .map(|tier| SelectItem::new(tier.value(), tier.label()))
                 .collect(),
-            SUBTITLE_SIZES
-                .iter()
-                .position(|n| *n == prefs.subtitle_scale)
-                .unwrap_or(3),
         );
+        cx.subscribe(&captions, |v, _, e: &SelectChanged, cx| {
+            v.choose_subtitle(&e.0.value, cx);
+        })
+        .detach();
+        cx.subscribe(&audio, |v, _, e: &SelectChanged, _| {
+            if let Ok(id) = e.0.value.parse()
+                && v.watch.active_tracks().audio.iter().any(|t| t.id == id)
+                && let Some(p) = v.watch.active_engine()
+            {
+                p.select_audio(id);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&quality, w, |v, _, e: &SelectChanged, w, cx| {
+            if let Some(tier) = QualityTier::from_value(&e.0.value) {
+                v.shell.overlays().dismiss(w, cx);
+                v.switch_quality(tier, None, w, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&source, w, |v, _, e: &SelectChanged, w, cx| {
+            v.shell.overlays().dismiss(w, cx);
+            v.switch_quality(v.media.quality_tier, Some(e.0.value.to_string()), w, cx);
+        })
+        .detach();
+        let show_box = cx.new(|cx| {
+            HikSwitch::new(
+                "subtitle-box",
+                "Show box",
+                SwitchState::new(prefs.boxed_subtitles),
+                cx,
+            )
+        });
+        let size = cx.new(|cx| {
+            HikSlider::new(
+                "subtitle-size",
+                "Size",
+                "Subtitle size in percent",
+                "%",
+                SliderState::new(
+                    f64::from(prefs.subtitle_scale),
+                    f64::from(*SUBTITLE_SIZES.start()),
+                    f64::from(*SUBTITLE_SIZES.end()),
+                    5.,
+                    100.,
+                ),
+                shell.scroll_activity(),
+                cx,
+            )
+            .with_edit_events()
+        });
+        let speed = cx.new(|cx| {
+            HikSlider::new(
+                "media-speed",
+                "Speed",
+                "Playback speed",
+                "×",
+                SliderState::new(1., 0.25, 3., 0.05, 1.),
+                shell.scroll_activity(),
+                cx,
+            )
+        });
+        cx.subscribe(&speed, |v, _, e: &SliderChanged, cx| {
+            v.apply_speed((e.value * 100.).round() as u16, cx);
+        })
+        .detach();
         let audio_delay = cx.new(|cx| {
             HikSlider::new(
                 "media-audio-delay",
@@ -163,7 +211,7 @@ impl MediaControls {
                     sleep::AUDIO_DELAY_STEP,
                     sleep::AUDIO_DELAY_DEFAULT,
                 ),
-                Default::default(),
+                shell.scroll_activity(),
                 cx,
             )
         });
@@ -174,22 +222,21 @@ impl MediaControls {
                 "Subtitle delay in seconds",
                 " s",
                 SliderState::new(0., -10., 10., 0.1, 0.),
-                Default::default(),
+                shell.scroll_activity(),
                 cx,
             )
         });
-        cx.subscribe(&style, |v, _, e: &SelectChanged, cx| {
-            v.edit_preferences(|p| p.boxed_subtitles = e.0.value == "box", cx);
+        cx.subscribe(&show_box, |v, _, e: &SwitchChanged, cx| {
+            v.edit_preferences(|p| p.boxed_subtitles = e.on, cx);
             cx.notify();
         })
         .detach();
-        cx.subscribe(&size, |v, _, e: &SelectChanged, cx| {
-            if let Ok(size) = e.0.value.parse::<u16>()
-                && SUBTITLE_SIZES.contains(&size)
-            {
-                v.edit_preferences(|p| p.subtitle_scale = size, cx);
-                cx.notify();
+        // Render from the slider during a drag and persist only its final value.
+        cx.subscribe(&size, |v, _, e: &SliderEdit, cx| {
+            if let SliderEdit::Committed { value } = *e {
+                v.edit_preferences(|p| p.subtitle_scale = value.round() as u16, cx);
             }
+            cx.notify();
         })
         .detach();
         cx.subscribe(&audio_delay, |v, _, e: &SliderChanged, _| {
@@ -243,8 +290,14 @@ impl MediaControls {
         .detach();
         Self {
             enabled,
-            style,
+            show_box,
             size,
+            speed,
+            captions,
+            audio,
+            quality,
+            source,
+            openers: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             color,
             anchors: Default::default(),
             current: None,
@@ -262,6 +315,12 @@ impl MediaControls {
             dialog: None,
         }
     }
+    pub(super) fn over_buttons(&self, position: gpui::Point<gpui::Pixels>) -> bool {
+        self.anchors
+            .iter()
+            .any(|anchor| anchor.get().contains(&position))
+    }
+
     pub(super) fn open(&self) -> bool {
         self.layer.strong_count() != 0
     }
@@ -602,6 +661,16 @@ impl Session {
                     }
                     None => {
                         v.watch.subtitle_failed = true;
+                        let selected = v
+                            .watch
+                            .active_tracks()
+                            .subtitles
+                            .iter()
+                            .find(|track| track.selected)
+                            .map_or_else(|| "off".to_owned(), |track| track.id.to_string());
+                        v.media
+                            .captions
+                            .update(cx, |s, cx| s.set_by_value(&selected, cx));
                         if !v.media.open() {
                             v.fail(
                                 "Could not load this subtitle from Jellyfin. Try another track.",
@@ -651,6 +720,22 @@ impl Session {
 
 mod popup;
 use popup::Menu;
+
+#[cfg(all(test, debug_assertions))]
+fn setup_player(cx: &mut gpui::TestAppContext) -> (Entity<Session>, &mut gpui::VisualTestContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.page = PageId::Player;
+            v.watch.image = Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                image::Frame::new(image::RgbaImage::new(16, 9))
+            ])));
+            v.watch.state.paused = true;
+            cx.notify();
+        });
+    });
+    (view, cx)
+}
 
 #[cfg(test)]
 mod tests {
@@ -719,11 +804,15 @@ mod tests {
         wait(|s| s.tracks.text.is_empty() && !s.tracks.subtitles.iter().any(|t| t.selected));
         player.select_subtitle(Some(id));
         wait(|s| s.tracks.text.contains("Local caption"));
+        player.speed(0.25);
+        wait(|s| (s.tracks.speed - 0.25).abs() < 0.001);
+        player.speed(3.);
+        wait(|s| (s.tracks.speed - 3.).abs() < 0.001);
     }
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn playback_options_share_caption_preferences_with_settings(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = crate::tests::setup(cx);
+        let (view, cx) = setup_player(cx);
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
         let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
             let pos = cx
@@ -739,8 +828,24 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("media-panel").is_some());
         assert!(!view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)));
-        click(cx, "style-box");
-        click(cx, "size-125");
+        click(cx, "subtitle-box");
+        cx.update(|w, app| w.focus(&view.read(app).media.size.focus_handle(app), app));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.preferences.snapshot().subtitle_scale),
+            100
+        );
+        for (key, scale) in [("home", 50), ("end", 200)] {
+            cx.simulate_keystrokes(key);
+            draw(cx);
+            assert_eq!(
+                view.read_with(cx, |v, _| v.preferences.snapshot().subtitle_scale),
+                scale
+            );
+        }
+        for _ in 0..15 {
+            cx.simulate_keystrokes("left");
+        }
+        draw(cx);
         let prefs = view.read_with(cx, |v, _| v.preferences.snapshot());
         assert!(prefs.boxed_subtitles);
         assert_eq!(prefs.subtitle_scale, 125);
@@ -754,8 +859,7 @@ mod tests {
         });
         draw(cx);
         click(cx, "settings-cat-subtitles");
-        click(cx, "subtitle-style");
-        click(cx, "select-item-0");
+        click(cx, "subtitle-box");
         click(cx, "subtitle-enabled");
         let prefs = view.read_with(cx, |v, _| v.preferences.snapshot());
         assert!(prefs.subtitles_enabled);

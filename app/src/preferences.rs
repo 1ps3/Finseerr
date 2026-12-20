@@ -518,6 +518,8 @@ pub fn configure(
     .initial_focus();
     let (close_row, close_select) = close_action_row(&shell, &choices, cx);
     let subtitles = controls.enabled.clone();
+    let show_box = controls.show_box.clone();
+    let size = controls.size.clone();
     let countdown = [0u16, 5, 10, 15, 30];
     let next = cx.new(|cx| {
         HikSelect::new(
@@ -692,8 +694,15 @@ pub fn configure(
         SettingsCategory::new("subtitles","Subtitles")
             .row(SettingsRow::new("subtitle-enabled","Show subtitles",move|_,_,cx|SettingsControl::focusable(subtitles.clone(),cx))
                 .description("Remember the last language you chose in Player. Prefer English if it’s missing."))
-            .row(select_row("subtitle-style","Subtitle style",controls.style.clone()).description("FinSeerr remembers your last subtitle choice. Image subtitles keep their original artwork."))
-            .row(select_row("subtitle-size","Subtitle size",controls.size.clone()).description("Drag a text subtitle to reposition it. Hover to reset its position."))
+            .row(SettingsRow::new("subtitle-box", "Show box", move |_, _, cx| {
+                SettingsControl::focusable(show_box.clone(), cx)
+            }).description("Add a background behind text subtitles. Image subtitles keep their original artwork."))
+            .row(SettingsRow::new("subtitle-size", "Subtitle size", move |_, _, cx| {
+                let size = size.clone();
+                SettingsControl::custom([size.focus_handle(cx)], move |_, _| {
+                    div().w(px(180.)).child(size.clone())
+                })
+            }).description("Drag a text subtitle to reposition it. Hover to reset its position."))
             .row({
                 let color_picker = controls.color.clone();
                 SettingsRow::new("subtitle-color", "Subtitle colour", move |_, _, cx| {
