@@ -295,7 +295,7 @@ fn select(
     }
     if results.is_empty() {
         return Err(if screening.verification_required.load(Ordering::Relaxed) {
-            "No playable trailer found after trying alternatives. YouTube requested sign-in."
+            "YouTube blocked trailer requests. No other trailer was available. Starting the film."
         } else if tried == 0 {
             "No suitable regional trailers for this screening."
         } else {
@@ -328,7 +328,10 @@ fn fill(
     let mut used_keys = HashSet::new();
     let mut tried = 0;
     for tmdb in ids {
-        if screening.stopped() || results.len() >= count || tried >= count + 3 {
+        // Once YouTube is disabled, keep looking for independent sources
+        // within the existing candidate pool and time limit.
+        let blocked = screening.verification_required.load(Ordering::Acquire);
+        if screening.stopped() || results.len() >= count || (!blocked && tried >= count + 3) {
             break;
         }
         let Ok(meta) = client.cinema_movie(tmdb) else {
@@ -344,7 +347,9 @@ fn fill(
         let had_cuts = !film.cuts.is_empty();
         film.cuts
             .retain(|cut| used_keys.insert((cut.site, cut.key.clone())));
-        if had_cuts && film.cuts.is_empty() {
+        // Shared video links don't rule out a distinct Jellyfin or Apple
+        // trailer. With YouTube disabled this cannot trigger a new search.
+        if !blocked && had_cuts && film.cuts.is_empty() {
             continue;
         }
         tried += 1;

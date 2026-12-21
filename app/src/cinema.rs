@@ -149,7 +149,7 @@ pub fn settings(
                 |s, v| s.count = v.parse().unwrap_or(3),
                 cx,
             )
-            .description("Checks Jellyfin first, then Vimeo, Apple TV and YouTube. Public services may receive a film title and year or video ID."),
+            .description("Checks Jellyfin first, then Vimeo, Apple TV and YouTube. Public services may receive a film title and year or video ID. Wikidata can match a TMDB ID to Apple TV."),
         )
         .row(
             select(

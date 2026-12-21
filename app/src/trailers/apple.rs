@@ -4,7 +4,7 @@ use super::*;
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use std::io::Read;
 
-fn page(client: &Client, url: Url, diagnostics: &Diagnostics) -> Option<Value> {
+fn fetch(client: &Client, url: Url, diagnostics: &Diagnostics) -> Option<String> {
     let response = client
         .get(url)
         .send()
@@ -17,13 +17,16 @@ fn page(client: &Client, url: Url, diagnostics: &Diagnostics) -> Option<Value> {
     if response.status().as_u16() == 403 {
         diagnostics.record(Failure::Forbidden);
     }
-    let mut html = String::new();
-    response
-        .error_for_status()
-        .ok()?
-        .take(3 << 20)
-        .read_to_string(&mut html)
-        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = String::new();
+    response.take(3 << 20).read_to_string(&mut body).ok()?;
+    Some(body)
+}
+
+fn page(client: &Client, url: Url, diagnostics: &Diagnostics) -> Option<Value> {
+    let html = fetch(client, url, diagnostics)?;
     let json = html
         .split_once("id=\"serialized-server-data\">")?
         .1
@@ -40,13 +43,18 @@ fn shelves(page: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|entry| entry["data"]["shelves"].as_array().into_iter().flatten())
 }
 
-fn movie(page: &Value, film: &Film, region: &str) -> Option<Url> {
+fn matches_film(film: &Film, title: &str, released: i64) -> bool {
     // Apple represents release dates in Unix milliseconds.
     let jan1 = |year: i32| {
         let y = i64::from(year - 1);
         (365 * y + y / 4 - y / 100 + y / 400 - 719162) * 86_400_000
     };
     let year = film.release.year;
+    selection::words(title) == selection::words(&film.title)
+        && (jan1(year)..jan1(year + 1)).contains(&released)
+}
+
+fn movie(page: &Value, film: &Film, region: &str) -> Option<Url> {
     shelves(page)
         .flat_map(|s| s["items"].as_array().into_iter().flatten())
         .find_map(|item| {
@@ -54,8 +62,7 @@ fn movie(page: &Value, film: &Film, region: &str) -> Option<Url> {
             let released = info["releaseDate"].as_i64()?;
             let url = Url::parse(info["url"].as_str()?).ok()?;
             (info["type"] == "Movie"
-                && selection::words(info["title"].as_str()?) == selection::words(&film.title)
-                && (jan1(year)..jan1(year + 1)).contains(&released)
+                && matches_film(film, info["title"].as_str()?, released)
                 && url.origin().ascii_serialization() == "https://tv.apple.com"
                 && url.username().is_empty()
                 && url.password().is_none()
@@ -66,13 +73,88 @@ fn movie(page: &Value, film: &Film, region: &str) -> Option<Url> {
         })
 }
 
-fn trailer(page: &Value, film: &Film) -> Option<String> {
+// Apple search often returns recommendations without the requested film.
+// Look up only the public TMDB ID. P4947 is the TMDB movie ID, P9586 the
+// Apple TV movie ID. Verify the claims independently of search ranking.
+fn mapped_id(raw: &str, tmdb: u64) -> Option<String> {
+    let reply: Value = serde_json::from_str(raw).ok()?;
+    let content =
+        reply["query"]["pages"][0]["revisions"][0]["slots"]["main"]["content"].as_str()?;
+    let item: Value = serde_json::from_str(content).ok()?;
+    let claim = |property: &str| {
+        item["claims"][property]
+            .as_array()?
+            .iter()
+            .filter(|statement| statement["rank"] != "deprecated")
+            .find_map(|statement| statement["mainsnak"]["datavalue"]["value"].as_str())
+    };
+    if claim("P4947")? != tmdb.to_string() {
+        return None;
+    }
+    let id = claim("P9586")?;
+    let suffix = id.strip_prefix("umc.cmc.")?;
+    ((22..=25).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    .then(|| id.to_owned())
+}
+
+fn movie_by_id(client: &Client, tmdb: u64, region: &str, diagnostics: &Diagnostics) -> Option<Url> {
+    let mut url = Url::parse("https://www.wikidata.org/w/api.php").ok()?;
+    url.query_pairs_mut().extend_pairs([
+        ("action", "query"),
+        ("generator", "search"),
+        (
+            "gsrsearch",
+            &format!("haswbstatement:P4947={tmdb} haswbstatement:P9586"),
+        ),
+        ("gsrlimit", "1"),
+        ("prop", "revisions"),
+        ("rvprop", "content"),
+        ("rvslots", "main"),
+        ("format", "json"),
+        ("formatversion", "2"),
+    ]);
+    let id = mapped_id(&fetch(client, url, diagnostics)?, tmdb)?;
+    Url::parse(&format!("https://tv.apple.com/{region}/movie/{id}")).ok()
+}
+
+// A slugless ID link redirects to the canonical Apple TV movie page.
+// Allow exactly that redirect, retaining the storefront and movie ID.
+fn canonical_redirect(from: &Url, to: &Url) -> bool {
+    let Some((prefix, id)) = from.path().rsplit_once('/') else {
+        return false;
+    };
+    from.origin().ascii_serialization() == "https://tv.apple.com"
+        && from.origin() == to.origin()
+        && prefix.ends_with("/movie")
+        && id.starts_with("umc.cmc.")
+        && to.path().starts_with(&format!("{prefix}/"))
+        && to.path().ends_with(&format!("/{id}"))
+        && to.username().is_empty()
+        && to.password().is_none()
+        && to.query().is_none()
+        && to.fragment().is_none()
+}
+
+fn trailer(page: &Value, film: &Film, check_identity: bool) -> Option<String> {
     shelves(page)
         .filter(|s| s["header"]["title"] == "Trailers")
         .flat_map(|s| s["items"].as_array().into_iter().flatten())
         .find_map(|item| {
             let name = item["title"].as_str()?;
             let playable = &item["playAction"]["contentDescriptor"]["items"][0]["playable"];
+            if check_identity {
+                let meta = &playable["canonicalMetadata"];
+                if !matches_film(
+                    film,
+                    meta["movieTitle"].as_str()?,
+                    meta["releaseDate"].as_i64()?,
+                ) {
+                    return None;
+                }
+            }
             let url = Url::parse(playable["assets"]["hlsUrl"].as_str()?).ok()?;
             (item["type"] == "Preview"
                 && playable["entitlementReason"] == "Free"
@@ -97,17 +179,39 @@ pub(super) fn resolve(
 ) -> Option<Trailer> {
     let region = screen.region.to_ascii_lowercase();
     let client = Client::builder()
-        .redirect(Policy::none())
+        .user_agent(concat!(
+            "FinSeerr/",
+            env!("CARGO_PKG_VERSION"),
+            " (",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
+        .referer(false)
+        .redirect(Policy::custom(|attempt| {
+            if let [from] = attempt.previous()
+                && canonical_redirect(from, attempt.url())
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .timeout(Duration::from_secs(4))
         .build()
         .ok()?;
     let mut url = Url::parse(&format!("https://tv.apple.com/{region}/search")).ok()?;
     url.query_pairs_mut().append_pair("term", &film.title);
-    let movie = movie(&page(&client, url, diagnostics)?, film, &region)?;
+    let search = page(&client, url, diagnostics).and_then(|data| movie(&data, film, &region));
+    let check_identity = search.is_none();
+    let movie = match search {
+        Some(url) => url,
+        None if !screen.stopped() => movie_by_id(&client, film.tmdb, &region, diagnostics)?,
+        None => return None,
+    };
     if screen.stopped() {
         return None;
     }
-    let url = trailer(&page(&client, movie, diagnostics)?, film)?;
+    let url = trailer(&page(&client, movie, diagnostics)?, film, check_identity)?;
     Some(Trailer::new(
         film.title.clone(),
         Media::Public {
@@ -156,16 +260,75 @@ fn apple_requires_exact_movie_year_and_free_apple_trailer() {
     };
     let stream = "https://play-edge.itunes.apple.com/playlist.m3u8";
     assert_eq!(
-        trailer(&preview("Preview", "Free", stream), &film).as_deref(),
+        trailer(&preview("Preview", "Free", stream), &film, false).as_deref(),
         Some(stream)
     );
-    assert!(trailer(&preview("Movie", "Free", stream), &film).is_none());
-    assert!(trailer(&preview("Preview", "Paid", stream), &film).is_none());
+    assert!(trailer(&preview("Movie", "Free", stream), &film, false).is_none());
+    assert!(trailer(&preview("Preview", "Paid", stream), &film, false).is_none());
     assert!(
         trailer(
             &preview("Preview", "Free", "https://apple.com.invalid/a.m3u8"),
-            &film
+            &film,
+            false
         )
         .is_none()
     );
+}
+
+#[test]
+fn id_fallback_checks_both_claims_and_restricts_redirects() {
+    use serde_json::json;
+    let id = "umc.cmc.af8k9kcq9r1s1qmmdxpq4itn";
+    let reply = |apple: &str, rank: &str| {
+        let item = json!({"claims":{
+            "P4947":[{"mainsnak":{"datavalue":{"value":"603"}}}],
+            "P9586":[{"rank":rank,"mainsnak":{"datavalue":{"value":apple}}}]
+        }});
+        json!({"query":{"pages":[{"revisions":[{"slots":{"main":{"content":item.to_string()}}}]}]}})
+            .to_string()
+    };
+    assert_eq!(mapped_id(&reply(id, "normal"), 603).as_deref(), Some(id));
+    assert!(mapped_id(&reply(id, "normal"), 604).is_none());
+    assert!(mapped_id(&reply(id, "deprecated"), 603).is_none());
+    assert!(mapped_id(&reply(&format!("{id}/../x"), "normal"), 603).is_none());
+    assert!(mapped_id("{}", 603).is_none());
+
+    let from = Url::parse(&format!("https://tv.apple.com/au/movie/{id}")).unwrap();
+    let to = |path: &str| Url::parse(&format!("https://{path}")).unwrap();
+    assert!(canonical_redirect(
+        &from,
+        &to(&format!("tv.apple.com/au/movie/the-matrix/{id}"))
+    ));
+    for bad in [
+        format!("tv.apple.com.invalid/au/movie/x/{id}"),
+        format!("tv.apple.com/us/movie/x/{id}"),
+        format!("tv.apple.com/au/movie/x/{id}?token=secret"),
+        format!("user@tv.apple.com/au/movie/x/{id}"),
+        format!("tv.apple.com/au/movie/x/{id}2"),
+    ] {
+        assert!(!canonical_redirect(&from, &to(&bad)));
+    }
+}
+
+#[test]
+fn mapped_preview_must_identify_the_same_film_and_year() {
+    use serde_json::json;
+    let film = Film {
+        tmdb: 603,
+        title: "The Matrix".into(),
+        release: Day::parse("1999-04-08").unwrap(),
+        cuts: vec![],
+    };
+    let preview = |title: &str, date: i64| {
+        let playable = json!({
+            "entitlementReason":"Free",
+            "canonicalMetadata":{"movieTitle":title, "releaseDate":date},
+            "assets":{"hlsUrl":"https://play-edge.itunes.apple.com/playlist.m3u8"}
+        });
+        let item = json!({"type":"Preview","title":"The Matrix","playAction":{"contentDescriptor":{"items":[{"playable":playable}]}}});
+        json!({"data":[{"data":{"shelves":[{"header":{"title":"Trailers"},"items":[item]}]}}]})
+    };
+    assert!(trailer(&preview("The Matrix", 923558400000), &film, true).is_some());
+    assert!(trailer(&preview("The Matrix Reloaded", 923558400000), &film, true).is_none());
+    assert!(trailer(&preview("The Matrix", 1279756800000), &film, true).is_none());
 }

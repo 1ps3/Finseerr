@@ -25,7 +25,7 @@ fn live_preview_stream() {
         advertised_height: 1080,
     };
     let film = Film {
-        tmdb: 2,
+        tmdb: 27205,
         release: day("2010-07-22"),
         title: "Inception".into(),
         cuts: vec![cut],
@@ -40,6 +40,89 @@ fn live_preview_stream() {
         false,
     )
     .expect("no playable upload");
+    check_playback(video);
+}
+
+#[test]
+#[ignore = "requires FINSEERR_LIVE_TRAILER, public trailer services and libmpv"]
+fn live_trailer_with_youtube_blocked() {
+    if std::env::var_os("FINSEERR_LIVE_TRAILER").is_none() {
+        return;
+    }
+    let job = Screening {
+        verification_required: Arc::new(AtomicBool::new(true)),
+        opening: day("1998-12-31"),
+        until: day("1999-12-31"),
+        region: "AU",
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancel: &AtomicBool::new(false),
+    };
+    let mut raw = meta(603, "1999-04-08");
+    raw["title"] = json!("The Matrix");
+    raw["releases"]["results"][1]["release_dates"] =
+        json!([{"type":3,"release_date":"1999-04-08"}]);
+    let film = reel::candidate(&job, &raw).expect("regional film");
+    let (_, video) = resolver::resolve(
+        &Sources {
+            servers: vec![],
+            diagnostics: Default::default(),
+        },
+        &job,
+        &film,
+        true,
+    )
+    .expect("no non-YouTube source");
+    check_playback(video);
+}
+
+#[test]
+#[ignore = "requires FINSEERR_LIVE_TRAILER, public trailer services and libmpv"]
+fn live_pre_show_after_youtube_challenge() {
+    if std::env::var_os("FINSEERR_LIVE_TRAILER").is_none() {
+        return;
+    }
+    let mut matrix = meta(603, "1999-04-08");
+    matrix["title"] = json!("The Matrix");
+    let (address, worker) = crate::seerr::tests::mock(vec![
+        (200, "", json!({"initialized":true})),
+        (
+            200,
+            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
+            json!({"id":1}),
+        ),
+        (200, "", json!({"id":1})),
+        (200, "", meta(500, "1999-02-01")),
+        (
+            200,
+            "",
+            json!({"results":[{"id":603,"title":"The Matrix"}]}),
+        ),
+        (200, "", matrix),
+    ]);
+    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+    let sources = Sources {
+        servers: vec![],
+        diagnostics: Default::default(),
+    };
+    let mut clips = vec![];
+    select(
+        &seerr,
+        500,
+        "AU",
+        1,
+        &AtomicBool::new(false),
+        |screen, film| {
+            screen.verification_required.store(true, Ordering::Release);
+            resolver::resolve(&sources, screen, film, false)
+        },
+        &mut |clip| clips.push(clip),
+    )
+    .unwrap();
+    assert_eq!(worker.join().unwrap().len(), 6);
+    check_playback(clips.pop().expect("missing pre-show trailer"));
+}
+
+fn check_playback(video: Trailer) {
     let player = crate::player::Player::trailer(video);
     player.volume(0.);
     let now = Instant::now();
@@ -291,8 +374,7 @@ fn fresh_films_precede_repeats_even_with_a_small_pool() {
 fn verification_on_one_candidate_still_plays_the_next_trailer() {
     // Keep the randomized candidates in the loopback server’s response order.
     RECENT.lock().unwrap().push_front((40, vec![42]));
-    let mut alternate = meta(42, "2024-03-14");
-    alternate["relatedVideos"][0]["key"] = json!("abcdefghijk");
+    let alternate = meta(42, "2024-03-14");
     let (address, worker) = crate::seerr::tests::mock(vec![
         (200, "", json!({"initialized":true})),
         (
@@ -322,6 +404,7 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
             if !screen.verification_required.swap(true, Ordering::Relaxed) {
                 return None;
             }
+            assert!(film.cuts.is_empty(), "shared upload must stay deduplicated");
             assert!(!screen.stopped());
             Some(((2, 0), Trailer::fixture(&film.title)))
         },
@@ -375,4 +458,56 @@ fn vimeo_precedes_youtube_and_local_files_do_not_require_a_remote_cdn() {
     assert!(resolve(&data, Some(files.clone())).is_some());
     data["title"] = json!("Wrong movie trailer");
     assert!(resolve(&data, Some(files)).is_none());
+}
+
+#[test]
+fn blocked_youtube_allows_late_alternatives_without_expanding_normal_budget() {
+    for blocked in [false, true] {
+        let mut replies = vec![
+            (200, "", json!({"initialized":true})),
+            (
+                200,
+                "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
+                json!({"id":1}),
+            ),
+            (200, "", json!({"id":1})),
+        ];
+        let attempts = if blocked { 5 } else { 4 };
+        for id in 1..=attempts {
+            let mut info = meta(id, "2024-03-14");
+            info["relatedVideos"][0]["key"] = json!(format!("{id:011}"));
+            replies.push((200, "", info));
+        }
+        let (address, worker) = crate::seerr::tests::mock(replies);
+        let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+        let mut screen = Screening {
+            verification_required: Arc::default(),
+            opening: day("2024-02-01"),
+            until: day("2024-06-01"),
+            region: "AU",
+            deadline: Instant::now() + Duration::from_secs(10),
+            cancel: &AtomicBool::new(false),
+        };
+        let (results, tried) = fill(
+            &seerr,
+            &mut screen,
+            1..=6,
+            1,
+            false,
+            |screen, film| {
+                if film.tmdb == 1 && blocked {
+                    screen.verification_required.store(true, Ordering::Release);
+                }
+                assert_eq!(
+                    screen.verification_required.load(Ordering::Acquire),
+                    blocked
+                );
+                (film.tmdb == 5).then(|| ((3, 0), Trailer::fixture(&film.title)))
+            },
+            &mut |_| {},
+        );
+        assert_eq!(tried, attempts as usize);
+        assert_eq!(results, if blocked { vec![5] } else { vec![] });
+        assert_eq!(worker.join().unwrap().len(), 3 + tried);
+    }
 }
