@@ -4,10 +4,7 @@
 use super::*;
 use crate::trailers;
 use gpui::{Div, KeyDownEvent, Role};
-use std::{
-    collections::VecDeque,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ARROW_LEFT: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
 const PAUSE_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/pause-fill.svg");
@@ -42,7 +39,7 @@ pub(crate) struct Reel {
     region: String,
     requested: usize,
     levelling: bool,
-    queue: VecDeque<trailers::Trailer>,
+    queue: trailers::Queue,
     current_trailer: Option<trailers::Trailer>,
     failed_trailer: Option<(trailers::Trailer, String)>,
     consecutive_failures: u32,
@@ -118,7 +115,7 @@ impl Reel {
         self.generation = self.generation.wrapping_add(1);
         self.clear_tasks();
         self.clear_media(window, cx);
-        self.queue.clear();
+        self.queue = Default::default();
         self.current_trailer = None;
         self.failed_trailer = None;
         self.consecutive_failures = 0;
@@ -138,9 +135,16 @@ impl Reel {
     fn enter_error(&mut self, message: String, window: Option<&mut Window>, cx: &mut gpui::App) {
         self.clear_tasks();
         self.clear_media(window, cx);
-        self.queue.clear();
+        self.queue = Default::default();
         self.title.clear();
         self.phase = Phase::Error(message);
+    }
+
+    fn position_label(&self) -> String {
+        match self.queue.total(self.total) {
+            Some(total) => trailer_position_label(self.current_index, total),
+            None => format!("Trailer {}", self.current_index),
+        }
     }
 
     fn scaled_volume(&self, level: f64) -> f64 {
@@ -162,22 +166,6 @@ impl Reel {
         if let Some(engine) = &self.engine {
             engine.volume(scaled);
         }
-    }
-
-    fn pop_next_trailer(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut gpui::App,
-    ) -> Option<trailers::Trailer> {
-        self.clear_media(window, cx);
-        self.failed_trailer = None;
-        let video = self.queue.pop_front()?;
-        self.current_index += 1;
-        self.title = video.title.clone();
-        self.current_trailer = Some(video.clone());
-        self.buffering = true;
-        self.phase = Phase::Playing;
-        Some(video)
     }
 }
 
@@ -303,27 +291,41 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         self.reel.cancel = cancel.clone();
         self.reel.phase = Phase::Loading;
-        let generation = self.reel.generation;
+        let sources = trailers::Sources {
+            servers: self.library.servers(),
+            diagnostics: self.tools.trailers.clone(),
+        };
+        self.reel.queue = trailers::Queue::start(cancel.clone(), move |emit| {
+            trailers::year_reel(&client, year, &ids, &region, count, &cancel, &sources, emit)
+        });
+        self.reel.total = count;
+        self.wait_for_reel(w, cx);
+        cx.notify();
+    }
 
-        let worker = cx.background_executor().clone();
-        let job = worker.spawn(async move {
-            trailers::year_reel(&client, year, &ids, &region, count, &cancel)
+    fn wait_for_reel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reel.phase = Phase::Loading;
+        let generation = self.reel.generation;
+        let mut queue = std::mem::take(&mut self.reel.queue);
+        let job = cx.background_executor().spawn(async move {
+            let next = queue.wait();
+            (queue, next)
         });
         self.reel.lookup_task = Some(cx.spawn_in(w, async move |this, cx| {
-            let result = job.await;
+            let (queue, next) = job.await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
-                    v.finish_reel_lookup(generation, result, w, cx);
+                    v.finish_reel_lookup(generation, queue, next, w, cx)
                 });
             });
         }));
-        cx.notify();
     }
 
     fn finish_reel_lookup(
         &mut self,
         generation: u64,
-        result: Result<Vec<trailers::Trailer>, String>,
+        queue: trailers::Queue,
+        next: trailers::Next,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -334,33 +336,12 @@ impl Session {
         {
             return;
         }
-        let _ = self.reel.lookup_task.take();
-        match result {
-            Ok(list) if list.is_empty() => {
-                self.reel.phase = Phase::Empty;
-                cx.notify();
-            }
-            Ok(list) => {
-                self.reel.total = list.len();
-                self.reel.current_index = 0;
-                self.reel.queue = list.into();
-                self.ensure_reel_subscriptions(w, cx);
-                if self.advance_reel_inner(w, cx) && !self.reel.paused {
-                    self.start_reel_poll(w, cx);
-                }
-                cx.notify();
-            }
-            Err(error) => {
-                let fallback = if self.reel.year > 0 {
-                    format!("Couldn’t load trailers for {}.", self.reel.year)
-                } else {
-                    "Couldn’t load trailers for this year.".into()
-                };
-                self.reel
-                    .enter_error(sanitize_error(&error, fallback), Some(w), cx);
-                cx.notify();
-            }
+        self.reel.lookup_task = None;
+        self.reel.queue = queue;
+        if self.apply_reel_item(next, w, cx) && !self.reel.paused {
+            self.start_reel_poll(w, cx);
         }
+        cx.notify();
     }
 
     fn ensure_reel_subscriptions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -468,28 +449,55 @@ impl Session {
     }
 
     fn advance_reel_inner(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(video) = self.reel.pop_next_trailer(Some(w), cx) else {
-            self.stop_year_reel(w, cx);
-            return false;
-        };
-        self.start_reel_video(video, w, cx);
-        true
+        self.reel.clear_media(Some(w), cx);
+        self.reel.failed_trailer = None;
+        self.reel.current_trailer = None;
+        let next = self.reel.queue.next();
+        self.apply_reel_item(next, w, cx)
+    }
+
+    fn apply_reel_item(
+        &mut self,
+        next: trailers::Next,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match next {
+            trailers::Next::Waiting => self.wait_for_reel(w, cx),
+            trailers::Next::Done(Some(message)) => {
+                let fallback = format!("Couldn’t load trailers for {}.", self.reel.year);
+                self.reel
+                    .enter_error(sanitize_error(&message, fallback), Some(w), cx);
+            }
+            trailers::Next::Done(None)
+                if self.reel.current_index == 0 && self.reel.phase == Phase::Loading =>
+            {
+                self.reel.phase = Phase::Empty;
+            }
+            trailers::Next::Done(None) => self.stop_year_reel(w, cx),
+            trailers::Next::Play(video, retry) => {
+                if !retry {
+                    self.reel.current_index += 1;
+                }
+                self.reel.title = video.title.clone();
+                self.reel.current_trailer = Some(video.clone());
+                self.reel.buffering = true;
+                self.reel.phase = Phase::Playing;
+                self.start_reel_video(video, w, cx);
+                return true;
+            }
+        }
+        false
     }
 
     fn retry_failed_reel_trailer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some((video, _)) = self.reel.failed_trailer.take() else {
             return;
         };
-        self.reel.clear_media(Some(w), cx);
-        self.reel.title = video.title.clone();
-        self.reel.current_trailer = Some(video.clone());
-        self.reel.buffering = true;
-        self.reel.phase = Phase::Playing;
-        self.start_reel_video(video, w, cx);
-        if !self.reel.paused {
-            self.start_reel_poll(w, cx);
-        }
-        cx.notify();
+        self.reel
+            .queue
+            .retry(video, self.reel.cancel.clone(), self.tools.trailers.clone());
+        self.skip_reel_trailer(w, cx);
     }
 
     fn start_reel_poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -556,17 +564,19 @@ impl Session {
             return None;
         }
         if let Some(error) = state.error.take() {
-            let failed_title = self.reel.title.clone();
-            trailers::invalidate(&failed_title);
+            self.tools.trailers.record(trailers::Failure::Mpv);
             let msg = sanitize_error(
                 &error,
                 "Couldn’t play this trailer. Check your connection or try again.".into(),
             );
-            if let Some(mut failed) = self.reel.current_trailer.take() {
-                if let Some(local) = failed.local_path.take() {
-                    let _ = std::fs::remove_file(local);
-                }
+            if let Some(failed) = self.reel.current_trailer.take() {
+                failed.invalidate();
                 self.reel.consecutive_failures = self.reel.consecutive_failures.saturating_add(1);
+                if !failed.can_retry() {
+                    let keep = self.advance_reel_inner(w, cx) && !self.reel.paused;
+                    cx.notify();
+                    return keep.then_some(poll_interval(visible, resident));
+                }
                 let _ = self.reel.poll_task.take();
                 self.reel.clear_media(Some(w), cx);
                 self.reel.failed_trailer = Some((failed, msg));
@@ -814,7 +824,7 @@ impl Session {
         let year = self.reel.year;
         let context_label = year_context(year);
         let region_label = if self.reel.phase == Phase::Playing {
-            let count = trailer_position_label(self.reel.current_index, self.reel.total);
+            let count = self.reel.position_label();
             let title = trailer_heading(&self.reel.title, self.reel.current_index, self.reel.total);
             format!("{context_label} · {count} · {title}")
         } else {
@@ -1072,7 +1082,7 @@ impl Session {
     ) -> Div {
         let pad_x = if narrow { 10. } else { 16. };
         let paused = self.reel.paused;
-        let count_label = trailer_position_label(self.reel.current_index, self.reel.total);
+        let count_label = self.reel.position_label();
         let title = trailer_heading(&self.reel.title, self.reel.current_index, self.reel.total);
         let subtitle = format!("{context_label}  ·  {count_label}");
 
@@ -1160,7 +1170,12 @@ impl Session {
                     .when(!recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
                     .on_click(cx.listener(|v, _, w, cx| v.retry_failed_reel_trailer(w, cx))),
             );
-            if !self.reel.queue.is_empty() {
+            if self
+                .reel
+                .queue
+                .total(self.reel.total)
+                .is_none_or(|total| self.reel.current_index < total)
+            {
                 actions = actions.child(
                     HikButton::new("reel-next-trailer", "Next trailer")
                         .small(narrow)
@@ -1391,13 +1406,7 @@ mod tests {
     use gpui::TestAppContext;
 
     fn sample_trailer(title: &str) -> trailers::Trailer {
-        trailers::Trailer {
-            title: title.into(),
-            url: "https://example.invalid/video.mp4".into(),
-            audio: None,
-            user_agent: None,
-            local_path: None,
-        }
+        trailers::Trailer::fixture(title)
     }
 
     fn sample_render_image() -> Arc<RenderImage> {
@@ -1486,20 +1495,38 @@ mod tests {
                 assert!(cancel.load(Ordering::Acquire));
                 assert!(!v.reel.active());
 
-                v.finish_reel_lookup(stale_gen, Ok(vec![sample_trailer("Pulp Fiction")]), w, cx);
+                v.finish_reel_lookup(
+                    stale_gen,
+                    Default::default(),
+                    trailers::Next::Play(sample_trailer("Pulp Fiction"), false),
+                    w,
+                    cx,
+                );
                 assert!(!v.reel.active());
-                assert!(v.reel.queue.is_empty() && v.reel.engine.is_none());
+                assert!(v.reel.engine.is_none());
 
                 v.reel.year = 1982;
                 v.reel.cancel = Arc::new(AtomicBool::new(false));
                 v.reel.phase = Phase::Loading;
                 let current_gen = v.reel.generation;
-                v.finish_reel_lookup(current_gen, Ok(vec![]), w, cx);
+                v.finish_reel_lookup(
+                    current_gen,
+                    Default::default(),
+                    trailers::Next::Done(None),
+                    w,
+                    cx,
+                );
                 assert!(v.reel.active() && v.reel.phase == Phase::Empty);
                 assert!(v.reel.poll_task.is_none());
 
                 v.reel.phase = Phase::Loading;
-                v.finish_reel_lookup(current_gen, Err("No regional trailers.".into()), w, cx);
+                v.finish_reel_lookup(
+                    current_gen,
+                    Default::default(),
+                    trailers::Next::Done(Some("No regional trailers.".into())),
+                    w,
+                    cx,
+                );
                 assert_eq!(v.reel.phase, Phase::Error("No regional trailers.".into()));
                 assert!(v.reel.poll_task.is_none());
             });
@@ -1620,12 +1647,17 @@ mod tests {
                 ));
                 assert!(v.reel.poll_task.is_none());
 
-                v.reel.queue = vec![sample_trailer("One"), sample_trailer("Two")].into();
+                v.reel.queue = trailers::Queue::fixture([
+                    Ok(sample_trailer("One")),
+                    Ok(sample_trailer("Two")),
+                ]);
                 v.reel.total = 2;
                 v.reel.current_index = 0;
-                assert_eq!(v.reel.pop_next_trailer(Some(w), cx).unwrap().title, "One");
+                assert!(v.advance_reel_inner(w, cx));
+                assert_eq!(v.reel.title, "One");
                 assert_eq!(v.reel.current_index, 1);
-                assert_eq!(v.reel.pop_next_trailer(Some(w), cx).unwrap().title, "Two");
+                assert!(v.advance_reel_inner(w, cx));
+                assert_eq!(v.reel.title, "Two");
                 assert_eq!(v.reel.current_index, 2);
                 v.skip_reel_trailer(w, cx);
                 assert!(!v.reel.active() && v.page == PageId::Discovery);

@@ -1,6 +1,6 @@
 //! Rank only after checking the actual YouTube upload, since a clean Seerr
 //! label can point at a signed or promotional variant.
-use super::{Cut, Day, Film, Trailer};
+use super::{Cut, Day, Film, Media, Site, Trailer};
 use reqwest::Url;
 use serde_json::Value;
 
@@ -11,7 +11,17 @@ pub(super) fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn words(text: &str) -> String {
+pub(super) fn site(name: Option<&str>, key: &str) -> Option<Site> {
+    match name? {
+        "YouTube" if valid_key(key) => Some(Site::Youtube),
+        "Vimeo" if (1..=12).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(Site::Vimeo)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn words(text: &str) -> String {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -19,7 +29,7 @@ fn words(text: &str) -> String {
         .join(" ")
 }
 
-pub(super) fn unwanted(title: &str, desc: &str) -> bool {
+pub(crate) fn unwanted(title: &str, desc: &str) -> bool {
     let raw = title.to_ascii_lowercase();
     let title = words(title);
     let description = words(&desc.chars().take(320).collect::<String>());
@@ -242,15 +252,22 @@ pub(super) fn channel(data: &Value) -> u8 {
         _ => 0,
     }
 }
-fn public_video(format: &Value) -> Option<String> {
+fn public_video(format: &Value, site: Site) -> Option<String> {
     let raw = format["url"].as_str()?;
     let u = Url::parse(raw).ok()?;
     (u.scheme() == "https"
-        && u.host_str()?.ends_with(".googlevideo.com")
+        && match site {
+            Site::Youtube => {
+                u.host_str()?.ends_with(".googlevideo.com")
+                    && (u.path() == "/videoplayback" || u.path().starts_with("/api/manifest/"))
+            }
+            Site::Vimeo => {
+                u.host_str()?.ends_with(".vimeocdn.com") || u.host_str()?.ends_with(".vimeo.com")
+            }
+        }
         && u.username().is_empty()
         && u.password().is_none()
         && u.port().is_none()
-        && (u.path() == "/videoplayback" || u.path().starts_with("/api/manifest/"))
         && u.fragment().is_none()
         && !raw.chars().any(char::is_control))
     .then(|| u.into())
@@ -262,18 +279,59 @@ fn codec(f: &Value, key: &str) -> bool {
         .is_some_and(|s| s != "none" && !s.is_empty())
 }
 
+// libmpv applies these to both streams. Only forward public playback
+// fields, never arbitrary cookies, tokens, connection or routing headers.
+fn headers(formats: &[&Value]) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for format in formats {
+        for (name, value) in format["http_headers"].as_object().into_iter().flatten() {
+            let key = name.to_ascii_lowercase();
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if matches!(
+                key.as_str(),
+                "user-agent"
+                    | "referer"
+                    | "origin"
+                    | "accept"
+                    | "accept-language"
+                    | "accept-encoding"
+                    | "sec-fetch-mode"
+                    | "sec-fetch-site"
+                    | "sec-fetch-dest"
+                    | "sec-ch-ua"
+                    | "sec-ch-ua-mobile"
+                    | "sec-ch-ua-platform"
+                    | "dnt"
+            ) && value.len() <= 2048
+                && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                && !fields.iter().any(|(n, _)| n == &key)
+            {
+                fields.push((key, value.to_owned()));
+            }
+        }
+    }
+    fields
+}
+
 pub(super) fn resolve(
     data: &Value,
     film: &Film,
     cut: &Cut,
     opening: Day,
+    local: impl FnOnce() -> Option<Media>,
 ) -> Option<((u8, u64), Trailer)> {
     if data["id"] != cut.key || data["is_live"] == true {
         return None;
     }
     let title = data["title"].as_str()?;
     let desc = data["description"].as_str().unwrap_or_default();
-    let source = channel(data);
+    let source = match cut.site {
+        Site::Youtube => channel(data),
+        // A Vimeo ID must be linked by the catalogue, never a search hit.
+        Site::Vimeo => channel(data).max(2),
+    };
     let normalized = words(title);
     // Require an independent title match as well as the catalogue link.
     // Ignore punctuation and spacing, including variations like Spider-Man.
@@ -325,7 +383,7 @@ pub(super) fn resolve(
         return None;
     }
     let height = video["height"].as_u64()?;
-    if height < 360 || video["width"].as_u64()? <= height {
+    if !(360..=1080).contains(&height) || video["width"].as_u64()? <= height {
         return None;
     }
     for item in [data, audio] {
@@ -336,23 +394,18 @@ pub(super) fn resolve(
             return None;
         }
     }
-    let url = public_video(video)?;
-    let sound = public_video(audio)?;
-    let user_agent = video["http_headers"]["User-Agent"]
-        .as_str()
-        .or_else(|| data["http_headers"]["User-Agent"].as_str())
-        .filter(|agent| {
-            agent.len() <= 512 && agent.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-        })
-        .map(str::to_owned);
-    Some((
-        (source, height),
-        Trailer {
-            title: film.title.clone(),
+    // Local files do not need a remotely playable CDN URL. Keep the
+    // strict provider allowlist for anything handed to libmpv over HTTP.
+    let media = if let Some(local) = local() {
+        local
+    } else {
+        let url = public_video(video, cut.site)?;
+        let sound = public_video(audio, cut.site)?;
+        Media::Public {
             audio: (sound != url).then_some(sound),
             url,
-            user_agent,
-            local_path: None,
-        },
-    ))
+            headers: headers(&[video, audio, data]),
+        }
+    };
+    Some(((source, height), Trailer::new(film.title.clone(), media)))
 }

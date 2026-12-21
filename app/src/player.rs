@@ -640,6 +640,7 @@ fn play(
     let mut trailer = None;
     let is_trailer = matches!(media, Media::Trailer(_));
     let mut trailer_local = false;
+    let mut split_audio = false;
     let source = match media {
         Media::Movie {
             url,
@@ -652,10 +653,16 @@ fn play(
             s.timeline = timeline;
             Some(s)
         }
-        Media::Trailer(t) => {
-            trailer = Some(t);
-            None
-        }
+        Media::Trailer(t) => match t.media {
+            crate::trailers::Media::Jellyfin(stream) => {
+                // Only the private, redirect-disabled callback sees this header.
+                Some(Source::new(stream.url, stream.authorization, false)?)
+            }
+            public => {
+                trailer = Some(public);
+                None
+            }
+        },
     };
     let worker = thread::current();
     let thread_ptr = ptr::from_ref(&worker).cast_mut().cast();
@@ -694,34 +701,61 @@ fn play(
     {
         return Err(INIT);
     }
-    if let Some(t) = trailer {
-        // A preview core never registers the private Jellyfin stream callback.
-        if let Some(local) = t.local_path.filter(|p| p.is_file()) {
-            target = CString::new(local.to_string_lossy().into_owned()).map_err(|_| INIT)?;
-            trailer_local = true;
-        } else {
-            target = CString::new(t.url).map_err(|_| INIT)?;
-            // mpv's audio-files option is a platform-delimited path list, even for URLs.
-            let audio = t.audio.map(|s| {
-                if cfg!(windows) {
-                    s.replace(';', r"\;")
-                } else {
-                    s.replace(':', r"\:")
+    if let Some(media) = trailer {
+        use crate::trailers::Media as Preview;
+        let option = |name: &CStr, value: &str| -> Result<()> {
+            let value = CString::new(value).map_err(|_| INIT)?;
+            if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
+                return Err(INIT);
+            }
+            Ok(())
+        };
+        let (video, audio) = match media {
+            Preview::Files { video, audio } => {
+                if !video.is_file() || audio.as_ref().is_some_and(|a| !a.is_file()) {
+                    return Err("The cached trailer is incomplete.");
                 }
-            });
-            for (name, value) in [
-                (c"audio-files", audio),
-                (c"user-agent", t.user_agent),
-                (c"network-timeout", Some("20".into())),
-            ] {
-                if let Some(value) = value {
-                    let value = CString::new(value).map_err(|_| INIT)?;
-                    if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0
-                    {
-                        return Err(INIT);
+                trailer_local = true;
+                (
+                    video.to_string_lossy().into_owned(),
+                    audio.map(|a| a.to_string_lossy().into_owned()),
+                )
+            }
+            Preview::Public {
+                url,
+                audio,
+                headers,
+            } => {
+                option(c"network-timeout", "20")?;
+                option(
+                    c"stream-lavf-o",
+                    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
+                )?;
+                let mut fields = Vec::new();
+                for (name, value) in headers {
+                    if name.eq_ignore_ascii_case("user-agent") {
+                        option(c"user-agent", &value)?;
+                    } else {
+                        fields.push(format!("{name}: {}", value.replace(',', r"\,")));
                     }
                 }
+                if !fields.is_empty() {
+                    option(c"http-header-fields", &fields.join(","))?;
+                }
+                (url, audio)
             }
+            Preview::Jellyfin(_) => unreachable!("private stream already registered"),
+        };
+        target = CString::new(video).map_err(|_| INIT)?;
+        if let Some(audio) = audio {
+            // audio-files is a platform-delimited path list, even for URLs.
+            let audio = if cfg!(windows) {
+                audio.replace(';', r"\;")
+            } else {
+                audio.replace(':', r"\:")
+            };
+            option(c"audio-files", &audio)?;
+            split_audio = true;
         }
     }
     let mut params = [
@@ -764,6 +798,7 @@ fn play(
             source.as_ref(),
             is_trailer,
             trailer_local,
+            split_audio,
             &subtitles,
             &target,
             surface,
@@ -792,6 +827,7 @@ fn control(
     source: Option<&Source>,
     is_trailer: bool,
     trailer_local: bool,
+    split_audio: bool,
     subtitles: &tracks::SubtitleStore,
     target_url: &CStr,
     surface: &Surface,
@@ -901,6 +937,23 @@ fn control(
                         || source.is_some_and(|s| s.failed.load(Ordering::Acquire))
                         || !surface.rendered.load(Ordering::Acquire)
                     {
+                        if is_trailer {
+                            // mpv_event_end_file begins with reason and error (two C ints).
+                            let code = if event.data.is_null() {
+                                0
+                            } else {
+                                // SAFETY: valid until the next mpv_wait_event on this handle.
+                                unsafe { *event.data.cast::<i32>().add(1) }
+                            };
+                            return Err(match code {
+                                -13 => "Couldn’t open the trailer stream.",
+                                -14 => "Couldn’t start audio output for this trailer.",
+                                -15 => "Couldn’t start video output for this trailer.",
+                                -16 => "This trailer has no playable tracks.",
+                                -17 | -18 => "The trailer format is unsupported.",
+                                _ => "Trailer playback was interrupted.",
+                            });
+                        }
                         return Err(FAILED);
                     }
                     let mut s = state.lock().unwrap();
@@ -920,6 +973,11 @@ fn control(
                 }
                 8 => {
                     // MPV_EVENT_FILE_LOADED
+                    // An inaccessible external audio stream can otherwise
+                    // look like successful video-only playback.
+                    if split_audio && core.count(c"aid").is_none() {
+                        return Err("Couldn’t load the trailer audio.");
+                    }
                     tracker.on_file_loaded(core, subtitles);
                     sampler.invalidate();
                 }
@@ -1476,6 +1534,50 @@ mod tests {
 
     #[test]
     #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_stream_split_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("trailer.v.y4m");
+        let audio = dir.path().join(if cfg!(windows) {
+            "clip;audio.wav"
+        } else {
+            "clip:audio.wav"
+        });
+        let mut movie = b"YUV4MPEG2 W160 H90 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..144 {
+            movie.extend(b"FRAME\n");
+            movie.extend([frame + 16; 160 * 90]);
+            movie.extend([128; 160 * 90 / 2]);
+        }
+        std::fs::write(&video, movie).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(96036u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(96000u32.to_le_bytes());
+        wav.resize(96044, 0);
+        std::fs::write(&audio, wav).unwrap();
+        let player = Player::trailer(crate::trailers::Trailer::new(
+            "Split".into(),
+            crate::trailers::Media::Files {
+                video,
+                audio: Some(audio),
+            },
+        ));
+        let state = wait(&player, |s| {
+            s.frame.is_some() && s.tracks.audio.iter().any(|a| a.selected)
+        });
+        assert!(state.seekable);
+        player.seek(3.);
+        wait(&player, |s| s.position >= 2.9);
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
     fn native_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1501,6 +1603,16 @@ mod tests {
                     .take_while(|l| !l.is_empty())
                     .collect();
                 if request[0].contains("/preview") {
+                    assert!(
+                        request
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case("accept-language: en-US,en;q=0.8"))
+                    );
+                    assert!(
+                        request
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case("user-agent: FinSeerr test"))
+                    );
                     assert!(
                         !request
                             .iter()
@@ -1582,13 +1694,17 @@ mod tests {
         let held = Player::prepared(format!("{base}/stream"), "test".into(), 0.);
         let first = wait(&held, |s| s.frame.is_some());
         assert!(first.paused);
-        let trailer = Player::trailer(crate::trailers::Trailer {
-            url: format!("{base}/preview"),
-            title: "Sample".into(),
-            audio: None,
-            user_agent: Some("FinSeerr test".into()),
-            local_path: None,
-        });
+        let trailer = Player::trailer(crate::trailers::Trailer::new(
+            "Sample".into(),
+            crate::trailers::Media::Public {
+                url: format!("{base}/preview"),
+                audio: None,
+                headers: vec![
+                    ("user-agent".into(), "FinSeerr test".into()),
+                    ("accept-language".into(), "en-US,en;q=0.8".into()),
+                ],
+            },
+        ));
         wait(&trailer, |s| s.frame.is_some() && s.position >= 0.2);
         drop(trailer);
         assert!(held.poll().paused && held.poll().position < 0.1);

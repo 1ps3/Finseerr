@@ -1,10 +1,10 @@
 //! Standalone period trailer reel for movies from an exact theatrical release year.
-//! Run off the UI thread. Uses the existing yt-dlp metadata/resolver pipeline with no disk downloads.
-use super::{Cut, Day, Film, Screening, Seerr, Trailer, helper, resolver, selection};
+//! Shares the pre-show source order and progressive queue.
+use super::{Cut, Day, Film, Screening, Seerr, Sources, Trailer, resolver};
 use serde_json::Value;
 use std::{
-    cmp::Reverse,
     collections::{HashSet, VecDeque},
+    sync::Arc,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -21,6 +21,7 @@ static RECENT: Mutex<VecDeque<(u32, Vec<u64>)>> = Mutex::new(VecDeque::new());
 
 /// Blocking. Builds a standalone period trailer reel from filtered Discovery movie
 /// TMDB IDs matching an exact regional theatrical release year.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn year_reel(
     client: &Seerr,
     year: u32,
@@ -28,20 +29,9 @@ pub(crate) fn year_reel(
     region: &str,
     count: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<Trailer>, String> {
-    if count == 0 || cancel.load(Ordering::Relaxed) {
-        return Ok(vec![]);
-    }
-    year_window(year)?;
-    if !supported_region(region) {
-        return Err("Select a supported cinema region for the trailer reel.".into());
-    }
-    if !ids.iter().any(|&id| id > 0) {
-        return Err(format!(
-            "No matching {year} movies are available for a trailer reel."
-        ));
-    }
-    let path = helper::installed().ok_or("Couldn’t prepare the trailer helper.")?;
+    sources: &Sources,
+    emit: &mut dyn FnMut(Trailer),
+) -> Result<(), String> {
     select_reel(
         client,
         year,
@@ -50,7 +40,8 @@ pub(crate) fn year_reel(
         count.min(MAX_REEL),
         Instant::now() + DEADLINE,
         cancel,
-        |screening, film| resolver::resolve(&path, screening, film),
+        |screening, film| resolver::resolve(sources, screening, film, true),
+        emit,
     )
 }
 
@@ -193,7 +184,7 @@ pub(super) fn reissue_cut(name: &str, film_title: &str, release_year: i32) -> bo
     })
 }
 
-fn cut_rank(cut: &Cut, year_token: &str) -> (bool, bool, bool, bool, bool, u64) {
+pub(super) fn cut_rank(cut: &Cut, year_token: &str) -> (bool, bool, bool, bool, bool, u64) {
     let label = words(&cut.name);
     let original =
         label.contains("original theatrical trailer") || label.contains("original trailer");
@@ -210,38 +201,11 @@ fn cut_rank(cut: &Cut, year_token: &str) -> (bool, bool, bool, bool, bool, u64) 
     )
 }
 
-fn candidate(screening: &Screening<'_>, raw: &Value) -> Option<Film> {
+pub(super) fn candidate(screening: &Screening<'_>, raw: &Value) -> Option<Film> {
     if is_tv(raw) {
         return None;
     }
-    let mut film = screening.candidate(raw)?;
-    let year_token = film.release.year.to_string();
-    let mut cuts = Vec::new();
-    let mut seen = HashSet::new();
-    for video in raw["relatedVideos"].as_array().into_iter().flatten() {
-        let Some(key) = video["key"].as_str() else {
-            continue;
-        };
-        let name = video["name"].as_str().unwrap_or_default();
-        if video["site"] != "YouTube"
-            || video["type"] != "Trailer"
-            || !selection::valid_key(key)
-            || selection::unwanted(name, "")
-            || reissue_cut(name, &film.title, film.release.year)
-            || !seen.insert(key)
-        {
-            continue;
-        }
-        cuts.push(Cut {
-            key: key.to_owned(),
-            name: name.to_owned(),
-            advertised_height: video["size"].as_u64().unwrap_or_default(),
-        });
-    }
-    cuts.sort_by_key(|c| Reverse(cut_rank(c, &year_token)));
-    cuts.truncate(2);
-    film.cuts = cuts;
-    Some(film)
+    screening.film(raw, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,11 +217,12 @@ fn select_reel(
     count: usize,
     deadline: Instant,
     cancel: &AtomicBool,
-    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
-) -> Result<Vec<Trailer>, String> {
+    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    emit: &mut dyn FnMut(Trailer),
+) -> Result<(), String> {
     let count = count.min(MAX_REEL);
     if count == 0 || cancel.load(Ordering::Relaxed) {
-        return Ok(vec![]);
+        return Ok(());
     }
     let (opening, until) = year_window(year)?;
     if !supported_region(region) {
@@ -269,8 +234,8 @@ fn select_reel(
             "No matching {year} movies are available for a trailer reel."
         ));
     }
-    let screening = Screening {
-        verification_required: AtomicBool::new(false),
+    let mut screening = Screening {
+        verification_required: Arc::default(),
         region,
         opening,
         until,
@@ -279,7 +244,7 @@ fn select_reel(
     };
     if screening.stopped() {
         return if cancel.load(Ordering::Relaxed) {
-            Ok(vec![])
+            Ok(())
         } else {
             Err(format!(
                 "No suitable {year} theatrical trailers were available."
@@ -298,78 +263,17 @@ fn select_reel(
         .unwrap_or_default();
     order_pool(&mut pool, &previous);
     let max_lookups = (count * 4).clamp(16, 32);
-    let mut candidates = pool.into_iter().take(max_lookups);
-    let mut results = Vec::new();
-    let mut used_keys = HashSet::new();
-    let mut tried = 0;
-
-    while !screening.stopped() && results.len() < count && tried < count + 3 {
-        let mut batch = Vec::new();
-        let batch_limit = (count - results.len()).min(3).min(count + 3 - tried);
-        for tmdb in candidates.by_ref() {
-            if screening.stopped() {
-                break;
-            }
-            let Ok(meta) = client.cinema_movie(tmdb) else {
-                continue;
-            };
-            let Some(mut film) = candidate(&screening, &meta) else {
-                continue;
-            };
-            let had_cuts = !film.cuts.is_empty();
-            film.cuts.retain(|cut| used_keys.insert(cut.key.clone()));
-            if had_cuts && film.cuts.is_empty() {
-                continue;
-            }
-            batch.push((tmdb, film));
-            if batch.len() == batch_limit {
-                break;
-            }
-        }
-        if batch.is_empty() || screening.stopped() {
-            break;
-        }
-        tried += batch.len();
-        // Independent candidates, never more than three concurrent processes.
-        std::thread::scope(|scope| {
-            let (resolve, verification_required) = (&resolve, &screening.verification_required);
-            let probes: Vec<_> = batch
-                .iter()
-                .map(|(tmdb, film)| {
-                    scope.spawn(move || {
-                        let probe_screening = Screening {
-                            verification_required: AtomicBool::new(
-                                verification_required.load(Ordering::Relaxed),
-                            ),
-                            region,
-                            opening: film.release,
-                            until,
-                            deadline,
-                            cancel,
-                        };
-                        let picked = resolve(&probe_screening, film)
-                            .filter(|((source, _), _)| *source >= 2)
-                            .map(|(_, clip)| (*tmdb, clip));
-                        if probe_screening
-                            .verification_required
-                            .load(Ordering::Relaxed)
-                        {
-                            verification_required.store(true, Ordering::Relaxed);
-                        }
-                        picked
-                    })
-                })
-                .collect();
-            results.extend(
-                probes
-                    .into_iter()
-                    .filter_map(|job| job.join().ok().flatten()),
-            );
-        });
-    }
-
+    let (results, tried) = super::fill(
+        client,
+        &mut screening,
+        pool.into_iter().take(max_lookups),
+        count,
+        true,
+        resolve,
+        emit,
+    );
     if cancel.load(Ordering::Relaxed) {
-        return Ok(vec![]);
+        return Ok(());
     }
     if results.is_empty() {
         return Err(if screening.verification_required.load(Ordering::Relaxed) {
@@ -380,22 +284,46 @@ fn select_reel(
             format!("No suitable {year} theatrical trailers were available.")
         });
     }
-    if results.len() > 1 && previous.first() == Some(&results[0].0) {
-        results.rotate_left(1);
-    }
     if let Ok(mut history) = RECENT.lock() {
         history.retain(|(y, _)| *y != year);
         while history.len() >= 64 {
             history.pop_front();
         }
-        history.push_back((year, results.iter().map(|(tmdb, _)| *tmdb).collect()));
+        history.push_back((year, results));
     }
-    Ok(results.into_iter().map(|(_, trailer)| trailer).collect())
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trailers::selection;
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_reel(
+        client: &Seerr,
+        year: u32,
+        ids: &[u64],
+        region: &str,
+        count: usize,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    ) -> Result<Vec<Trailer>, String> {
+        let mut clips = Vec::new();
+        super::select_reel(
+            client,
+            year,
+            ids,
+            region,
+            count,
+            deadline,
+            cancel,
+            resolve,
+            &mut |clip| clips.push(clip),
+        )?;
+        Ok(clips)
+    }
     use serde_json::json;
     use std::{
         collections::HashMap,
@@ -588,37 +516,40 @@ mod tests {
     #[test]
     fn year_reel_input_guards_and_reel_only_errors() {
         let mock = MockSeerr::start(HashMap::new());
+        let run = |year, ids: &[u64], region: &str, count, cancel: &AtomicBool| {
+            let mut clips = vec![];
+            super::year_reel(
+                &mock.seerr,
+                year,
+                ids,
+                region,
+                count,
+                cancel,
+                &Sources {
+                    servers: vec![],
+                    diagnostics: Default::default(),
+                },
+                &mut |clip| clips.push(clip),
+            )
+            .map(|_| clips)
+        };
         let cancel = AtomicBool::new(false);
 
-        assert!(
-            crate::trailers::year_reel(&mock.seerr, 1994, &[1, 2], "AU", 0, &cancel)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(run(1994, &[1, 2], "AU", 0, &cancel).unwrap().is_empty());
         cancel.store(true, Ordering::Relaxed);
-        assert!(
-            crate::trailers::year_reel(&mock.seerr, 1994, &[1, 2], "AU", 3, &cancel)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(run(1994, &[1, 2], "AU", 3, &cancel).unwrap().is_empty());
         cancel.store(false, Ordering::Relaxed);
 
         for bad_year in [0, 1879, 9999] {
-            let err = crate::trailers::year_reel(&mock.seerr, bad_year, &[1], "AU", 3, &cancel)
-                .err()
-                .unwrap();
+            let err = run(bad_year, &[1], "AU", 3, &cancel).err().unwrap();
             assert_reel_only_error(&err);
         }
         for bad_region in ["", "JP", "au"] {
-            let err = crate::trailers::year_reel(&mock.seerr, 1994, &[1], bad_region, 3, &cancel)
-                .err()
-                .unwrap();
+            let err = run(1994, &[1], bad_region, 3, &cancel).err().unwrap();
             assert_reel_only_error(&err);
         }
         for empty in [&[][..], &[0, 0][..]] {
-            let err = crate::trailers::year_reel(&mock.seerr, 1994, empty, "AU", 3, &cancel)
-                .err()
-                .unwrap();
+            let err = run(1994, empty, "AU", 3, &cancel).err().unwrap();
             assert_reel_only_error(&err);
         }
         assert!(mock.movie_calls().is_empty());
@@ -629,7 +560,7 @@ mod tests {
         let (opening, until) = year_window(1994).unwrap();
         let cancel = AtomicBool::new(false);
         let screening = Screening {
-            verification_required: AtomicBool::new(false),
+            verification_required: Arc::default(),
             region: "AU",
             opening,
             until,
@@ -716,7 +647,7 @@ mod tests {
         // A future year that is part of the film's own title is not misclassified as a reissue.
         let (o68, u68) = year_window(1968).unwrap();
         let screening_68 = Screening {
-            verification_required: AtomicBool::new(false),
+            verification_required: Arc::default(),
             region: "AU",
             opening: o68,
             until: u68,
@@ -859,7 +790,7 @@ mod tests {
             |screening, film| {
                 let cut = film.cuts.first()?;
                 let raw = payloads.get(&cut.key)?;
-                selection::resolve(raw, film, cut, screening.opening)
+                selection::resolve(raw, film, cut, screening.opening, || None)
             },
         )
         .unwrap();
@@ -879,7 +810,7 @@ mod tests {
             |screening, film| {
                 let cut = film.cuts.first()?;
                 let raw = payloads.get(&cut.key)?;
-                selection::resolve(raw, film, cut, screening.opening)
+                selection::resolve(raw, film, cut, screening.opening, || None)
             },
         )
         .unwrap();
@@ -936,17 +867,8 @@ mod tests {
         let mock = MockSeerr::start(movies);
         let cancel = AtomicBool::new(false);
         let fake_resolve = |_: &Screening<'_>, film: &Film| {
-            let key = film.cuts.first()?.key.as_str();
-            Some((
-                (3, 1080),
-                Trailer {
-                    title: film.title.clone(),
-                    url: format!("https://rr1.googlevideo.com/videoplayback?id={key}"),
-                    audio: None,
-                    user_agent: None,
-                    local_path: None,
-                },
-            ))
+            film.cuts.first()?;
+            Some(((3, 1080), Trailer::fixture(&film.title)))
         };
 
         let first_run = select_reel(
@@ -1027,7 +949,7 @@ mod tests {
         let mock = MockSeerr::start(movies);
         let cancel = AtomicBool::new(false);
 
-        // A challenge on one batch leaves the next candidates available.
+        // A YouTube challenge still permits local and other public providers.
         let err = select_reel(
             &mock.seerr,
             1989,

@@ -10,7 +10,7 @@ fn live_preview_stream() {
     }
     let cancel = AtomicBool::new(false);
     let job = Screening {
-        verification_required: AtomicBool::new(false),
+        verification_required: Arc::default(),
         opening: day("2026-01-01"),
         until: day("2026-05-01"),
         region: "AU",
@@ -19,17 +19,27 @@ fn live_preview_stream() {
     };
     let key = "YoHD9XEInc0";
     let cut = Cut {
+        site: Site::Youtube,
         key: key.into(),
         name: "Official trailer".into(),
         advertised_height: 1080,
     };
     let film = Film {
+        tmdb: 2,
         release: day("2010-07-22"),
         title: "Inception".into(),
         cuts: vec![cut],
     };
-    let (_, video) = resolver::resolve(&helper::installed().expect("yt-dlp"), &job, &film)
-        .expect("no playable upload");
+    let (_, video) = resolver::resolve(
+        &Sources {
+            servers: vec![],
+            diagnostics: Default::default(),
+        },
+        &job,
+        &film,
+        false,
+    )
+    .expect("no playable upload");
     let player = crate::player::Player::trailer(video);
     player.volume(0.);
     let now = Instant::now();
@@ -86,7 +96,7 @@ fn region_and_days_are_verified_across_boundaries() {
 #[test]
 fn candidate_checks_dates_key_and_cut_before_probing() {
     let screening = Screening {
-        verification_required: AtomicBool::new(false),
+        verification_required: Arc::default(),
         region: "AU",
         opening: day("20240215"),
         until: day("20240615"),
@@ -130,19 +140,24 @@ fn candidate_checks_dates_key_and_cut_before_probing() {
 #[test]
 fn resolver_checks_upload_source_audio_and_rejects_late_recuts() {
     let cut = Cut {
+        site: Site::Youtube,
         key: "abC0123_4-5".into(),
         name: "Official Trailer".into(),
         advertised_height: 1080,
     };
     let film = Film {
+        tmdb: 2,
         title: "Film 2".into(),
         release: day("20240331"),
         cuts: vec![],
     };
-    let check = |raw: &Value| selection::resolve(raw, &film, &cut, day("20240215"));
+    let check = |raw: &Value| selection::resolve(raw, &film, &cut, day("20240215"), || None);
     let (quality, trailer) = check(&sample()).unwrap();
-    assert_eq!(trailer.user_agent.as_deref(), Some("Player"));
-    assert!(trailer.audio.is_none());
+    let Media::Public { audio, headers, .. } = trailer.media else {
+        panic!()
+    };
+    assert_eq!(headers, [("user-agent".into(), "Player".into())]);
+    assert!(audio.is_none());
     assert_eq!(quality, (3, 720));
     for (key, value) in [
         ("description", json!("Auslan version")),
@@ -177,8 +192,11 @@ fn resolver_checks_upload_source_audio_and_rejects_late_recuts() {
     ]);
     let (rank, split) = check(&later).unwrap();
     assert!(rank > quality);
+    let Media::Public { audio, .. } = split.media else {
+        panic!()
+    };
     assert_eq!(
-        split.audio.as_deref(),
+        audio.as_deref(),
         Some("https://audio.googlevideo.com/videoplayback")
     );
     later["channel"] = json!("Unverified");
@@ -210,9 +228,16 @@ fn only_regional_candidates_reach_the_resolver() {
     ]);
     let seerr = Seerr::login(&address, "test", "test", false).unwrap();
     let cancel = AtomicBool::new(false);
-    let result = select(&seerr, 1, "AU", 3, &cancel, |screen, film| {
-        selection::resolve(&sample(), film, &film.cuts[0], screen.opening)
-    })
+    let mut result = vec![];
+    select(
+        &seerr,
+        1,
+        "AU",
+        3,
+        &cancel,
+        |screen, film| selection::resolve(&sample(), film, &film.cuts[0], screen.opening, || None),
+        &mut |clip| result.push(clip),
+    )
     .unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].title, "Film 2");
@@ -226,17 +251,31 @@ fn only_regional_candidates_reach_the_resolver() {
         "test",
     )
     .unwrap();
-    assert!(
-        programme(&seerr, &movie, "AU", 0, &cancel)
-            .unwrap()
-            .is_empty()
-    );
+    let sources = Sources {
+        servers: vec![],
+        diagnostics: Default::default(),
+    };
+    programme(
+        &seerr,
+        &movie,
+        "AU",
+        0,
+        &cancel,
+        &sources,
+        &mut |_| panic!(),
+    )
+    .unwrap();
     cancel.store(true, Ordering::Relaxed);
-    assert!(
-        programme(&seerr, &movie, "AU", 8, &cancel)
-            .unwrap()
-            .is_empty()
-    );
+    programme(
+        &seerr,
+        &movie,
+        "AU",
+        8,
+        &cancel,
+        &sources,
+        &mut |_| panic!(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -272,7 +311,8 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
         (200, "", alternate),
     ]);
     let seerr = Seerr::login(&address, "test", "test", false).unwrap();
-    let clips = select(
+    let mut clips = vec![];
+    select(
         &seerr,
         40,
         "AU",
@@ -283,19 +323,56 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
                 return None;
             }
             assert!(!screen.stopped());
-            Some((
-                (2, 0),
-                Trailer {
-                    title: film.title.clone(),
-                    url: "fixture".into(),
-                    audio: None,
-                    user_agent: None,
-                    local_path: None,
-                },
-            ))
+            Some(((2, 0), Trailer::fixture(&film.title)))
         },
+        &mut |clip| clips.push(clip),
     )
     .unwrap();
     assert_eq!(clips[0].title, "Film 42");
     assert_eq!(worker.join().unwrap().len(), 7);
+}
+
+#[test]
+fn vimeo_precedes_youtube_and_local_files_do_not_require_a_remote_cdn() {
+    let job = Screening {
+        verification_required: Arc::default(),
+        region: "AU",
+        opening: day("20240215"),
+        until: day("20240615"),
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: &AtomicBool::new(false),
+    };
+    let mut raw = meta(2, "2024-02-29");
+    let items = raw["relatedVideos"].as_array_mut().unwrap();
+    for key in ["12/34", "https://host/clip", "12345678"] {
+        items.push(json!({"site":"Vimeo","type":"Trailer","name":"Trailer","key":key}));
+    }
+    let film = job.candidate(&raw).unwrap();
+    assert_eq!(film.cuts.len(), 2);
+    let cut = &film.cuts[0];
+    assert!(cut.site == Site::Vimeo);
+    let mut data = sample();
+    data["id"] = json!("12345678");
+    data["url"] = json!("https://vod.vimeocdn.com/clip.mp4");
+    data["http_headers"] = json!({
+        "User-Agent":"Player","Accept":"*/*","Referer":"https://vimeo.com/",
+        "Authorization":"private", "Cookie":"private", "X-Emby-Token":"private",
+        "Origin":"invalid\r\nX-Leak: private"
+    });
+    let resolve = |data: &Value, local| selection::resolve(data, &film, cut, job.opening, || local);
+    let (_, video) = resolve(&data, None).unwrap();
+    let Media::Public { headers, .. } = video.media else {
+        panic!()
+    };
+    assert_eq!(headers.len(), 3);
+    assert!(headers.iter().all(|(_, value)| !value.contains("private")));
+    data["url"] = json!("https://untrusted.invalid/clip.mp4");
+    assert!(resolve(&data, None).is_none());
+    let files = Media::Files {
+        video: "local.mp4".into(),
+        audio: None,
+    };
+    assert!(resolve(&data, Some(files.clone())).is_some());
+    data["title"] = json!("Wrong movie trailer");
+    assert!(resolve(&data, Some(files)).is_none());
 }

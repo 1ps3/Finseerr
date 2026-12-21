@@ -66,6 +66,14 @@ pub struct Server {
     api: Api,
 }
 
+/// Private stream fields are constructed only from the authenticated API
+/// origin and a validated item ID. Never trust Paths or RemoteTrailers.
+#[derive(Clone)]
+pub(crate) struct LocalTrailer {
+    pub(crate) url: String,
+    pub(crate) authorization: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreError {
     /// The expected server rejected the saved token or account identity.
@@ -629,6 +637,60 @@ impl Server {
             .filter(|movie| movie.resume > 0.)
             .take(8)
             .collect())
+    }
+
+    pub(crate) fn local_trailer(&self, tmdb: u64, title: &str) -> Option<LocalTrailer> {
+        if tmdb == 0 || title.trim().is_empty() {
+            return None;
+        }
+        let timeout = Duration::from_secs(3);
+        let movies = data(
+            self.api
+                .request(Method::GET, "Items")
+                .query(&[
+                    ("UserId", self.user.as_str()),
+                    ("IncludeItemTypes", "Movie"),
+                    ("Recursive", "true"),
+                    ("Fields", "ProviderIds"),
+                    ("EnableImages", "false"),
+                    ("AnyProviderIdEquals", &format!("Tmdb.{tmdb}")),
+                    ("SearchTerm", title),
+                    ("Limit", "24"),
+                ])
+                .timeout(timeout),
+        )
+        .ok()?;
+        // Jellyfin can ignore AnyProviderIdEquals. Never accept title alone.
+        let item = movies["Items"].as_array()?.iter().find(|m| {
+            m["Type"] == "Movie" && provider_tmdb(m) == Some(tmdb) && valid_id(field(m, "Id"))
+        })?;
+        let item = field(item, "Id");
+        let trailers = data(
+            self.api
+                .request(
+                    Method::GET,
+                    &format!("Users/{}/Items/{item}/LocalTrailers", self.user),
+                )
+                .timeout(timeout),
+        )
+        .ok()?;
+        let clip = trailers.as_array()?.iter().find(|t| {
+            valid_id(field(t, "Id"))
+                && field(t, "Id") != item
+                && matches!(field(t, "Type"), "" | "Trailer" | "Video")
+                && !matches!(field(t, "LocationType"), "Remote" | "Virtual")
+                && t["RunTimeTicks"]
+                    .as_f64()
+                    .is_none_or(|n| (30.0..=300.0).contains(&(n / TICKS)))
+                && !crate::trailers::unwanted(field(t, "Name"), "")
+        })?;
+        let id = field(clip, "Id");
+        let mut url = self.api.url(&format!("Videos/{id}/stream"));
+        url.query_pairs_mut().append_pair("Static", "true");
+        Some(LocalTrailer {
+            url: url.into(),
+            authorization: self.api.authorization.clone(),
+        })
     }
 
     pub fn matching(&self, movie: &Movie) -> Result<Vec<Movie>, String> {
@@ -1491,6 +1553,42 @@ mod tests {
 
     pub(super) fn credentials() -> Value {
         json!({"User":{"Id":"me"}, "ServerId":"main", "AccessToken":"fake-token"})
+    }
+
+    #[test]
+    fn local_trailers_verify_movie_and_ignore_untrusted_paths() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName":"Home"})),
+            (
+                200,
+                json!({"Items":[
+                    {"Id":"other","Type":"Movie","ProviderIds":{"Tmdb":"7"}},
+                    {"Id":"film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}
+                ]}),
+            ),
+            (
+                200,
+                json!([
+                    {"Id":"../bad"}, {"Id":"foreign","LocationType":"Remote"},
+                    {"Id":"clip","Type":"Trailer","Path":"https://example.invalid/private"}
+                ]),
+            ),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let clip = server.local_trailer(42, "Film").unwrap();
+        assert_eq!(
+            clip.url,
+            format!("{address}/Videos/clip/stream?Static=true")
+        );
+        assert!(clip.authorization.contains("fake-token"));
+        let calls = worker.join().unwrap();
+        assert!(
+            calls[3]
+                .0
+                .starts_with("GET /base/Users/me/Items/film/LocalTrailers ")
+        );
+        assert!(calls[3].0.contains("fake-token"));
     }
 
     #[test]

@@ -8,7 +8,6 @@ pub(super) const NOTICE_DURATION: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct Preparation {
     pub(super) requested_trailers: usize,
-    pub(super) loaded_trailers: usize,
     pub(super) trailer_index: usize,
     pub(super) reveal_until: Option<Instant>,
     pub(super) hovered: [bool; 2],
@@ -18,16 +17,10 @@ pub(super) struct Preparation {
 impl Preparation {
     pub(super) fn begin_finding(&mut self, requested: usize) {
         self.requested_trailers = requested;
-        self.loaded_trailers = 0;
         self.trailer_index = 0;
         self.reveal_until = None;
         self.hovered = [false; 2];
         self.feature_ready_seen = false;
-    }
-
-    pub(super) fn trailers_loaded(&mut self, count: usize) {
-        self.loaded_trailers = count;
-        self.trailer_index = 0;
     }
 
     pub(super) fn advance_trailer(&mut self) {
@@ -111,9 +104,7 @@ impl Preparation {
                 }
             }
             Phase::Preview => {
-                let total = self
-                    .loaded_trailers
-                    .max(self.trailer_index + queued_trailers);
+                let total = self.trailer_index + queued_trailers;
                 let current = self.trailer_index.max(1).min(total.max(1));
                 let title = trailer_name.trim();
                 if total > 0 {
@@ -229,7 +220,7 @@ impl Screening {
     pub(super) fn preparation_status(&self, watch: &Playback) -> String {
         self.prep.status(
             &self.phase,
-            self.queue.len(),
+            self.queue.loaded().saturating_sub(self.prep.trailer_index),
             &self.name,
             &watch.title,
             watch.image.is_some(),
@@ -448,7 +439,7 @@ mod tests {
             "Finding 1 theatrical trailer…"
         );
 
-        prep.trailers_loaded(3);
+        prep.begin_finding(3);
         prep.advance_trailer();
         assert_eq!(
             prep.status(
@@ -482,7 +473,7 @@ mod tests {
             "3 trailers loaded · Opening 2 of 3: Blade Runner"
         );
 
-        prep.trailers_loaded(1);
+        prep.begin_finding(1);
         prep.advance_trailer();
         assert_eq!(
             prep.status(
@@ -709,9 +700,11 @@ mod tests {
             assert!(tree.contains("Skip to feature"));
         });
 
-        // Inactivity hides status and skip controls again.
+        // Inactivity hides status and skip controls while lookup is still pending.
+        let (pending, _producer) = trailers::Queue::pending();
         vcx.update(|w, app| {
             session.update(app, |v, cx| {
+                v.watch.screening.queue = pending;
                 v.watch.screening.prep.reveal_until = Some(Instant::now() - Duration::from_secs(1));
                 v.watch.advance_programme(w, cx);
             });
@@ -744,7 +737,12 @@ mod tests {
                 v.watch.title = "The Last Tram".into();
                 v.watch.screening.phase = Phase::Preview;
                 v.watch.screening.name = "Arrival".into();
-                v.watch.screening.prep.trailers_loaded(2);
+                v.watch.screening.queue = trailers::Queue::fixture([
+                    Ok(trailers::Trailer::fixture("Arrival")),
+                    Ok(trailers::Trailer::fixture("Second")),
+                ]);
+                let _ = v.watch.screening.queue.next();
+                v.watch.screening.prep.begin_finding(2);
                 v.watch.screening.prep.advance_trailer();
                 cx.notify();
             });
@@ -768,9 +766,9 @@ mod tests {
             session.update(app, |v, cx| {
                 v.watch.screening.prep.reveal_until = None;
                 v.watch.screening.phase = Phase::Finding;
-                v.watch.screening.ready = Some(Err(
+                v.watch.screening.queue = trailers::Queue::fixture([Err(
                     "No original theatrical date for the selected region.".into(),
-                ));
+                )]);
                 v.watch.advance_programme(w, cx);
             });
         });

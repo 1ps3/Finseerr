@@ -1,10 +1,7 @@
 use super::*;
 use crate::{cinema::Options, curtains, trailers};
 use gpui::Div;
-use std::{
-    collections::VecDeque,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod preparation;
 
@@ -85,8 +82,8 @@ pub(super) struct Screening {
     options: Options,
     phase: Phase,
     cancel: Arc<AtomicBool>,
-    ready: Option<Result<Vec<trailers::Trailer>, String>>,
-    queue: VecDeque<trailers::Trailer>,
+    queue: trailers::Queue,
+    diagnostics: trailers::Diagnostics,
     current_trailer: Option<trailers::Trailer>,
     trailer: Option<Player>,
     preview_state: Snapshot,
@@ -249,11 +246,24 @@ impl Screening {
             cx.drop_image(i, Some(w));
         }
         self.prep.clear_hover();
-        if let Some(video) = self.queue.pop_front() {
-            self.prep.advance_trailer();
-            self.start_trailer(video, w, cx, volume);
-        } else {
-            self.phase = Phase::Opening;
+        self.phase = Phase::Finding;
+        self.load_next(w, cx, volume);
+    }
+    fn load_next(&mut self, w: &mut Window, cx: &mut App, volume: f64) {
+        match self.queue.next() {
+            trailers::Next::Waiting => {}
+            trailers::Next::Play(video, retry) => {
+                if !retry {
+                    self.prep.advance_trailer();
+                }
+                self.start_trailer(video, w, cx, volume);
+            }
+            trailers::Next::Done(message) => {
+                if let Some(message) = message {
+                    self.notice = Some((message, Instant::now()));
+                }
+                self.phase = Phase::Opening;
+            }
         }
     }
 }
@@ -364,26 +374,18 @@ impl Session {
         self.watch.screening = screening;
         if find {
             let client = self.catalog.current().unwrap().client.clone();
-            let s = &self.watch.screening;
+            let s = &mut self.watch.screening;
+            s.diagnostics = self.tools.trailers.clone();
+            let sources = trailers::Sources {
+                servers: self.library.servers(),
+                diagnostics: s.diagnostics.clone(),
+            };
             let cancel = s.cancel.clone();
             let region = s.options.region.clone();
             let count = s.options.count.min(8);
-            let worker = cx.background_executor().clone();
-            cx.spawn(async move |this, cx| {
-                let result =
-                    worker
-                        .spawn(async move {
-                            trailers::programme(&client, &movie, &region, count, &cancel)
-                        })
-                        .await;
-                let _ = this.update(cx, |v, cx| {
-                    if v.watch.screening_id == epoch && v.watch.screening.phase == Phase::Finding {
-                        v.watch.screening.ready = Some(result);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            s.queue = trailers::Queue::start(cancel.clone(), move |emit| {
+                trailers::programme(&client, &movie, &region, count, &cancel, &sources, emit)
+            });
         }
     }
 }
@@ -437,15 +439,8 @@ impl Playback {
         s.tick_preparation(image_ready, now, cx);
         match s.phase {
             Phase::Finding => {
-                if let Some(result) = s.ready.take() {
-                    match result {
-                        Ok(list) => {
-                            s.prep.trailers_loaded(list.len());
-                            s.queue = list.into();
-                        }
-                        Err(msg) => s.notice = Some((msg, now)),
-                    }
-                    s.next(w, cx, volume);
+                s.load_next(w, cx, volume);
+                if s.phase != Phase::Finding {
                     self.show();
                     cx.notify();
                 }
@@ -457,18 +452,19 @@ impl Playback {
                 let Some(player) = &s.trailer else { return };
                 let mut state = player.poll();
                 if let Some(error) = state.error.take() {
-                    trailers::invalidate(&s.name);
-                    let mut failed = s.current_trailer.take().unwrap_or(trailers::Trailer {
-                        title: s.name.clone(),
-                        url: String::new(),
-                        audio: None,
-                        user_agent: None,
-                        local_path: None,
-                    });
-                    if let Some(local) = failed.local_path.take() {
-                        let _ = std::fs::remove_file(local);
-                    }
+                    s.diagnostics.record(trailers::Failure::Mpv);
+                    let Some(failed) = s.current_trailer.take() else {
+                        s.next(w, cx, volume);
+                        return;
+                    };
+                    failed.invalidate();
                     s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+                    if !failed.can_retry() {
+                        s.next(w, cx, volume);
+                        self.show();
+                        cx.notify();
+                        return;
+                    }
                     s.trailer = None;
                     s.paused = false;
                     s.buffering = false;
@@ -568,7 +564,10 @@ impl Playback {
         let Some((video, _)) = self.screening.failed_trailer.take() else {
             return;
         };
-        self.screening.start_trailer(video, w, cx, volume);
+        let s = &mut self.screening;
+        s.queue
+            .retry(video, s.cancel.clone(), s.diagnostics.clone());
+        s.next(w, cx, volume);
         self.show();
         cx.notify();
     }
@@ -592,8 +591,7 @@ impl Playback {
         }
         if all {
             s.cancel.store(true, Ordering::Release);
-            s.queue.clear();
-            s.ready = None;
+            s.queue = Default::default();
         }
         let volume = self.volume.read(cx).value();
         s.next(w, cx, volume);
@@ -953,8 +951,9 @@ impl Session {
         let preparing = s.phase == Phase::Finding
             || (s.phase == Phase::Preview && s.still.is_none() && s.failed_trailer.is_none())
             || (s.phase == Phase::Opening && self.watch.image.is_none());
-        let trailer_hud = s.phase == Phase::Preview && s.still.is_some() && s.failed_trailer.is_none();
-        if let Some((ref failed, _)) = s.failed_trailer {
+        let trailer_hud =
+            s.phase == Phase::Preview && s.still.is_some() && s.failed_trailer.is_none();
+        if let Some((ref failed, ref message)) = s.failed_trailer {
             let t = &HikUiState::snapshot(cx).theme;
             let recommend_skip = s.consecutive_failures >= 3;
             let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
@@ -971,10 +970,7 @@ impl Session {
                     div()
                         .text_size(px(13.))
                         .text_color(t.text_secondary)
-                        .child(format!(
-                            "Couldn’t play “{}”. Retry it, try the next trailer, or jump straight to your movie.",
-                            failed.title
-                        )),
+                        .child(message.clone()),
                 );
             }
             let mut actions = Page::row().justify_end();
@@ -984,7 +980,10 @@ impl Session {
                     .when(!recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
                     .on_click(cx.listener(|v, _, w, cx| v.watch.retry_failed_trailer(w, cx))),
             );
-            if !s.queue.is_empty() {
+            if s.queue
+                .total(s.prep.requested_trailers)
+                .is_none_or(|total| s.prep.trailer_index < total)
+            {
                 actions = actions.child(
                     HikButton::new("next-trailer", "Next trailer")
                         .small(compact)
@@ -1397,7 +1396,7 @@ mod tests {
             view.update(app, |v, cx| {
                 let watch = &mut v.watch;
                 watch.screening.phase = Phase::Finding;
-                watch.screening.ready = Some(Err("No trailers".into()));
+                watch.screening.queue = trailers::Queue::fixture([Err("No trailers".into())]);
                 watch.advance_programme(w, cx);
                 assert!(watch.screening.phase == Phase::Opening);
                 assert!(watch.screening.notice.is_some());
@@ -1505,21 +1504,11 @@ mod tests {
                 ])));
                 v.watch.screening.phase = Phase::Preview;
                 v.watch.screening.consecutive_failures = 3;
-                v.watch.screening.queue.push_back(trailers::Trailer {
-                    title: "Next Trailer".into(),
-                    url: "https://example.invalid/next.mp4".into(),
-                    audio: None,
-                    user_agent: None,
-                    local_path: None,
-                });
+                v.watch.screening.prep.requested_trailers = 2;
+                v.watch.screening.queue =
+                    trailers::Queue::fixture([Ok(trailers::Trailer::fixture("Next Trailer"))]);
                 v.watch.screening.failed_trailer = Some((
-                    trailers::Trailer {
-                        title: "Broken Trailer".into(),
-                        url: "https://example.invalid/broken.mp4".into(),
-                        audio: None,
-                        user_agent: None,
-                        local_path: None,
-                    },
+                    trailers::Trailer::fixture("Broken Trailer"),
                     "Playback failed".into(),
                 ));
                 cx.notify();

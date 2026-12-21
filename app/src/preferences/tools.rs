@@ -6,6 +6,7 @@ mod updates;
 pub(super) use updates::update_controller;
 
 pub(crate) struct Tools {
+    pub(crate) trailers: crate::trailers::Diagnostics,
     report: Option<String>,
     message: String,
     saving: bool,
@@ -15,6 +16,7 @@ pub(crate) struct Tools {
 impl Tools {
     pub(crate) fn new(updates: Entity<hik_gpui::settings::UpdateController>) -> Self {
         Self {
+            trailers: Default::default(),
             report: None,
             message: String::new(),
             saving: false,
@@ -165,13 +167,14 @@ pub(super) fn diagnostics(choices: &Choices, cx: &mut Context<Session>) -> Setti
             }
             el.child(v.tools.message.clone())
         })
-    }).description("Includes the app version, platform and available playback metrics. Excludes accounts, addresses, titles and credentials."))
+    }).description("Includes the app version, platform, playback metrics and trailer failure counts. Excludes accounts, addresses, titles and credentials."))
 }
 
 impl Session {
     // Settings can also be changed after pausing the player to browse.
     fn sync_diagnostics(&mut self) {
         let prefs = self.preferences.snapshot();
+        self.tools.trailers.enable(prefs.logging_enabled);
         let enabled = prefs.logging_enabled || (self.page == PageId::Player && prefs.stats_enabled);
         if let Some(player) = &self.watch.engine {
             player.set_stats_enabled(enabled);
@@ -200,11 +203,12 @@ impl Session {
             "No active playback sample".into()
         };
         self.tools.report = Some(format!(
-            "FinSeerr {}\n{} {}\n{}",
+            "FinSeerr {}\n{} {}\n{}{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            metrics
+            metrics,
+            self.tools.trailers.report()
         ));
         self.tools.message.clear();
         self.refresh_tools(cx);

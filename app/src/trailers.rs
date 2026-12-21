@@ -12,17 +12,27 @@ use std::{
     cmp::Reverse,
     collections::HashSet,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+mod apple;
 mod dates;
+mod diagnostics;
+mod queue;
+use crate::jellyfin::Server;
+pub(crate) use diagnostics::{Diagnostics, Failure};
+pub(crate) use queue::{Next, Queue};
 mod helper;
 mod reel;
 pub(crate) use reel::year_reel;
 mod resolver;
-pub(crate) use resolver::invalidate;
+
 mod selection;
+pub(crate) use selection::unwanted;
 #[cfg(test)]
 mod tests;
 
@@ -31,26 +41,83 @@ use dates::Day;
 #[derive(Clone)]
 pub struct Trailer {
     pub title: String,
-    pub url: String,
-    pub audio: Option<String>,
-    pub user_agent: Option<String>,
-    pub local_path: Option<PathBuf>,
+    pub(crate) media: Media,
+    retry: Option<Arc<resolver::Retry>>,
 }
 
+#[derive(Clone)]
+pub(crate) enum Media {
+    Jellyfin(crate::jellyfin::LocalTrailer),
+    Files {
+        video: PathBuf,
+        audio: Option<PathBuf>,
+    },
+    Public {
+        url: String,
+        audio: Option<String>,
+        headers: Vec<(String, String)>,
+    },
+}
+
+impl Trailer {
+    pub(crate) fn new(title: String, media: Media) -> Self {
+        Self {
+            title,
+            media,
+            retry: None,
+        }
+    }
+
+    pub(crate) fn can_retry(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Media::Files { video, audio } = &self.media {
+            for path in std::iter::once(video).chain(audio) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fixture(title: &str) -> Self {
+        Self::new(
+            title.into(),
+            Media::Public {
+                url: "https://example.invalid/video".into(),
+                audio: None,
+                headers: vec![],
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Site {
+    Youtube,
+    Vimeo,
+}
+
+#[derive(Clone)]
 struct Cut {
+    site: Site,
     key: String,
     name: String,
     advertised_height: u64,
 }
 
+#[derive(Clone)]
 struct Film {
+    tmdb: u64,
     title: String,
     release: Day,
     cuts: Vec<Cut>,
 }
 
+#[derive(Clone)]
 struct Screening<'a> {
-    verification_required: AtomicBool,
+    verification_required: Arc<AtomicBool>,
     region: &'a str,
     opening: Day,
     until: Day,
@@ -60,11 +127,14 @@ struct Screening<'a> {
 
 impl Screening<'_> {
     fn stopped(&self) -> bool {
-        // A challenge rejects that upload only. Keep other candidates and workers alive.
         self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 
     fn candidate(&self, raw: &Value) -> Option<Film> {
+        self.film(raw, false)
+    }
+
+    fn film(&self, raw: &Value, reel: bool) -> Option<Film> {
         let release = dates::theatrical(raw, self.region)?;
         if release <= self.opening || release > self.until {
             return None;
@@ -80,30 +150,39 @@ impl Screening<'_> {
                 continue;
             };
             let name = video["name"].as_str().unwrap_or_default();
-            if video["site"] != "YouTube"
-                || video["type"] != "Trailer"
-                || !selection::valid_key(key)
+            let Some(site) = selection::site(video["site"].as_str(), key) else {
+                continue;
+            };
+            if video["type"] != "Trailer"
                 || selection::unwanted(name, "")
-                || !seen.insert(key)
+                || reel::reissue_cut(name, title, release.year)
+                || !seen.insert((site, key))
             {
                 continue;
             }
             cuts.push(Cut {
+                site,
                 key: key.to_owned(),
                 name: name.to_owned(),
                 advertised_height: video["size"].as_u64().unwrap_or_default(),
             });
         }
+        let year = release.year.to_string();
         cuts.sort_by_key(|c| {
-            let name = c.name.to_ascii_lowercase();
-            Reverse((
-                name.contains("theatrical") || name.contains("original trailer"),
-                name.contains("official"),
-                c.advertised_height,
-            ))
+            let mut rank = reel::cut_rank(c, &year);
+            if !reel {
+                rank.1 = false;
+                rank.3 = false;
+            }
+            (c.site == Site::Youtube, Reverse(rank))
         });
-        cuts.truncate(2);
+        let mut per_site = [0; 2];
+        cuts.retain(|c| {
+            per_site[c.site as usize] += 1;
+            per_site[c.site as usize] <= 2
+        });
         Some(Film {
+            tmdb: raw["id"].as_u64().filter(|id| *id > 0)?,
             title: title.to_owned(),
             release,
             cuts,
@@ -111,31 +190,35 @@ impl Screening<'_> {
     }
 }
 
-/// Blocking. The caller may abandon the pre-show at any point. No helpers
-/// or requests are started when the user selects zero trailers.
+pub(crate) struct Sources {
+    pub servers: Vec<Server>,
+    pub diagnostics: Diagnostics,
+}
+
 pub(crate) fn programme(
     client: &Seerr,
     movie: &Movie,
     region: &str,
     count: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<Trailer>, String> {
+    sources: &Sources,
+    emit: &mut dyn FnMut(Trailer),
+) -> Result<(), String> {
     if count == 0 || cancel.load(Ordering::Relaxed) {
-        return Ok(vec![]);
+        return Ok(());
     }
     let id = movie
         .tmdb()
         .filter(|_| !movie.series)
         .ok_or("No regional trailer data for this film.")?;
-    let path =
-        helper::installed().ok_or("Couldn’t prepare the trailer helper. Starting the film.")?;
     select(
         client,
         id,
         region,
         count.min(8),
         cancel,
-        |screening, film| resolver::resolve(&path, screening, film),
+        |screening, film| resolver::resolve(sources, screening, film, false),
+        emit,
     )
 }
 
@@ -153,15 +236,16 @@ fn select(
     region: &str,
     count: usize,
     cancel: &AtomicBool,
-    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
-) -> Result<Vec<Trailer>, String> {
+    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    emit: &mut dyn FnMut(Trailer),
+) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(75);
     let feature = client.cinema_movie(id)?;
     let opening = dates::theatrical(&feature, region)
         .ok_or("No original theatrical date for the selected region.")?;
     let until = opening.offset(120);
-    let screening = Screening {
-        verification_required: AtomicBool::new(false),
+    let mut screening = Screening {
+        verification_required: Arc::default(),
         region,
         opening,
         until,
@@ -169,7 +253,7 @@ fn select(
         cancel,
     };
     if screening.stopped() {
-        return Ok(vec![]);
+        return Ok(());
     }
     // A regional opening can lag the world premiere. Verify actual regional
     // dates on each detail record, never substitute the primary date.
@@ -197,54 +281,17 @@ fn select(
         })
         .unwrap_or_default();
     rotate(&mut pool, &previous);
-    let mut ids = pool.into_iter().take(16);
-    let mut results = Vec::new();
-    let mut used_keys = HashSet::new();
-    let mut tried = 0;
-    while !screening.stopped() && results.len() < count && tried < count + 3 {
-        let mut batch = vec![];
-        for tmdb in ids.by_ref() {
-            if screening.stopped() {
-                break;
-            }
-            let Ok(meta) = client.cinema_movie(tmdb) else {
-                continue;
-            };
-            let Some(mut film) = screening.candidate(&meta) else {
-                continue;
-            };
-            let had_cuts = !film.cuts.is_empty();
-            film.cuts.retain(|cut| used_keys.insert(cut.key.clone()));
-            if had_cuts && film.cuts.is_empty() {
-                continue;
-            }
-            batch.push((tmdb, film));
-            if batch.len() == (count - results.len()).min(3) {
-                break;
-            }
-        }
-        if batch.is_empty() || screening.stopped() {
-            break;
-        }
-        tried += batch.len();
-        // Independent candidates, never more than three concurrent processes.
-        std::thread::scope(|scope| {
-            let (resolve, screening) = (&resolve, &screening);
-            let probes: Vec<_> = batch
-                .iter()
-                .map(|(tmdb, film)| {
-                    scope.spawn(move || resolve(screening, film).map(|(_, clip)| (*tmdb, clip)))
-                })
-                .collect();
-            results.extend(
-                probes
-                    .into_iter()
-                    .filter_map(|job| job.join().ok().flatten()),
-            );
-        });
-    }
+    let (results, tried) = fill(
+        client,
+        &mut screening,
+        pool.into_iter().take(16),
+        count,
+        false,
+        resolve,
+        emit,
+    );
     if cancel.load(Ordering::Relaxed) {
-        return Ok(vec![]);
+        return Ok(());
     }
     if results.is_empty() {
         return Err(if screening.verification_required.load(Ordering::Relaxed) {
@@ -261,7 +308,67 @@ fn select(
         while history.len() >= 64 {
             history.pop_front();
         }
-        history.push_back((id, results.iter().map(|(tmdb, _)| *tmdb).collect()));
+        history.push_back((id, results));
     }
-    Ok(results.into_iter().map(|(_, trailer)| trailer).collect())
+    Ok(())
+}
+
+// Bound time to the next playable cut, excluding time spent waiting for
+// playback to consume the previous one. Never race uploads or candidates.
+fn fill(
+    client: &Seerr,
+    screening: &mut Screening<'_>,
+    ids: impl Iterator<Item = u64>,
+    count: usize,
+    reel: bool,
+    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    emit: &mut dyn FnMut(Trailer),
+) -> (Vec<u64>, usize) {
+    let mut results = Vec::new();
+    let mut used_keys = HashSet::new();
+    let mut tried = 0;
+    for tmdb in ids {
+        if screening.stopped() || results.len() >= count || tried >= count + 3 {
+            break;
+        }
+        let Ok(meta) = client.cinema_movie(tmdb) else {
+            continue;
+        };
+        let Some(mut film) = (if reel {
+            reel::candidate(screening, &meta)
+        } else {
+            screening.candidate(&meta)
+        }) else {
+            continue;
+        };
+        let had_cuts = !film.cuts.is_empty();
+        film.cuts
+            .retain(|cut| used_keys.insert((cut.site, cut.key.clone())));
+        if had_cuts && film.cuts.is_empty() {
+            continue;
+        }
+        tried += 1;
+        if screening.stopped() {
+            break;
+        }
+        let result = if reel {
+            // Upload timing is relative to the film itself in Time Machine.
+            let cut_window = Screening {
+                opening: film.release,
+                ..screening.clone()
+            };
+            resolve(&cut_window, &film)
+        } else {
+            resolve(screening, &film)
+        };
+        if let Some(((tier, _), clip)) = result
+            && (!reel || tier >= 2)
+            && !screening.cancel.load(Ordering::Relaxed)
+        {
+            emit(clip);
+            results.push(tmdb);
+            screening.deadline = Instant::now() + Duration::from_secs(75);
+        }
+    }
+    (results, tried)
 }

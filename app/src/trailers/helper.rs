@@ -1,4 +1,4 @@
-use super::{Duration, Instant, Screening};
+use super::{Cut, Diagnostics, Duration, Failure, Instant, Media, Screening, Site, selection};
 use serde_json::Value;
 use std::{
     io::Read,
@@ -48,39 +48,9 @@ pub(super) fn installed() -> Option<PathBuf> {
     None
 }
 
-const FORMAT_SELECTOR: &str = "bestvideo[width<=1920][height>=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[width<=1920][vcodec^=avc1]+bestaudio/bestvideo[width<=1920]+bestaudio/best[width<=1920]/best";
-const FORMAT_SELECTOR_BROAD: &str = "best[height<=1080][ext=mp4]/bestvideo[width<=1920]+bestaudio/best[width<=1920]/best";
-const FORMAT_DOWNLOAD_MUXED: &str = "best[height<=1080][ext=mp4][vcodec!=none][acodec!=none]/best[height<=1080][vcodec!=none][acodec!=none]/best[height<=1080]/best";
-const FORMAT_DOWNLOAD_MERGE: &str = "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4][vcodec!=none][acodec!=none]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best";
+const FORMAT_SELECTOR: &str = "bv[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv[height<=1080]+ba/b[height<=1080]";
 const MAX_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 const MIN_CACHED_BYTES: u64 = 16 * 1024;
-
-fn has_ffmpeg(yt_dlp: &Path) -> bool {
-    let name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    if let Some(dir) = yt_dlp.parent()
-        && dir.join(name).is_file()
-    {
-        return true;
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if dir.is_absolute() && dir.join(name).is_file() {
-                return true;
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        if Path::new(dir).join(name).is_file() {
-            return true;
-        }
-    }
-    false
-}
 
 pub(super) fn cache_dir() -> Option<PathBuf> {
     if cfg!(test) {
@@ -115,20 +85,13 @@ pub(super) fn cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(super) fn cached_file(dir: &Path, key: &str) -> Option<PathBuf> {
-    if !super::selection::valid_key(key) {
-        return None;
-    }
-    for ext in ["mp4", "webm", "mkv", "mov"] {
-        let candidate = dir.join(format!("{key}.{ext}"));
-        if let Ok(meta) = std::fs::metadata(&candidate)
-            && meta.is_file()
-            && meta.len() >= MIN_CACHED_BYTES
-        {
-            return Some(candidate);
-        }
-    }
-    None
+fn complete(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() >= MIN_CACHED_BYTES)
+}
+
+pub(super) fn cached(media: &Media) -> bool {
+    matches!(media, Media::Files{video, audio} if complete(video) && audio.as_deref().is_none_or(complete))
 }
 
 pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
@@ -136,7 +99,7 @@ pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
         return;
     };
     let now = std::time::SystemTime::now();
-    let mut files = Vec::new();
+    let mut files = std::collections::HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
@@ -154,15 +117,23 @@ pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
             }
             continue;
         }
-        files.push((modified, meta.len(), path));
+        // A split clip is one eviction unit. Never leave an orphaned audio track.
+        let key = name.split('.').next().unwrap_or_default().to_owned();
+        let group = files.entry(key).or_insert((modified, 0u64, Vec::new()));
+        group.0 = group.0.max(modified);
+        group.1 = group.1.saturating_add(meta.len());
+        group.2.push(path);
     }
     // Keep newest trailers first; evict oldest once total exceeds budget.
+    let mut files: Vec<_> = files.into_values().collect();
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut total = 0u64;
-    for (_, size, path) in files {
+    for (_, size, paths) in files {
         total = total.saturating_add(size);
         if total > max_bytes {
-            let _ = std::fs::remove_file(path);
+            for path in paths {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -184,30 +155,149 @@ fn base(path: &Path) -> Command {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .args(["--ignore-config", "--no-plugin-dirs", "--no-warnings"]);
+        .args([
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--no-warnings",
+            "--retries",
+            "0",
+            "--extractor-retries",
+            "0",
+            "--fragment-retries",
+            "0",
+            "--abort-on-unavailable-fragments",
+        ]);
     cmd
 }
-fn command(path: &Path, key: &str) -> Command {
+fn command(path: &Path, cut: &Cut, dir: Option<&Path>) -> Option<Command> {
+    let key = &cut.key;
+    let site = match cut.site {
+        Site::Youtube => "YouTube",
+        Site::Vimeo => "Vimeo",
+    };
+    selection::site(Some(site), key)?;
+    let url = match cut.site {
+        Site::Youtube => format!("https://www.youtube.com/watch?v={key}"),
+        Site::Vimeo => format!("https://vimeo.com/{key}"),
+    };
     let mut cmd = base(path);
-    cmd.args(["--no-playlist", "-f", FORMAT_SELECTOR, "-J", "--"])
-        .arg(format!("https://www.youtube.com/watch?v={key}"));
-    cmd
+    cmd.args(["--no-playlist", "-f", FORMAT_SELECTOR]);
+    if let Some(dir) = dir {
+        // Use the empty staging directory for ffmpeg discovery. yt-dlp then
+        // leaves the two requested formats separate even on developer Macs.
+        cmd.args([
+            "--no-simulate",
+            "--no-mtime",
+            "--match-filter",
+            "!is_live & duration >=? 30 & duration <=? 300",
+            "--max-filesize",
+            "300M",
+            "--print",
+            "before_dl:%()j",
+            "--fixup",
+            "never",
+            "--no-progress",
+            "--downloader",
+            "native",
+            "--ffmpeg-location",
+        ])
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("media.%(ext)s"));
+    } else {
+        cmd.arg("-J");
+    }
+    cmd.arg("--").arg(url);
+    Some(cmd)
 }
-fn command_with_clients(path: &Path, key: &str, clients: &str) -> Command {
-    let mut cmd = base(path);
-    cmd.args([
-        "--no-playlist",
-        "--extractor-args",
-        &format!("youtube:player_client={clients}"),
-        "-f",
-        FORMAT_SELECTOR_BROAD,
-        "-J",
-        "--",
-    ])
-    .arg(format!("https://www.youtube.com/watch?v={key}"));
-    cmd
+
+// Only move complete regular files with the exact names yt-dlp generates.
+// The private staging directory and all partial fragments drop together.
+fn publish(dir: &Path, stage: &Path, cut: &Cut, data: &Value) -> Option<Media> {
+    let key = match cut.site {
+        Site::Youtube => cut.key.clone(),
+        Site::Vimeo => format!("vimeo-{}", cut.key),
+    };
+    let split = data["requested_formats"].as_array();
+    let paths = |format: &Value, suffix: &str| {
+        let ext = format["ext"].as_str()?;
+        if !matches!(ext, "mp4" | "m4a" | "webm" | "mov" | "mkv" | "opus") {
+            return None;
+        }
+        let name = if split.is_some() {
+            let id = format["format_id"].as_str()?;
+            if !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            {
+                return None;
+            }
+            format!("media.f{id}.{ext}")
+        } else {
+            format!("media.{ext}")
+        };
+        let src = stage.join(name);
+        complete(&src).then(|| (src, dir.join(format!("{key}{suffix}.{ext}"))))
+    };
+    let (video, audio) = if let Some(formats) = split {
+        let [v, a] = formats.as_slice() else {
+            return None;
+        };
+        if a["vcodec"] != "none" || v["acodec"] != "none" {
+            return None;
+        }
+        (paths(v, ".v")?, Some(paths(a, ".a")?))
+    } else {
+        (paths(data, "")?, None)
+    };
+    std::fs::rename(video.0, &video.1).ok()?;
+    let audio = if let Some((src, dest)) = audio {
+        if std::fs::rename(src, &dest).is_err() {
+            let _ = std::fs::remove_file(video.1);
+            return None;
+        }
+        Some(dest)
+    } else {
+        None
+    };
+    prune_cache(dir, MAX_CACHE_BYTES);
+    let media = Media::Files {
+        video: video.1,
+        audio,
+    };
+    cached(&media).then_some(media)
 }
-pub(super) fn search(path: &Path, film: &super::Film, screening: &Screening<'_>) -> Option<Value> {
+
+pub(super) fn download(
+    path: &Path,
+    cut: &Cut,
+    film: &super::Film,
+    screening: &Screening<'_>,
+    diagnostics: &Diagnostics,
+) -> Option<((u8, u64), super::Trailer)> {
+    let cache = cache_dir();
+    let stage = cache
+        .as_ref()
+        .and_then(|dir| tempfile::tempdir_in(dir).ok());
+    let cmd = command(path, cut, stage.as_ref().map(|d| d.path()))?;
+    let (data, success) = run(cmd, cut.site, screening, diagnostics, 36)?;
+    // Keep unvalidated media in temporary storage. A rejected title,
+    // language, duration or upload must not replace a validated cache hit.
+    selection::resolve(&data, film, cut, screening.opening, || {
+        if success && let (Some(dir), Some(stage)) = (cache, stage) {
+            publish(&dir, stage.path(), cut, &data)
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn search(
+    path: &Path,
+    film: &super::Film,
+    screening: &Screening<'_>,
+    diagnostics: &Diagnostics,
+) -> Option<Value> {
     let title: String = film
         .title
         .chars()
@@ -219,225 +309,75 @@ pub(super) fn search(path: &Path, film: &super::Film, screening: &Screening<'_>)
     }
     let mut cmd = base(path);
     cmd.args(["--flat-playlist", "-J", "--"]).arg(format!(
-        "ytsearch7:{} {} official trailer",
+        "ytsearch3:{} {} official trailer",
         title.trim(),
         film.release.year
     ));
-    run(cmd, screening, 16)
-}
-pub(super) fn probe(path: &Path, key: &str, screening: &Screening<'_>) -> Option<Value> {
-    if !super::selection::valid_key(key) || screening.stopped() {
-        return None;
-    }
-    if let Some(val) = run(command(path, key), screening, 18) {
-        return Some(val);
-    }
-    for clients in ["tv,web,android", "ios,mweb,web"] {
-        if screening.stopped() {
-            return None;
-        }
-        if let Some(val) = run(command_with_clients(path, key, clients), screening, 16) {
-            return Some(val);
-        }
-    }
-    None
+    run(cmd, Site::Youtube, screening, diagnostics, 12).map(|(data, _)| data)
 }
 
-fn cleanup_temp_prefix(dir: &Path, prefix: &str) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(prefix) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
-fn find_downloaded_temp(dir: &Path, prefix: &str) -> Option<(PathBuf, String)> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(prefix) || name.ends_with(".part") || name.ends_with(".ytdl") {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() < MIN_CACHED_BYTES {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .filter(|e| matches!(e.as_str(), "mp4" | "webm" | "mkv" | "mov"))?;
-        return Some((path, ext));
-    }
-    None
-}
-
-/// Downloads and caches a trailer locally using yt-dlp only so libmpv can play
-/// and scrub it reliably from disk without ephemeral CDN failures.
-pub(super) fn download(
-    path: &Path,
-    key: &str,
-    dir: &Path,
-    screening: &Screening<'_>,
-) -> Option<PathBuf> {
-    if !super::selection::valid_key(key) || screening.stopped() {
-        return None;
-    }
-    if let Some(existing) = cached_file(dir, key) {
-        return Some(existing);
-    }
-    let ffmpeg = has_ffmpeg(path);
-    let url = format!("https://www.youtube.com/watch?v={key}");
-    let strategies: &[(&str, Option<&str>, u64)] = if ffmpeg {
-        &[
-            (FORMAT_DOWNLOAD_MERGE, None, 32),
-            (FORMAT_DOWNLOAD_MERGE, Some("tv,web,android"), 28),
-            (FORMAT_DOWNLOAD_MUXED, Some("ios,mweb,web"), 24),
-        ]
-    } else {
-        &[
-            (FORMAT_DOWNLOAD_MUXED, None, 32),
-            (FORMAT_DOWNLOAD_MUXED, Some("tv,web,android"), 28),
-            ("best[height<=1080]/best", Some("ios,mweb,web"), 24),
-        ]
-    };
-    for &(format_spec, clients, timeout_secs) in strategies {
-        if screening.stopped() {
-            return None;
-        }
-        let token = uuid::Uuid::new_v4();
-        let prefix = format!("{key}.tmp.{token}.");
-        let template = dir.join(format!("{prefix}%(ext)s"));
-        let mut cmd = base(path);
-        cmd.args([
-            "--no-playlist",
-            "--no-part",
-            "--retries",
-            "2",
-            "--fragment-retries",
-            "2",
-            "-f",
-            format_spec,
-        ]);
-        if ffmpeg {
-            cmd.args(["--merge-output-format", "mp4"]);
-        }
-        if let Some(clients) = clients {
-            cmd.args([
-                "--extractor-args",
-                &format!("youtube:player_client={clients}"),
-            ]);
-        }
-        cmd.arg("-o").arg(&template).arg("--").arg(&url);
-        let ok = run_status(cmd, screening, timeout_secs);
-        if ok
-            && let Some((temp_path, ext)) = find_downloaded_temp(dir, &prefix)
-        {
-            let final_path = dir.join(format!("{key}.{ext}"));
-            if std::fs::rename(&temp_path, &final_path).is_ok() {
-                cleanup_temp_prefix(dir, &prefix);
-                prune_cache(dir, MAX_CACHE_BYTES);
-                return Some(final_path);
-            }
-            if final_path.is_file() {
-                cleanup_temp_prefix(dir, &prefix);
-                return Some(final_path);
-            }
-        }
-        cleanup_temp_prefix(dir, &prefix);
-    }
-    None
-}
-fn verification_required(bytes: &[u8]) -> bool {
+fn category(bytes: &[u8]) -> Failure {
     let message = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    message.contains("sign in to confirm") && message.contains("not a bot")
+    if message.contains("sign in to confirm") && message.contains("not a bot") {
+        Failure::BotCheck
+    } else if message.contains("403") {
+        Failure::Forbidden
+    } else if message.contains("timed out") || message.contains("timeout") {
+        Failure::Timeout
+    } else if message.contains("format is not available") || message.contains("no video formats") {
+        Failure::FormatMissing
+    } else {
+        Failure::Helper
+    }
 }
 
-fn run_status(mut cmd: Command, screening: &Screening<'_>, timeout_secs: u64) -> bool {
-    if screening.stopped() {
-        return false;
-    }
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
-    let drain_out = thread::Builder::new()
-        .name("trailer-dl-out".into())
-        .spawn(move || {
-            let _ = std::io::copy(&mut stdout.take(512 * 1024), &mut std::io::sink());
-        });
-    let (signal, challenge) = mpsc::sync_channel(1);
-    let drain_err = thread::Builder::new()
-        .name("trailer-dl-err".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.take(32 * 1024).read_to_end(&mut bytes);
-            let _ = signal.send(verification_required(&bytes));
-        });
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return true,
-            Ok(Some(_)) => {
-                if challenge.recv_timeout(Duration::from_millis(300)) == Ok(true) {
-                    screening
-                        .verification_required
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                return false;
-            }
-            Ok(None)
-                if drain_out.is_ok()
-                    && drain_err.is_ok()
-                    && !screening.stopped()
-                    && Instant::now() < deadline =>
+fn run(
+    mut cmd: Command,
+    site: Site,
+    screening: &Screening<'_>,
+    diagnostics: &Diagnostics,
+    seconds: u64,
+) -> Option<(Value, bool)> {
+    use std::sync::{Mutex, atomic::Ordering};
+    // Retries and overlapping screens share the process slot, but the
+    // sign-in breaker belongs only to the current screening.
+    static YOUTUBE: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut slot = None;
+    if site == Site::Youtube {
+        while !screening.stopped() && !screening.verification_required.load(Ordering::Acquire) {
+            if let Ok(mut lock) = YOUTUBE.try_lock()
+                && lock.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
             {
-                thread::sleep(Duration::from_millis(50));
+                *lock = Some(Instant::now());
+                slot = Some(lock);
+                break;
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        slot.as_ref()?;
+        if screening.verification_required.load(Ordering::Acquire) {
+            return None;
         }
     }
-}
-
-fn run(mut cmd: Command, screening: &Screening<'_>, timeout_secs: u64) -> Option<Value> {
     if screening.stopped() {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut child = cmd
+        .spawn()
+        .inspect_err(|_| diagnostics.record(Failure::Helper))
+        .ok()?;
     let pipe = child.stdout.take()?;
-    // Parse only the challenge signal. Do not log or forward helper output.
     let stderr = child.stderr.take()?;
-    let (signal, challenge) = mpsc::sync_channel(1);
-    let errors = thread::Builder::new()
+    let (signal, errors) = mpsc::sync_channel(1);
+    let drain = thread::Builder::new()
         .name("trailer-status".into())
         .spawn(move || {
             let mut bytes = Vec::new();
             let _ = stderr.take(32 * 1024).read_to_end(&mut bytes);
-            let _ = signal.send(verification_required(&bytes));
+            let _ = signal.send(category(&bytes));
         });
     let (tx, rx) = mpsc::sync_channel(1);
-    // Drain concurrently. Oversized responses close the pipe, and a helper's
-    // descendants cannot hold the pre-show open by retaining stdout.
     let reader = thread::Builder::new()
         .name("trailer-metadata".into())
         .spawn(move || {
@@ -449,23 +389,13 @@ fn run(mut cmd: Command, screening: &Screening<'_>, timeout_secs: u64) -> Option
                 let _ = tx.send(bytes);
             }
         });
-    loop {
+    let mut timed_out = false;
+    let success = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let bytes = rx.recv_timeout(Duration::from_millis(300)).ok()?;
-                return serde_json::from_slice(&bytes).ok();
-            }
-            Ok(Some(_)) => {
-                if challenge.recv_timeout(Duration::from_millis(300)) == Ok(true) {
-                    screening
-                        .verification_required
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                return None;
-            }
+            Ok(Some(status)) => break status.success(),
             Ok(None)
                 if reader.is_ok()
-                    && errors.is_ok()
+                    && drain.is_ok()
                     && !screening.stopped()
                     && Instant::now() < deadline =>
             {
@@ -474,12 +404,41 @@ fn run(mut cmd: Command, screening: &Screening<'_>, timeout_secs: u64) -> Option
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                if screening.cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                timed_out = screening.stopped() || Instant::now() >= deadline;
+                break false;
             }
         }
+    };
+    let failure = errors
+        .recv_timeout(Duration::from_millis(300))
+        .unwrap_or(Failure::Helper);
+    if !success || failure == Failure::BotCheck {
+        diagnostics.record(if timed_out && failure == Failure::Helper {
+            Failure::Timeout
+        } else {
+            failure
+        });
+        if failure == Failure::BotCheck && site == Site::Youtube {
+            screening
+                .verification_required
+                .store(true, Ordering::Release);
+        }
+        if matches!(
+            failure,
+            Failure::BotCheck | Failure::Forbidden | Failure::FormatMissing
+        ) {
+            return None;
+        }
     }
+    // before_dl emits metadata on the same invocation even when a local
+    // write fails. Only validated public streams can fall back to mpv.
+    let bytes = rx.recv_timeout(Duration::from_millis(300)).ok()?;
+    let value = serde_json::from_slice(&bytes).ok()?;
+    Some((value, success))
 }
-
 #[test]
 fn runtime_is_found_next_to_the_packaged_helper() {
     let dir = std::env::temp_dir().join(format!("FinSeerr helper {}", uuid::Uuid::new_v4()));
@@ -499,6 +458,7 @@ fn runtime_is_found_next_to_the_packaged_helper() {
 
 #[test]
 fn only_explicit_verification_challenges_set_the_status() {
+    let verification_required = |bytes: &[u8]| category(bytes) == Failure::BotCheck;
     assert!(verification_required(
         "ERROR: Sign in to confirm you’re not a bot.".as_bytes()
     ));
@@ -508,11 +468,18 @@ fn only_explicit_verification_challenges_set_the_status() {
 
 #[test]
 fn helper_only_receives_a_public_video_id() {
-    let cmd = command(Path::new("yt-dlp"), "abC0123_4-5");
+    let cut = Cut {
+        site: Site::Youtube,
+        key: "abC0123_4-5".into(),
+        name: String::new(),
+        advertised_height: 0,
+    };
+    let cmd = command(Path::new("yt-dlp"), &cut, Some(Path::new("stage"))).unwrap();
     let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
     assert!(
         args.contains(&"--ignore-config")
-            && args.contains(&"-J")
+            && !args.contains(&"-J")
+            && args.contains(&"before_dl:%()j")
             && args.contains(&FORMAT_SELECTOR)
     );
     assert_eq!(
@@ -531,10 +498,88 @@ fn cache_lookup_and_lru_pruning_enforce_budget() {
     std::fs::write(&old, vec![1u8; 20_000]).unwrap();
     std::thread::sleep(Duration::from_millis(25));
     std::fs::write(&newer, vec![2u8; 20_000]).unwrap();
-    assert_eq!(cached_file(&dir, "abC0123_4-5"), Some(old.clone()));
-    assert_eq!(cached_file(&dir, "../escape"), None);
+    assert!(complete(&old));
+    assert!(selection::site(Some("Vimeo"), "../escape").is_none());
     prune_cache(&dir, 25_000);
     assert!(!old.exists());
     assert!(newer.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_cache_requires_both_files_and_invalidates_them_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir_in(dir.path()).unwrap();
+    let cut = Cut {
+        site: Site::Youtube,
+        key: "abC0123_4-5".into(),
+        name: String::new(),
+        advertised_height: 1080,
+    };
+    let data = serde_json::json!({"requested_formats":[
+        {"format_id":"137","ext":"mp4","acodec":"none","vcodec":"avc1"},
+        {"format_id":"140","ext":"m4a","acodec":"aac","vcodec":"none"}
+    ]});
+    std::fs::write(stage.path().join("media.f137.mp4"), vec![1; 20000]).unwrap();
+    assert!(publish(dir.path(), stage.path(), &cut, &data).is_none());
+    std::fs::write(stage.path().join("media.f140.m4a"), vec![2; 20000]).unwrap();
+    let media = publish(dir.path(), stage.path(), &cut, &data).unwrap();
+    assert!(cached(&media));
+    let video = dir.path().join("abC0123_4-5.v.mp4");
+    let audio = dir.path().join("abC0123_4-5.a.m4a");
+    assert!(video.is_file() && audio.is_file());
+    super::Trailer::new("Test".into(), media).invalidate();
+    assert!(!video.exists() && !audio.exists());
+}
+
+#[test]
+fn diagnostic_counts_are_opt_in_redacted_and_cleared_when_disabled() {
+    let diagnostics = Diagnostics::default();
+    diagnostics.record(Failure::Mpv);
+    assert!(diagnostics.report().is_empty());
+    diagnostics.enable(true);
+    for msg in [
+        "HTTP 403 https://secret",
+        "Timed out: private",
+        "Requested format is not available",
+    ] {
+        diagnostics.record(category(msg.as_bytes()));
+    }
+    let report = diagnostics.report();
+    for field in ["403 1", "timeout 1", "format-missing 1", "mpv-error 0"] {
+        assert!(report.contains(field));
+    }
+    assert!(!report.contains("secret") && !report.contains("private"));
+    diagnostics.enable(false);
+    diagnostics.enable(true);
+    assert!(diagnostics.report().contains("403 0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn challenge_blocks_further_youtube_jobs_but_allows_vimeo() {
+    use super::Day;
+    let day = Day::parse("2024-01-01").unwrap();
+    let screen = Screening {
+        verification_required: Default::default(),
+        region: "AU",
+        opening: day,
+        until: day.offset(10),
+        deadline: Instant::now() + Duration::from_secs(6),
+        cancel: &std::sync::atomic::AtomicBool::new(false),
+    };
+    let diagnostics = Diagnostics::default();
+    diagnostics.enable(true);
+    let shell = |code: &str| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", code])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let blocked = shell("echo 'Sign in to confirm you’re not a bot' >&2; exit 1");
+    assert!(run(blocked, Site::Youtube, &screen, &diagnostics, 2).is_none());
+    assert!(diagnostics.report().contains("bot-check 1"));
+    assert!(run(shell("echo '{}'"), Site::Youtube, &screen, &diagnostics, 2).is_none());
+    assert!(run(shell("echo '{}'"), Site::Vimeo, &screen, &diagnostics, 2).is_some());
 }
