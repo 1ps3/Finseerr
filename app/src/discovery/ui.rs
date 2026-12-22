@@ -281,8 +281,9 @@ impl Session {
         let media_layout = CardMediaLayout::new(width / height).footer_space(px(56.));
         let id = format!("discover-{}-{}", pos.0, pos.1);
         let poster = d.artwork(e.poster());
-        let blurred = artwork::blur_caption(&choices, poster);
+        let blurred = !e.item.person && artwork::blur_caption(&choices, poster);
         let media = match poster {
+            Some(p) if e.item.person => p.cast_media(),
             Some(p) => p.media(&choices),
             None => CardMedia::element(
                 div()
@@ -365,21 +366,26 @@ impl Session {
             .top_right_badge(crate::library::rail::media_tag(tag))
             .footer(footer)
             .on_click(cx.listener(move |v, _, w, cx| v.select_discovery_card(pos, w, cx)));
-        let mut card = artwork::finish_card(
-            &choices,
-            card,
-            poster,
-            &id,
-            format!(
-                "{} · {} · {}",
-                c.title,
-                metadata,
-                badge(e).unwrap_or_default()
-            ),
-            e.owned
-                .as_ref()
-                .and_then(|(i, m)| self.library.watch_progress(*i, m)),
+        let label = format!(
+            "{} · {} · {}",
+            c.title,
+            metadata,
+            badge(e).unwrap_or_default()
         );
+        let mut card = if e.item.person {
+            artwork::finish_actor_card(card, label, t)
+        } else {
+            artwork::finish_card(
+                &choices,
+                card,
+                poster,
+                &id,
+                label,
+                e.owned
+                    .as_ref()
+                    .and_then(|(i, m)| self.library.watch_progress(*i, m)),
+            )
+        };
         if let Some((focus, _)) = d.focus.get(&pos) {
             card = card.track_focus(focus);
         }

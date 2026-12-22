@@ -607,7 +607,7 @@ impl Session {
             );
             let choices = self.preferences.snapshot();
             let photo = scene.image(&tile.image);
-            let blurred = artwork::blur_caption(&choices, photo);
+            let blurred = !cast && artwork::blur_caption(&choices, photo);
             let title_color = if blurred { white() } else { t.text_primary };
             let meta_color = if blurred {
                 white().opacity(0.84)
@@ -664,7 +664,7 @@ impl Session {
                 label.push_str(" · In library");
             }
             let media = match photo {
-                Some(p) if cast => p.cast_media(&choices),
+                Some(p) if cast => p.cast_media(),
                 Some(p) => p.media(&choices),
                 None => CardMedia::element(initials(&tile.name, t)).blend_strength(0.),
             };
@@ -678,7 +678,11 @@ impl Session {
                 .media_with_layout(media, media_layout)
                 .footer(footer)
                 .on_click(cx.listener(move |v, _, w, cx| v.open_target(target.clone(), w, cx)));
-            let card = artwork::finish_card(&choices, card, photo, &id, label, progress);
+            let card = if cast {
+                artwork::finish_actor_card(card, label, t)
+            } else {
+                artwork::finish_card(&choices, card, photo, &id, label, progress)
+            };
             let card = match scene.cards.get(&(cast, idx)) {
                 Some(focus) => card.track_focus(focus),
                 None => card,

@@ -71,17 +71,9 @@ impl Artwork {
     }
 
     pub fn media(&self, choices: &crate::preferences::Choices) -> CardMedia {
-        self.fitted(0.5, choices)
-    }
-
-    pub fn cast_media(&self, choices: &crate::preferences::Choices) -> CardMedia {
-        self.fitted(0.24, choices)
-    }
-
-    fn fitted(&self, anchor: f32, choices: &crate::preferences::Choices) -> CardMedia {
         let media = CardMedia::image(self.image.clone())
             .fit(ObjectFit::Cover)
-            .position(0.5, anchor)
+            .position(0.5, 0.5)
             .radius(px(10.))
             .hover_zoom(POSTER_HOVER_SCALE);
         if choices.hide_wash {
@@ -89,6 +81,16 @@ impl Artwork {
         } else {
             media.blend(CardBlend::ProgressiveBlur)
         }
+    }
+
+    pub fn cast_media(&self) -> CardMedia {
+        CardMedia::image(self.image.clone())
+            .fit(ObjectFit::Cover)
+            .position(0.5, 0.24)
+            .radius(px(10.))
+            .hover_zoom(POSTER_HOVER_SCALE)
+            .blend(CardBlend::Fade)
+            .fade(0.32)
     }
 
     /// Fit the frame to the visible poster, including non-standard ratios.
@@ -216,6 +218,19 @@ pub(crate) fn finish_card(
             CardTint::Auto
         })
         .sampling(CardSampling::Weighted)
+        .aria_label(label)
+}
+
+/// Finish a borderless actor/cast card using the selected theme's card surface
+/// and accent glow rather than photo-sampled tinting.
+pub(crate) fn finish_actor_card(
+    card: HikInteractiveCard,
+    label: String,
+    t: &HikTheme,
+) -> HikInteractiveCard {
+    card.border(false)
+        .tint(CardTint::Off)
+        .glow_accent(t.slider_accent)
         .aria_label(label)
 }
 
