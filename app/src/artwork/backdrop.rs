@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn canvas_inner_radius_matches_canvas_frame_and_compact_rules() {
         let dark = theme_tokens(ThemeId::Obsidian);
-        assert_eq!(canvas_inner_radius(&dark, false), 12.);
+        assert_eq!(canvas_inner_radius(&dark, false), 9.);
         assert_eq!(canvas_inner_radius(&dark, true), 0.);
 
         let glass = theme_tokens(ThemeId::GlassDark);

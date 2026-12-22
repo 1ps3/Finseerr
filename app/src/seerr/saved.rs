@@ -73,7 +73,11 @@ pub(crate) fn update_with_nickname(
         let nickname = if nick.trim().is_empty() {
             existing_nick
         } else {
-            nick.trim().chars().filter(|c| !c.is_control()).take(80).collect()
+            nick.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect()
         };
         records.insert(
             0,

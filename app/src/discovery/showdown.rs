@@ -118,6 +118,20 @@ impl Session {
                 return;
             }
         }
+        if !self.discovery.grid() && pos.0 == self.discovery.deck.current {
+            let (columns, _) = self.discovery.card_layout();
+            if let Some(row) = self.discovery.rows.get(pos.0) {
+                let start = row.start.min(row.entries.len().saturating_sub(columns));
+                if pos.1 < start {
+                    self.roll_shelf(pos.0, -1, w, cx);
+                    return;
+                }
+                if pos.1 >= start + columns {
+                    self.roll_shelf(pos.0, 1, w, cx);
+                    return;
+                }
+            }
+        }
         self.open_discovery_entry(pos, false, w, cx);
     }
 

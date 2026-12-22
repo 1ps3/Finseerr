@@ -5,6 +5,7 @@ use hik_gpui::{layout::ShellLayout, tokens::with_alpha};
 const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
 const CLOSE: &[u8] = include_bytes!("../../../artwork/phosphor/x.svg");
 const SPIN: &[u8] = include_bytes!("../../../artwork/phosphor/dice-five.svg");
+const TRAILER: &[u8] = include_bytes!("../../../artwork/phosphor/video-camera.svg");
 const FILTER: &[u8] = include_bytes!("../../../artwork/phosphor/sliders-horizontal.svg");
 
 fn icon_button(
@@ -165,16 +166,13 @@ impl Scene {
 }
 
 impl Session {
-    fn align_canvas<E: Styled>(&self, el: E, t: &HikTheme) -> E {
-        let layout = ShellLayout::for_theme(t.id);
+    fn align_canvas<E: Styled>(&self, el: E, _t: &HikTheme) -> E {
         let compact = self.shell.is_compact();
         let inset = layout::detail_inset(compact, self.discovery.width);
         let (top, right, left) = if compact {
             (4. - 6., inset - 16., inset - 16.)
-        } else if layout.glass {
-            (15. - 14., inset - 32., inset - 28.)
         } else {
-            (15. - 24., inset - 28., inset - 28.)
+            (15. - 14., inset - 28., inset - 28.)
         };
         el.mt(px(top)).mr(px(right)).ml(px(left))
     }
@@ -241,8 +239,47 @@ impl Session {
         )
     }
 
+    fn movie_trailer_button(
+        &self,
+        scene: &Scene,
+        view: &View,
+        cx: &Context<Self>,
+    ) -> Option<HikButton> {
+        if matches!(view.action, Action::Profile) {
+            return None;
+        }
+        let is_tv = match &scene.target {
+            Target::Film(_, movie) => movie.is_series(),
+            Target::Title(_, tv) => *tv,
+            _ => true,
+        } || matches!(&view.action, Action::Request(req) if req.tv);
+        if is_tv {
+            return None;
+        }
+        let tmdb = scene.rating_id();
+        let year = match &scene.target {
+            Target::Film(_, movie) => movie.year.get(..4).and_then(|y| y.parse::<i32>().ok()),
+            _ => None,
+        }
+        .or_else(|| {
+            view.subtitle
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|part| part.len() == 4)
+                .and_then(|y| y.parse::<i32>().ok())
+        });
+        let title = view.title.clone();
+        Some(
+            HikButton::new("detail-trailer", "Watch trailer")
+                .icon(TRAILER)
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    v.start_movie_trailer(tmdb, title.clone(), year, w, cx);
+                })),
+        )
+    }
+
     fn title_action(&self, scene: &Scene, view: &View, cx: &Context<Self>) -> Div {
         let row = Page::row().mt(px(5.));
+        let trailer = self.movie_trailer_button(scene, view, cx);
         match &view.action {
             Action::Play(i, movie) => {
                 let (i, movie, image) = (*i, movie.clone(), scene.image(&view.photo).cloned());
@@ -278,6 +315,7 @@ impl Session {
                         ),
                     )
                 })
+                .children(trailer)
             }
             Action::Request(request) => {
                 let requested = self.catalog.requested(request);
@@ -285,7 +323,9 @@ impl Session {
                     && !request.tv
                     && self.catalog.requested_everywhere(request)
                 {
-                    return row.child(status_pill("detail-status", label.clone()));
+                    return row
+                        .child(status_pill("detail-status", label.clone()))
+                        .children(trailer);
                 }
                 let request = request.clone();
                 row.child(
@@ -304,9 +344,12 @@ impl Session {
                         cx.listener(move |v, _, w, cx| v.review_request(request.clone(), w, cx)),
                     ),
                 )
+                .children(trailer)
                 .children(requested.map(|label| status_pill("detail-status", label)))
             }
-            Action::Status(text) => row.child(status_pill("detail-status", text.clone())),
+            Action::Status(text) => row
+                .child(status_pill("detail-status", text.clone()))
+                .children(trailer),
             Action::Profile => row,
         }
     }
@@ -562,6 +605,15 @@ impl Session {
                 if cast { "cast" } else { "credit" },
                 self.epoch
             );
+            let choices = self.preferences.snapshot();
+            let photo = scene.image(&tile.image);
+            let blurred = artwork::blur_caption(&choices, photo);
+            let title_color = if blurred { white() } else { t.text_primary };
+            let meta_color = if blurred {
+                white().opacity(0.84)
+            } else {
+                t.text_secondary
+            };
             let footer = div()
                 .w_full()
                 .pb(px(6.))
@@ -571,7 +623,7 @@ impl Session {
                 .child(
                     div()
                         .truncate()
-                        .text_color(t.text_primary)
+                        .text_color(title_color)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.))
                         .line_height(px(18.))
@@ -579,28 +631,31 @@ impl Session {
                 )
                 .when(profile, |el| {
                     el.child(
-                        muted(
-                            if role.is_empty() {
-                                "Role unavailable"
-                            } else {
-                                role
-                            }
-                            .to_owned(),
-                            t,
-                        )
-                        .truncate(),
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .text_color(meta_color)
+                            .truncate()
+                            .child(
+                                if role.is_empty() {
+                                    "Role unavailable"
+                                } else {
+                                    role
+                                }
+                                .to_owned(),
+                            ),
                     )
                 })
                 .child(
                     div()
                         .text_size(px(13.))
                         .line_height(px(19.))
-                        .text_color(t.text_secondary)
+                        .text_color(meta_color)
                         .truncate()
                         .child(ratings::highlighted(
                             info.clone(),
                             score_len,
-                            t.id.is_light(),
+                            !blurred && t.id.is_light(),
                         )),
                 );
             let target = tile.to.clone();
@@ -608,29 +663,22 @@ impl Session {
             if !cast && tile.owned() {
                 label.push_str(" · In library");
             }
-            let photo = scene.image(&tile.image);
             let media = match photo {
-                Some(p) if cast => p.cast_media_for(id.clone()),
-                Some(p) => p.media_for(id.clone()),
-                None => CardMedia::element(initials(&tile.name, t)),
+                Some(p) if cast => p.cast_media(&choices),
+                Some(p) => p.media(&choices),
+                None => CardMedia::element(initials(&tile.name, t)).blend_strength(0.),
             };
+            let media_layout = CardMediaLayout::new(layout.width / layout.photo)
+                .footer_space(px(layout.height - layout.photo));
             let progress = match &target {
                 Target::Film(i, m) => self.library.watch_progress(*i, m),
                 _ => None,
             };
             let card = HikInteractiveCard::new(id.clone(), px(layout.width))
-                .height(px(layout.height))
-                .media(media.height(px(layout.photo)))
+                .media_with_layout(media, media_layout)
                 .footer(footer)
                 .on_click(cx.listener(move |v, _, w, cx| v.open_target(target.clone(), w, cx)));
-            let card = artwork::finish_card(
-                &self.preferences.snapshot(),
-                card,
-                photo,
-                &id,
-                label,
-                progress,
-            );
+            let card = artwork::finish_card(&choices, card, photo, &id, label, progress);
             let card = match scene.cards.get(&(cast, idx)) {
                 Some(focus) => card.track_focus(focus),
                 None => card,
@@ -640,16 +688,7 @@ impl Session {
             } else {
                 card
             };
-            let hover_id = id.clone();
-            grid = grid.child(
-                div()
-                    .id(format!("hover-{id}"))
-                    .flex_none()
-                    .on_hover(move |hovered, w, cx| {
-                        artwork::set_card_hovered(&hover_id, *hovered, w, cx);
-                    })
-                    .child(card),
-            );
+            grid = grid.child(div().flex_none().child(card));
         }
         grid
     }
@@ -802,6 +841,9 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        if self.reel.active() {
+            return self.reel_panel(t, w, cx).into_any_element();
+        }
         let scene = self
             .details
             .pages

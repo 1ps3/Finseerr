@@ -31,6 +31,7 @@ pub(crate) fn setup(cx: &mut TestAppContext) -> (Entity<Session>, &mut VisualTes
         )
     });
     let (view, cx) = cx.add_window_view(Session::new);
+    cx.update(|window, _| window.activate_window());
     cx.simulate_accessibility_activation();
     cx.update(|window, app| window.draw(app).clear(app));
     (view, cx)
@@ -151,6 +152,9 @@ fn connections_settings_open_seerr_and_cancel_clears_the_password(cx: &mut TestA
     });
     draw(cx);
     cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
     draw(cx);
     cx.update(|w, app| {
         let field = &view.read(app).catalog.password;

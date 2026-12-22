@@ -86,10 +86,7 @@ fn library_row(accounts: &Accounts) -> Shelf {
             .iter()
             .map(|(i, server, _)| scope.spawn(move || (*i, server.discovery_movies())))
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     for (i, result) in batches {
         let Ok(movies) = result else {
@@ -215,10 +212,7 @@ fn enrich(row: &mut Shelf, items: Vec<Item>, accounts: &Accounts, f: &Filters) {
                     scope.spawn(move || (*index, server.discovery_matches(cache, ids)))
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         for (index, outcome) in outcomes {
             match outcome {
@@ -352,10 +346,7 @@ pub(super) fn search(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         let mut matches = Vec::new();
         for outcome in checked {
@@ -380,9 +371,7 @@ pub(super) fn search(
                     scope.spawn(move || {
                         let ok = seerr
                             .runtime_minutes(item.credit.tmdb, item.credit.tv)
-                            .is_some_and(|minutes| {
-                                minutes >= min && (max == 0 || minutes <= max)
-                            });
+                            .is_some_and(|minutes| minutes >= min && (max == 0 || minutes <= max));
                         ok.then_some(item)
                     })
                 })
@@ -432,10 +421,7 @@ pub(super) fn fetch(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         for outcome in outcomes {
             match outcome {

@@ -164,7 +164,10 @@ pub(crate) mod local_file_vault {
             }
             let raw = fs::read_to_string(&path)?;
             serde_json::from_str(&raw).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Corrupt local session token file")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Corrupt local session token file",
+                )
             })
         }
 
@@ -195,7 +198,10 @@ pub(crate) mod local_file_vault {
             }
             let bytes = serde_json::to_vec_pretty(map)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
-            let tmp = dir.join(format!(".{FILE_NAME}.{}.tmp", uuid::Uuid::new_v4().simple()));
+            let tmp = dir.join(format!(
+                ".{FILE_NAME}.{}.tmp",
+                uuid::Uuid::new_v4().simple()
+            ));
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]

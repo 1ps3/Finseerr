@@ -5,8 +5,8 @@ mod layout;
 #[cfg(test)]
 mod tests;
 mod ui;
-pub(crate) use data::{Art, Target};
 use data::{Action, Tile, View};
+pub(crate) use data::{Art, Target};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 

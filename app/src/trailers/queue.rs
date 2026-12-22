@@ -55,6 +55,10 @@ impl Queue {
         self.progress.loaded.load(Ordering::Acquire)
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.incoming.is_none() || self.progress.finished.load(Ordering::Acquire)
+    }
+
     pub fn total(&self, requested: usize) -> Option<usize> {
         if self.incoming.is_none() {
             return Some(requested);

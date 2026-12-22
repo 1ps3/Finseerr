@@ -247,6 +247,7 @@ impl Book {
                 "all",
                 cx,
             )
+            .role(SegmentedRole::ValueSelection)
         });
         cx.subscribe(&edition, |v, _, e: &SegmentedChanged, cx| {
             v.tickets.filter = match e.id.as_ref() {

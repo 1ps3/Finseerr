@@ -80,10 +80,12 @@ impl Preparation {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn status(
         &self,
         phase: &Phase,
         queued_trailers: usize,
+        queue_finished: bool,
         trailer_name: &str,
         movie_title: &str,
         feature_ready: bool,
@@ -107,7 +109,19 @@ impl Preparation {
                 let total = self.trailer_index + queued_trailers;
                 let current = self.trailer_index.max(1).min(total.max(1));
                 let title = trailer_name.trim();
-                if total > 0 {
+                if !queue_finished && self.requested_trailers > total {
+                    if !title.is_empty() {
+                        format!(
+                            "Opening trailer {current} of up to {}: {title}",
+                            self.requested_trailers
+                        )
+                    } else {
+                        format!(
+                            "Opening trailer {current} of up to {}…",
+                            self.requested_trailers
+                        )
+                    }
+                } else if total > 0 {
                     let loaded = if total == 1 {
                         "1 trailer loaded".to_string()
                     } else {
@@ -221,6 +235,7 @@ impl Screening {
         self.prep.status(
             &self.phase,
             self.queue.loaded().saturating_sub(self.prep.trailer_index),
+            self.queue.is_finished(),
             &self.name,
             &watch.title,
             watch.image.is_some(),
@@ -396,6 +411,7 @@ mod tests {
             prep.status(
                 &Phase::Finding,
                 0,
+                false,
                 "",
                 "Dune",
                 false,
@@ -411,6 +427,7 @@ mod tests {
             prep.status(
                 &Phase::Finding,
                 0,
+                false,
                 "",
                 "Dune",
                 true,
@@ -427,6 +444,7 @@ mod tests {
             prep.status(
                 &Phase::Finding,
                 0,
+                false,
                 "",
                 "Dune",
                 false,
@@ -439,12 +457,32 @@ mod tests {
             "Finding 1 theatrical trailer…"
         );
 
+        prep.begin_finding(5);
+        prep.advance_trailer();
+        assert_eq!(
+            prep.status(
+                &Phase::Preview,
+                0,
+                false,
+                "Arrival",
+                "Dune",
+                true,
+                &Snapshot {
+                    buffering: false,
+                    paused: false,
+                    ..Default::default()
+                }
+            ),
+            "Opening trailer 1 of up to 5: Arrival"
+        );
+
         prep.begin_finding(3);
         prep.advance_trailer();
         assert_eq!(
             prep.status(
                 &Phase::Preview,
                 2,
+                true,
                 "Arrival",
                 "Dune",
                 true,
@@ -461,6 +499,7 @@ mod tests {
             prep.status(
                 &Phase::Preview,
                 1,
+                true,
                 "Blade Runner",
                 "Dune",
                 true,
@@ -479,6 +518,7 @@ mod tests {
             prep.status(
                 &Phase::Preview,
                 0,
+                true,
                 "Interstellar",
                 "Dune",
                 false,
@@ -495,6 +535,7 @@ mod tests {
             prep.status(
                 &Phase::Opening,
                 0,
+                true,
                 "",
                 "Dune",
                 false,
@@ -510,6 +551,7 @@ mod tests {
             prep.status(
                 &Phase::Feature,
                 0,
+                true,
                 "",
                 "Dune",
                 false,
@@ -525,6 +567,7 @@ mod tests {
             prep.status(
                 &Phase::Feature,
                 0,
+                true,
                 "",
                 "Dune",
                 false,
@@ -540,6 +583,23 @@ mod tests {
             prep.status(
                 &Phase::Feature,
                 0,
+                true,
+                "",
+                "Dune",
+                false,
+                &Snapshot {
+                    buffering: false,
+                    paused: false,
+                    ..Default::default()
+                }
+            ),
+            "Loading Dune…"
+        );
+        assert_eq!(
+            prep.status(
+                &Phase::Feature,
+                0,
+                true,
                 "",
                 "",
                 false,

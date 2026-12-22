@@ -44,14 +44,15 @@ fn shelves(page: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn matches_film(film: &Film, title: &str, released: i64) -> bool {
-    // Apple represents release dates in Unix milliseconds.
+    // Apple represents release dates in Unix milliseconds. Allow ±1 year for
+    // regional release skew across calendar year boundaries (e.g. Dec US / Jan AU).
     let jan1 = |year: i32| {
         let y = i64::from(year - 1);
         (365 * y + y / 4 - y / 100 + y / 400 - 719162) * 86_400_000
     };
     let year = film.release.year;
     selection::words(title) == selection::words(&film.title)
-        && (jan1(year)..jan1(year + 1)).contains(&released)
+        && (jan1(year - 1)..jan1(year + 2)).contains(&released)
 }
 
 fn movie(page: &Value, film: &Film, region: &str) -> Option<Url> {
@@ -100,7 +101,7 @@ fn mapped_id(raw: &str, tmdb: u64) -> Option<String> {
     .then(|| id.to_owned())
 }
 
-fn movie_by_id(client: &Client, tmdb: u64, region: &str, diagnostics: &Diagnostics) -> Option<Url> {
+fn movie_by_id_raw(client: &Client, tmdb: u64, diagnostics: &Diagnostics) -> Option<String> {
     let mut url = Url::parse("https://www.wikidata.org/w/api.php").ok()?;
     url.query_pairs_mut().extend_pairs([
         ("action", "query"),
@@ -116,8 +117,7 @@ fn movie_by_id(client: &Client, tmdb: u64, region: &str, diagnostics: &Diagnosti
         ("format", "json"),
         ("formatversion", "2"),
     ]);
-    let id = mapped_id(&fetch(client, url, diagnostics)?, tmdb)?;
-    Url::parse(&format!("https://tv.apple.com/{region}/movie/{id}")).ok()
+    mapped_id(&fetch(client, url, diagnostics)?, tmdb)
 }
 
 // A slugless ID link redirects to the canonical Apple TV movie page.
@@ -138,9 +138,24 @@ fn canonical_redirect(from: &Url, to: &Url) -> bool {
         && to.fragment().is_none()
 }
 
+fn valid_hls_url(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.host_str()?.ends_with(".apple.com")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.path().ends_with(".m3u8"))
+    .then(|| url.into())
+}
+
 fn trailer(page: &Value, film: &Film, check_identity: bool) -> Option<String> {
-    shelves(page)
-        .filter(|s| s["header"]["title"] == "Trailers")
+    if let Some(url) = shelves(page)
+        .filter(|s| {
+            s["header"]["title"]
+                .as_str()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("trailer"))
+        })
         .flat_map(|s| s["items"].as_array().into_iter().flatten())
         .find_map(|item| {
             let name = item["title"].as_str()?;
@@ -155,21 +170,59 @@ fn trailer(page: &Value, film: &Film, check_identity: bool) -> Option<String> {
                     return None;
                 }
             }
-            let url = Url::parse(playable["assets"]["hlsUrl"].as_str()?).ok()?;
+            let url = valid_hls_url(playable["assets"]["hlsUrl"].as_str()?)?;
             (item["type"] == "Preview"
                 && playable["entitlementReason"] == "Free"
                 && playable["isGeoRestricted"] != true
                 && playable["isEmbargoed"] != true
                 && !selection::unwanted(name, "")
-                && !reel::reissue_cut(name, &film.title, film.release.year)
-                && url.scheme() == "https"
-                && url.host_str()?.ends_with(".apple.com")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none()
-                && url.path().ends_with(".m3u8"))
-            .then(|| url.into())
+                && !reel::reissue_cut(name, &film.title, film.release.year))
+            .then_some(url)
         })
+    {
+        return Some(url);
+    }
+    // Apple TV+ originals sometimes expose the Trailers shelf via playPlaylistAction
+    // while embedding the free preview HLS URL directly on the movie's hero item.
+    shelves(page)
+        .flat_map(|s| s["items"].as_array().into_iter().flatten())
+        .find_map(|item| {
+            let wide = item["videoUrl"]["wide"].as_str()?;
+            if check_identity {
+                let title = item["title"].as_str()?;
+                let released = item["releaseDate"].as_i64()?;
+                if !matches_film(film, title, released) {
+                    return None;
+                }
+            }
+            valid_hls_url(wide)
+        })
+}
+
+fn resolve_storefront(
+    client: &Client,
+    screen: &Screening<'_>,
+    film: &Film,
+    region: &str,
+    mapped: Option<&str>,
+    diagnostics: &Diagnostics,
+) -> Option<String> {
+    let mut url = Url::parse(&format!("https://tv.apple.com/{region}/search")).ok()?;
+    url.query_pairs_mut().append_pair("term", &film.title);
+    let search = page(client, url, diagnostics).and_then(|data| movie(&data, film, region));
+    let check_identity = search.is_none();
+    let movie_url = match search {
+        Some(url) => url,
+        None if !screen.stopped() => {
+            let id = mapped?;
+            Url::parse(&format!("https://tv.apple.com/{region}/movie/{id}")).ok()?
+        }
+        None => return None,
+    };
+    if screen.stopped() {
+        return None;
+    }
+    trailer(&page(client, movie_url, diagnostics)?, film, check_identity)
 }
 
 pub(super) fn resolve(
@@ -196,22 +249,43 @@ pub(super) fn resolve(
                 attempt.stop()
             }
         }))
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
         .build()
         .ok()?;
     let mut url = Url::parse(&format!("https://tv.apple.com/{region}/search")).ok()?;
     url.query_pairs_mut().append_pair("term", &film.title);
     let search = page(&client, url, diagnostics).and_then(|data| movie(&data, film, &region));
-    let check_identity = search.is_none();
-    let movie = match search {
+    let mut mapped_cache: Option<Option<String>> = None;
+    let mut get_mapped = || -> Option<String> {
+        mapped_cache
+            .get_or_insert_with(|| {
+                (film.tmdb > 0 && !screen.stopped())
+                    .then(|| movie_by_id_raw(&client, film.tmdb, diagnostics))
+                    .flatten()
+            })
+            .clone()
+    };
+    let hls = if let Some(movie_url) = search {
+        (!screen.stopped())
+            .then(|| page(&client, movie_url, diagnostics))
+            .flatten()
+            .and_then(|p| trailer(&p, film, false))
+    } else if !screen.stopped() {
+        get_mapped()
+            .and_then(|id| Url::parse(&format!("https://tv.apple.com/{region}/movie/{id}")).ok())
+            .and_then(|movie_url| page(&client, movie_url, diagnostics))
+            .and_then(|p| trailer(&p, film, true))
+    } else {
+        None
+    };
+    let url = match hls {
         Some(url) => url,
-        None if !screen.stopped() => movie_by_id(&client, film.tmdb, &region, diagnostics)?,
+        None if region != "us" && !screen.stopped() => {
+            let mapped = get_mapped();
+            resolve_storefront(&client, screen, film, "us", mapped.as_deref(), diagnostics)?
+        }
         None => return None,
     };
-    if screen.stopped() {
-        return None;
-    }
-    let url = trailer(&page(&client, movie, diagnostics)?, film, check_identity)?;
     Some(Trailer::new(
         film.title.clone(),
         Media::Public {
@@ -331,4 +405,39 @@ fn mapped_preview_must_identify_the_same_film_and_year() {
     assert!(trailer(&preview("The Matrix", 923558400000), &film, true).is_some());
     assert!(trailer(&preview("The Matrix Reloaded", 923558400000), &film, true).is_none());
     assert!(trailer(&preview("The Matrix", 1279756800000), &film, true).is_none());
+}
+
+#[test]
+fn regional_year_skew_and_hero_preview_fallback_are_supported() {
+    use serde_json::json;
+    // AU Jan 2024 release matching US Dec 2023 Apple TV catalog date.
+    let film = Film {
+        tmdb: 753342,
+        title: "Napoleon".into(),
+        release: Day::parse("2024-01-04").unwrap(),
+        cuts: vec![],
+    };
+    let dec_2023_ms = 1700611200000_i64; // 2023-11-22
+    let too_old_ms = 1640995200000_i64; // 2022-01-01
+    let hero_page = |title: &str, date: i64, url: &str| {
+        json!({"data":[{"data":{"shelves":[{"items":[{
+            "title": title,
+            "releaseDate": date,
+            "videoUrl": {"wide": url}
+        }]}]}}]})
+    };
+    let hls = "https://play-edge.itunes.apple.com/hero/playlist.m3u8";
+    assert_eq!(
+        trailer(&hero_page("Napoleon", dec_2023_ms, hls), &film, true).as_deref(),
+        Some(hls)
+    );
+    assert!(trailer(&hero_page("Napoleon", too_old_ms, hls), &film, true).is_none());
+    assert!(
+        trailer(
+            &hero_page("Napoleon", dec_2023_ms, "https://evil.invalid/p.m3u8"),
+            &film,
+            true
+        )
+        .is_none()
+    );
 }

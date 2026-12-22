@@ -3,26 +3,18 @@
 use super::*;
 use hik_gpui::{
     backend::settings::{PreferenceStore, Preferences},
-    layout::should_autohide_sidebar,
-    settings::{SettingsCategory, SettingsControl, SettingsPlan, SettingsRow},
-    tokens::ThemeId,
+    settings::{
+        CustomThemeOptions, SettingsCategory, SettingsControl, SettingsPlan, SettingsRow,
+        custom_theme_row,
+    },
+    tokens::{CustomThemeSpec, ThemeId},
 };
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
 mod tools;
 pub(crate) use tools::Tools;
 
-const KNOWN_THEMES: [ThemeId; 13] = [
-    ThemeId::Obsidian,
-    ThemeId::Mono,
-    ThemeId::Prism,
-    ThemeId::Audient,
-    ThemeId::Vintage,
-    ThemeId::Daylight,
-    ThemeId::Alabaster,
-    ThemeId::Brushed,
-    ThemeId::Carbon,
-    ThemeId::Powdercoat,
+const GLASS_THEMES: [ThemeId; 3] = [
     ThemeId::LiquidGlass,
     ThemeId::GlassLight,
     ThemeId::GlassDark,
@@ -38,7 +30,10 @@ pub enum Glow {
 }
 
 fn is_known_theme(id: &str) -> bool {
-    KNOWN_THEMES.iter().any(|theme| theme.id_str() == id)
+    ThemeId::ALL
+        .into_iter()
+        .chain(GLASS_THEMES)
+        .any(|theme| theme.id_str() == id)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -129,6 +124,8 @@ pub struct Choices {
     pub mac_title_bar_icon: bool,
     pub mac_token_storage: MacTokenStorage,
     pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<CustomThemeSpec>,
     pub close_action: CloseAction,
     pub glow: Glow,
     pub original_quality: bool,
@@ -164,6 +161,7 @@ impl Default for Choices {
     fn default() -> Self {
         Self {
             theme: ThemeId::Obsidian.id_str().into(),
+            custom_theme: None,
             mac_title_bar_icon: false,
             mac_token_storage: MacTokenStorage::Ask,
             close_action: CloseAction::default(),
@@ -352,7 +350,13 @@ fn theme_row(
     cx.subscribe(&select, |view, _, change: &SelectChanged, cx| {
         let theme = ThemeId::parse_id(&change.0.value);
         HikUiState::set_theme(cx, theme);
-        view.edit_preferences(|settings| settings.theme = theme.id_str().into(), cx);
+        view.edit_preferences(
+            |settings| {
+                settings.theme = theme.id_str().into();
+                settings.custom_theme = None;
+            },
+            cx,
+        );
         cx.notify();
     })
     .detach();
@@ -596,8 +600,19 @@ pub fn configure(
         cx.notify();
     })
     .detach();
-    let appearance =
-        SettingsCategory::new("appearance", "Appearance").row(theme_row(&shell, &choices, cx));
+    let view = cx.weak_entity();
+    let mut custom_options = CustomThemeOptions::default().on_change(move |spec, cx| {
+        let _ = view.update(cx, |v, cx| {
+            v.edit_preferences(|settings| settings.custom_theme = spec, cx);
+            cx.notify();
+        });
+    });
+    if let Some(spec) = choices.custom_theme {
+        custom_options = custom_options.initial(spec);
+    }
+    let appearance = SettingsCategory::new("appearance", "Appearance")
+        .row(theme_row(&shell, &choices, cx))
+        .row(custom_theme_row(custom_options));
     let appearance = if cfg!(target_os = "macos") {
         let label = "Show FinSeerr icon in title bar";
         let field = cx.new(|cx| {
@@ -671,8 +686,7 @@ pub fn configure(
         }
     };
     let updates = tools::update_controller(&choices, cx);
-    let [auto_updates, github_releases] =
-        hik_gpui::settings::updater_rows(updates.clone(), cx);
+    let [auto_updates, github_releases] = hik_gpui::settings::updater_rows(updates.clone(), cx);
     let plan = SettingsPlan::new([
         SettingsCategory::new("playback", "Playback")
             .row(row)
@@ -743,12 +757,14 @@ pub fn configure(
             .row(
                 option(
                     "poster-wash",
-                    "Poster colour glow",
+                    "Poster bottom blur",
                     |s| &mut s.hide_wash,
                     &choices,
                     cx,
                 )
-                .description("Tint the bottom of each card with colours from its artwork."),
+                .description(
+                    "Extend and softly blur the bottom of each poster behind its caption.",
+                ),
             )
             .row(
                 option(
@@ -808,33 +824,6 @@ impl Session {
         if self.preferences.save(choices).is_err() {
             self.fail("Could not save your preferences.", cx);
         }
-    }
-
-    // HIK owns the wide preference and temporary narrow override. Its public shell
-    // accepts an initial SidebarState but exposes no change event. Observe only
-    // mounted Library content at wide sizes, after HIK has laid out the rail.
-    pub fn remember_sidebar(&self, window: &Window, cx: &Context<Self>) {
-        if should_autohide_sidebar(window.viewport_size().width.as_f32()) {
-            return;
-        }
-        let owner = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = owner.update(cx, |view, cx| {
-                if !matches!(
-                    view.page,
-                    PageId::Library | PageId::Discovery | PageId::Details | PageId::Series
-                ) || view.shell.is_compact()
-                    || should_autohide_sidebar(window.viewport_size().width.as_f32())
-                    || view.shell.sidebar_scroll().is_none()
-                {
-                    return;
-                }
-                let collapsed = !view.rail_presence.is_rendered(window);
-                if view.preferences.snapshot().sidebar_collapsed != collapsed {
-                    view.edit_preferences(|settings| settings.sidebar_collapsed = collapsed, cx);
-                }
-            });
-        });
     }
 }
 
@@ -921,7 +910,7 @@ fn playback_and_wide_sidebar_preferences_survive_restart() {
 
 #[test]
 fn choices_validate_all_hik_themes_and_default_older_profiles() {
-    for theme in KNOWN_THEMES {
+    for theme in ThemeId::ALL.into_iter().chain(GLASS_THEMES) {
         let choices = Choices {
             theme: theme.id_str().into(),
             ..Default::default()

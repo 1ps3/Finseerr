@@ -276,6 +276,7 @@ impl Session {
         let card = HikInteractiveCard::new(format!("rail-ticket-{}", ticket.serial), px(width))
             .height(px(height))
             .radius(px(8.))
+            .border(false)
             .tint(CardTint::Off)
             .glow_accent(glow)
             .aria_label(format!("Latest ticket: {}", ticket.caption()))
@@ -298,11 +299,18 @@ impl Session {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(6.))
                 .debug_selector(|| "rail-ticket".into())
                 .child(hik_divider(t))
-                .child(hik_eyebrow("LATEST TICKET", t))
-                .child(card),
+                .child(
+                    HikDisclosure::section("rail-ticket-section", "Latest ticket")
+                        .open(self.rail_ticket_open.open)
+                        .on_toggle(cx.listener(|v, _, _, cx| {
+                            v.rail_ticket_open.toggle();
+                            cx.notify();
+                        }))
+                        .content(div().pt(px(6.)).child(card)),
+                ),
         )
     }
 
@@ -460,22 +468,20 @@ impl Session {
                 } else {
                     t.slider_accent
                 };
-                let mut card = HikInteractiveCard::new(
-                    format!("ticket-card-{}", ticket.serial),
-                    px(card_w),
-                )
-                .height(px(card_h))
-                .radius(px(10.))
-                .tint(CardTint::Off)
-                .glow_accent(glow)
-                .aria_label(ticket.caption())
-                .media(
-                    CardMedia::element(ticket.element(dir))
+                let mut card =
+                    HikInteractiveCard::new(format!("ticket-card-{}", ticket.serial), px(card_w))
                         .height(px(card_h))
-                        .inset(px(0.))
                         .radius(px(10.))
-                        .fade(0.),
-                );
+                        .tint(CardTint::Off)
+                        .glow_accent(glow)
+                        .aria_label(ticket.caption())
+                        .media(
+                            CardMedia::element(ticket.element(dir))
+                                .height(px(card_h))
+                                .inset(px(0.))
+                                .radius(px(10.))
+                                .fade(0.),
+                        );
                 if total_screenings > 1 && idx == 0 {
                     let badge_label = if open {
                         format!("{total_screenings}× · Hide")
@@ -514,7 +520,14 @@ impl Session {
             if batch.is_empty() {
                 break;
             }
-            rows = rows.child(div().w_full().flex().items_start().gap(px(gap)).children(batch));
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(gap))
+                    .children(batch),
+            );
         }
 
         root.child(rows)

@@ -610,8 +610,7 @@ fn local_file_vault_round_trip_permissions_and_symlink_safety() {
     assert!(vault.supported());
 
     let jf = VaultKey::new("server-a", "user-1").unwrap();
-    let seerr_payload =
-        r#"[{"address":"https://seerr.example.com","user_id":1,"username":"alex","sid":"sid-123"}]"#;
+    let seerr_payload = r#"[{"address":"https://seerr.example.com","user_id":1,"username":"alex","sid":"sid-123"}]"#;
 
     assert_eq!(vault.load_token(&jf).unwrap(), None);
     assert!(vault.save_token(&jf, "Alex", "not valid!").is_err());

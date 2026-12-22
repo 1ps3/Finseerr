@@ -196,13 +196,17 @@ impl Discovery {
         let controls = Controls::new(shell, cx);
         let local_controls = Controls::new(shell, cx);
         for (idx, (_, selector)) in controls.selectors.iter().enumerate() {
-            cx.subscribe_in(selector, window, move |v, _, event: &SelectChanged, w, cx| {
-                if idx == 0 && event.0.value != "tv" {
-                    v.discovery.controls.network = None;
-                }
-                v.schedule_filter_auto_apply(w, cx);
-                cx.notify();
-            })
+            cx.subscribe_in(
+                selector,
+                window,
+                move |v, _, event: &SelectChanged, w, cx| {
+                    if idx == 0 && event.0.value != "tv" {
+                        v.discovery.controls.network = None;
+                    }
+                    v.schedule_filter_auto_apply(w, cx);
+                    cx.notify();
+                },
+            )
             .detach();
         }
         for (_, selector) in &local_controls.selectors {
@@ -595,12 +599,8 @@ impl Session {
         let query = self.discovery.query.clone();
         let lanes = indices.len().min(4);
         for lane in 0..lanes {
-            let lane_indices: Vec<usize> = indices
-                .iter()
-                .copied()
-                .skip(lane)
-                .step_by(lanes)
-                .collect();
+            let lane_indices: Vec<usize> =
+                indices.iter().copied().skip(lane).step_by(lanes).collect();
             let query = query.clone();
             let accounts = accounts.clone();
             let client = client.clone();
@@ -727,6 +727,7 @@ impl Session {
                     .and_then(Entry::banner),
             );
         }
+        let now = std::time::Instant::now();
         for (i, row) in d.rows.iter().enumerate() {
             if !grid && i != index {
                 continue;
@@ -735,10 +736,15 @@ impl Session {
                 let range = d.result_range();
                 (range.start, range.len())
             } else {
-                (
-                    row.start.min(row.entries.len().saturating_sub(columns)),
-                    columns,
-                )
+                let base = row.start.min(row.entries.len().saturating_sub(columns));
+                let (lo, hi) = if let Some((r_lo, r_hi)) = d.deck.roll_span(i, now) {
+                    (r_lo.min(base), r_hi.max(base))
+                } else {
+                    (base, base)
+                };
+                let lo = lo.saturating_sub(1);
+                let end = (hi + columns + 2).min(row.entries.len());
+                (lo, end.saturating_sub(lo))
             };
             artwork.extend(
                 row.entries
@@ -749,17 +755,24 @@ impl Session {
             );
         }
         if !grid {
-            // Prepare the nearby artwork without decoding whole offscreen shelves.
+            // Prepare nearby shelves' banners and first visible posters so vertical
+            // transitions rise smoothly with decoded artwork already warm.
             for neighbor in [index.checked_add(1), index.checked_sub(1)]
                 .into_iter()
                 .flatten()
-                .filter(|i| *i < ROWS.len())
+                .filter(|i| *i < d.rows.len())
             {
                 artwork.extend(
                     d.hero_position(neighbor)
                         .and_then(|pos| d.entry(pos))
                         .and_then(Entry::banner),
                 );
+                if let Some(row) = d.rows.get(neighbor) {
+                    let base = row.start.min(row.entries.len().saturating_sub(columns));
+                    let lo = base.saturating_sub(1);
+                    let end = (base + columns + 1).min(row.entries.len());
+                    artwork.extend(row.entries[lo..end].iter().filter_map(Entry::poster));
+                }
             }
         }
         artwork.extend(
@@ -767,7 +780,7 @@ impl Session {
                 .and_then(|pos| d.entry(pos))
                 .and_then(Entry::poster),
         );
-        if d.images.len() > artwork.len() + columns + 5 {
+        if d.images.len() > artwork.len() + columns * 2 + 8 {
             let keep: HashSet<_> = artwork.iter().collect();
             d.images.retain(|key, image| {
                 if keep.contains(key) {
@@ -901,9 +914,19 @@ impl Session {
             let next = (self.discovery.deck.selection[index] as isize + delta)
                 .rem_euclid(n as isize) as usize;
             let (columns, _) = self.discovery.card_layout();
-            if next < row.start || next >= row.start + columns {
-                self.discovery.rows[index].start =
-                    (next / columns * columns).min(n.saturating_sub(columns));
+            let current_start = row.start.min(n.saturating_sub(columns));
+            if next < current_start || next >= current_start + columns {
+                let target = (next / columns * columns).min(n.saturating_sub(columns));
+                let reduced = HikUiState::snapshot(cx).reduced_motion
+                    || self.preferences.snapshot().instant_shelves;
+                self.discovery.deck.start_roll(
+                    index,
+                    current_start,
+                    target,
+                    std::time::Instant::now(),
+                    reduced,
+                );
+                self.discovery.rows[index].start = target;
             }
             self.preview_discovery((index, next), cx);
         }

@@ -424,7 +424,11 @@ impl AuthStore {
     pub(crate) fn commit_unsaved_connection(&mut self, server: &Server) -> Result<(), String> {
         let address = normalize_address(&server.address())?;
         let mut next = self.metadata.clone();
-        upsert_address(&mut next.addresses, address, server.server_name().to_owned());
+        upsert_address(
+            &mut next.addresses,
+            address,
+            server.server_name().to_owned(),
+        );
         next.accounts
             .retain(|entry| entry.account_id() != server.id);
         self.persist(&next)?;

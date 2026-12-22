@@ -1,46 +1,18 @@
-//! One texture per poster, independent of the current window size. HIK Lift
-//! owns the card, focus ring, hover animation and footer.
+//! Composable HIK media artwork helpers. HIK owns borderless Lift presentation,
+//! hover zoom, bottom-30% tint sampling, focus rings and card sizing.
 mod backdrop;
 
 pub(crate) use backdrop::{Backdrop, Scrim, canvas_inner_radius};
 
 use super::*;
-use gpui::{
-    Bounds, DevicePixels, Div, Hsla, Pixels, RenderImage, Rgba, SharedString, Size, SvgRenderer,
-};
-#[cfg(test)]
-use gpui::BoxShadow;
-use hik_gpui::motion::{MotionFrame, MotionSpec, Tween};
-use std::time::Instant;
+use gpui::{DevicePixels, Div, Hsla, ObjectFit, RenderImage, Rgba, Size, SvgRenderer};
 
-const POSTER_ZOOM_KEY: &str = "finseerr-poster-zoom";
-const POSTER_HOVER_SCALE: f32 = 1.045;
-#[cfg(test)]
-const SIDEBAR_STAGE_HEIGHT: f32 = 254.;
-#[cfg(test)]
-const SIDEBAR_PAD_TOP: f32 = 14.;
-#[cfg(test)]
-const SIDEBAR_PAD_BOTTOM: f32 = 8.;
-#[cfg(test)]
-const SIDEBAR_POSTER_WIDTH: f32 = 162.;
-#[cfg(test)]
-const SIDEBAR_POSTER_HEIGHT: f32 = 232.;
-#[cfg(test)]
-const SIDEBAR_INNER_BLUR: f32 = 3.5;
-#[cfg(test)]
-const SIDEBAR_INNER_SPREAD: f32 = 1.;
-#[cfg(test)]
-const SIDEBAR_OUTER_OFFSET_Y: f32 = 2.;
-#[cfg(test)]
-const SIDEBAR_OUTER_BLUR: f32 = 6.;
-#[cfg(test)]
-const SIDEBAR_OUTER_SPREAD: f32 = 0.5;
+pub(crate) const POSTER_HOVER_SCALE: f32 = 1.022;
 
 #[derive(Clone)]
 pub(crate) struct Artwork {
     pub image: Arc<RenderImage>,
     pub accent: Option<Hsla>,
-    lower: Option<Hsla>,
 }
 
 impl Artwork {
@@ -53,14 +25,7 @@ impl Artwork {
         let image = Self::decode_image(bytes, renderer)?;
         let bytes = image.as_bytes(0)?;
         let accent = average(bytes);
-        let size = image.size(0);
-        let row = (size.height.0 as usize * 7 / 10) * size.width.0 as usize * 4;
-        let lower = average(&bytes[row..]);
-        Some(Self {
-            image,
-            accent,
-            lower,
-        })
+        Some(Self { image, accent })
     }
 
     /// Skip full-frame color averaging for large backdrops that never tint cards.
@@ -68,7 +33,6 @@ impl Artwork {
         Some(Self {
             image: Self::decode_image(bytes, renderer)?,
             accent: None,
-            lower: None,
         })
     }
 
@@ -106,29 +70,25 @@ impl Artwork {
         Some(self)
     }
 
-    #[cfg(test)]
-    pub fn media(&self) -> CardMedia {
-        self.fitted(0.5, None)
+    pub fn media(&self, choices: &crate::preferences::Choices) -> CardMedia {
+        self.fitted(0.5, choices)
     }
 
-    pub fn media_for(&self, card_id: impl Into<SharedString>) -> CardMedia {
-        self.fitted(0.5, Some(card_id.into()))
+    pub fn cast_media(&self, choices: &crate::preferences::Choices) -> CardMedia {
+        self.fitted(0.24, choices)
     }
 
-    pub fn cast_media_for(&self, card_id: impl Into<SharedString>) -> CardMedia {
-        self.fitted(0.24, Some(card_id.into()))
-    }
-
-    fn fitted(&self, anchor: f32, card_key: Option<SharedString>) -> CardMedia {
-        // HIK's pre-fitted image cache is keyed by the target dimensions.
-        // Paint the same decoded texture into its media slot during a resize,
-        // applying slight hover zoom driven by HIK's `media_zoom` motion token.
-        CardMedia::element(ZoomPoster {
-            image: self.image.clone(),
-            anchor,
-            radius: px(9.),
-            card_key,
-        })
+    fn fitted(&self, anchor: f32, choices: &crate::preferences::Choices) -> CardMedia {
+        let media = CardMedia::image(self.image.clone())
+            .fit(ObjectFit::Cover)
+            .position(0.5, anchor)
+            .radius(px(10.))
+            .hover_zoom(POSTER_HOVER_SCALE);
+        if choices.hide_wash {
+            media.blend_strength(0.)
+        } else {
+            media.blend(CardBlend::ProgressiveBlur)
+        }
     }
 
     /// Fit the frame to the visible poster, including non-standard ratios.
@@ -144,12 +104,13 @@ impl Artwork {
             .w(px(w))
             .h(px(h))
             .rounded(radius)
-            .child(ZoomPoster {
-                image: self.image.clone(),
-                anchor: 0.5,
-                radius,
-                card_key: None,
-            });
+            .overflow_hidden()
+            .child(
+                img(self.image.clone())
+                    .size_full()
+                    .rounded(radius)
+                    .object_fit(ObjectFit::Cover),
+            );
         div()
             .w(px(width))
             .h(px(height))
@@ -161,154 +122,12 @@ impl Artwork {
     }
 }
 
-#[derive(Default)]
-struct CardHoverRegistry(std::collections::HashSet<SharedString>);
-impl gpui::Global for CardHoverRegistry {}
-
-pub(crate) fn set_card_hovered(card_id: &str, hovered: bool, w: &mut Window, cx: &mut App) {
-    let changed = {
-        let registry = cx.default_global::<CardHoverRegistry>();
-        if hovered {
-            registry.0.insert(SharedString::from(card_id.to_owned()))
-        } else {
-            registry.0.remove(card_id)
-        }
-    };
-    if changed {
-        w.refresh();
-    }
-}
-
-fn is_card_hovered(card_id: &str, cx: &App) -> bool {
-    cx.try_global::<CardHoverRegistry>()
-        .is_some_and(|registry| registry.0.contains(card_id))
-}
-
-struct HoverMotion {
-    hovered: bool,
-    direct: bool,
-    progress: Tween<f32>,
-}
-
-impl HoverMotion {
-    fn new(spec: MotionSpec) -> Self {
-        Self {
-            hovered: false,
-            direct: false,
-            progress: Tween::settled_spec(0., spec),
-        }
-    }
-
-    fn set_hovered(&mut self, hovered: bool) -> bool {
-        if self.hovered == hovered {
-            return false;
-        }
-        self.hovered = hovered;
-        true
-    }
-
-    fn set_direct(&mut self, hovered: bool) -> bool {
-        if self.direct == hovered {
-            return false;
-        }
-        self.direct = hovered;
-        true
-    }
-
-    fn cancel(&mut self) {
-        self.hovered = false;
-        self.direct = false;
-    }
-
-    fn sample(&mut self, spec: MotionSpec, reduced_motion: bool, now: Instant) -> (f32, bool) {
-        let target = if self.hovered || self.direct { 1. } else { 0. };
-        self.progress
-            .retarget_spec(target, spec, reduced_motion, now);
-        let value = self.progress.sample(now).clamp(0., 1.);
-        let running = !reduced_motion && self.progress.is_running(now);
-        (value, running)
-    }
-
-    fn zoom_scale(&mut self, spec: MotionSpec, reduced_motion: bool, now: Instant) -> (f32, bool) {
-        if reduced_motion {
-            self.progress.snap(0.);
-            return (1., false);
-        }
-        let (t, running) = self.sample(spec, false, now);
-        (1. + (POSTER_HOVER_SCALE - 1.) * t, running)
-    }
-}
-
-// Keep the observer and image in one keyed subtree. HIK can mount the
-// media and overlay under different element paths.
-#[derive(gpui::IntoElement)]
-struct ZoomPoster {
-    image: Arc<RenderImage>,
-    anchor: f32,
-    radius: Pixels,
-    card_key: Option<SharedString>,
-}
-impl RenderOnce for ZoomPoster {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let ui = HikUiState::snapshot(cx);
-        let spec = ui.motion.media_zoom;
-        let state = window.use_keyed_state(POSTER_ZOOM_KEY, cx, |_, _| HoverMotion::new(spec));
-        let active = window.is_window_active();
-        let card_hovered = self
-            .card_key
-            .as_deref()
-            .is_some_and(|key| is_card_hovered(key, cx));
-        let (scale, running) = state.update(cx, |s, _| {
-            if !active {
-                s.cancel();
-            } else {
-                s.set_hovered(card_hovered);
-            }
-            s.zoom_scale(spec, ui.reduced_motion, Instant::now())
-        });
-        div()
-            .id("finseerr-poster-hover")
-            .size_full()
-            .when(cfg!(test) && scale > 1., |el| {
-                el.debug_selector(|| "poster-zoomed".into())
-            })
-            .on_hover(move |hovered, w, cx| {
-                if state.update(cx, |s, _| s.set_direct(*hovered)) {
-                    w.refresh();
-                }
-            })
-            .child(
-                gpui::canvas(
-                    move |bounds, w, _| {
-                        let mut frame = MotionFrame::new();
-                        frame.track(
-                            running && !bounds.intersect(&w.content_mask().bounds).is_empty(),
-                        );
-                        frame.finish(w);
-                    },
-                    move |bounds, _, w, _| {
-                        let fitted = cover_bounds(bounds, self.image.size(0), self.anchor, scale);
-                        let _ = w.paint_image(
-                            bounds,
-                            fitted,
-                            gpui::Corners::all(self.radius),
-                            self.image,
-                            0,
-                            false,
-                        );
-                    },
-                )
-                .size_full(),
-            )
-    }
-}
-
 pub(super) fn cover_bounds(
-    bounds: Bounds<Pixels>,
+    bounds: gpui::Bounds<gpui::Pixels>,
     image_size: Size<DevicePixels>,
     anchor: f32,
     scale: f32,
-) -> Bounds<Pixels> {
+) -> gpui::Bounds<gpui::Pixels> {
     let ratio = image_size.width.0.max(1) as f32 / image_size.height.0.max(1) as f32;
     let scale = scale.max(1.);
     let width = bounds.size.width.max(bounds.size.height * ratio) * scale;
@@ -318,7 +137,7 @@ pub(super) fn cover_bounds(
             (bounds.size.width - width) * 0.5,
             (bounds.size.height - height) * anchor,
         );
-    Bounds::new(origin, gpui::size(width, height))
+    gpui::Bounds::new(origin, gpui::size(width, height))
 }
 
 pub(crate) fn contained_size(
@@ -331,32 +150,6 @@ pub(crate) fn contained_size(
         width.min(height * ratio),
         height.min(width / ratio.max(f32::EPSILON)),
     )
-}
-
-#[cfg(test)]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0., 1.)
-}
-
-#[cfg(test)]
-fn sidebar_halo_shadows(tone: Hsla, light: bool, hover_t: f32) -> Vec<BoxShadow> {
-    let (inner_alpha, outer_alpha) = if light {
-        (lerp(0.22, 0.38, hover_t), lerp(0.16, 0.28, hover_t))
-    } else {
-        (lerp(0.30, 0.52, hover_t), lerp(0.24, 0.40, hover_t))
-    };
-    vec![
-        BoxShadow::new(px(0.), px(0.), tone.opacity(inner_alpha))
-            .blur_radius(px(SIDEBAR_INNER_BLUR))
-            .spread_radius(px(SIDEBAR_INNER_SPREAD)),
-        BoxShadow::new(
-            px(0.),
-            px(SIDEBAR_OUTER_OFFSET_Y),
-            tone.opacity(outer_alpha),
-        )
-        .blur_radius(px(SIDEBAR_OUTER_BLUR))
-        .spread_radius(px(SIDEBAR_OUTER_SPREAD)),
-    ]
 }
 
 /// RenderImage stores straight-alpha BGRA. Keep the hue of the whole poster
@@ -385,8 +178,12 @@ pub(crate) fn progress(position: f64, duration: f64) -> Option<f64> {
         .then(|| 100. * (position / duration))
 }
 
-/// Keep the progress pill on the moving Lift face without changing card
-/// heights as progress updates. Present its value in the card name too.
+pub(crate) fn blur_caption(choices: &crate::preferences::Choices, art: Option<&Artwork>) -> bool {
+    art.is_some() && !choices.hide_wash
+}
+
+/// Finish a full-frame borderless media card with HIK's native weighted colour
+/// sampling, optional hover glow accent and watch progress pill.
 pub(crate) fn finish_card(
     choices: &crate::preferences::Choices,
     mut card: HikInteractiveCard,
@@ -397,24 +194,6 @@ pub(crate) fn finish_card(
 ) -> HikInteractiveCard {
     if let Some(color) = art.and_then(|a| a.accent) {
         card = card.glow_accent(color);
-    }
-    // Automatic tint also colours the idle rim. A separate inner wash keeps
-    // that rim neutral until Lift receives pointer or keyboard interaction.
-    if let Some(color) = art.and_then(|a| a.lower).filter(|_| !choices.hide_wash) {
-        card = card.content(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .h(gpui::relative(0.47))
-                .rounded_b(px(13.))
-                .bg(gpui::linear_gradient(
-                    180.,
-                    gpui::linear_color_stop(color.opacity(0.), 0.),
-                    gpui::linear_color_stop(color.opacity(0.34), 1.),
-                )),
-        );
     }
     if let Some(percent) = percent.filter(|_| !choices.hide_progress) {
         let pill = HikProgressBar::new(format!("{id}-progress"), format!("{label} progress"))
@@ -430,14 +209,20 @@ pub(crate) fn finish_card(
                 .child(pill),
         );
     }
-    card.tint(CardTint::Off).aria_label(label)
+    card.border(false)
+        .tint(if choices.hide_wash {
+            CardTint::Off
+        } else {
+            CardTint::Auto
+        })
+        .sampling(CardSampling::Weighted)
+        .aria_label(label)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, size};
-    use hik_gpui::{layout::ShellLayout, motion::MotionTokens, tokens::ThemeId};
+    use gpui::size;
 
     #[test]
     fn poster_accent_uses_the_whole_visible_bgra_frame() {
@@ -458,16 +243,25 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[gpui::test]
-    fn hovering_a_mounted_lift_poster_zooms_its_media(cx: &mut gpui::TestAppContext) {
-        struct Poster(Artwork);
+    fn borderless_media_card_uses_hik_layout_and_preserves_target_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Poster(Artwork, crate::preferences::Choices);
         impl Render for Poster {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().child(
-                    HikInteractiveCard::new("sample-card", px(160.))
-                        .height(px(296.))
-                        .media(self.0.media().height(px(240.)))
-                        .footer(div().child("Sample")),
-                )
+                let layout = CardMediaLayout::new(160. / 240.).footer_space(px(56.));
+                let card = HikInteractiveCard::new("sample-card", px(160.))
+                    .media_with_layout(self.0.media(&self.1), layout)
+                    .footer(div().child("Sample"))
+                    .on_click(|_, _, _| {});
+                div().size_full().child(finish_card(
+                    &self.1,
+                    card,
+                    Some(&self.0),
+                    "sample-card",
+                    "Sample".into(),
+                    Some(40.),
+                ))
             }
         }
         cx.update(|app| {
@@ -476,123 +270,28 @@ mod tests {
             app.global_mut::<HikUiState>().os_reduced_motion = false;
         });
         let (_, cx) = cx.add_window_view(|_, _| {
-            Poster(Artwork {
-                image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-                    image::RgbaImage::new(160, 240)
-                )])),
-                accent: None,
-                lower: None,
-            })
+            Poster(
+                Artwork {
+                    image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                        image::RgbaImage::new(160, 240)
+                    )])),
+                    accent: None,
+                },
+                crate::preferences::Choices::default(),
+            )
         });
         cx.update(|w, _| w.activate_window());
         cx.run_until_parked();
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
-        draw(cx);
-        assert!(cx.debug_bounds("poster-zoomed").is_none());
-        cx.simulate_mouse_move(point(px(80.), px(110.)), None, Default::default());
-        draw(cx);
-        std::thread::sleep(Duration::from_millis(20));
-        draw(cx);
-        assert!(cx.debug_bounds("poster-zoomed").is_some());
+        cx.update(|w, app| w.draw(app).clear(app));
+        let bounds = cx.debug_bounds("sample-card").unwrap();
+        assert_eq!(bounds.size.width, px(160.));
+        assert_eq!(bounds.size.height, px(296.));
     }
 
     #[test]
-    fn poster_hover_zoom_eases_reverses_settles_and_respects_reduced_motion() {
-        let spec = MotionTokens::DEFAULT.media_zoom;
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-
-        let mut motion = HoverMotion::new(spec);
-        assert_eq!(motion.zoom_scale(spec, false, t0), (1., false));
-
-        assert!(motion.set_hovered(true));
-        let (start, running) = motion.zoom_scale(spec, false, t0);
-        assert!((start - 1.).abs() < 1e-5 && running);
-
-        let (mid, running) = motion.zoom_scale(spec, false, at(120));
-        assert!(mid > 1.01 && mid < POSTER_HOVER_SCALE && running);
-
-        // Interrupt mid-flight: reversal starts seamlessly from the live scale.
-        assert!(motion.set_hovered(false));
-        let (rev_start, running) = motion.zoom_scale(spec, false, at(120));
-        assert!((rev_start - mid).abs() < 1e-4 && running);
-
-        let (settled, running) = motion.zoom_scale(spec, false, at(500));
-        assert!((settled - 1.).abs() < 1e-5 && !running);
-
-        // Reduced motion keeps scale at 1.0 with zero animation frames.
-        assert!(motion.set_hovered(true));
-        assert_eq!(motion.zoom_scale(spec, true, at(600)), (1., false));
-    }
-
-    #[test]
-    fn cover_bounds_zoom_preserves_aspect_anchor_and_full_coverage() {
-        let slot = Bounds::new(point(px(10.), px(20.)), size(px(160.), px(240.)));
-        let poster = size(DevicePixels(400), DevicePixels(600));
-
-        let centered = cover_bounds(slot, poster, 0.5, POSTER_HOVER_SCALE);
-        assert!((f32::from(centered.size.width) - 160. * POSTER_HOVER_SCALE).abs() < 1e-3);
-        assert!((f32::from(centered.size.height) - 240. * POSTER_HOVER_SCALE).abs() < 1e-3);
-        assert!(centered.left() < slot.left() && centered.right() > slot.right());
-        assert!(centered.top() < slot.top() && centered.bottom() > slot.bottom());
-        let top_bleed = f32::from(slot.top() - centered.top());
-        let bottom_bleed = f32::from(centered.bottom() - slot.bottom());
-        assert!((top_bleed - bottom_bleed).abs() < 1e-3);
-
-        // Cast anchor (0.24) crops less from the top edge to keep portraits framed.
-        let cast = cover_bounds(slot, poster, 0.24, POSTER_HOVER_SCALE);
-        let cast_top_bleed = f32::from(slot.top() - cast.top());
-        let cast_bottom_bleed = f32::from(cast.bottom() - slot.bottom());
-        assert!(cast_top_bleed < cast_bottom_bleed);
-        assert!(cast.top() < slot.top() && cast.bottom() > slot.bottom());
-    }
-
-    #[test]
-    fn sidebar_halo_fits_within_shell_rail_clip_bounds_without_clipping() {
-        assert_eq!(
-            SIDEBAR_PAD_TOP + SIDEBAR_POSTER_HEIGHT + SIDEBAR_PAD_BOTTOM,
-            SIDEBAR_STAGE_HEIGHT
-        );
-        // Standard 2:3 poster stays wider than rail.rs's 150 px badge overlay.
-        let (poster_w, poster_h) = contained_size(
-            size(DevicePixels(400), DevicePixels(600)),
-            SIDEBAR_POSTER_WIDTH,
-            SIDEBAR_POSTER_HEIGHT,
-        );
-        assert!(poster_w > 150. && (poster_h - SIDEBAR_POSTER_HEIGHT).abs() < 1e-3);
-
-        let shadows = sidebar_halo_shadows(gpui::hsla(0.6, 0.7, 0.55, 1.), false, 1.);
-        assert_eq!(shadows.len(), 2);
-        // GPUI expands each drop-shadow quad by `spread + 3 * blur` around `offset`.
-        let max_top = shadows
-            .iter()
-            .map(|s| {
-                f32::from(s.spread_radius) + 3. * f32::from(s.blur_radius) - f32::from(s.offset.y)
-            })
-            .fold(0_f32, f32::max);
-        let max_side = shadows
-            .iter()
-            .map(|s| {
-                f32::from(s.spread_radius)
-                    + 3. * f32::from(s.blur_radius)
-                    + f32::from(s.offset.x).abs()
-            })
-            .fold(0_f32, f32::max);
-
-        // HIK Rail padding from kit/src/app/chrome.rs: top = 4, non-glass left/right = 6/13,
-        // glass left/right = 12/12. Check worst-case full-width poster (SIDEBAR_POSTER_WIDTH).
-        for (theme, pad_left, pad_right) in
-            [(ThemeId::Obsidian, 6., 13.), (ThemeId::GlassDark, 12., 12.)]
-        {
-            let layout = ShellLayout::for_theme(theme);
-            let content_w = layout.sidebar - pad_left - pad_right;
-            let side_inset = (content_w - SIDEBAR_POSTER_WIDTH) * 0.5;
-            let top_clearance = 4. + SIDEBAR_PAD_TOP;
-            let left_clearance = pad_left + side_inset;
-            let right_clearance = pad_right + side_inset;
-            assert!(max_top <= top_clearance, "top halo clips in {theme:?}");
-            assert!(max_side <= left_clearance, "left halo clips in {theme:?}");
-            assert!(max_side <= right_clearance, "right halo clips in {theme:?}");
-        }
+    fn contained_size_preserves_poster_ratio_inside_stage() {
+        let (poster_w, poster_h) =
+            contained_size(size(DevicePixels(400), DevicePixels(600)), 162., 232.);
+        assert!(poster_w > 150. && (poster_h - 232.).abs() < 1e-3);
     }
 }

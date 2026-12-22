@@ -143,7 +143,9 @@ impl Tv {
     }
 
     pub(crate) fn is_loading_series(&self) -> bool {
-        self.active.as_ref().is_some_and(|scene| scene.loading_series)
+        self.active
+            .as_ref()
+            .is_some_and(|scene| scene.loading_series)
     }
 
     /// True when a series browser session is currently open (including while

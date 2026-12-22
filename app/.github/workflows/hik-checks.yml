@@ -1,0 +1,70 @@
+name: HIK product checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  elements:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -B scripts/hik/elements.py .
+
+  interactions:
+    needs: elements
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Check kit provenance
+        env:
+          SOURCE_REV: "d0716a0b88526f52e1c6191db460955f5f035cff"
+          PREPARED_KIT: ${{ vars.HIK_KIT_REPOSITORY }}
+          PREPARED_REV: ${{ vars.HIK_KIT_REV }}
+        run: |
+          if [[ -n "$PREPARED_KIT" ]]; then
+            [[ "$PREPARED_REV" =~ ^[0-9a-f]{40}$ ]] || { echo "Pin HIK_KIT_REV to the prepared kit commit."; exit 1; }
+          elif [[ -z "$SOURCE_REV" ]]; then
+            echo "No clean HIK revision. Supply the reviewed prepared tree via HIK_KIT_REPOSITORY and HIK_KIT_REV."
+            exit 1
+          fi
+      - name: Get the pinned framework or an approved prepared kit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ vars.HIK_KIT_REPOSITORY || '1ps3/HIK' }}
+          ref: ${{ vars.HIK_KIT_REPOSITORY && vars.HIK_KIT_REV || 'd0716a0b88526f52e1c6191db460955f5f035cff' }}
+          path: dependency
+          persist-credentials: false
+      - name: Prepare test workspace
+        env:
+          PREPARED_KIT: ${{ vars.HIK_KIT_REPOSITORY }}
+        run: |
+          if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+          python -B app/scripts/hik/ci_kit.py dependency
+      - name: Check the app against the packaged scanner when supplied
+        run: |
+          if [[ -f test/kit/scripts/hik/elements.py ]]; then
+            python -B test/kit/scripts/hik/elements.py test/app
+          fi
+      - name: Run locked product interactions
+        working-directory: test/app
+        run: |
+          cargo fmt --check
+          cargo test --locked -- --list | grep ': test$'
+          cargo test --locked

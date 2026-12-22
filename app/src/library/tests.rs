@@ -1510,3 +1510,65 @@ fn library_kind_filter_and_spoiler_free_continue_watching_preserve_context(
         assert_eq!(v.library.series_title_for(0, &ep), Some("Severance"));
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_section_disclosure_and_continue_rows_toggle_and_open_sources(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(gpui::size(px(1380.), px(960.)));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.go(PageId::Library, cx);
+            let mut films = page_of("film", 0, 2, "one");
+            films[1].resume = 120.;
+            films[1].duration = 240.;
+            v.library.titles = films
+                .into_iter()
+                .map(|m| Title {
+                    copies: vec![(0, m)],
+                })
+                .collect();
+            v.library.continuing = vec![(1, 0)];
+            v.ensure_continue_focus(cx);
+        });
+    });
+    draw(cx);
+    let row_id = "continue-0-1-0";
+    assert!(cx.debug_bounds("rail-continuing-section").is_some());
+    assert!(cx.debug_bounds(row_id).is_some());
+
+    // Collapsing the HIK section disclosure hides the HikSidebarItem rows.
+    let toggle = cx.debug_bounds("rail-continuing-section").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds(row_id).is_none());
+
+    // Expanding restores the row, and clicking it opens the source picker overlay.
+    let toggle = cx.debug_bounds("rail-continuing-section").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    draw(cx);
+    let row = cx.debug_bounds(row_id).unwrap().center();
+    cx.simulate_click(row, Default::default());
+    draw(cx);
+    assert!(view.read_with(cx, |v, cx| v.shell.overlays().has_modal(cx)));
+
+    // Dismiss modal and verify wide sidebar toggle persists via ShellHost::sidebar_preference_changed.
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(!view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed));
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Sidebar, w, cx));
+        });
+    });
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed));
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Sidebar, w, cx));
+        });
+    });
+    draw(cx);
+    assert!(!view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed));
+}

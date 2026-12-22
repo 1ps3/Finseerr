@@ -276,21 +276,25 @@ impl Session {
     ) -> Div {
         let d = &self.discovery;
         let c = &e.item.credit;
+        let choices = self.preferences.snapshot();
         let height = (width * 1.43).round();
+        let media_layout = CardMediaLayout::new(width / height).footer_space(px(56.));
         let id = format!("discover-{}-{}", pos.0, pos.1);
         let poster = d.artwork(e.poster());
+        let blurred = artwork::blur_caption(&choices, poster);
         let media = match poster {
-            Some(p) => p.media_for(id.clone()),
+            Some(p) => p.media(&choices),
             None => CardMedia::element(
                 div()
                     .size_full()
-                    .rounded_t(px(9.))
+                    .rounded_t(px(10.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(t.bg_well)
                     .child(logo::mark(42.)),
-            ),
+            )
+            .blend_strength(0.),
         };
         let (metadata, _) = meta(self, e);
         let subtitle_left = if e.item.person {
@@ -298,19 +302,31 @@ impl Session {
         } else {
             c.date.get(..4).unwrap_or("").to_owned()
         };
-        let score = (!e.item.person).then(|| {
-            self.rating_badge(
-                (!c.tv).then_some(c.tmdb),
-                e.owned.as_ref().map(|(_, m)| m.as_ref()),
-                c.score,
-            )
-        }).flatten();
+        let score = (!e.item.person)
+            .then(|| {
+                self.rating_badge(
+                    (!c.tv).then_some(c.tmdb),
+                    e.owned.as_ref().map(|(_, m)| m.as_ref()),
+                    c.score,
+                )
+            })
+            .flatten();
         let tag = if e.item.person {
             "ACTOR"
         } else if c.tv {
             "TV"
         } else {
             "MOVIE"
+        };
+        let title_color = if blurred {
+            gpui::white()
+        } else {
+            t.text_primary
+        };
+        let meta_color = if blurred {
+            gpui::white().opacity(0.84)
+        } else {
+            t.text_secondary
         };
         let footer = div()
             .w_full()
@@ -321,6 +337,7 @@ impl Session {
             .child(
                 div()
                     .truncate()
+                    .text_color(title_color)
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -335,22 +352,21 @@ impl Session {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .line_height(px(16.))
-                    .text_color(t.text_secondary)
+                    .text_color(meta_color)
                     .child(div().min_w_0().truncate().child(subtitle_left))
                     .children(score.map(|score| {
                         div()
                             .flex_none()
-                            .child(ratings::score_text(score, t.id.is_light()))
+                            .child(ratings::score_text(score, !blurred && t.id.is_light()))
                     })),
             );
         let card = HikInteractiveCard::new(id.clone(), px(width))
-            .height(px(height + 56.))
-            .media(media.height(px(height)))
+            .media_with_layout(media, media_layout)
             .top_right_badge(crate::library::rail::media_tag(tag))
             .footer(footer)
             .on_click(cx.listener(move |v, _, w, cx| v.select_discovery_card(pos, w, cx)));
         let mut card = artwork::finish_card(
-            &self.preferences.snapshot(),
+            &choices,
             card,
             poster,
             &id,
@@ -372,13 +388,11 @@ impl Session {
         {
             card = card.top_left_badge(crate::availability::badge(&label));
         }
-        let hover_id = id.clone();
         div().child(
             div()
                 .id(format!("hover-{id}"))
                 .debug_selector(move || format!("poster-{}-{}", pos.0, pos.1))
-                .on_hover(cx.listener(move |v, hovered: &bool, w, cx| {
-                    artwork::set_card_hovered(&hover_id, *hovered, w, cx);
+                .on_hover(cx.listener(move |v, hovered: &bool, _w, cx| {
                     if v.discovery.showdown.is_some() {
                         if *hovered {
                             v.preview_contender(pos, cx);
@@ -391,16 +405,16 @@ impl Session {
         )
     }
 
-    pub(super) fn discovery_row(
+    pub(super) fn discovery_header(
         &self,
         index: usize,
         row: &Shelf,
-        t: &HikTheme,
+        title_opacity: f32,
         cx: &Context<Self>,
     ) -> Div {
         let d = &self.discovery;
         let count = row.entries.len();
-        let (columns, width) = d.card_layout();
+        let (columns, _) = d.card_layout();
         let start = row.start.min(count.saturating_sub(columns));
         let mut title = div()
             .w_full()
@@ -413,6 +427,7 @@ impl Session {
                     .min_w_0()
                     .flex_1()
                     .truncate()
+                    .opacity(title_opacity)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(19.))
                     .line_height(px(26.))
@@ -441,55 +456,114 @@ impl Session {
                         .small(true)
                         .disabled(disabled)
                         .on_click(cx.listener(move |v, _, w, cx| {
-                            let near_end = if let Some(row) = v.discovery.rows.get_mut(index) {
-                                row.start = next;
-                                row.more && next + columns >= row.entries.len()
-                            } else {
-                                false
-                            };
-                            v.preview_discovery((index, next), cx);
-                            if near_end {
-                                v.more_results(w, cx);
-                            }
-                            cx.notify();
+                            v.roll_shelf_to(index, next, true, w, cx);
                         })),
                 );
             }
             title = title.child(arrows);
         }
-        let mut section = div().flex().flex_col().gap(px(11.)).w_full().child(title);
+        title
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn discovery_strip(
+        &self,
+        index: usize,
+        row: &Shelf,
+        visual_pos: f32,
+        h_nudge: f32,
+        show_edge_fades: bool,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let d = &self.discovery;
+        let inset = d.deck_inset();
+        let count = row.entries.len();
         if d.loading.contains(&index) {
-            return section.child(browse::loading_bar(
+            return div().w_full().px(px(inset)).child(browse::loading_bar(
                 format!("fetch-row-{index}"),
                 "Loading titles",
                 t,
             ));
         }
         if let Some(note) = &row.note {
-            section = section.child(
-                div()
-                    .text_color(t.text_secondary)
-                    .text_size(px(13.))
-                    .child(note.clone()),
-            );
+            return div()
+                .w_full()
+                .px(px(inset))
+                .text_color(t.text_secondary)
+                .text_size(px(13.))
+                .child(note.clone());
         }
-        if count == 0 && row.note.is_none() {
-            section = section.child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(t.text_secondary)
-                    .child("No titles available."),
-            );
+        if count == 0 {
+            return div()
+                .w_full()
+                .px(px(inset))
+                .text_size(px(13.))
+                .text_color(t.text_secondary)
+                .child("No titles available.");
         }
-        let cards = div().w_full().flex().gap(px(14.)).children(
-            row.entries
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(columns)
-                .map(|(i, e)| self.discovery_card((index, i), e, width, t, cx)),
-        );
-        section.child(cards)
+        let (columns, width) = d.card_layout();
+        let stride = width + deck::CARD_GAP;
+        let card_h = (width * 1.43).round() + 56.;
+        let max_start = count.saturating_sub(columns);
+        let pos = visual_pos.clamp(0., max_start as f32);
+        let origin_x = d.shelf_strip_origin(pos, count, row.more) + h_nudge;
+
+        // Mount only cards overlapping the viewport plus 1 neighbor on each side
+        // so peeking edges are always present and roll smoothly across the canvas.
+        let lo = ((-origin_x / stride).floor() as isize - 1).clamp(0, count as isize - 1) as usize;
+        let hi = (((d.width - origin_x) / stride).ceil() as isize + 1)
+            .clamp(lo as isize, count as isize - 1) as usize;
+        let slice_left = origin_x + lo as f32 * stride;
+
+        let cards = div()
+            .absolute()
+            .top_0()
+            .left(px(slice_left))
+            .flex()
+            .gap(px(deck::CARD_GAP))
+            .children(
+                row.entries[lo..=hi]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, e)| self.discovery_card((index, lo + offset), e, width, t, cx)),
+            );
+
+        let mut track = div().relative().w_full().h(px(card_h)).child(cards);
+        if show_edge_fades && count > columns {
+            let fade_w = (d.deck_peek() + 18.).max(26.);
+            if pos > 0.01 {
+                track = track.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(fade_w))
+                        .bg(gpui::linear_gradient(
+                            90.,
+                            gpui::linear_color_stop(gpui::black().opacity(0.62), 0.0),
+                            gpui::linear_color_stop(gpui::black().opacity(0.0), 1.0),
+                        )),
+                );
+            }
+            if pos < max_start as f32 - 0.01 {
+                track = track.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(fade_w))
+                        .bg(gpui::linear_gradient(
+                            270.,
+                            gpui::linear_color_stop(gpui::black().opacity(0.62), 0.0),
+                            gpui::linear_color_stop(gpui::black().opacity(0.0), 1.0),
+                        )),
+                );
+            }
+        }
+        track
     }
     pub fn discovery_body(&self, t: &HikTheme, w: &Window, cx: &Context<Self>) -> Div {
         let d = &self.discovery;
@@ -538,7 +612,6 @@ impl Session {
         cx: &Context<Self>,
     ) -> ShellContent<'static> {
         let content = ShellContent::new(self.discovery_body(t, w, cx));
-        self.remember_sidebar(w, cx);
         content.sidebar(self.discovery_sidebar(t, cx))
     }
     pub(crate) fn discovery_sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> Div {
@@ -566,7 +639,9 @@ impl Session {
             } else {
                 "MOVIE"
             }),
-            score: (!e.item.person).then(|| self.rating_badge(d.rating_id(), movie, c.score)).flatten(),
+            score: (!e.item.person)
+                .then(|| self.rating_badge(d.rating_id(), movie, c.score))
+                .flatten(),
             status: (!e.item.person).then(|| badge(e)).flatten(),
             action: self.discovery_action(pos, e, "discovery-action", cx),
             synopsis: &c.overview,

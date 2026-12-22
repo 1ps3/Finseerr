@@ -511,3 +511,93 @@ fn blocked_youtube_allows_late_alternatives_without_expanding_normal_budget() {
         assert_eq!(worker.join().unwrap().len(), 3 + tried);
     }
 }
+
+#[test]
+fn select_scans_multiple_discover_pages_to_fill_requested_trailer_count() {
+    // Pin deterministic order within 2-item pages via RECENT so the mock server's
+    // sequential replies match cinema_movie(tmdb)'s id validation.
+    RECENT.lock().unwrap().push_front((100, vec![102, 104]));
+    let mut replies = vec![
+        (200, "", json!({"initialized":true})),
+        (
+            200,
+            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
+            json!({"id":1}),
+        ),
+        (200, "", json!({"id":1})),
+        (200, "", meta(100, "2024-02-15")),
+    ];
+    let pages: &[(u32, &[u64])] = &[(1, &[101, 102]), (2, &[103, 104]), (3, &[105])];
+    for &(page_num, ids) in pages {
+        let items: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"id": id, "title": format!("Film {id}")}))
+            .collect();
+        replies.push((
+            200,
+            "",
+            json!({"page": page_num, "totalPages": 3, "results": items}),
+        ));
+        for &id in ids {
+            let mut info = meta(id, "2024-03-20");
+            info["relatedVideos"][0]["key"] = json!(format!("{id:011}"));
+            replies.push((200, "", info));
+        }
+    }
+    let (address, worker) = crate::seerr::tests::mock(replies);
+    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+    let mut clips = vec![];
+    select(
+        &seerr,
+        100,
+        "AU",
+        5,
+        &AtomicBool::new(false),
+        |_screen, film| Some(((3, 1080), Trailer::fixture(&film.title))),
+        &mut |clip| clips.push(clip),
+    )
+    .unwrap();
+    assert_eq!(clips.len(), 5);
+    let calls = worker.join().unwrap();
+    let discover_calls: Vec<_> = calls
+        .iter()
+        .filter(|(req, _)| req.contains("/discover/movies?"))
+        .collect();
+    assert_eq!(discover_calls.len(), 3);
+}
+
+#[test]
+fn movie_trailer_cancels_cleanly_and_rejects_blank_title() {
+    let sources = Sources {
+        servers: vec![],
+        diagnostics: Default::default(),
+    };
+    let cancel = AtomicBool::new(true);
+    let mut emitted = 0;
+    movie_trailer(
+        None,
+        Some(603),
+        "The Matrix",
+        Some(1999),
+        "AU",
+        &cancel,
+        &sources,
+        &mut |_| emitted += 1,
+    )
+    .unwrap();
+    assert_eq!(emitted, 0);
+
+    let active = AtomicBool::new(false);
+    let err = movie_trailer(
+        None,
+        None,
+        "   ",
+        None,
+        "AU",
+        &active,
+        &sources,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(err.contains("No trailer details"));
+}

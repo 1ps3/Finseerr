@@ -112,6 +112,8 @@ struct Session {
     tools: preferences::Tools,
     alerts: notifications::Alerts,
     rail_presence: FocusHandle,
+    rail_ticket_open: DisclosureState,
+    rail_continuing_open: DisclosureState,
     page: PageId,
     history: history::History,
     error: Option<String>,
@@ -157,6 +159,17 @@ impl ShellHost for Session {
             cx,
         );
     }
+
+    fn sidebar_preference_changed(
+        &mut self,
+        collapsed: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.snapshot().sidebar_collapsed != collapsed {
+            self.edit_preferences(|settings| settings.sidebar_collapsed = collapsed, cx);
+        }
+    }
 }
 
 impl Session {
@@ -170,7 +183,11 @@ impl Session {
         preferences: preferences::Store,
         cx: &mut Context<Self>,
     ) -> Self {
-        HikUiState::set_theme(cx, preferences.snapshot().resolved_theme());
+        let initial = preferences.snapshot();
+        HikUiState::set_theme(cx, initial.resolved_theme());
+        if let Some(custom) = initial.custom_theme {
+            HikUiState::set_custom_theme(cx, custom);
+        }
         let shell = HikAppShell::new(window, cx)
             .app_icon(TitleBarIcon::svg(logo::ART))
             .compact(COMPACT_SIZE)
@@ -351,6 +368,8 @@ impl Session {
             alerts: notifications::Alerts::new(cx),
             preferences,
             rail_presence: cx.focus_handle(),
+            rail_ticket_open: DisclosureState { open: true },
+            rail_continuing_open: DisclosureState { open: true },
             page: PageId::Connect,
             history: Default::default(),
             form,
@@ -682,7 +701,7 @@ impl Render for Session {
             // to the preserved browsing page.
             let content = ShellContent::new(self.player_screen(window, cx));
             if self.watch.engine.is_some() || self.watch.image.is_some() {
-                content.compact_action(self.compact_aspect_button(cx))
+                content.compact_item(self.compact_aspect_item(cx))
             } else {
                 content
             }
@@ -708,16 +727,12 @@ impl Render for Session {
                 PageId::Discovery => self
                     .discovery_screen(&t, window, cx)
                     .navigation(&self.discovery.nav),
-                PageId::Series => {
-                    self.remember_sidebar(window, cx);
-                    ShellContent::new(self.series_screen(window, cx))
-                        .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
-                        .navigation(&self.discovery.nav)
-                }
+                PageId::Series => ShellContent::new(self.series_screen(window, cx))
+                    .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
+                    .navigation(&self.discovery.nav),
                 PageId::Details => {
                     let content = ShellContent::new(self.details_screen(&t, window, cx))
                         .navigation(&self.discovery.nav);
-                    self.remember_sidebar(window, cx);
                     if self.browsing_discovery(cx) {
                         content.sidebar(self.discovery_sidebar(&t, cx))
                     } else {

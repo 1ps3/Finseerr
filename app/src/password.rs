@@ -402,16 +402,6 @@ impl Render for PasswordField {
             .rounded(px(if t.id.is_glass() { 10. } else { 8. }))
             .border_1()
             .border_color(if focused { t.slider_accent } else { t.border })
-            .on_key_down(cx.listener(|s, event: &gpui::KeyDownEvent, w, cx| {
-                if s.eye.is_focused(w) && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    w.prevent_default();
-                    cx.stop_propagation();
-                    if !event.is_held {
-                        s.toggle(w, cx);
-                    }
-                }
-            }))
             .child(input)
             .child(
                 HikButton::new(format!("{}-visibility", self.id), label)

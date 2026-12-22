@@ -171,18 +171,17 @@ impl Session {
             .child(measure);
         for (line, chunk) in row.entries[visible.clone()].chunks(cols).enumerate() {
             let r = start + line;
-            grid =
-                grid.child(
-                    div()
-                        .absolute()
-                        .top(px(r as f32 * stride))
-                        .left_0()
-                        .flex()
-                        .gap(px(14.))
-                        .children(chunk.iter().enumerate().map(|(col, e)| {
-                            self.discovery_card((row_index, r * cols + col), e, width, t, cx)
-                        })),
-                );
+            grid = grid.child(
+                div()
+                    .absolute()
+                    .top(px(r as f32 * stride))
+                    .left_0()
+                    .flex()
+                    .gap(px(14.))
+                    .children(chunk.iter().enumerate().map(|(col, e)| {
+                        self.discovery_card((row_index, r * cols + col), e, width, t, cx)
+                    })),
+            );
         }
         body = body.child(grid);
         if let Some(error) = &d.results.error {

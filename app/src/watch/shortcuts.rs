@@ -530,9 +530,7 @@ impl Session {
             }
             (target_id, label, already_only)
         };
-        if !already_only
-            && let Some(engine) = self.watch.active_engine()
-        {
+        if !already_only && let Some(engine) = self.watch.active_engine() {
             engine.select_audio(target_id);
         }
         let message = if already_only {

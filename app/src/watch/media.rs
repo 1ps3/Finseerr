@@ -77,11 +77,36 @@ impl QualityTier {
         match self {
             Self::Auto => (jellyfin::QualityMode::Auto, None, None, false),
             Self::Original => (jellyfin::QualityMode::Original, None, None, false),
-            Self::K4_40 => (jellyfin::QualityMode::Auto, Some(40_000_000), Some(2160), true),
-            Self::P1080_20 => (jellyfin::QualityMode::Auto, Some(20_000_000), Some(1080), true),
-            Self::P1080_10 => (jellyfin::QualityMode::Auto, Some(10_000_000), Some(1080), true),
-            Self::P720_4 => (jellyfin::QualityMode::Auto, Some(4_000_000), Some(720), true),
-            Self::P480_1_5 => (jellyfin::QualityMode::Auto, Some(1_500_000), Some(480), true),
+            Self::K4_40 => (
+                jellyfin::QualityMode::Auto,
+                Some(40_000_000),
+                Some(2160),
+                true,
+            ),
+            Self::P1080_20 => (
+                jellyfin::QualityMode::Auto,
+                Some(20_000_000),
+                Some(1080),
+                true,
+            ),
+            Self::P1080_10 => (
+                jellyfin::QualityMode::Auto,
+                Some(10_000_000),
+                Some(1080),
+                true,
+            ),
+            Self::P720_4 => (
+                jellyfin::QualityMode::Auto,
+                Some(4_000_000),
+                Some(720),
+                true,
+            ),
+            Self::P480_1_5 => (
+                jellyfin::QualityMode::Auto,
+                Some(1_500_000),
+                Some(480),
+                true,
+            ),
         }
     }
 }

@@ -381,13 +381,19 @@ pub(crate) fn parse_request_entries(response: &Value) -> Option<Vec<RequestEntry
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|s| s["seasonNumber"].as_u64().and_then(|n| u32::try_from(n).ok()))
+            .filter_map(|s| {
+                s["seasonNumber"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+            })
             .collect();
-        let downloads = parse_downloads(&media[if is_4k {
-            "downloadStatus4k"
-        } else {
-            "downloadStatus"
-        }]);
+        let downloads = parse_downloads(
+            &media[if is_4k {
+                "downloadStatus4k"
+            } else {
+                "downloadStatus"
+            }],
+        );
         out.push(RequestEntry {
             id,
             tmdb_id,
@@ -405,7 +411,11 @@ pub(crate) fn parse_request_entries(response: &Value) -> Option<Vec<RequestEntry
 }
 
 impl Seerr {
-    pub(crate) fn requests_page(&self, take: usize, skip: usize) -> Result<Vec<RequestEntry>, String> {
+    pub(crate) fn requests_page(
+        &self,
+        take: usize,
+        skip: usize,
+    ) -> Result<Vec<RequestEntry>, String> {
         let mut url = endpoint(&self.base, "api/v1/request");
         let can_view_all = (self.permissions & (2 | 16 | 16_384)) != 0;
         {

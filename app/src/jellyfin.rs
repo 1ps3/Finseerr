@@ -1353,12 +1353,16 @@ impl Movie {
             duration: seconds,
             chapters: chapter_marks(&v["Chapters"], seconds),
             has_poster: !field(&v["ImageTags"], "Primary").is_empty(),
-            has_backdrop: v["BackdropImageTags"]
-                .as_array()
-                .is_some_and(|tags| tags.iter().any(|t| !t.as_str().unwrap_or("").trim().is_empty())),
+            has_backdrop: v["BackdropImageTags"].as_array().is_some_and(|tags| {
+                tags.iter()
+                    .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
+            }),
             parent_backdrop_id: v["ParentBackdropImageTags"]
                 .as_array()
-                .is_some_and(|tags| tags.iter().any(|t| !t.as_str().unwrap_or("").trim().is_empty()))
+                .is_some_and(|tags| {
+                    tags.iter()
+                        .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
+                })
                 .then(|| field(v, "ParentBackdropItemId"))
                 .filter(|id| valid_id(id))
                 .map(str::to_owned),

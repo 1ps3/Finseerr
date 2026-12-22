@@ -12,6 +12,7 @@ use hik_gpui::{
     HikUiSnapshot,
     layout::{ShellLayout, should_autohide_sidebar},
     motion::{MotionFrame, Tween},
+    typography::HikTextExt,
 };
 use posters::{MAX_CACHED_POSTERS, MAX_POSTER_WORKERS, PosterCache, plan_poster_targets};
 use std::{
@@ -21,8 +22,8 @@ use std::{
     time::Instant,
 };
 use viewport::{
-    CARD_GAP, CardLayout, GridMetrics, MIN_CARD_WIDTH, RowWindow, compute_window,
-    reanchor_metrics_on_resize, should_load_more,
+    CARD_FOOTER_HEIGHT, CARD_GAP, CardLayout, GridMetrics, MIN_CARD_WIDTH, RowWindow,
+    compute_window, reanchor_metrics_on_resize, should_load_more,
 };
 
 mod feed;
@@ -281,6 +282,7 @@ impl Library {
                 "all",
                 cx,
             )
+            .role(SegmentedRole::ValueSelection)
         });
         let search = cx.new(|cx| {
             HikSearch::new(
@@ -1070,10 +1072,7 @@ impl Session {
                             }))
                         })
                         .collect();
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
-                        .collect()
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
                 });
                 let mut outcomes = Vec::with_capacity(per_server.len());
                 let mut resumes = Vec::new();
@@ -1493,7 +1492,10 @@ impl Session {
     fn sync_rail_backdrop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         const MAX_RAIL_BACKDROP_WORKERS: usize = 4;
         let plan = self.library.poster_plan();
-        let evicted = self.library.rail_backdrops.prune(&plan.retain, &plan.pinned);
+        let evicted = self
+            .library
+            .rail_backdrops
+            .prune(&plan.retain, &plan.pinned);
         drop_posters(evicted, Some(w), cx);
 
         self.library.rail_backdrop_queue.clear();
@@ -2054,105 +2056,77 @@ impl Session {
         cx.notify();
     }
 
-    fn continue_card(
+    fn continue_row(
         &self,
         title_index: usize,
         copy_index: usize,
-        width: f32,
         t: &HikTheme,
         cx: &Context<Self>,
-    ) -> Option<HikInteractiveCard> {
+    ) -> Option<HikSidebarItem> {
         let title = self.library.titles.get(title_index)?;
         let (account, movie) = title.copies.get(copy_index)?;
         let poster = self.library.poster_for(title_index);
         let thumb = match poster {
             Some(poster) => div()
                 .flex_none()
-                .w(px(36.))
-                .h(px(52.))
-                .rounded(px(6.))
+                .w(px(18.))
+                .h(px(24.))
+                .rounded(px(4.))
                 .overflow_hidden()
                 .bg(t.bg_well)
                 .child(
                     img(poster.image.clone())
                         .size_full()
-                        .rounded(px(6.))
+                        .rounded(px(4.))
                         .object_fit(gpui::ObjectFit::Cover),
                 ),
             None => div()
                 .flex_none()
-                .w(px(36.))
-                .h(px(52.))
-                .rounded(px(6.))
+                .w(px(18.))
+                .h(px(24.))
+                .rounded(px(4.))
                 .overflow_hidden()
                 .bg(t.bg_well)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(logo::mark(22.)),
+                .child(logo::mark(12.)),
         };
-        let (primary, secondary) =
-            continue_labels(self.library.series_title_for(*account, movie), movie);
-        let details = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_primary)
-                    .child(primary.clone()),
-            )
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(t.text_secondary)
-                    .child(secondary.clone()),
-            )
-            .when(movie.duration > 0., |col| {
-                col.child(
-                    HikProgressBar::new(
-                        format!(
-                            "continue-progress-{}-{title_index}-{copy_index}",
-                            self.library.generation
-                        ),
-                        format!("{primary} progress"),
-                    )
-                    .value((100. * movie.resume / movie.duration).clamp(0., 100.))
-                    .active(false),
-                )
-            });
-        let body = div()
-            .w_full()
-            .p(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(thumb)
-            .child(details);
-        let mut card = HikInteractiveCard::new(
+        let (primary, _) = continue_labels(self.library.series_title_for(*account, movie), movie);
+        let label = if movie.is_episode() {
+            match episode_code(movie.season_number, movie.episode_number) {
+                Some(code) => format!("{primary} · {code}"),
+                None => primary,
+            }
+        } else {
+            primary
+        };
+        let selected = self.library.selected == title_index && self.page != PageId::Discovery;
+        let mut item = HikSidebarItem::new(
             format!(
                 "continue-{}-{title_index}-{copy_index}",
                 self.library.generation
             ),
-            px(width),
+            label,
         )
-        .radius(px(10.))
-        .content(body)
-        .aria_label(format!("{primary} · {secondary} · Choose a source"))
+        .selected(selected)
+        .leading(thumb)
         .on_click(cx.listener(move |v, _, w, cx| v.show_sources(title_index, w, cx)));
-        if let Some(tone) = poster.and_then(|p| p.accent) {
-            card = card.glow_accent(tone);
+        if let Some(pct) = artwork::progress(movie.resume, movie.duration)
+            .filter(|_| !self.preferences.snapshot().hide_progress)
+        {
+            item = item.trailing(
+                div()
+                    .flex_none()
+                    .text_metrics(hik_gpui::typography::TextRole::MonoCaption, t)
+                    .opacity(if selected { 0.88 } else { 0.72 })
+                    .child(format!("{pct:.0}%")),
+            );
         }
         if let Some(focus) = self.library.continue_focus.get(&title_index) {
-            card = card.track_focus(focus);
+            item = item.track_focus(focus);
         }
-        Some(card)
+        Some(item)
     }
 
     pub(super) fn sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
@@ -2240,54 +2214,56 @@ impl Session {
                     .series_overview_for(*account, movie)
                     .unwrap_or("");
                 let label = if resume { "Resume" } else { "Play now" };
-                rail = rail.child(
-                    rail::Preview {
-                        poster: self.library.rail_artwork(preview_index),
-                        title: &ep_title,
-                        date: "",
-                        runtime: &meta,
-                        media_tag: Some("TV"),
-                        score: None,
-                        status: None,
-                        action: HikButton::new("play-now", label)
-                            .icon(PLAY_ICON)
-                            .tooltip(HikTooltip::new(label))
-                            .variant(ButtonVariant::PrimaryCta)
-                            .on_click(
-                                cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
-                            ),
-                        synopsis,
-                        width,
-                    }
-                    .render(t),
-                );
+                rail =
+                    rail.child(
+                        rail::Preview {
+                            poster: self.library.rail_artwork(preview_index),
+                            title: &ep_title,
+                            date: "",
+                            runtime: &meta,
+                            media_tag: Some("TV"),
+                            score: None,
+                            status: None,
+                            action: HikButton::new("play-now", label)
+                                .icon(PLAY_ICON)
+                                .tooltip(HikTooltip::new(label))
+                                .variant(ButtonVariant::PrimaryCta)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.show_sources(preview_index, w, cx)
+                                })),
+                            synopsis,
+                            width,
+                        }
+                        .render(t),
+                    );
             } else {
                 let label = if resume { "Resume" } else { "Play now" };
-                rail = rail.child(
-                    rail::Preview {
-                        poster: self.library.rail_artwork(preview_index),
-                        title: &movie.title,
-                        date: if movie.premiere.is_empty() {
-                            &movie.year
-                        } else {
-                            &movie.premiere
-                        },
-                        runtime: &movie.runtime,
-                        media_tag: Some("MOVIE"),
-                        score: self.rating_badge(movie.tmdb(), Some(movie), None),
-                        status: None,
-                        action: HikButton::new("play-now", label)
-                            .icon(PLAY_ICON)
-                            .tooltip(HikTooltip::new(label))
-                            .variant(ButtonVariant::PrimaryCta)
-                            .on_click(
-                                cx.listener(move |v, _, w, cx| v.show_sources(preview_index, w, cx)),
-                            ),
-                        synopsis: &movie.overview,
-                        width,
-                    }
-                    .render(t),
-                );
+                rail =
+                    rail.child(
+                        rail::Preview {
+                            poster: self.library.rail_artwork(preview_index),
+                            title: &movie.title,
+                            date: if movie.premiere.is_empty() {
+                                &movie.year
+                            } else {
+                                &movie.premiere
+                            },
+                            runtime: &movie.runtime,
+                            media_tag: Some("MOVIE"),
+                            score: self.rating_badge(movie.tmdb(), Some(movie), None),
+                            status: None,
+                            action: HikButton::new("play-now", label)
+                                .icon(PLAY_ICON)
+                                .tooltip(HikTooltip::new(label))
+                                .variant(ButtonVariant::PrimaryCta)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.show_sources(preview_index, w, cx)
+                                })),
+                            synopsis: &movie.overview,
+                            width,
+                        }
+                        .render(t),
+                    );
             }
         }
         self.with_continuing(rail, t, cx)
@@ -2304,10 +2280,10 @@ impl Session {
             rail = rail.child(ticket);
         }
         if !self.library.continuing.is_empty() {
-            let mut list = div().w_full().flex().flex_col().gap(px(8.));
+            let mut list = HikSidebarItem::list();
             for &(index, copy) in &self.library.continuing {
-                if let Some(card) = self.continue_card(index, copy, width, t, cx) {
-                    list = list.child(card);
+                if let Some(item) = self.continue_row(index, copy, t, cx) {
+                    list = list.child(item);
                 }
             }
             rail = rail.child(
@@ -2315,11 +2291,18 @@ impl Session {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(6.))
                     .child(hik_divider(t))
                     .debug_selector(|| "rail-continuing".into())
-                    .child(hik_eyebrow("CONTINUE WATCHING", t))
-                    .child(list),
+                    .child(
+                        HikDisclosure::section("rail-continuing-section", "Continue watching")
+                            .open(self.rail_continuing_open.open)
+                            .on_toggle(cx.listener(|v, _, _, cx| {
+                                v.rail_continuing_open.toggle();
+                                cx.notify();
+                            }))
+                            .content(div().pt(px(4.)).child(list)),
+                    ),
             );
         }
         rail
@@ -2470,30 +2453,44 @@ impl Session {
     ) -> impl IntoElement + use<> {
         let card_width = layout.card_width;
         let poster_height = layout.poster_height;
-        let card_height = layout.card_height;
+        let media_layout =
+            CardMediaLayout::new(card_width / poster_height).footer_space(px(CARD_FOOTER_HEIGHT));
+        let choices = self.preferences.snapshot();
         let title = &self.library.titles[index];
         let movie = &title.copies[0].1;
         let is_series = movie.is_series();
         let id = format!("movie-{}-{index}", self.library.generation);
         let poster = self.library.poster_for(index);
+        let blurred = artwork::blur_caption(&choices, poster);
         let media = match poster {
-            Some(p) => p.media_for(id.clone()),
+            Some(p) => p.media(&choices),
             None => CardMedia::element(
                 div()
                     .size_full()
-                    .rounded_t(px(9.))
+                    .rounded_t(px(10.))
                     .bg(t.bg_well)
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(logo::mark(62.)),
-            ),
+            )
+            .blend_strength(0.),
         };
         let score = self.rating_badge(
             if is_series { None } else { movie.tmdb() },
             Some(movie),
             None,
         );
+        let title_color = if blurred {
+            gpui::white()
+        } else {
+            t.text_primary
+        };
+        let meta_color = if blurred {
+            gpui::white().opacity(0.84)
+        } else {
+            t.text_secondary
+        };
         let footer = div()
             .pb(px(6.))
             .w_full()
@@ -2503,6 +2500,7 @@ impl Session {
             .child(
                 div()
                     .truncate()
+                    .text_color(title_color)
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(13.))
                     .line_height(px(18.))
@@ -2517,17 +2515,16 @@ impl Session {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .line_height(px(16.))
-                    .text_color(t.text_secondary)
+                    .text_color(meta_color)
                     .child(div().min_w_0().truncate().child(movie.year.clone()))
                     .children(score.map(|score| {
                         div()
                             .flex_none()
-                            .child(ratings::score_text(score, t.id.is_light()))
+                            .child(ratings::score_text(score, !blurred && t.id.is_light()))
                     })),
             );
         let card = HikInteractiveCard::new(id.clone(), px(card_width))
-            .height(px(card_height))
-            .media(media.height(px(poster_height)))
+            .media_with_layout(media, media_layout)
             .top_right_badge(rail::media_tag(if is_series { "TV" } else { "MOVIE" }))
             .footer(footer)
             .on_click(cx.listener(move |v, _, w, cx| v.inspect_movie(index, 0, w, cx)));
@@ -2557,7 +2554,7 @@ impl Session {
             format!("{} {} · Movie details", movie.title, movie.year)
         };
         let mut card = artwork::finish_card(
-            &self.preferences.snapshot(),
+            &choices,
             card,
             poster,
             &id,
@@ -2567,13 +2564,11 @@ impl Session {
         if let Some(focus) = self.library.card_focus.get(&index) {
             card = card.track_focus(&focus.handle);
         }
-        let hover_id = id.clone();
         div()
             .id(("tile", index))
             .debug_selector(move || format!("library-card-{index}"))
             .flex_none()
             .on_hover(cx.listener(move |v, hovered: &bool, w, cx| {
-                artwork::set_card_hovered(&hover_id, *hovered, w, cx);
                 if *hovered {
                     v.highlight(index, w, cx);
                 }
@@ -2643,7 +2638,6 @@ impl Session {
     ) -> ShellContent<'static> {
         let page = self.compact_library(t, window, cx);
         let content = ShellContent::new(page.opacity(opacity));
-        self.remember_sidebar(window, cx);
         content.sidebar(
             self.sidebar(t, cx)
                 .track_focus(&self.rail_presence)

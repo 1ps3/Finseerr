@@ -62,12 +62,16 @@ impl Preview<'_> {
             .collect::<Vec<_>>()
             .join("  ·  ");
         let card_h = 128.;
+        let has_poster = self.poster.is_some();
         let media = match self.poster {
             Some(p) => CardMedia::image(p.image.clone())
+                .fit(gpui::ObjectFit::Cover)
+                .position(0.5, 0.3)
                 .height(px(card_h))
                 .inset(px(0.))
                 .radius(px(10.))
-                .fade(0.45),
+                .blend_strength(0.)
+                .hover_zoom(artwork::POSTER_HOVER_SCALE),
             None => CardMedia::element(
                 div()
                     .size_full()
@@ -80,11 +84,23 @@ impl Preview<'_> {
             )
             .height(px(card_h))
             .inset(px(0.))
-            .radius(px(10.)),
+            .radius(px(10.))
+            .blend_strength(0.),
+        };
+        let title_color = if has_poster {
+            gpui::white()
+        } else {
+            t.text_primary
+        };
+        let subtitle_color = if has_poster {
+            gpui::white().opacity(0.84)
+        } else {
+            t.text_secondary
         };
         let mut card = HikInteractiveCard::new("rail-cinema-card", px(self.width))
             .height(px(card_h))
             .radius(px(10.))
+            .border(false)
             .media(media)
             .tint(CardTint::Off)
             .aria_label(self.title.to_owned())
@@ -93,11 +109,13 @@ impl Preview<'_> {
                     .absolute()
                     .inset_0()
                     .rounded(px(10.))
-                    .bg(gpui::linear_gradient(
-                        180.,
-                        gpui::linear_color_stop(gpui::black().opacity(0.08), 0.0),
-                        gpui::linear_color_stop(gpui::black().opacity(0.88), 1.0),
-                    ))
+                    .when(has_poster, |el| {
+                        el.bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(gpui::black().opacity(0.06), 0.0),
+                            gpui::linear_color_stop(gpui::black().opacity(0.84), 1.0),
+                        ))
+                    })
                     .px(px(10.))
                     .pb(px(9.))
                     .pt(px(34.))
@@ -118,7 +136,7 @@ impl Preview<'_> {
                                     .line_height(px(17.))
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(gpui::white())
+                                    .text_color(title_color)
                                     .line_clamp(2)
                                     .text_ellipsis()
                                     .child(self.title.to_owned()),
@@ -130,7 +148,7 @@ impl Preview<'_> {
                                         .line_height(px(14.))
                                         .text_size(px(11.))
                                         .truncate()
-                                        .text_color(gpui::white().opacity(0.78))
+                                        .text_color(subtitle_color)
                                         .child(subtitle),
                                 )
                             }),

@@ -36,6 +36,7 @@ pub(crate) struct Reel {
     cancel: Arc<AtomicBool>,
     year: u32,
     ids: Vec<u64>,
+    movie_target: Option<(Option<u64>, String, Option<i32>)>,
     region: String,
     requested: usize,
     levelling: bool,
@@ -85,6 +86,18 @@ impl Reel {
         self.reset(None, cx);
     }
 
+    fn is_single_movie(&self) -> bool {
+        self.movie_target.is_some()
+    }
+
+    fn back_label(&self) -> &'static str {
+        if self.is_single_movie() {
+            "Back to details"
+        } else {
+            "Back to Discovery"
+        }
+    }
+
     fn clear_media(&mut self, window: Option<&mut Window>, cx: &mut gpui::App) {
         self.awake.set(false);
         self.engine = None;
@@ -120,6 +133,7 @@ impl Reel {
         self.failed_trailer = None;
         self.consecutive_failures = 0;
         self.ids.clear();
+        self.movie_target = None;
         self.year = 0;
         self.region.clear();
         self.requested = 0;
@@ -257,6 +271,54 @@ fn sanitize_error(raw: &str, fallback: String) -> String {
 }
 
 impl Session {
+    pub(crate) fn start_movie_trailer(
+        &mut self,
+        tmdb: Option<u64>,
+        title: String,
+        year: Option<i32>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reel.reset(Some(w), cx);
+        let prefs = self.preferences.snapshot();
+        let region = prefs.cinema.region;
+        self.reel.movie_target = Some((tmdb, title.clone(), year));
+        self.reel.region = region.clone();
+        self.reel.requested = 1;
+        self.reel.total = 1;
+        self.reel.title = title.clone();
+        self.reel.levelling = prefs.volume_levelling;
+        let focus = self
+            .reel
+            .focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        w.focus(&focus, cx);
+
+        let client = self.catalog.current().map(|c| c.client.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.reel.cancel = cancel.clone();
+        self.reel.phase = Phase::Loading;
+        let sources = trailers::Sources {
+            servers: self.library.servers(),
+            diagnostics: self.tools.trailers.clone(),
+        };
+        self.reel.queue = trailers::Queue::start(cancel.clone(), move |emit| {
+            trailers::movie_trailer(
+                client.as_ref(),
+                tmdb,
+                &title,
+                year,
+                &region,
+                &cancel,
+                &sources,
+                emit,
+            )
+        });
+        self.wait_for_reel(w, cx);
+        cx.notify();
+    }
+
     pub(crate) fn start_year_reel(
         &mut self,
         year: u32,
@@ -465,7 +527,11 @@ impl Session {
         match next {
             trailers::Next::Waiting => self.wait_for_reel(w, cx),
             trailers::Next::Done(Some(message)) => {
-                let fallback = format!("Couldn’t load trailers for {}.", self.reel.year);
+                let fallback = if let Some((_, title, _)) = &self.reel.movie_target {
+                    format!("Couldn’t load a trailer for {title}.")
+                } else {
+                    format!("Couldn’t load trailers for {}.", self.reel.year)
+                };
                 self.reel
                     .enter_error(sanitize_error(&message, fallback), Some(w), cx);
             }
@@ -741,7 +807,7 @@ impl Session {
         cx.notify();
     }
 
-    fn stop_year_reel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn stop_year_reel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.reel.active() {
             return;
         }
@@ -754,6 +820,10 @@ impl Session {
 
     fn retry_year_reel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.reel.active() {
+            return;
+        }
+        if let Some((tmdb, title, year)) = self.reel.movie_target.clone() {
+            self.start_movie_trailer(tmdb, title, year, w, cx);
             return;
         }
         let year = self.reel.year;
@@ -822,11 +892,19 @@ impl Session {
         let compact = self.shell.is_compact();
         let narrow = compact || w.viewport_size().width.as_f32() < 560.;
         let year = self.reel.year;
-        let context_label = year_context(year);
+        let context_label = if self.reel.is_single_movie() {
+            "Movie trailer".to_owned()
+        } else {
+            year_context(year)
+        };
         let region_label = if self.reel.phase == Phase::Playing {
-            let count = self.reel.position_label();
             let title = trailer_heading(&self.reel.title, self.reel.current_index, self.reel.total);
-            format!("{context_label} · {count} · {title}")
+            if self.reel.is_single_movie() {
+                format!("{context_label} · {title}")
+            } else {
+                let count = self.reel.position_label();
+                format!("{context_label} · {count} · {title}")
+            }
         } else {
             context_label.clone()
         };
@@ -869,13 +947,24 @@ impl Session {
         cx: &Context<Self>,
     ) -> Div {
         let year = self.reel.year;
-        let (heading, label) = if year > 0 {
+        let (heading, label, detail) = if let Some((_, title, _)) = &self.reel.movie_target {
+            (
+                format!("Finding trailer for {title}…"),
+                format!("Finding trailer for {title}"),
+                "Checking local, Apple TV and public trailer sources…".into(),
+            )
+        } else if year > 0 {
             (
                 format!("Finding trailers from {year}…"),
                 format!("Finding trailers from {year}"),
+                loading_detail(self.reel.requested, &self.reel.region),
             )
         } else {
-            ("Finding trailers…".into(), "Finding trailers".into())
+            (
+                "Finding trailers…".into(),
+                "Finding trailers".into(),
+                loading_detail(self.reel.requested, &self.reel.region),
+            )
         };
         let center = div()
             .flex()
@@ -901,7 +990,7 @@ impl Session {
                     .text_size(px(12.5))
                     .text_color(t.text_secondary)
                     .text_center()
-                    .child(loading_detail(self.reel.requested, &self.reel.region)),
+                    .child(detail),
             );
         self.reel_themed_frame(t, narrow, context_label, center, cx)
     }
@@ -914,7 +1003,15 @@ impl Session {
         cx: &Context<Self>,
     ) -> Div {
         let year = self.reel.year;
-        let (title, description) = if year > 0 {
+        let back_label = self.reel.back_label();
+        let (title, description) = if let Some((_, movie_title, _)) = &self.reel.movie_target {
+            (
+                format!("No trailer found for {movie_title}"),
+                "No playable trailer was available from local, Apple TV or public sources. \
+                 Try again or return to movie details."
+                    .into(),
+            )
+        } else if year > 0 {
             (
                 format!("No trailers found for {year}"),
                 format!(
@@ -941,7 +1038,7 @@ impl Session {
                         .on_click(cx.listener(|v, _, w, cx| v.retry_year_reel(w, cx))),
                 )
                 .action(
-                    HikButton::new("reel-close", "Back to Discovery")
+                    HikButton::new("reel-close", back_label)
                         .small(narrow)
                         .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
                 ),
@@ -958,7 +1055,10 @@ impl Session {
         cx: &Context<Self>,
     ) -> Div {
         let year = self.reel.year;
-        let heading = if year > 0 {
+        let back_label = self.reel.back_label();
+        let heading = if let Some((_, movie_title, _)) = &self.reel.movie_target {
+            format!("Couldn’t play trailer for {movie_title}")
+        } else if year > 0 {
             format!("Couldn’t play {year} trailer reel")
         } else {
             "Couldn’t play trailer reel".into()
@@ -988,7 +1088,7 @@ impl Session {
                 Page::row()
                     .justify_end()
                     .child(
-                        HikButton::new("reel-close", "Back to Discovery")
+                        HikButton::new("reel-close", back_label)
                             .small(narrow)
                             .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
                     )
@@ -1023,7 +1123,7 @@ impl Session {
             .gap(px(10.))
             .child(
                 HikButton::new("reel-back", "Back")
-                    .aria_label("Back to Discovery")
+                    .aria_label(self.reel.back_label())
                     .small(narrow)
                     .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
             )
@@ -1082,9 +1182,15 @@ impl Session {
     ) -> Div {
         let pad_x = if narrow { 10. } else { 16. };
         let paused = self.reel.paused;
-        let count_label = self.reel.position_label();
+        let back_label = self.reel.back_label();
+        let single_movie = self.reel.is_single_movie();
         let title = trailer_heading(&self.reel.title, self.reel.current_index, self.reel.total);
-        let subtitle = format!("{context_label}  ·  {count_label}");
+        let subtitle = if single_movie {
+            context_label.to_owned()
+        } else {
+            let count_label = self.reel.position_label();
+            format!("{context_label}  ·  {count_label}")
+        };
 
         let header = div()
             .flex_none()
@@ -1097,7 +1203,7 @@ impl Session {
             .items_center()
             .gap(px(10.))
             .child(
-                Transport::new("reel-playing-back", "Back to Discovery", ARROW_LEFT)
+                Transport::new("reel-playing-back", back_label, ARROW_LEFT)
                     .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
             )
             .child(
@@ -1151,9 +1257,7 @@ impl Session {
                 card_body = card_body.child(
                     HikBanner::new("reel-skip-rec", "Several trailers failed in a row")
                         .tone(BannerTone::Warn)
-                        .description(
-                            "You may want to return to Discovery or try another year.",
-                        ),
+                        .description("You may want to return to Discovery or try another year."),
                 );
             } else {
                 card_body = card_body.child(
@@ -1183,18 +1287,15 @@ impl Session {
                 );
             }
             actions = actions.child(
-                HikButton::new("reel-close", "Back to Discovery")
+                HikButton::new("reel-close", back_label)
                     .small(narrow)
                     .when(recommend_skip, |b| b.variant(ButtonVariant::PrimaryCta))
                     .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
             );
             card_body = card_body.child(actions);
-            stage = stage.child(
-                div().w_full().max_w(px(460.)).p(px(16.)).child(
-                    HikCard::new(format!("Trailer unavailable · {}", failed.title))
-                        .child(card_body),
-                ),
-            );
+            stage = stage.child(div().w_full().max_w(px(460.)).p(px(16.)).child(
+                HikCard::new(format!("Trailer unavailable · {}", failed.title)).child(card_body),
+            ));
         } else if let Some(frame) = &self.reel.frame {
             stage = stage.child(
                 img(frame.clone())
@@ -1273,7 +1374,8 @@ impl Session {
 
         let volume = &self.watch.volume;
         let muted = volume.read(cx).value() == 0.;
-        let can_seek = self.reel.seekable && self.reel.duration.is_finite() && self.reel.duration > 0.;
+        let can_seek =
+            self.reel.seekable && self.reel.duration.is_finite() && self.reel.duration > 0.;
         let speed = if self.reel.speed > 0. {
             self.reel.speed
         } else {
@@ -1308,20 +1410,26 @@ impl Session {
                     Transport::new("reel-back-ten", "Back 10 seconds", b"")
                         .skip("−10")
                         .disabled(!can_seek)
-                        .on_click(cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position - 10., cx))),
+                        .on_click(
+                            cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position - 10., cx)),
+                        ),
                 )
                 .child(
                     Transport::new("reel-ahead-thirty", "Forward 30 seconds", b"")
                         .skip("+30")
                         .disabled(!can_seek)
-                        .on_click(cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position + 30., cx))),
+                        .on_click(
+                            cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position + 30., cx)),
+                        ),
                 )
             })
-            .child(
-                Transport::new("reel-skip", "Skip trailer", b"")
-                    .skip(if narrow { "Skip" } else { "Skip trailer" })
-                    .on_click(cx.listener(|v, _, w, cx| v.skip_reel_trailer(w, cx))),
-            )
+            .when(!single_movie, |row| {
+                row.child(
+                    Transport::new("reel-skip", "Skip trailer", b"")
+                        .skip(if narrow { "Skip" } else { "Skip trailer" })
+                        .on_click(cx.listener(|v, _, w, cx| v.skip_reel_trailer(w, cx))),
+                )
+            })
             .child(
                 div()
                     .flex()

@@ -1,0 +1,266 @@
+diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
+index e0fbb6b..7a5abf8 100644
+--- a/src/widgets/card/media.rs
++++ b/src/widgets/card/media.rs
+@@ -830,6 +830,77 @@ struct Animation {
+     _resume: gpui::Subscription,
+ }
+ 
++#[derive(Default)]
++struct ZoomCache {
++    source_id: Option<gpui::ImageId>,
++    frame: usize,
++    zoom_bits: u32,
++    image: Option<Arc<RenderImage>>,
++}
++
++/// Sub-pixel centered bilinear zoom of one frame of `source`, keeping the exact
++/// destination dimensions so GPUI paints `bounds == image_bounds` with full
++/// hardware corners and zero integer-texel `sub_tile` stepping or wobble.
++fn zoom_frame(source: &RenderImage, frame: usize, zoom: f32) -> Option<Arc<RenderImage>> {
++    if !zoom.is_finite() || zoom <= 1.0 {
++        return None;
++    }
++    let size = source.size(frame);
++    let w = usize::try_from(size.width.0).ok()?;
++    let h = usize::try_from(size.height.0).ok()?;
++    if w < 2 || h < 2 || w.saturating_mul(h) > 2048 * 2048 {
++        return None;
++    }
++    let src = source.as_bytes(frame)?;
++    let row_bytes = w.checked_mul(4)?;
++    if src.len() < row_bytes.checked_mul(h)? {
++        return None;
++    }
++
++    let inv = 1.0 / zoom;
++    let cx = w as f32 * 0.5;
++    let cy = h as f32 * 0.5;
++    let max_x = (w - 1) as f32;
++    let max_y = (h - 1) as f32;
++
++    let xs: Vec<(usize, usize, u32)> = (0..w)
++        .map(|dx| {
++            let sx = (cx + (dx as f32 + 0.5 - cx) * inv - 0.5).clamp(0.0, max_x);
++            let x0 = sx.floor() as usize;
++            let x1 = (x0 + 1).min(w - 1);
++            let fx = ((sx - x0 as f32) * 256.0 + 0.5) as u32;
++            (x0 * 4, x1 * 4, fx.min(256))
++        })
++        .collect();
++
++    let mut out = vec![0u8; row_bytes * h];
++    for (dy, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
++        let sy = (cy + (dy as f32 + 0.5 - cy) * inv - 0.5).clamp(0.0, max_y);
++        let y0 = sy.floor() as usize;
++        let y1 = (y0 + 1).min(h - 1);
++        let fy = (((sy - y0 as f32) * 256.0 + 0.5) as u32).min(256);
++        let wy0 = 256 - fy;
++        let wy1 = fy;
++        let src0 = &src[y0 * row_bytes..(y0 + 1) * row_bytes];
++        let src1 = &src[y1 * row_bytes..(y1 + 1) * row_bytes];
++
++        for (dst_px, &(x0, x1, fx)) in dst_row.chunks_exact_mut(4).zip(xs.iter()) {
++            let wx0 = 256 - fx;
++            let wx1 = fx;
++            for c in 0..4 {
++                let top = src0[x0 + c] as u32 * wx0 + src0[x1 + c] as u32 * wx1;
++                let bot = src1[x0 + c] as u32 * wx0 + src1[x1 + c] as u32 * wx1;
++                dst_px[c] = ((top * wy0 + bot * wy1 + 32_768) >> 16) as u8;
++            }
++        }
++    }
++
++    let pixels = RgbaImage::from_raw(w as u32, h as u32, out)?;
++    Some(Arc::new(RenderImage::new(
++        SmallVec::<[Frame; 1]>::from_elem(Frame::new(pixels), 1),
++    )))
++}
++
+ // GPUI's content mask is rectangular. When an image reaches a card corner,
+ // clip the pixels in the image shader as well. Use the actual contain offsets.
+ fn image_corners(
+@@ -864,50 +935,112 @@ fn display(
+     let count = image.frame_count();
+     let animation_key =
+         (count > 1 && !HikUiState::snapshot(cx).reduced_motion).then(|| (id.clone(), image.id.0));
++    let zoom_key = (zoom > 1.0001 && resize_anchor.is_none()).then(|| {
++        (
++            gpui::ElementId::Name(SharedString::new_static("card-media-zoom")),
++            id.clone(),
++        )
++    });
+     canvas(
+         move |bounds, window, cx| {
+-            // Keep an animation clock only while the fitted image intersects the viewport.
+-            let key = animation_key?;
+             if bounds.intersect(&window.content_mask().bounds).is_empty() {
+-                return None;
++                return (None, None);
+             }
+-            Some(window.use_keyed_state(key, cx, |window, cx| {
+-                let resume = cx.observe_window_visibility(
+-                    window,
+-                    |state: &mut Animation, visibility, _, cx| {
+-                        if visibility.is_visible() {
+-                            cx.notify();
+-                        } else {
+-                            state.wake = None;
++            // Keep an animation clock only while the fitted image intersects the viewport.
++            let clock = animation_key.map(|key| {
++                window.use_keyed_state(key, cx, |window, cx| {
++                    let resume = cx.observe_window_visibility(
++                        window,
++                        |state: &mut Animation, visibility, _, cx| {
++                            if visibility.is_visible() {
++                                cx.notify();
++                            } else {
++                                state.wake = None;
++                            }
++                        },
++                    );
++                    Animation {
++                        index: 0,
++                        wake: None,
++                        _resume: resume,
++                    }
++                })
++            });
++            let zoom_cache = zoom_key.map(|key| {
++                window.use_keyed_state(key, cx, |_, cx| {
++                    cx.on_release(|cache: &mut ZoomCache, cx| {
++                        if let Some(img) = cache.image.take() {
++                            cx.drop_image(img, None);
+                         }
+-                    },
+-                );
+-                Animation {
+-                    index: 0,
+-                    wake: None,
+-                    _resume: resume,
+-                }
+-            }))
++                    })
++                    .detach();
++                    ZoomCache::default()
++                })
++            });
++            (clock, zoom_cache)
+         },
+-        move |bounds, clock, window, cx| {
++        move |bounds, (clock, zoom_cache), window, cx| {
+             if bounds.intersect(&window.content_mask().bounds).is_empty() {
+                 return;
+             }
+             let frame = clock.as_ref().map_or(0, |clock| clock.read(cx).index);
+-            // Preserve proportions across a column change while the new cover
+-            // is being prepared. Keep the clip, badges and hit targets fixed.
+-            let mut image_bounds = if zoom == 1. {
+-                bounds
++            if let Some(zoom_cache) = zoom_cache.as_ref() {
++                let zoom_bits = zoom.to_bits();
++                let mut stale: Option<Arc<RenderImage>> = None;
++                let zoomed = zoom_cache.update(cx, |cache, _| {
++                    if cache.source_id == Some(image.id)
++                        && cache.frame == frame
++                        && cache.zoom_bits == zoom_bits
++                        && let Some(cached) = cache.image.as_ref()
++                    {
++                        return Some(cached.clone());
++                    }
++                    let next = zoom_frame(&image, frame, zoom)?;
++                    cache.source_id = Some(image.id);
++                    cache.frame = frame;
++                    cache.zoom_bits = zoom_bits;
++                    stale = cache.image.replace(next.clone());
++                    Some(next)
++                });
++                if let Some(prev) = stale {
++                    let _ = window.drop_image(prev);
++                }
++                if let Some(zoomed) = zoomed {
++                    let _ = window.paint_image(bounds, bounds, corners, zoomed, 0, false);
++                } else {
++                    let image_bounds = gpui::Bounds::centered_at(
++                        bounds.center(),
++                        bounds.size.map(|extent| extent * zoom),
++                    );
++                    let _ = window.paint_image(
++                        bounds,
++                        image_bounds,
++                        corners,
++                        image.clone(),
++                        frame,
++                        false,
++                    );
++                }
+             } else {
+-                gpui::Bounds::centered_at(bounds.center(), bounds.size.map(|extent| extent * zoom))
+-            };
+-            if let Some([ax, ay]) = resize_anchor {
+-                let cover = ObjectFit::Cover.get_bounds(image_bounds, image.size(frame));
+-                image_bounds.origin.x += (image_bounds.size.width - cover.size.width) * ax;
+-                image_bounds.origin.y += (image_bounds.size.height - cover.size.height) * ay;
+-                image_bounds.size = cover.size;
++                // Preserve proportions across a column change while the new cover
++                // is being prepared. Keep the clip, badges and hit targets fixed.
++                let mut image_bounds = if zoom == 1. {
++                    bounds
++                } else {
++                    gpui::Bounds::centered_at(
++                        bounds.center(),
++                        bounds.size.map(|extent| extent * zoom),
++                    )
++                };
++                if let Some([ax, ay]) = resize_anchor {
++                    let cover = ObjectFit::Cover.get_bounds(image_bounds, image.size(frame));
++                    image_bounds.origin.x += (image_bounds.size.width - cover.size.width) * ax;
++                    image_bounds.origin.y += (image_bounds.size.height - cover.size.height) * ay;
++                    image_bounds.size = cover.size;
++                }
++                let _ =
++                    window.paint_image(bounds, image_bounds, corners, image.clone(), frame, false);
+             }
+-            let _ = window.paint_image(bounds, image_bounds, corners, image.clone(), frame, false);
+             if let Some(clock) = clock.as_ref()
+                 && window.visibility().is_visible()
+                 && clock.read(cx).wake.is_none()
+@@ -1527,4 +1660,38 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn zoom_frame_is_centered_symmetric_and_subpixel_smooth() {
++        let width = 180u32;
++        let height = 270u32;
++        // High-contrast horizontally and vertically symmetric border ramp.
++        let image = source(RgbaImage::from_fn(width, height, |x, y| {
++            let dx = x.min(width - 1 - x);
++            let dy = y.min(height - 1 - y);
++            let v = (dx * 60).min(255) as u8;
++            let u = (dy * 60).min(255) as u8;
++            Pixel([v, u, v, 255])
++        }));
++
++        assert!(zoom_frame(&image, 0, 1.0).is_none());
++
++        let mut prev_edge = 0u8;
++        for zoom in [1.002, 1.005, 1.010, 1.016, 1.022] {
++            let zoomed = zoom_frame(&image, 0, zoom).unwrap();
++            assert_eq!(zoomed.size(0), image.size(0));
++            let bytes = zoomed.as_bytes(0).unwrap();
++            let px_at = |x: u32, y: u32| &bytes[((y * width + x) * 4) as usize..][..4];
++            // Exact left/right and top/bottom symmetry (no sideways wobble).
++            assert_eq!(px_at(0, 10), px_at(width - 1, 10));
++            assert_eq!(px_at(10, 0), px_at(10, height - 1));
++            // Every small sub-pixel zoom step visibly advances the sampled edge.
++            let edge = px_at(0, height / 2)[0];
++            assert!(
++                edge > prev_edge,
++                "expected sub-pixel progress at zoom={zoom}: edge={edge} <= prev={prev_edge}"
++            );
++            prev_edge = edge;
++        }
++    }
+ }

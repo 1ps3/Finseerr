@@ -377,6 +377,7 @@ mod tests {
         assert!(cx.debug_bounds("details-back").is_none());
         assert!(cx.debug_bounds("details-home").is_none());
         assert!(cx.debug_bounds("detail-status").is_some());
+        assert!(cx.debug_bounds("detail-trailer").is_some());
         assert!(cx.debug_bounds("detail-note").is_some());
 
         // Nested Actor Profile uses titlebar Back/Forward and aligns credit tools cleanly.
@@ -391,6 +392,7 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("details-back").is_none());
         assert!(cx.debug_bounds("details-home").is_none());
+        assert!(cx.debug_bounds("detail-trailer").is_none());
         assert!(cx.debug_bounds("credit-count").is_some());
 
         // Top-level Discovery spun Movie Details still shows Spin again right-aligned.

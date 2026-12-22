@@ -60,6 +60,7 @@ impl Requests {
                 "all",
                 cx,
             )
+            .role(SegmentedRole::ValueSelection)
         });
         cx.subscribe(&filter_control, |v, _, e: &SegmentedChanged, cx| {
             v.requests.filter = match e.id.as_ref() {
@@ -301,8 +302,11 @@ impl Session {
                             v.requests.items = entries
                                 .into_iter()
                                 .map(|entry| {
-                                    let meta =
-                                        v.requests.meta_cache.get(&(entry.tv, entry.tmdb_id)).cloned();
+                                    let meta = v
+                                        .requests
+                                        .meta_cache
+                                        .get(&(entry.tv, entry.tmdb_id))
+                                        .cloned();
                                     RequestRow { entry, meta }
                                 })
                                 .collect();
@@ -325,7 +329,11 @@ impl Session {
         ShellContent::new(self.requests_body(t, cx))
     }
 
-    pub(crate) fn requests_body(&self, t: &HikTheme, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn requests_body(
+        &self,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let req = &self.requests;
         let owner = cx.weak_entity();
         let current_width = req.canvas_width;
@@ -395,9 +403,8 @@ impl Session {
         root = root.child(toolbar);
 
         if let Some(err) = &req.error {
-            root = root.child(
-                HikBanner::new("requests-error", err.clone()).tone(BannerTone::Danger),
-            );
+            root =
+                root.child(HikBanner::new("requests-error", err.clone()).tone(BannerTone::Danger));
         }
 
         if req.loading && req.items.is_empty() {
@@ -415,10 +422,14 @@ impl Session {
                 RequestFilter::All => true,
                 RequestFilter::Downloading => row.entry.download_progress().is_some(),
                 RequestFilter::Pending => {
-                    row.entry.status == 1 || row.entry.media_status == 2 || row.entry.media_status == 3
+                    row.entry.status == 1
+                        || row.entry.media_status == 2
+                        || row.entry.media_status == 3
                 }
                 RequestFilter::Available => {
-                    row.entry.media_status == 5 || row.entry.media_status == 4 || row.entry.status == 5
+                    row.entry.media_status == 5
+                        || row.entry.media_status == 4
+                        || row.entry.status == 5
                 }
             })
             .collect();
@@ -434,7 +445,11 @@ impl Session {
             return root.child(empty);
         }
 
-        let cols = if current_width >= 660. { 2usize } else { 1usize };
+        let cols = if current_width >= 660. {
+            2usize
+        } else {
+            1usize
+        };
         let gap = 12.;
         let card_w = ((current_width - gap * (cols - 1) as f32) / cols as f32)
             .clamp(260., 680.)
@@ -448,16 +463,11 @@ impl Session {
                 .as_ref()
                 .map(|m| m.title.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{} #{}", if e.tv { "TV Show" } else { "Movie" }, e.tmdb_id));
-            let year = row
-                .meta
-                .as_ref()
-                .map(|m| m.year.as_str())
-                .unwrap_or("");
-            let poster = row
-                .meta
-                .as_ref()
-                .and_then(|m| req.posters.get(&m.poster));
+                .unwrap_or_else(|| {
+                    format!("{} #{}", if e.tv { "TV Show" } else { "Movie" }, e.tmdb_id)
+                });
+            let year = row.meta.as_ref().map(|m| m.year.as_str()).unwrap_or("");
+            let poster = row.meta.as_ref().and_then(|m| req.posters.get(&m.poster));
             let seasons = season_summary(&e.seasons);
             let date = short_date(&e.created_at);
             let sub_parts: Vec<&str> = [
@@ -483,7 +493,11 @@ impl Session {
                     .flex_none()
                     .rounded(px(7.))
                     .overflow_hidden()
-                    .child(gpui::img(art.image.clone()).size_full().object_fit(gpui::ObjectFit::Cover)),
+                    .child(
+                        gpui::img(art.image.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    ),
                 None => div()
                     .w(px(46.))
                     .h(px(66.))
@@ -600,7 +614,12 @@ impl Session {
                 break;
             };
             if cols == 2 {
-                let mut grid_row = div().w_full().flex().items_start().gap(px(gap)).child(first);
+                let mut grid_row = div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(gap))
+                    .child(first);
                 if let Some(second) = iter.next() {
                     grid_row = grid_row.child(second);
                 }

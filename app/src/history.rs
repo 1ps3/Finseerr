@@ -189,7 +189,8 @@ impl Session {
     }
 
     pub(crate) fn can_go_back(&self) -> bool {
-        self.page != PageId::Connect && self.history.can_back(self.watch.is_active())
+        self.page != PageId::Connect
+            && (self.reel.active() || self.history.can_back(self.watch.is_active()))
     }
 
     pub(crate) fn can_go_forward(&self) -> bool {
@@ -220,6 +221,10 @@ impl Session {
 
     pub(crate) fn history_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.quitting || self.page == PageId::Connect {
+            return;
+        }
+        if self.reel.active() {
+            self.stop_year_reel(w, cx);
             return;
         }
         let Some(entry) = self.history.step_back(self.watch.is_active()) else {
@@ -511,7 +516,10 @@ mod tests {
         h.push(HistoryEntry::Requests);
         assert!(!h.can_forward(true));
         assert!(matches!(h.step_back(false), Some(HistoryEntry::Discovery)));
-        assert!(matches!(h.step_forward(false), Some(HistoryEntry::Requests)));
+        assert!(matches!(
+            h.step_forward(false),
+            Some(HistoryEntry::Requests)
+        ));
 
         // Cap at MAX_ENTRIES.
         for i in 0..(MAX_ENTRIES + 10) {

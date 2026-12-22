@@ -68,7 +68,10 @@ impl BreakResume {
     }
 
     fn state(&self, now: Instant) -> BreakResumeState {
-        Self::eval(now.saturating_duration_since(self.started).as_secs_f32(), self.curtains)
+        Self::eval(
+            now.saturating_duration_since(self.started).as_secs_f32(),
+            self.curtains,
+        )
     }
 
     fn is_done(&self, now: Instant) -> bool {
@@ -206,7 +209,13 @@ impl Screening {
             (start.elapsed().as_secs_f32() / duration).min(1.)
         })
     }
-    fn start_trailer(&mut self, video: trailers::Trailer, w: &mut Window, cx: &mut App, volume: f64) {
+    fn start_trailer(
+        &mut self,
+        video: trailers::Trailer,
+        w: &mut Window,
+        cx: &mut App,
+        volume: f64,
+    ) {
         self.started = None;
         self.fade = 0.;
         self.gain = 1.;
@@ -608,7 +617,8 @@ impl Playback {
             .break_start
             .take()
             .map_or(s.elapsed as f32, |started| started.elapsed().as_secs_f32());
-        let curtains = s.options.background == "curtains" && !HikUiState::snapshot(cx).reduced_motion;
+        let curtains =
+            s.options.background == "curtains" && !HikUiState::snapshot(cx).reduced_motion;
         s.break_resume = Some(BreakResume {
             started: Instant::now(),
             elapsed_secs,
@@ -740,12 +750,7 @@ impl Session {
             let curtain_open = resume_state.map_or(0.0, |st| st.curtain_open);
             let curtain_light = resume_state.map_or(0.0, |st| st.curtain_light);
             if veil_opacity > 0.001 {
-                layer = layer.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(black().opacity(veil_opacity)),
-                );
+                layer = layer.child(div().absolute().inset_0().bg(black().opacity(veil_opacity)));
             }
             match s.options.background.as_str() {
                 "curtains" => {
@@ -987,7 +992,9 @@ impl Session {
                 actions = actions.child(
                     HikButton::new("next-trailer", "Next trailer")
                         .small(compact)
-                        .on_click(cx.listener(|v, _, w, cx| v.watch.next_after_failed_trailer(w, cx))),
+                        .on_click(
+                            cx.listener(|v, _, w, cx| v.watch.next_after_failed_trailer(w, cx)),
+                        ),
                 );
             }
             actions = actions.child(
@@ -1101,23 +1108,18 @@ impl Session {
                         .items_center()
                         .gap(px(8.))
                         .flex_none()
-                        .child(
-                            Transport::pill("skip-trailer", "Skip trailer").on_click(cx.listener(
-                                |v, _, w, cx| v.watch.skip_programme(false, w, cx),
-                            )),
-                        )
-                        .child(
-                            Transport::pill("skip-feature", "Skip to feature").on_click(
-                                cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
-                            ),
-                        );
+                        .child(Transport::pill("skip-trailer", "Skip trailer").on_click(
+                            cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
+                        ))
+                        .child(Transport::pill("skip-feature", "Skip to feature").on_click(
+                            cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
+                        ));
                     layer = layer
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .bg(black().opacity(if s.paused { 0.22 } else { 0.05 })),
-                        )
+                        .child(div().absolute().inset_0().bg(black().opacity(if s.paused {
+                            0.22
+                        } else {
+                            0.05
+                        })))
                         .child(
                             div()
                                 .absolute()
@@ -1224,11 +1226,10 @@ impl Session {
                     compact,
                 ));
                 if s.phase == Phase::Preview {
-                    controls = controls.child(
-                        Transport::pill("skip-trailer", "Skip trailer").on_click(
+                    controls =
+                        controls.child(Transport::pill("skip-trailer", "Skip trailer").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
-                        ),
-                    );
+                        ));
                 }
                 controls = controls.child(
                     Transport::pill("skip-feature", "Skip to feature")

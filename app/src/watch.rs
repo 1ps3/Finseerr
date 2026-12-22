@@ -949,8 +949,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn compact_aspect_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let t = &HikUiState::snapshot(cx).theme;
+    pub(crate) fn compact_aspect_item(&self, cx: &Context<Self>) -> hik_gpui::app::ToolbarItem {
         let label = if self.locked {
             "Unlock aspect ratio"
         } else {
@@ -961,45 +960,21 @@ impl Session {
         } else {
             icon!("lock-simple-open")
         };
-        let hover = t.bg_hover;
-        HikTooltip::new(label).attach(
-            div()
-                .id("aspect")
-                .debug_selector(|| "aspect".into())
-                .accessibility_id("aspect")
-                .role(gpui::Role::Button)
-                .aria_label(label)
-                .aria_toggled(if self.locked {
-                    gpui::Toggled::True
-                } else {
-                    gpui::Toggled::False
-                })
-                .w(px(30.))
-                .h(px(28.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .occlude()
-                .when(self.locked, |el| el.bg(t.ctrl_bg_active))
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|v, _, _, cx| {
+        let view = cx.weak_entity();
+        hik_gpui::app::ToolbarItem::new("aspect", label, glyph)
+            .sf_symbol(if self.locked {
+                "lock.fill"
+            } else {
+                "lock.open.fill"
+            })
+            .active(self.locked)
+            .on_click(move |_, cx| {
+                let _ = view.update(cx, |v, cx| {
                     v.locked = !v.locked;
                     v.watch.show();
                     cx.notify();
-                }))
-                .child(
-                    gpui::svg()
-                        .data(glyph)
-                        .size(px(16.))
-                        .text_color(if self.locked {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-        )
+                });
+            })
     }
 
     pub(super) fn seek_player_or_trailer(&mut self, seconds: f64, _cx: &mut Context<Self>) {

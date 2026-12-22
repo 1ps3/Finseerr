@@ -82,7 +82,13 @@ impl Form {
             cx.new(|cx| HikTextInput::new(user, "Username", "", "Jellyfin username", cx));
         let password = cx.new(|cx| PasswordField::new(secret, cx));
         let nickname = cx.new(|cx| {
-            HikTextInput::new(nick, "Nickname", "", "Optional nickname (e.g. Living Room)", cx)
+            HikTextInput::new(
+                nick,
+                "Nickname",
+                "",
+                "Optional nickname (e.g. Living Room)",
+                cx,
+            )
         });
         Self {
             address,
@@ -432,9 +438,12 @@ impl Session {
             return false;
         }
         type OnChosen = std::rc::Rc<
-            std::cell::RefCell<Option<Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>>>,
+            std::cell::RefCell<
+                Option<Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>>,
+            >,
         >;
-        let callback: OnChosen = std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(on_chosen))));
+        let callback: OnChosen =
+            std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(on_chosen))));
         let cancel = cx.focus_handle().tab_stop(true);
         let local_focus = cx.focus_handle().tab_stop(true);
         let keychain_focus = cx.focus_handle().tab_stop(true);

@@ -1,0 +1,3 @@
+interface:
+  display_name: "HIK App Development"
+  short_description: "Build native Rust apps with HIK and GPUI"
