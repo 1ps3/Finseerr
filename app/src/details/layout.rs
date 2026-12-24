@@ -25,12 +25,19 @@ impl Grid {
         let target = if cast { 150. } else { 170. };
         let columns = (((available + GAP) / target).floor() as usize).max(1);
         let width = ((available + GAP) / columns as f32 - GAP).floor().max(1.);
-        let photo = (width * if cast { 0.87 } else { 1.43 }).round();
+        let (photo, height) = if cast {
+            let photo = (width * 0.87).round();
+            (photo, photo + 61.)
+        } else {
+            let photo = (width * 1.5).round();
+            let footer_space = if profile { 72. } else { 52. };
+            (photo, photo + footer_space)
+        };
         Self {
             columns,
             width,
             photo,
-            height: photo + if profile { 83. } else { 61. },
+            height,
         }
     }
 

@@ -11,6 +11,12 @@ pub(super) const PLAY: &[u8] = include_bytes!("../../../artwork/phosphor/play-fi
 const DOWNLOAD: &[u8] = include_bytes!("../../../artwork/phosphor/download-simple.svg");
 const TV_ICON: &[u8] = include_bytes!("../../../artwork/phosphor/television.svg");
 
+pub(super) const CARD_FOOTER_HEIGHT: f32 = 52.;
+
+pub(super) fn card_height(width: f32) -> f32 {
+    (width * 1.5).round() + CARD_FOOTER_HEIGHT
+}
+
 pub(super) fn icon(
     id: impl Into<gpui::SharedString>,
     label: &'static str,
@@ -277,8 +283,9 @@ impl Session {
         let d = &self.discovery;
         let c = &e.item.credit;
         let choices = self.preferences.snapshot();
-        let height = (width * 1.43).round();
-        let media_layout = CardMediaLayout::new(width / height).footer_space(px(56.));
+        let poster_h = (width * 1.5).round();
+        let media_layout =
+            CardMediaLayout::new(width / poster_h).footer_space(px(CARD_FOOTER_HEIGHT));
         let id = format!("discover-{}-{}", pos.0, pos.1);
         let poster = d.artwork(e.poster());
         let blurred = !e.item.person && artwork::blur_caption(&choices, poster);
@@ -331,10 +338,10 @@ impl Session {
         };
         let footer = div()
             .w_full()
+            .pb(px(6.))
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .pb(px(6.))
+            .gap(px(2.))
             .child(
                 div()
                     .truncate()
@@ -510,7 +517,7 @@ impl Session {
         }
         let (columns, width) = d.card_layout();
         let stride = width + deck::CARD_GAP;
-        let card_h = (width * 1.43).round() + 56.;
+        let card_h = card_height(width);
         let max_start = count.saturating_sub(columns);
         let pos = visual_pos.clamp(0., max_start as f32);
         let origin_x = d.shelf_strip_origin(pos, count, row.more) + h_nudge;

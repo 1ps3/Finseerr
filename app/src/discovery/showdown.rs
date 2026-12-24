@@ -283,7 +283,7 @@ impl Session {
             format!("{} of {} movies remaining", left, bracket.total() + 1)
         };
         let width = ((d.width - 110.) / 2.)
-            .min((d.height - 267.) / 1.43)
+            .min((d.height - 267.) / 1.5)
             .clamp(112., 285.)
             .floor();
         let mut pair = div().flex().items_center().gap(px(14.));

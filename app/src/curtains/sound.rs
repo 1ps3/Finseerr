@@ -14,6 +14,24 @@ const RATE: usize = 24_000;
 const FRAMES: usize = RATE * 8;
 type Stereo = [f32; 2];
 
+const CLIP_TICKET_RIP: &[u8] = include_bytes!("../../artwork/foley/ticket_rip.ima");
+const CLIP_HUSH_HALL: &[u8] = include_bytes!("../../artwork/foley/hush_hall.ima");
+const CLIP_SHH_VOICE: &[u8] = include_bytes!("../../artwork/foley/shh_voice.ima");
+const CLIP_POPCORN_BAG: &[u8] = include_bytes!("../../artwork/foley/popcorn_bag.ima");
+const CLIP_PLASTIC_BAG: &[u8] = include_bytes!("../../artwork/foley/plastic_bag.ima");
+const CLIP_PROJECTOR: &[u8] = include_bytes!("../../artwork/foley/projector.ima");
+const CLIP_THROAT_CLEAR: &[u8] = include_bytes!("../../artwork/foley/throat_clear.ima");
+const CLIP_COUGH: &[u8] = include_bytes!("../../artwork/foley/cough.ima");
+
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
 pub(crate) struct Sound {
     stop: Arc<AtomicBool>,
     worker: thread::Thread,
@@ -26,15 +44,43 @@ impl Sound {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
+        let seed = (uuid::Uuid::new_v4().as_u128() as u32) | 1;
         let worker = thread::Builder::new()
             .name("finseerr-intro".into())
             .spawn(move || {
-                let Some(samples) = mix(music, ambience, &cancelled) else {
+                let Some(samples) = mix_with_seed(music, ambience, seed, &cancelled) else {
                     return;
                 };
                 let cue = wav_url(&samples, volume);
                 if !cancelled.load(Ordering::Acquire) {
                     // An unavailable audio device must never delay the feature.
+                    let _ = crate::player::play_intro(&cue, &cancelled);
+                }
+            })
+            .ok()?
+            .thread()
+            .clone();
+        Some(Self { stop, worker })
+    }
+
+    /// Play one subtle random audience sound (bags, cough, throat clear, or hush —
+    /// never the ticket tear or projector) in the background while a movie plays.
+    pub(crate) fn play_audience_cue(volume: f64) -> Option<Self> {
+        if !volume.is_finite() || volume <= 0. {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let seed = (uuid::Uuid::new_v4().as_u128() as u32) | 1;
+        let worker = thread::Builder::new()
+            .name("finseerr-audience".into())
+            .spawn(move || {
+                let samples = audience_cue_samples(seed);
+                if samples.is_empty() || cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let cue = wav_url(&samples, volume);
+                if !cancelled.load(Ordering::Acquire) {
                     let _ = crate::player::play_intro(&cue, &cancelled);
                 }
             })
@@ -123,8 +169,197 @@ fn noise(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 / 8_388_608. - 1.
 }
 
-fn ambience_stem(out: &mut [Stereo], stop: &AtomicBool) -> Option<()> {
-    let mut seed = 0x33dc98e1;
+fn rand01(seed: &mut u32) -> f32 {
+    (noise(seed) + 1.) * 0.5
+}
+
+fn decode_ima(data: &[u8]) -> Vec<f32> {
+    if data.len() < 4 {
+        return Vec::new();
+    }
+    let mut predictor = i32::from(i16::from_le_bytes([data[0], data[1]]));
+    let mut index = i32::from(data[2].min(88));
+    let mut out = Vec::with_capacity(1 + (data.len() - 4) * 2);
+    out.push(predictor as f32 / 32_768.);
+    for &byte in &data[4..] {
+        for code in [byte & 0x0F, (byte >> 4) & 0x0F] {
+            let step = IMA_STEP_TABLE[index as usize];
+            let mut vpdiff = step >> 3;
+            if code & 4 != 0 {
+                vpdiff += step;
+            }
+            if code & 2 != 0 {
+                vpdiff += step >> 1;
+            }
+            if code & 1 != 0 {
+                vpdiff += step >> 2;
+            }
+            if code & 8 != 0 {
+                predictor -= vpdiff;
+            } else {
+                predictor += vpdiff;
+            }
+            predictor = predictor.clamp(-32_768, 32_767);
+            index = (index + IMA_INDEX_TABLE[code as usize]).clamp(0, 88);
+            out.push(predictor as f32 / 32_768.);
+        }
+    }
+    out
+}
+
+/// Render one standalone subtle mid-movie theatre audience cue (2.6 s stereo).
+/// Never includes the opening ticket tear or 16mm projector.
+fn audience_cue_samples(seed_init: u32) -> Vec<Stereo> {
+    let mut rng = seed_init.wrapping_mul(0x85eb_ca6b) ^ 0xc2b2_ae35;
+    let (clip, gain, air) = match (rand01(&mut rng) * 6.0) as usize {
+        0 => (CLIP_POPCORN_BAG, 0.11, 0.48),
+        1 => (CLIP_PLASTIC_BAG, 0.10, 0.50),
+        2 => (CLIP_THROAT_CLEAR, 0.095, 0.42),
+        3 => (CLIP_COUGH, 0.095, 0.42),
+        4 => (CLIP_HUSH_HALL, 0.11, 0.48),
+        _ => (CLIP_SHH_VOICE, 0.105, 0.48),
+    };
+    let pan = (0.30 + rand01(&mut rng) * 0.44) * if rand01(&mut rng) < 0.5 { -1. } else { 1. };
+    let total_frames = (RATE * 26) / 10;
+    let mut out = vec![[0.; 2]; total_frames];
+    mix_foley_clip(&mut out, clip, 0.12, gain, pan, air, 0.25);
+    out
+}
+
+/// Mix a real CC0 foley clip into the stereo auditorium with gentle air
+/// absorption, constant-power panning, and soft damped room early reflections.
+fn mix_foley_clip(
+    out: &mut [Stereo],
+    clip: &[u8],
+    start_secs: f32,
+    gain: f32,
+    pan: f32,
+    air_alpha: f32,
+    tail_fade_secs: f32,
+) {
+    let mono = decode_ima(clip);
+    if mono.is_empty() {
+        return;
+    }
+    let from = (start_secs.max(0.) * RATE as f32) as usize;
+    if from >= out.len() {
+        return;
+    }
+    // Distance air-absorption 1-pole LPF (softens harsh close-mic top end).
+    let mut lp = 0.0_f32;
+    let mut shaped = Vec::with_capacity(mono.len());
+    for s in mono {
+        lp += air_alpha * (s - lp);
+        shaped.push(lp * gain);
+    }
+    let angle = (pan.clamp(-0.85, 0.85) + 1.) * 0.25 * std::f32::consts::PI;
+    let dl = angle.cos();
+    let dr = angle.sin();
+    let tap_a = (0.021 * RATE as f32) as usize;
+    let tap_b = (0.037 * RATE as f32) as usize;
+    let tail = tap_b + 1;
+    let total = (shaped.len() + tail).min(out.len() - from);
+    let end_secs = out.len() as f32 / RATE as f32;
+    let fade_out = tail_fade_secs.max(0.05);
+    let mut rl_lp = 0.0_f32;
+    let mut rr_lp = 0.0_f32;
+    for i in 0..total {
+        let dry = if i < shaped.len() { shaped[i] } else { 0. };
+        let refl_a = i
+            .checked_sub(tap_a)
+            .and_then(|j| shaped.get(j))
+            .copied()
+            .unwrap_or(0.);
+        let refl_b = i
+            .checked_sub(tap_b)
+            .and_then(|j| shaped.get(j))
+            .copied()
+            .unwrap_or(0.);
+        rl_lp += 0.34 * ((refl_a * 0.14 + refl_b * 0.09) - rl_lp);
+        rr_lp += 0.34 * ((refl_b * 0.14 + refl_a * 0.09) - rr_lp);
+        let idx = from + i;
+        let t = idx as f32 / RATE as f32;
+        let edge = smooth(t / 0.10) * smooth((end_secs - t) / fade_out);
+        out[idx][0] += (dry * dl + rl_lp) * edge;
+        out[idx][1] += (dry * dr + rr_lp) * edge;
+    }
+}
+
+/// Mix the opening ticket tear, 1 or 2 subtle randomized CC0 audience cues
+/// before the orchestral swell, and an optional 16mm booth projector click/whir
+/// right after FinSeerr's swell that fades smoothly into the movie's audio.
+fn add_cinema_foley(out: &mut [Stereo], seed_init: u32) {
+    let mut rng = seed_init.wrapping_mul(0x9e37_79b1) ^ 0x5f37_59df;
+
+    // Crisp perforated ticket tear near the start, matching the opening ticket rip.
+    let rip_start = 0.48 + rand01(&mut rng) * 0.12;
+    mix_foley_clip(out, CLIP_TICKET_RIP, rip_start, 0.12, 0.06, 0.68, 0.46);
+
+    // Choose just 1 (45%) or 2 (55%) understated audience moments before the swell.
+    let two_cues = rand01(&mut rng) >= 0.45;
+    let first_pan =
+        (0.28 + rand01(&mut rng) * 0.36) * if rand01(&mut rng) < 0.5 { -1. } else { 1. };
+    let other_pan = -first_pan * (0.75 + rand01(&mut rng) * 0.35);
+    let pick_shush = |r: &mut u32| -> &'static [u8] {
+        if rand01(r) < 0.52 {
+            CLIP_HUSH_HALL
+        } else {
+            CLIP_SHH_VOICE
+        }
+    };
+
+    if two_cues {
+        // Natural cinema beat: one brief bag/cough/throat-clear, followed by a quiet shush.
+        let (clip1, gain1, air1) = match (rand01(&mut rng) * 4.0) as usize {
+            0 => (CLIP_POPCORN_BAG, 0.155, 0.58),
+            1 => (CLIP_PLASTIC_BAG, 0.145, 0.58),
+            2 => (CLIP_THROAT_CLEAR, 0.13, 0.46),
+            _ => (CLIP_COUGH, 0.13, 0.46),
+        };
+        let t1 = 0.65 + rand01(&mut rng) * 0.65;
+        mix_foley_clip(out, clip1, t1, gain1, first_pan, air1, 0.46);
+
+        let shush = pick_shush(&mut rng);
+        let t2 = (t1 + 1.15 + rand01(&mut rng) * 0.65).min(3.15);
+        mix_foley_clip(out, shush, t2, 0.16, other_pan, 0.55, 0.46);
+    } else {
+        // Single understated theatre moment before the swell.
+        let (clip, gain, air, t0) = match (rand01(&mut rng) * 6.0) as usize {
+            0 => (CLIP_HUSH_HALL, 0.17, 0.55, 1.55 + rand01(&mut rng) * 1.10),
+            1 => (CLIP_SHH_VOICE, 0.16, 0.55, 1.65 + rand01(&mut rng) * 1.05),
+            2 => (
+                CLIP_POPCORN_BAG,
+                0.155,
+                0.58,
+                0.75 + rand01(&mut rng) * 0.85,
+            ),
+            3 => (
+                CLIP_PLASTIC_BAG,
+                0.145,
+                0.58,
+                0.75 + rand01(&mut rng) * 0.85,
+            ),
+            4 => (
+                CLIP_THROAT_CLEAR,
+                0.14,
+                0.46,
+                0.95 + rand01(&mut rng) * 0.95,
+            ),
+            _ => (CLIP_COUGH, 0.14, 0.46, 0.95 + rand01(&mut rng) * 0.95),
+        };
+        mix_foley_clip(out, clip, t0, gain, first_pan, air, 0.46);
+    }
+
+    // Optional 16mm booth projector switch-on & reel whir AFTER the FinSeerr swell
+    // (~5.45s as the curtains part), fading gently into the movie's audio at 8.0s.
+    if rand01(&mut rng) < 0.28 {
+        let proj_start = 5.42 + rand01(&mut rng) * 0.24;
+        mix_foley_clip(out, CLIP_PROJECTOR, proj_start, 0.14, -0.06, 0.52, 0.95);
+    }
+}
+
+fn ambience_stem(out: &mut [Stereo], seed_init: u32, stop: &AtomicBool) -> Option<()> {
+    let mut seed = seed_init ^ 0x33dc98e1;
     // Overlapping, wordless voices in the stalls. Break each voice into
     // irregular syllables and let the crowd settle as the logo lights up.
     for _ in 0..13 {
@@ -154,6 +389,7 @@ fn ambience_stem(out: &mut [Stereo], stop: &AtomicBool) -> Option<()> {
             first += length + ((noise(&mut seed) + 1.) * 0.07 * RATE as f32) as usize;
         }
     }
+
     // Diffuse room wash, then a wide rolling fabric sound as the curtains part.
     let mut slow = [0.; 2];
     let mut fast = [0.; 2];
@@ -171,7 +407,12 @@ fn ambience_stem(out: &mut [Stereo], stop: &AtomicBool) -> Option<()> {
     Some(())
 }
 
+#[cfg(test)]
 fn mix(music: bool, ambience: bool, stop: &AtomicBool) -> Option<Vec<Stereo>> {
+    mix_with_seed(music, ambience, 0, stop)
+}
+
+fn mix_with_seed(music: bool, ambience: bool, seed: u32, stop: &AtomicBool) -> Option<Vec<Stereo>> {
     if stop.load(Ordering::Acquire) {
         return None;
     }
@@ -180,7 +421,7 @@ fn mix(music: bool, ambience: bool, stop: &AtomicBool) -> Option<Vec<Stereo>> {
         music_stem(&mut out, stop)?;
     }
     if ambience {
-        ambience_stem(&mut out, stop)?;
+        ambience_stem(&mut out, seed, stop)?;
     }
     // Short, cross-fed reflections provide depth without a persistent mixer.
     for i in 0..out.len() {
@@ -194,6 +435,11 @@ fn mix(music: bool, ambience: bool, stop: &AtomicBool) -> Option<Vec<Stereo>> {
         let edge = smooth(t / 0.42) * smooth((8. - t) / 0.46);
         out[i][0] *= edge;
         out[i][1] *= edge;
+    }
+    // Layer real CC0 foley AFTER the 59/91 ms reflection loop so crisp transients
+    // sit cleanly in the plush theatre without metallic slapback echo.
+    if ambience {
+        add_cinema_foley(&mut out, seed);
     }
     Some(out)
 }
@@ -267,6 +513,39 @@ mod tests {
         for stem in [music, ambience] {
             assert_eq!(stem[0], [0., 0.]);
             assert!(stem.last().unwrap().iter().all(|v| v.abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn random_foley_seeds_vary_audibly_and_stay_within_headroom() {
+        let stop = AtomicBool::new(false);
+        for clip in [
+            CLIP_TICKET_RIP,
+            CLIP_HUSH_HALL,
+            CLIP_SHH_VOICE,
+            CLIP_POPCORN_BAG,
+            CLIP_PLASTIC_BAG,
+            CLIP_PROJECTOR,
+            CLIP_THROAT_CLEAR,
+            CLIP_COUGH,
+        ] {
+            let pcm = decode_ima(clip);
+            assert!(pcm.len() > 2_000);
+            assert!(pcm.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+        }
+        let a = mix_with_seed(true, true, 101, &stop).unwrap();
+        let b = mix_with_seed(true, true, 202, &stop).unwrap();
+        assert_ne!(a[RATE..RATE * 3], b[RATE..RATE * 3]);
+        for seed in [1, 7, 19, 42, 101, 202, 777, 1337] {
+            let mix = mix_with_seed(true, true, seed, &stop).unwrap();
+            assert!(
+                mix.iter().flatten().all(|v| v.is_finite() && v.abs() < 1.),
+                "seed {seed} exceeded headroom"
+            );
+            let cue = audience_cue_samples(seed);
+            assert!(cue.iter().flatten().any(|v| v.abs() > 0.005));
+            assert!(cue.iter().flatten().all(|v| v.is_finite() && v.abs() < 0.4));
+            assert!(cue.last().unwrap().iter().all(|v| v.abs() < 1e-6));
         }
     }
 

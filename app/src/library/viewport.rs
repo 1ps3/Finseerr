@@ -8,10 +8,10 @@ pub(super) const MIN_CARD_WIDTH: f32 = 120.0;
 pub(super) const MAX_CARD_WIDTH: f32 = 242.0;
 /// Horizontal and vertical gutter between grid cards.
 pub(super) const CARD_GAP: f32 = 16.0;
-/// Height-to-width ratio targeting ~2:3 poster artwork across responsive card widths.
-pub(super) const POSTER_ASPECT_RATIO: f32 = 1.43;
-/// Fixed vertical budget below the poster for the 2-line footer and progress indicator.
-pub(super) const CARD_FOOTER_HEIGHT: f32 = 58.0;
+/// Exact 2:3 movie poster artwork ratio across responsive card widths.
+pub(super) const POSTER_ASPECT_RATIO: f32 = 1.5;
+/// Blurred footer height below the 2:3 poster (title, year/rating, and progress-bar clearance).
+pub(super) const CARD_FOOTER_HEIGHT: f32 = 52.0;
 
 /// Materialize two rows above and below the viewport so Tab / Shift+Tab
 /// traversal and smooth scrolling always meet mounted cards.
@@ -41,19 +41,13 @@ impl Default for CardLayout {
 
 impl CardLayout {
     pub(super) fn for_width(width: f32) -> Self {
-        let (cols, card_width) = if !width.is_finite() || width <= 0.0 {
-            (1, TARGET_CARD_WIDTH)
-        } else {
-            let cols = columns_for_width(width);
-            let total_gaps = (cols.saturating_sub(1) as f32) * CARD_GAP;
-            let raw = (width - total_gaps) / cols as f32;
-            let card_width = if raw.is_finite() {
-                raw.floor().clamp(MIN_CARD_WIDTH, MAX_CARD_WIDTH)
-            } else {
-                TARGET_CARD_WIDTH
-            };
-            (cols, card_width)
-        };
+        let (cols, card_width) = crate::browse::dynamic_grid(
+            width,
+            TARGET_CARD_WIDTH,
+            MIN_CARD_WIDTH,
+            MAX_CARD_WIDTH,
+            CARD_GAP,
+        );
         let poster_height = (card_width * POSTER_ASPECT_RATIO).round();
         let card_height = poster_height + CARD_FOOTER_HEIGHT;
         let row_stride = card_height + CARD_GAP;
@@ -153,11 +147,16 @@ fn total_height_for_rows(total_rows: usize, layout: CardLayout) -> f32 {
     }
 }
 
+#[cfg(test)]
 pub(super) fn columns_for_width(width: f32) -> usize {
-    if !width.is_finite() || width <= TARGET_CARD_WIDTH {
-        return 1;
-    }
-    (((width + CARD_GAP) / (TARGET_CARD_WIDTH + CARD_GAP)).floor() as usize).max(1)
+    crate::browse::dynamic_grid(
+        width,
+        TARGET_CARD_WIDTH,
+        MIN_CARD_WIDTH,
+        MAX_CARD_WIDTH,
+        CARD_GAP,
+    )
+    .0
 }
 
 pub(super) fn compute_window(total_items: usize, metrics: GridMetrics) -> RowWindow {

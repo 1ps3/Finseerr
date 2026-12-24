@@ -1,0 +1,12 @@
+diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
+--- a/src/widgets/card/media.rs
++++ b/src/widgets/card/media.rs
+@@ -721,7 +721,7 @@ fn extend_artwork(pixels: RgbaImage, total: u32, strength: f32) -> RgbaImage {
+     let mut data = pixels.into_raw();
+     data.resize((w * total * 4) as usize, 0);
+     let mut result = RgbaImage::from_raw(w, total, data).unwrap();
+-    let transition = (h / 10).max(1);
++    let transition = (h / 32).max(1);
+     let smooth = |t: f32| t * t * (3. - 2. * t);
+     for y in h - transition..total {
+         let depth = y.saturating_sub(h) as f32 / (total - h) as f32;

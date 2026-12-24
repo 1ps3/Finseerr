@@ -798,6 +798,17 @@ fn formatting_helpers_cover_codes_specials_and_air_dates() {
     assert_eq!(model::format_air_date("2026-12-09"), "9 Dec 2026");
     assert_eq!(model::format_air_date("2024"), "2024");
     assert_eq!(model::format_air_date(""), "");
+
+    // Episode grid caps card width and keeps adding columns as canvas widens.
+    let (c_narrow, w_narrow, _) = ui::episode_grid_layout(500., false);
+    let (c_med, w_med, _) = ui::episode_grid_layout(1280., false);
+    let (c_wide, w_wide, _) = ui::episode_grid_layout(1920., false);
+    let (c_ultra, w_ultra, _) = ui::episode_grid_layout(2560., false);
+    assert!(c_narrow < c_med && c_med < c_wide && c_wide < c_ultra);
+    for w in [w_narrow, w_med, w_wide, w_ultra] {
+        assert!(w <= 310.);
+        assert!(w >= 180.);
+    }
 }
 
 #[gpui::test]
@@ -864,13 +875,51 @@ fn long_season_picker_and_featured_resume_keep_original_episode_indices(
             .value
             == "s40"
     }));
-    assert!(
-        cx.debug_bounds("expanded-episode-2").unwrap().top()
-            < cx.debug_bounds("queue-episode-0").unwrap().top()
-    );
-    assert!(cx.debug_bounds("queue-episode-2").is_none());
+    // Cinema episode grid renders cards in chronological order with spoiler-blurred text for unwatched episodes.
+    let c0 = cx.debug_bounds("episode-card-0").unwrap();
+    let c1 = cx.debug_bounds("episode-card-1").unwrap();
+    let c2 = cx.debug_bounds("episode-card-2").unwrap();
+    assert!(c0.left() < c1.left() && c1.left() < c2.left());
+    assert!(cx.debug_bounds("episode-blurred-text-0").is_some());
+    assert!(cx.debug_bounds("episode-blurred-text-1").is_some());
+    assert!(cx.debug_bounds("episode-play-hover-0").is_none());
+
+    // Hovering an episode card reveals the centered play icon overlay.
+    cx.update(|_, cx| HikUiState::set_reduced_motion(cx, true));
+    cx.simulate_mouse_move(c0.center(), None, Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("episode-play-hover-0").is_some());
+
+    // Revealing e1 unblurs e1's text while keeping e2 blurred.
     cx.update(|_, app| view.update(app, |v, cx| v.toggle_reveal("e1", cx)));
     draw(cx);
-    assert!(cx.debug_bounds("expanded-episode-0").is_some());
-    assert!(cx.debug_bounds("queue-episode-1").is_some());
+    assert!(cx.debug_bounds("episode-blurred-text-0").is_none());
+    assert!(cx.debug_bounds("episode-blurred-text-1").is_some());
+
+    // Opening the episode synopsis dialog renders the modal cleanly and can be dismissed.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.open_episode_synopsis("s40".into(), "e3".into(), 2, w, cx);
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("episode-synopsis-dialog").is_some());
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.shell.overlays().dismiss(w, cx);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("episode-synopsis-dialog").is_none());
+
+    // Reveal-all toggles all unwatched episodes in the selected season together.
+    cx.update(|_, app| view.update(app, |v, cx| v.toggle_reveal_all(cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("episode-blurred-text-1").is_none());
+    assert!(cx.debug_bounds("episode-blurred-text-2").is_none());
+    cx.update(|_, app| view.update(app, |v, cx| v.toggle_reveal_all(cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("episode-blurred-text-0").is_some());
+    assert!(cx.debug_bounds("episode-blurred-text-1").is_some());
 }

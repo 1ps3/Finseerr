@@ -591,15 +591,12 @@ fn compact_movie_reveals_hik_actions_above_the_transport(cx: &mut TestAppContext
     });
     cx.simulate_resize(COMPACT_SIZE);
     draw(cx);
-    let play = cx.debug_bounds("play-pause").unwrap();
-    let back = cx.debug_bounds("back-ten").unwrap();
-    let next = cx.debug_bounds("ahead-thirty").unwrap();
-    assert!(back.right() < play.left() && play.right() < next.left());
-    assert_eq!(
-        play.center(),
-        gpui::point(COMPACT_SIZE.width / 2., COMPACT_SIZE.height / 2.)
-    );
-    cx.simulate_mouse_move(play.center(), None, Default::default());
+    assert!(cx.debug_bounds("play-pause").is_none());
+    assert!(cx.debug_bounds("back-ten").is_none());
+    assert!(cx.debug_bounds("ahead-thirty").is_none());
+    let play = cx.debug_bounds("lower-play").unwrap();
+    let video_center = gpui::point(COMPACT_SIZE.width / 2., COMPACT_SIZE.height / 2.);
+    cx.simulate_mouse_move(video_center, None, Default::default());
     draw(cx);
     let pin = cx.debug_bounds("btnWinPin").unwrap();
     let expand = cx.debug_bounds("btnWinCompact").unwrap();
@@ -691,7 +688,8 @@ fn compact_mode_always_shows_player_and_restores_browsing_page(cx: &mut TestAppC
     cx.simulate_resize(COMPACT_SIZE);
     draw(cx);
     assert!(cx.debug_bounds("cinema-player").is_some());
-    assert!(cx.debug_bounds("play-pause").is_some());
+    assert!(cx.debug_bounds("lower-play").is_some());
+    assert!(cx.debug_bounds("play-pause").is_none());
     assert!(cx.debug_bounds("player-empty").is_none());
 }
 

@@ -68,6 +68,11 @@ pub(crate) struct Reel {
     volume_sub: Option<gpui::Subscription>,
     visibility_sub: Option<gpui::Subscription>,
     focus: Option<FocusHandle>,
+    stage_hovered: bool,
+    pointer: Option<gpui::Point<gpui::Pixels>>,
+    cursor_until: Option<Instant>,
+    seek_hud: Option<SeekHud>,
+    toggle_pulse: Option<TogglePulse>,
 }
 
 impl Drop for Reel {
@@ -84,6 +89,18 @@ impl Reel {
 
     pub(crate) fn clear(&mut self, cx: &mut gpui::App) {
         self.reset(None, cx);
+    }
+
+    pub(crate) fn can_hide_cursor(&self) -> bool {
+        self.phase == Phase::Playing
+            && self.frame.is_some()
+            && !self.paused
+            && !self.buffering
+            && self.failed_trailer.is_none()
+            && self.stage_hovered
+            && self
+                .cursor_until
+                .is_some_and(|until| Instant::now() >= until)
     }
 
     fn is_single_movie(&self) -> bool {
@@ -113,6 +130,9 @@ impl Reel {
         self.has_frame = false;
         self.started = None;
         self.fade = 0.;
+        self.cursor_until = None;
+        self.seek_hud = None;
+        self.toggle_pulse = None;
     }
 
     fn clear_tasks(&mut self) {
@@ -143,6 +163,11 @@ impl Reel {
         self.title.clear();
         self.speed = 1.;
         self.applied_volume = 0.;
+        self.stage_hovered = false;
+        self.pointer = None;
+        self.cursor_until = None;
+        self.seek_hud = None;
+        self.toggle_pulse = None;
         self.phase = Phase::Idle;
     }
 
@@ -444,8 +469,30 @@ impl Session {
             engine.seek(target);
             self.reel.position = target;
             self.reel.last_seek = Some(Instant::now());
+            if let Some(seek) = self.reel.seek.clone() {
+                let dur = self.reel.duration;
+                seek.update(cx, |s, cx| s.sync(target, dur, true, cx));
+            }
             cx.notify();
         }
+    }
+
+    fn skip_reel(&mut self, amount: f64, cx: &mut Context<Self>) {
+        if self.reel.phase != Phase::Playing
+            || !self.reel.seekable
+            || !self.reel.duration.is_finite()
+            || self.reel.duration <= 0.
+        {
+            return;
+        }
+        let target = SeekHud::accumulate(
+            &mut self.reel.seek_hud,
+            amount,
+            self.reel.position,
+            self.reel.duration,
+            Instant::now(),
+        );
+        self.seek_reel(target, cx);
     }
 
     fn cycle_reel_speed(&mut self, cx: &mut Context<Self>) {
@@ -508,6 +555,7 @@ impl Session {
             let _ = self.reel.poll_task.take();
         }
         self.reel.engine = Some(engine);
+        self.reel.cursor_until = Some(Instant::now() + Duration::from_secs(3));
     }
 
     fn advance_reel_inner(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -610,7 +658,28 @@ impl Session {
         let visible = w.is_visible();
         let resident = hik_gpui::backend::system::resident(cx);
         let state = self.reel.engine.as_ref()?.poll();
-        self.apply_reel_snapshot(state, visible, resident, w, cx)
+        let delay = self.apply_reel_snapshot(state, visible, resident, w, cx);
+        if let Some(hud) = self.reel.seek_hud {
+            if hud.updated.elapsed() >= SEEK_HUD_TTL {
+                self.reel.seek_hud = None;
+                cx.notify();
+            } else if !HikUiState::snapshot(cx).reduced_motion
+                && (SEEK_HUD_TTL - hud.updated.elapsed()).as_secs_f32() * 1000.
+                    <= SEEK_HUD_FADE_MS + 32.
+            {
+                cx.notify();
+            }
+        }
+        if let Some(pulse) = self.reel.toggle_pulse {
+            if pulse.started.elapsed() >= TOGGLE_PULSE_TTL {
+                self.reel.toggle_pulse = None;
+                cx.notify();
+            } else if !HikUiState::snapshot(cx).reduced_motion {
+                cx.notify();
+            }
+        }
+        self.sync_video_cursor(w, cx);
+        delay
     }
 
     fn apply_reel_snapshot(
@@ -748,6 +817,7 @@ impl Session {
             self.reel.fade = 1.;
         }
         self.reel.awake.set(false);
+        self.cursor.set_hidden(None, false);
         let _ = self.reel.poll_task.take();
         if let Some(engine) = &self.reel.engine {
             engine.pause();
@@ -776,6 +846,10 @@ impl Session {
             return;
         }
         if !self.reel.paused {
+            self.reel.toggle_pulse = Some(TogglePulse {
+                paused: true,
+                started: Instant::now(),
+            });
             self.pause_reel(cx);
             return;
         }
@@ -787,6 +861,11 @@ impl Session {
             return;
         }
         self.reel.paused = false;
+        self.reel.toggle_pulse = Some(TogglePulse {
+            paused: false,
+            started: Instant::now(),
+        });
+        self.reel.cursor_until = Some(Instant::now() + Duration::from_secs(3));
         let volume = self.watch.volume.read(cx).value();
         self.reel.set_volume(volume);
         if let Some(engine) = &self.reel.engine {
@@ -811,6 +890,7 @@ impl Session {
         if !self.reel.active() {
             return;
         }
+        self.cursor.set_hidden(None, false);
         self.reel.reset(Some(w), cx);
         if self.shell.overlays().top(cx).is_none() {
             w.focus(&self.shell.focus_handle(cx), cx);
@@ -873,11 +953,25 @@ impl Session {
                 cx.stop_propagation();
             }
             "left" if self.reel.phase == Phase::Playing => {
-                self.seek_reel(self.reel.position - 10., cx);
+                self.skip_reel(
+                    if event.keystroke.modifiers.shift {
+                        -30.
+                    } else {
+                        -10.
+                    },
+                    cx,
+                );
                 cx.stop_propagation();
             }
             "right" if self.reel.phase == Phase::Playing => {
-                self.seek_reel(self.reel.position + 10., cx);
+                self.skip_reel(
+                    if event.keystroke.modifiers.shift {
+                        30.
+                    } else {
+                        10.
+                    },
+                    cx,
+                );
                 cx.stop_propagation();
             }
             "pageup" | "pagedown" => cx.stop_propagation(),
@@ -911,7 +1005,7 @@ impl Session {
 
         let body = match &self.reel.phase {
             Phase::Idle => unreachable!(),
-            Phase::Playing => self.reel_playing_body(compact, narrow, &context_label, cx),
+            Phase::Playing => self.reel_playing_body(compact, narrow, &context_label, w, cx),
             Phase::Loading => self.reel_loading_body(t, narrow, &context_label, cx),
             Phase::Empty => self.reel_empty_body(t, narrow, &context_label, cx),
             Phase::Error(message) => self.reel_error_body(t, narrow, &context_label, message, cx),
@@ -1178,6 +1272,7 @@ impl Session {
         compact: bool,
         narrow: bool,
         context_label: &str,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let pad_x = if narrow { 10. } else { 16. };
@@ -1235,7 +1330,22 @@ impl Session {
             );
 
         let mut stage = div()
+            .id("reel-video")
             .debug_selector(|| "reel-video".into())
+            .on_hover(cx.listener(|v, over: &bool, _, _| {
+                v.reel.stage_hovered = *over;
+                if !*over {
+                    v.cursor.set_hidden(None, false);
+                }
+            }))
+            .on_mouse_move(cx.listener(|v, event: &gpui::MouseMoveEvent, _, _| {
+                if v.reel.pointer.replace(event.position) == Some(event.position) {
+                    return;
+                }
+                v.reel.stage_hovered = true;
+                v.reel.cursor_until = Some(Instant::now() + Duration::from_secs(3));
+                v.cursor.set_hidden(None, false);
+            }))
             .when(self.reel.frame.is_some(), |stage| {
                 stage.on_scroll(cx.listener(Self::volume_scroll))
             })
@@ -1297,23 +1407,34 @@ impl Session {
                 HikCard::new(format!("Trailer unavailable · {}", failed.title)).child(card_body),
             ));
         } else if let Some(frame) = &self.reel.frame {
-            stage = stage.child(
-                img(frame.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .opacity(if paused { 1. } else { self.reel.fade }),
-            );
-            if paused {
-                stage = stage.child(
+            stage = stage
+                .child(
+                    img(frame.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .opacity(if paused { 1. } else { self.reel.fade }),
+                )
+                .child(
                     div()
+                        .debug_selector(|| "reel-click-surface".into())
                         .absolute()
                         .inset_0()
-                        .bg(black().opacity(0.28))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(self.reel_play_cta(compact, cx)),
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|v, event: &gpui::MouseDownEvent, w, cx| {
+                                if event.click_count == 0 || v.shell.overlays().top(cx).is_some() {
+                                    return;
+                                }
+                                if let Some(focus) = &v.reel.focus {
+                                    w.focus(focus, cx);
+                                }
+                                v.toggle_reel_pause(w, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 );
+            if paused {
+                stage = stage.child(div().absolute().inset_0().bg(black().opacity(0.28)));
             } else if self.reel.buffering {
                 stage = stage.child(
                     div()
@@ -1372,6 +1493,25 @@ impl Session {
             );
         }
 
+        if let Some(hud) = self
+            .reel
+            .seek_hud
+            .and_then(|hud| seek_hud_pill(hud, compact, HikUiState::snapshot(cx).reduced_motion))
+        {
+            stage = stage.child(hud);
+        }
+        let reduced = HikUiState::snapshot(cx).reduced_motion;
+        if let Some(pulse) = self
+            .reel
+            .toggle_pulse
+            .and_then(|p| toggle_pulse_overlay(p, compact, reduced))
+        {
+            stage = stage.child(pulse);
+            if !reduced && w.is_visible() && !hik_gpui::backend::system::resident(cx) {
+                w.request_animation_frame();
+            }
+        }
+
         let volume = &self.watch.volume;
         let muted = volume.read(cx).value() == 0.;
         let can_seek =
@@ -1410,17 +1550,13 @@ impl Session {
                     Transport::new("reel-back-ten", "Back 10 seconds", b"")
                         .skip("−10")
                         .disabled(!can_seek)
-                        .on_click(
-                            cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position - 10., cx)),
-                        ),
+                        .on_click(cx.listener(|v, _, _, cx| v.skip_reel(-10., cx))),
                 )
                 .child(
                     Transport::new("reel-ahead-thirty", "Forward 30 seconds", b"")
                         .skip("+30")
                         .disabled(!can_seek)
-                        .on_click(
-                            cx.listener(|v, _, _, cx| v.seek_reel(v.reel.position + 30., cx)),
-                        ),
+                        .on_click(cx.listener(|v, _, _, cx| v.skip_reel(30., cx))),
                 )
             })
             .when(!single_movie, |row| {

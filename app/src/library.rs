@@ -2492,8 +2492,8 @@ impl Session {
             t.text_secondary
         };
         let footer = div()
-            .pb(px(6.))
             .w_full()
+            .pb(px(6.))
             .flex()
             .flex_col()
             .gap(px(2.))

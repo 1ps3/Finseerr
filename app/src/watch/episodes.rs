@@ -9,6 +9,12 @@ pub(super) struct Episodes {
     deadline: Option<Instant>,
 }
 
+impl Episodes {
+    pub(super) fn counting_down(&self) -> bool {
+        self.deadline.is_some()
+    }
+}
+
 fn following(server: &Server, current: &Movie) -> Option<Movie> {
     let series = current.series_id.as_deref()?;
     let number = current.season_number?;

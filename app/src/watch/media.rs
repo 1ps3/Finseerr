@@ -567,7 +567,11 @@ impl Session {
         self.apply_subtitle(value, true, cx);
     }
     pub(super) fn restore_captions(&mut self, cx: &mut Context<Self>) {
-        if !self.media_ready() {
+        if !self.showing_player()
+            || self.watch.screening.pre_show()
+            || self.watch.screening.in_break()
+            || self.watch.engine.is_none()
+        {
             return;
         }
         let tracks = &self.watch.state.tracks.subtitles;
@@ -928,5 +932,32 @@ mod tests {
         assert_eq!(rows[1].value, "4");
         assert_eq!(rows[2].value, "2");
         assert_eq!(rate(125), "1.25×");
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn restore_captions_waits_for_feature_after_pre_show_and_break(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = setup_player(cx);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.restore_subtitles = true;
+                v.watch.state.tracks = Arc::new(player::Tracks {
+                    loaded: true,
+                    boxed: true,
+                    subtitles: vec![player::Track {
+                        id: 1,
+                        language: "eng".into(),
+                        label: "English".into(),
+                        english: true,
+                        bitmap: false,
+                        selected: false,
+                    }],
+                    ..Default::default()
+                });
+                // Without an active feature engine (or during pre-show/break), restore_captions must wait.
+                v.restore_captions(cx);
+                assert!(v.watch.restore_subtitles);
+            });
+        });
     }
 }

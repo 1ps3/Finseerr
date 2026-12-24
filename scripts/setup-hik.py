@@ -10,8 +10,11 @@ import tomllib
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL_PATCHES = [ROOT / "scripts/patches/hik-hover-zoom.patch"]
-PATCHED_KIT_SHA256 = "1945ba779ca2aeb372cbe2884736e61314d471e85bf23c672e21b7a85398402b"
+LOCAL_PATCHES = [
+    ROOT / "scripts/patches/hik-hover-zoom.patch",
+    ROOT / "scripts/patches/hik-blur-transition.patch",
+]
+PATCHED_KIT_SHA256 = "fa0210a2858eaf82eea420bad8fc8d150831de15da6f01af3ba6caa1466690e8"
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 

@@ -95,6 +95,213 @@ impl Finish {
     }
 }
 
+const SEEK_HUD_TTL: Duration = Duration::from_millis(1100);
+const SEEK_HUD_FADE_MS: f32 = 240.;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SeekHud {
+    pub(super) delta: f64,
+    pub(super) target: f64,
+    pub(super) updated: Instant,
+}
+
+impl SeekHud {
+    pub(super) fn accumulate(
+        slot: &mut Option<Self>,
+        amount: f64,
+        current_pos: f64,
+        duration: f64,
+        now: Instant,
+    ) -> f64 {
+        let active = slot.filter(|h| now.saturating_duration_since(h.updated) < SEEK_HUD_TTL);
+        let base = active.map_or(current_pos, |h| h.target);
+        let delta = match active {
+            Some(prev) if prev.delta.signum() == amount.signum() => prev.delta + amount,
+            _ => amount,
+        };
+        let target = if duration.is_finite() && duration > 0. {
+            (base + amount).clamp(0., duration)
+        } else {
+            (base + amount).max(0.)
+        };
+        *slot = Some(Self {
+            delta,
+            target,
+            updated: now,
+        });
+        target
+    }
+
+    pub(super) fn label(self) -> String {
+        let secs = self.delta.round() as i64;
+        if secs < 0 {
+            format!("-{}s", secs.unsigned_abs())
+        } else {
+            format!("+{}s", secs)
+        }
+    }
+
+    pub(super) fn opacity(self, now: Instant, reduced_motion: bool) -> Option<f32> {
+        let elapsed = now.saturating_duration_since(self.updated);
+        if elapsed >= SEEK_HUD_TTL {
+            return None;
+        }
+        if reduced_motion {
+            return Some(1.);
+        }
+        let remaining_ms = (SEEK_HUD_TTL - elapsed).as_secs_f32() * 1000.;
+        Some((remaining_ms / SEEK_HUD_FADE_MS).clamp(0., 1.))
+    }
+}
+
+pub(super) fn seek_hud_pill(
+    hud: SeekHud,
+    compact: bool,
+    reduced_motion: bool,
+) -> Option<gpui::Div> {
+    let opacity = hud.opacity(Instant::now(), reduced_motion)?;
+    let backward = hud.delta < 0.;
+    let badge = div()
+        .debug_selector(|| "seek-hud".into())
+        .opacity(opacity)
+        .px(px(if compact { 12. } else { 18. }))
+        .py(px(if compact { 7. } else { 10. }))
+        .rounded_full()
+        .bg(gpui::rgba(0x0d0e14d9))
+        .border_1()
+        .border_color(white().opacity(0.16))
+        .flex()
+        .items_center()
+        .gap(px(if compact { 5. } else { 8. }))
+        .text_color(white())
+        .when(backward, |el| {
+            el.child(
+                div()
+                    .text_size(px(if compact { 13. } else { 16. }))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(white().opacity(0.82))
+                    .child("«"),
+            )
+        })
+        .child(
+            div()
+                .font_family("Geist Mono")
+                .text_size(px(if compact { 14. } else { 18. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(hud.label()),
+        )
+        .when(!backward, |el| {
+            el.child(
+                div()
+                    .text_size(px(if compact { 13. } else { 16. }))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(white().opacity(0.82))
+                    .child("»"),
+            )
+        });
+    let mut anchor = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .child(badge);
+    anchor = if backward {
+        anchor.left(gpui::relative(if compact { 0.08 } else { 0.14 }))
+    } else {
+        anchor.right(gpui::relative(if compact { 0.08 } else { 0.14 }))
+    };
+    Some(anchor)
+}
+
+const TOGGLE_PULSE_TTL: Duration = Duration::from_millis(520);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TogglePulse {
+    pub(super) paused: bool,
+    pub(super) started: Instant,
+}
+
+impl TogglePulse {
+    pub(super) fn progress(self, now: Instant) -> Option<f32> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= TOGGLE_PULSE_TTL {
+            return None;
+        }
+        Some((elapsed.as_secs_f32() / TOGGLE_PULSE_TTL.as_secs_f32()).clamp(0., 1.))
+    }
+}
+
+pub(super) fn toggle_pulse_overlay(
+    pulse: TogglePulse,
+    compact: bool,
+    reduced_motion: bool,
+) -> Option<gpui::Div> {
+    let t = pulse.progress(Instant::now())?;
+    let (circle, glyph, opacity) = if reduced_motion {
+        if t >= 0.72 {
+            return None;
+        }
+        if compact {
+            (46., 19., 0.92)
+        } else {
+            (62., 26., 0.92)
+        }
+    } else {
+        let ease = 1. - (1. - t).powi(3);
+        let (c0, c1, g0, g1) = if compact {
+            (38., 58., 16., 24.)
+        } else {
+            (52., 86., 22., 36.)
+        };
+        let opacity = if t < 0.14 {
+            (t / 0.14) * 0.95
+        } else {
+            ((1. - t) / 0.86) * 0.95
+        };
+        (
+            c0 + (c1 - c0) * ease,
+            g0 + (g1 - g0) * ease,
+            opacity.clamp(0., 1.),
+        )
+    };
+    let glyph_svg = if pulse.paused {
+        icon!("pause-fill")
+    } else {
+        icon!("play-fill")
+    };
+    Some(
+        div()
+            .debug_selector(|| "toggle-pulse".into())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(circle))
+                    .rounded_full()
+                    .opacity(opacity)
+                    .bg(gpui::rgba(0x0b0c12c8))
+                    .border_1()
+                    .border_color(white().opacity(0.24))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui::svg()
+                            .data(glyph_svg)
+                            .size(px(glyph))
+                            .when(!pulse.paused, |el| {
+                                el.ml(px(if compact { 1.5 } else { 2.5 }))
+                            })
+                            .text_color(white()),
+                    ),
+            ),
+    )
+}
+
 pub struct Playback {
     caption: caption::Caption,
     episodes: episodes::Episodes,
@@ -127,12 +334,16 @@ pub struct Playback {
     chapters: Vec<(f64, String)>,
     restored_volume: f64,
     volume_hovered: bool,
+    video_hovered: bool,
+    video_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    last_controls_visible: bool,
     pub(super) area: FocusHandle,
     controls_until: Instant,
     pointer: Option<gpui::Point<gpui::Pixels>>,
     last_seek: Option<Instant>,
+    seek_hud: Option<SeekHud>,
+    toggle_pulse: Option<TogglePulse>,
     pending_transcode_seek: Option<f64>,
-    play: FocusHandle,
 }
 
 impl Playback {
@@ -204,14 +415,18 @@ impl Playback {
             chapters: vec![],
             restored_volume: 100.,
             volume_hovered: false,
+            video_hovered: false,
+            video_bounds: Default::default(),
+            last_controls_visible: false,
             area: cx.focus_handle(),
             seek,
             volume,
             controls_until: Instant::now(),
             pointer: None,
             last_seek: None,
+            seek_hud: None,
+            toggle_pulse: None,
             pending_transcode_seek: None,
-            play: cx.focus_handle().tab_stop(true),
         }
     }
     pub fn aspect(&self) -> f64 {
@@ -232,6 +447,8 @@ impl Playback {
         self.screening_id += 1;
         self.screening = Default::default();
         self.stats.reset();
+        self.seek_hud = None;
+        self.toggle_pulse = None;
         self.engine.take();
         self.stream.take();
         let mut reports = self.reports.take()?;
@@ -593,10 +810,13 @@ impl Session {
                         }
                         let previous = v.media.open().then(|| v.watch.active_tracks().clone());
                         let playing = v.watch.tick(w, cx);
-                        if let Some(previous) = previous
-                            && !Arc::ptr_eq(&previous, v.watch.active_tracks())
-                        {
-                            v.sync_track_select(w, cx);
+                        if let Some(previous) = previous {
+                            let current = v.watch.active_tracks();
+                            if previous.subtitles != current.subtitles
+                                || previous.audio != current.audio
+                            {
+                                v.sync_track_select(w, cx);
+                            }
                         }
                         let watch = &v.watch;
                         let running = if watch.screening.pre_show() {
@@ -615,6 +835,31 @@ impl Session {
                                 && w.is_visible()
                                 && !hik_gpui::backend::system::resident(cx),
                         );
+                        let controls_now = v.watch.controls_visible(v.media.open(), w, cx);
+                        if v.watch.last_controls_visible && !controls_now {
+                            cx.notify();
+                        }
+                        v.watch.last_controls_visible = controls_now;
+                        if let Some(hud) = v.watch.seek_hud {
+                            if hud.updated.elapsed() >= SEEK_HUD_TTL {
+                                v.watch.seek_hud = None;
+                                cx.notify();
+                            } else if !HikUiState::snapshot(cx).reduced_motion
+                                && (SEEK_HUD_TTL - hud.updated.elapsed()).as_secs_f32() * 1000.
+                                    <= SEEK_HUD_FADE_MS + 32.
+                            {
+                                cx.notify();
+                            }
+                        }
+                        if let Some(pulse) = v.watch.toggle_pulse {
+                            if pulse.started.elapsed() >= TOGGLE_PULSE_TTL {
+                                v.watch.toggle_pulse = None;
+                                cx.notify();
+                            } else if !HikUiState::snapshot(cx).reduced_motion {
+                                cx.notify();
+                            }
+                        }
+                        v.sync_video_cursor(w, cx);
                         if playing && v.watch.restore_subtitles && v.watch.image.is_some() {
                             v.restore_captions(cx);
                         }
@@ -687,6 +932,48 @@ impl Session {
         self.watch.identity = None;
         self.watch.light = Default::default();
         self.watch.surface.set(None);
+        self.watch.video_hovered = false;
+        self.watch.video_bounds.set(None);
+        self.watch.last_controls_visible = false;
+        self.watch.seek_hud = None;
+        self.watch.toggle_pulse = None;
+        self.cursor.set_hidden(None, false);
+    }
+
+    pub(crate) fn should_hide_video_cursor(&self, w: &Window, cx: &App) -> bool {
+        if self.quitting
+            || !w.is_visible()
+            || !w.is_window_active()
+            || hik_gpui::backend::system::resident(cx)
+            || self.shell.overlays().has_modal(cx)
+            || self.shell.overlays().top(cx).is_some()
+        {
+            return false;
+        }
+        if self.showing_player() {
+            if self.watch.retry.is_active()
+                || self.watch.episodes.counting_down()
+                || self.watch.controls_visible(self.media.open(), w, cx)
+                || !self.watch.video_pointer_over(w, self.shell.is_compact())
+            {
+                return false;
+            }
+            if self.watch.screening.pre_show() {
+                return self.watch.screening.preview_playing();
+            }
+            return !self.watch.screening.in_break()
+                && self.watch.image.is_some()
+                && !self.watch.state.paused
+                && !self.watch.state.buffering
+                && !self.watch.state.ended
+                && self.watch.state.error.is_none();
+        }
+        self.reel.can_hide_cursor()
+    }
+
+    pub(crate) fn sync_video_cursor(&mut self, w: &Window, cx: &App) {
+        let hide = self.should_hide_video_cursor(w, cx);
+        self.cursor.set_hidden(Some(w), hide);
     }
 
     fn toggle_movie(&mut self, cx: &mut Context<Self>) {
@@ -695,11 +982,22 @@ impl Session {
             return;
         }
         if self.watch.screening.pre_show() {
+            if let Some(was_paused) = self.watch.screening.preview_paused() {
+                self.watch.toggle_pulse = Some(TogglePulse {
+                    paused: !was_paused,
+                    started: Instant::now(),
+                });
+            }
             self.watch.screening.toggle_preview();
+            cx.notify();
             return;
         }
         self.watch.show();
         if let Some(engine) = &self.watch.engine {
+            self.watch.toggle_pulse = Some(TogglePulse {
+                paused: !self.watch.state.paused,
+                started: Instant::now(),
+            });
             engine.toggle();
         }
         cx.notify();
@@ -719,35 +1017,25 @@ impl Session {
     }
 
     fn skip(&mut self, amount: f64, cx: &mut Context<Self>) {
-        let (pos, _) = self.watch.active_position_duration();
-        self.seek_player_or_trailer(pos + amount, cx);
+        if !self.watch.can_seek()
+            && (self.watch.screening.pre_show()
+                || self.watch.screening.in_break()
+                || self.watch.retry.active_target().is_none()
+                || !self.watch.state.duration.is_finite()
+                || self.watch.state.duration <= 0.)
+        {
+            return;
+        }
+        let (pos, dur) = self.watch.active_position_duration();
+        let target =
+            SeekHud::accumulate(&mut self.watch.seek_hud, amount, pos, dur, Instant::now());
+        self.seek_player_or_trailer(target, cx);
+        if dur.is_finite() && dur > 0. {
+            self.watch
+                .seek
+                .update(cx, |slider, cx| slider.sync(target, dur, true, cx));
+        }
         cx.notify();
-    }
-
-    fn centre_controls(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {
-        let enabled = self.watch.can_seek();
-        let play = self
-            .watch
-            .toggle_button("play-pause", cx)
-            .primary(compact)
-            .track_focus(&self.watch.play);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(if compact { 9. } else { 12. }))
-            .child(
-                Transport::new("back-ten", "Back 10 seconds", b"")
-                    .skip("−10")
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|v, _, _, cx| v.skip(-10., cx))),
-            )
-            .child(play)
-            .child(
-                Transport::new("ahead-thirty", "Forward 30 seconds", b"")
-                    .skip("+30")
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|v, _, _, cx| v.skip(30., cx))),
-            )
     }
 
     fn volume_scroll(&mut self, event: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -849,6 +1137,7 @@ impl Session {
                 .child(watch.seek.clone())
                 .child(
                     bar.gap(px(6.))
+                        .child(watch.toggle_button("lower-play", cx))
                         .child(stamp())
                         .child(div().flex_1())
                         .child(volume)
@@ -1067,13 +1356,7 @@ impl Session {
                 })
                 .into_any_element();
         }
-        let controls = self.media.open()
-            || watch.state.paused
-            || watch.state.buffering
-            || Instant::now() < watch.controls_until
-            || watch.seek.read(cx).dragging()
-            || watch.volume.read(cx).dragging()
-            || (HikUiState::snapshot(cx).focus_ring_visible && watch.area.contains_focused(w, cx));
+        let controls = watch.controls_visible(self.media.open(), w, cx);
         let fullscreen = crate::platform::fullscreen(w);
         let inset_player = !compact && !fullscreen;
         let layout = hik_gpui::layout::ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
@@ -1082,10 +1365,28 @@ impl Session {
         } else {
             0.
         };
+        let video_bounds = watch.video_bounds.clone();
         let mut video = div()
             .id("cinema-player")
             .debug_selector(|| "cinema-player".into())
+            .on_hover(cx.listener(|v, over: &bool, _, _| {
+                v.watch.video_hovered = *over;
+                if !*over {
+                    v.cursor.set_hidden(None, false);
+                }
+            }))
             .on_scroll(cx.listener(Self::volume_scroll))
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| {
+                        video_bounds.set(Some(bounds));
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
             .when(self.media.open(), |el| {
                 // HIK's popup backdrop occludes the underlying video. Keep wheel
                 // input on the exposed picture, after the card has had first use.
@@ -1129,6 +1430,31 @@ impl Session {
                 el.child(img(image).size_full().object_fit(ObjectFit::Contain))
                     .when(watch.glow != Glow::Off, |el| el.child(watch.letterbox()))
             })
+            .when(
+                !watch.screening.pre_show() && !watch.screening.in_break() && watch.image.is_some(),
+                |el| {
+                    el.child(
+                        div()
+                            .debug_selector(|| "video-click-surface".into())
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|v, event: &gpui::MouseDownEvent, w, cx| {
+                                    if event.click_count == 0
+                                        || v.media.open()
+                                        || v.shell.overlays().top(cx).is_some()
+                                    {
+                                        return;
+                                    }
+                                    w.focus(&v.watch.area, cx);
+                                    v.toggle_movie(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                },
+            )
             .when(compact, |el| {
                 el.child(
                     self.shell
@@ -1176,6 +1502,7 @@ impl Session {
                         .top(px(if compact { 7. } else { 15. }))
                         .left(px(inset))
                         .right(px(if compact { 158. } else { inset }))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(self.player_header(compact, cx)),
                 )
                 .child(
@@ -1193,27 +1520,43 @@ impl Session {
                         .bottom(px(if compact { 6. } else { 11. }))
                         .left(px(inset))
                         .right(px(inset))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(self.player_footer(compact, w, cx)),
                 );
-            let centre = if watch.image.is_none() || watch.state.buffering && !watch.state.paused {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(HikSpinner::new("buffer", "Buffering movie"))
-                    .child("Buffering…")
-            } else {
-                self.centre_controls(compact, cx)
-            };
-            video = video.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(centre),
-            );
+            if watch.state.buffering && !watch.state.paused {
+                video = video.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(HikSpinner::new("buffer", "Buffering movie"))
+                                .child("Buffering…"),
+                        ),
+                );
+            }
+        }
+        if let Some(hud) = watch
+            .seek_hud
+            .and_then(|hud| seek_hud_pill(hud, compact, HikUiState::snapshot(cx).reduced_motion))
+        {
+            video = video.child(hud);
+        }
+        let reduced = HikUiState::snapshot(cx).reduced_motion;
+        if let Some(pulse) = watch
+            .toggle_pulse
+            .and_then(|p| toggle_pulse_overlay(p, compact, reduced))
+        {
+            video = video.child(pulse);
+            if !reduced && w.is_visible() && !hik_gpui::backend::system::resident(cx) {
+                w.request_animation_frame();
+            }
         }
         if !watch.screening.pre_show() && !watch.screening.in_break() && watch.state.tracks.boxed {
             let prefs = self.preferences.snapshot();
@@ -1258,8 +1601,10 @@ impl Session {
                 if v.watch.pointer.replace(event.position) == Some(event.position) {
                     return;
                 }
-                let hidden = Instant::now() >= v.watch.controls_until;
+                let hidden = Instant::now() >= v.watch.controls_until || v.cursor.is_hidden();
+                v.watch.video_hovered = true;
                 v.watch.show();
+                v.cursor.set_hidden(None, false);
                 if v.watch.screening.reveal_preparation() || hidden {
                     cx.notify();
                 }
@@ -1269,6 +1614,33 @@ impl Session {
 }
 
 impl Playback {
+    pub(super) fn controls_visible(&self, media_open: bool, w: &Window, cx: &App) -> bool {
+        let paused = self.screening.preview_paused().unwrap_or(self.state.paused);
+        let buffering = if self.screening.pre_show() {
+            !self.screening.preview_playing()
+        } else {
+            self.state.buffering
+        };
+        media_open
+            || paused
+            || buffering
+            || Instant::now() < self.controls_until
+            || self.seek.read(cx).dragging()
+            || self.volume.read(cx).dragging()
+            || (HikUiState::snapshot(cx).focus_ring_visible && self.area.contains_focused(w, cx))
+    }
+
+    pub(super) fn video_pointer_over(&self, w: &Window, compact: bool) -> bool {
+        let pos = w.mouse_position();
+        let bounds = self.video_bounds.get();
+        if compact && bounds.is_some_and(|b| pos.y < b.top() + px(44.)) {
+            return false;
+        }
+        if self.video_hovered {
+            return true;
+        }
+        bounds.is_some_and(|b| b.contains(&pos)) && crate::platform::cursor_over_window(w)
+    }
     pub(super) fn active_engine(&self) -> Option<&Player> {
         self.screening.preview_engine().or(self.engine.as_ref())
     }
@@ -1349,5 +1721,129 @@ impl Playback {
                 .find(|pos| *pos < now - 2.)
                 .or_else(|| (now > 0.25).then_some(0.))
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn sample_frame() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image::RgbaImage::new(8, 8)
+        )]))
+    }
+
+    #[gpui::test]
+    fn cursor_auto_hides_over_idle_playing_video_and_restores_on_interaction(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(Session::new);
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.go(PageId::Player, cx);
+                v.watch.image = Some(sample_frame());
+                v.watch.state.paused = false;
+                v.watch.state.buffering = false;
+                v.watch.video_hovered = true;
+                // Inactive window must never hide the cursor.
+                v.watch.controls_until = Instant::now() - Duration::from_secs(1);
+                v.sync_video_cursor(w, cx);
+                assert!(!v.cursor.is_hidden());
+            });
+        });
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                // Controls still active: cursor remains visible.
+                v.watch.controls_until = Instant::now() + Duration::from_secs(3);
+                v.sync_video_cursor(w, cx);
+                assert!(!v.cursor.is_hidden());
+
+                // Controls expire while hovering playing video: cursor hides.
+                v.watch.controls_until = Instant::now() - Duration::from_secs(1);
+                v.sync_video_cursor(w, cx);
+                assert!(v.cursor.is_hidden());
+
+                // Paused video: cursor restores immediately.
+                v.watch.state.paused = true;
+                v.sync_video_cursor(w, cx);
+                assert!(!v.cursor.is_hidden());
+
+                // Resumed and idle again: cursor hides.
+                v.watch.state.paused = false;
+                v.sync_video_cursor(w, cx);
+                assert!(v.cursor.is_hidden());
+
+                // Pointer leaves video area: cursor restores.
+                v.watch.video_hovered = false;
+                v.sync_video_cursor(w, cx);
+                assert!(!v.cursor.is_hidden());
+
+                // Back over video: hides again.
+                v.watch.video_hovered = true;
+                v.sync_video_cursor(w, cx);
+                assert!(v.cursor.is_hidden());
+            });
+        });
+        // Window deactivation immediately restores the cursor.
+        cx.deactivate_window();
+        cx.update(|_, cx| {
+            assert!(!view.read(cx).cursor.is_hidden());
+        });
+        // Re-activate, hide, then leave player page: cursor restores.
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.sync_video_cursor(w, cx);
+                assert!(v.cursor.is_hidden());
+                v.go(PageId::Library, cx);
+                assert!(!v.cursor.is_hidden());
+            });
+        });
+    }
+
+    #[test]
+    fn seek_hud_accumulates_rapid_taps_and_resets_on_direction_change_or_expiry() {
+        let t0 = Instant::now();
+        let mut slot = None;
+
+        // Two rapid back presses accumulate to -20s and step target from 120 -> 110 -> 100.
+        let target1 = SeekHud::accumulate(&mut slot, -10., 120., 600., t0);
+        assert_eq!(target1, 110.);
+        assert_eq!(slot.unwrap().label(), "-10s");
+
+        let t1 = t0 + Duration::from_millis(250);
+        let target2 = SeekHud::accumulate(&mut slot, -10., 120., 600., t1);
+        assert_eq!(target2, 100.);
+        assert_eq!(slot.unwrap().label(), "-20s");
+
+        // Reversing direction resets displayed delta while advancing from accumulated target.
+        let t2 = t1 + Duration::from_millis(200);
+        let target3 = SeekHud::accumulate(&mut slot, 10., 120., 600., t2);
+        assert_eq!(target3, 110.);
+        assert_eq!(slot.unwrap().label(), "+10s");
+
+        // After TTL expiry, accumulation starts fresh from current position.
+        let t3 = t2 + SEEK_HUD_TTL + Duration::from_millis(50);
+        assert!(slot.unwrap().opacity(t3, false).is_none());
+        let target4 = SeekHud::accumulate(&mut slot, 10., 200., 600., t3);
+        assert_eq!(target4, 210.);
+        assert_eq!(slot.unwrap().label(), "+10s");
+
+        // Play/pause pulse stays active during TTL and expires cleanly.
+        let pulse = TogglePulse {
+            paused: true,
+            started: t0,
+        };
+        assert!(pulse.progress(t0 + Duration::from_millis(120)).is_some());
+        assert!(
+            pulse
+                .progress(t0 + TOGGLE_PULSE_TTL + Duration::from_millis(1))
+                .is_none()
+        );
     }
 }

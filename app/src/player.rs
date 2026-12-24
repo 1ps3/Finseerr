@@ -862,12 +862,14 @@ fn control(
                 Command::Stop => return Ok(()),
                 Command::Toggle => {
                     core.command(&[c"cycle", c"pause"]);
+                    tracker.on_resume(core);
                 }
                 Command::Pause => {
                     core.command(&[c"set", c"pause", c"yes"]);
                 }
                 Command::Resume => {
                     core.command(&[c"set", c"pause", c"no"]);
+                    tracker.on_resume(core);
                 }
                 Command::FrameStep(forward) => {
                     if core.flag(c"pause") && (forward || can_seek) {
@@ -1035,7 +1037,7 @@ fn control(
         } else {
             StatsUpdate::Keep
         };
-        let tracks_update = tracker.refresh(core);
+        let tracks_update = tracker.refresh(core, !paused);
         {
             let mut s = state.lock().unwrap();
             s.seekable = if is_trailer {
@@ -1770,5 +1772,36 @@ mod tests {
         drop(player);
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_subtitles_survive_intermission_pause_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("feature.y4m");
+        let mut movie = b"YUV4MPEG2 W160 H90 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..144u8 {
+            movie.extend(b"FRAME\n");
+            movie.extend([frame.wrapping_add(16); 160 * 90]);
+            movie.extend([128; 160 * 90 / 2]);
+        }
+        std::fs::write(&video, movie).unwrap();
+        let player = Player::trailer(crate::trailers::Trailer::new(
+            "Intermission".into(),
+            crate::trailers::Media::Files { video, audio: None },
+        ));
+        wait(&player, |s| s.frame.is_some() && s.tracks.loaded);
+        player.boxed_subtitles(true);
+        player.add_subtitle(
+            "English".into(),
+            "eng".into(),
+            b"1\n00:00:00,000 --> 00:00:02,000\nBefore break\n\n2\n00:00:02,100 --> 00:00:05,800\nAfter break\n".to_vec(),
+        );
+        wait(&player, |s| s.tracks.text == "Before break");
+        player.pause();
+        wait(&player, |s| s.paused);
+        thread::sleep(Duration::from_millis(600));
+        player.resume();
+        wait(&player, |s| !s.paused && s.tracks.text == "After break");
     }
 }

@@ -132,6 +132,7 @@ struct Session {
     ratings: ratings::Cache,
     _close: Entity<HikCloseActionDialog>,
     aspect: platform::AspectLock,
+    cursor: platform::CursorHider,
     locked: bool,
     busy: bool,
     epoch: u64,
@@ -211,9 +212,18 @@ impl Session {
         // A second launch or a Dock activation can restore the owner without
         // going through the tray's Show handler.
         // The OS can show a window without granting foreground activation.
-        cx.observe_window_visibility(window, |_, _, window, cx| {
+        cx.observe_window_visibility(window, |view, _, window, cx| {
+            if !window.is_visible() {
+                view.cursor.set_hidden(None, false);
+            }
             if window.is_visible() && hik_gpui::backend::system::resident(cx) {
                 let _ = hik_gpui::backend::system::set_resident(false, TITLE, window, cx);
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |view, window, _| {
+            if !window.is_window_active() {
+                view.cursor.set_hidden(None, false);
             }
         })
         .detach();
@@ -387,6 +397,7 @@ impl Session {
             ratings: Default::default(),
             _close: close,
             aspect: Default::default(),
+            cursor: Default::default(),
             locked: false,
             error: None,
             busy: false,
@@ -461,6 +472,7 @@ impl Session {
             self.fail("Could not minimise FinSeerr. The window is still open.", cx);
             return false;
         }
+        self.cursor.set_hidden(None, false);
         self.watch.release_display();
         self.reel.clear(cx);
         if let Some(player) = &self.watch.engine
@@ -476,6 +488,7 @@ impl Session {
     // GPUI's final shutdown hook has a short deadline. Drain progress reports
     // before asking the platform to terminate, including Quit from the tray.
     fn prepare_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cursor.set_hidden(None, false);
         self.reel.clear(cx);
         // The GPUI test platform's quit() is a no-op. Observe the lifecycle
         // request here, before control passes to the platform.
@@ -534,6 +547,7 @@ impl Session {
     }
 
     fn go(&mut self, page: PageId, cx: &mut Context<Self>) {
+        self.cursor.set_hidden(None, false);
         if self.reel.active() {
             self.reel.clear(cx);
         }
@@ -655,6 +669,7 @@ impl Render for Session {
         }
         let displayed = self.displayed_page();
         self.refresh_ratings(displayed, window, cx);
+        self.sync_video_cursor(window, cx);
         if displayed == PageId::Player
             && crate::platform::fullscreen(window)
             && !compact

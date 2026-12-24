@@ -6,19 +6,64 @@ mod preview;
 use crate::{jellyfin::Server, watch::time};
 use gpui::{
     AccessibleAction, App, Bounds, BoxShadow, Context, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Orientation, Pixels,
-    Render, Role, Subscription, Window, canvas, div, fill, hsla, img, point, prelude::*, px, rgba,
-    size,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Orientation,
+    Pixels, Render, Role, Subscription, Window, canvas, div, fill, hsla, img, point, prelude::*,
+    px, rgba, size,
 };
 use hik_gpui::{
     HikUiState,
     widgets::{SliderState, interaction::capture_left_drag, paint_focus_ring},
 };
 use preview::{PreviewController, preview_card_geometry};
+use std::time::Instant;
 
 pub struct Changed(pub f64);
 
 pub(crate) const VOLUME_STEP: f64 = 5.;
+
+const CHAPTER_GAP_PX: f32 = 2.5;
+const TRACK_REST_HEIGHT: f32 = 4.;
+const TRACK_HOVER_HEIGHT: f32 = 8.;
+const SEGMENT_ANIM_SPEED: f32 = 18.;
+
+fn chapter_segments(chapters: &[(f64, String)], max: f64) -> Vec<(f32, f32)> {
+    if !max.is_finite() || max <= 0. {
+        return vec![(0., 1.)];
+    }
+    let mut cuts: Vec<f32> = chapters
+        .iter()
+        .filter_map(|(at, _)| {
+            if at.is_finite() && *at > 0. && *at < max {
+                Some((*at / max) as f32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    let mut segments = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0.0_f32;
+    for cut in cuts {
+        if cut > start {
+            segments.push((start, cut));
+            start = cut;
+        }
+    }
+    segments.push((start, 1.));
+    segments
+}
+
+fn segment_index_at(segments: &[(f32, f32)], fraction: f32) -> Option<usize> {
+    if segments.is_empty() {
+        return None;
+    }
+    let f = fraction.clamp(0., 1.);
+    segments
+        .iter()
+        .position(|&(start, end)| f >= start && f < end)
+        .or(Some(segments.len() - 1))
+}
 
 pub struct Timeline {
     id: &'static str,
@@ -31,6 +76,9 @@ pub struct Timeline {
     intermission: Option<f64>,
     preview: Option<f64>,
     previews: PreviewController,
+    hovered: bool,
+    segment_scales: Vec<f32>,
+    last_anim: Option<Instant>,
     drag_origin: f64,
     scroll_pixels: f32,
     capture: Option<[Subscription; 2]>,
@@ -69,6 +117,9 @@ impl Timeline {
             intermission: None,
             preview: None,
             previews: PreviewController::new(),
+            hovered: false,
+            segment_scales: Vec::new(),
+            last_anim: None,
             drag_origin: 0.,
             scroll_pixels: 0.,
             capture: None,
@@ -310,14 +361,60 @@ impl Render for Timeline {
         let state = self.state.clone();
         let id = self.id;
         let max = state.max;
-        let step = if self.volume { 1. } else { 5. };
+        let volume = self.volume;
+        let step = if volume { 1. } else { 5. };
         let intermission = self.break_fraction();
-        let ticks: Vec<_> = self
-            .chapters
-            .iter()
-            .filter(|(v, _)| *v > 0. && *v < max)
-            .map(|(v, _)| (*v / max) as f32)
-            .collect();
+        let segments = if volume {
+            vec![(0., 1.)]
+        } else {
+            chapter_segments(&self.chapters, max)
+        };
+        let active_fraction = if enabled && (self.hovered || dragging) {
+            let val = self.preview.unwrap_or(state.value);
+            Some((val / max).clamp(0., 1.) as f32)
+        } else {
+            None
+        };
+        let active_segment = active_fraction.and_then(|f| segment_index_at(&segments, f));
+        if self.segment_scales.len() != segments.len() {
+            self.segment_scales.resize(segments.len(), 0.);
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_anim
+            .replace(now)
+            .map_or(0.016, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
+            .min(0.05);
+        let mut animating = false;
+        for (index, scale) in self.segment_scales.iter_mut().enumerate() {
+            let target = if active_segment == Some(index) {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            if ui.reduced_motion {
+                *scale = target;
+            } else {
+                let factor = 1. - (-dt * SEGMENT_ANIM_SPEED).exp();
+                *scale += (target - *scale) * factor;
+                if (target - *scale).abs() < 0.005 {
+                    *scale = target;
+                } else {
+                    animating = true;
+                }
+            }
+        }
+        if animating && window.is_visible() {
+            window.request_animation_frame();
+        }
+        let scales = self.segment_scales.clone();
+        let hovered = self.hovered;
+        let hover_fraction = (!volume && enabled)
+            .then_some(self.preview)
+            .flatten()
+            .map(|v| (v / max).clamp(0., 1.) as f32);
         let geometry = self.state.last_bounds.clone();
         let target = cx.weak_entity();
         let track = canvas(
@@ -345,23 +442,114 @@ impl Render for Timeline {
                 let bar = |offset: f32, w: f32, h: f32| {
                     Bounds::new(point(x + px(offset), mid - px(h * 0.5)), size(px(w), px(h)))
                 };
-                window.paint_quad(fill(bar(0., width, 6.), rgba(0x00000066)).corner_radii(px(3.)));
-                window.paint_quad(fill(bar(0., width, 4.), rgba(0xffffff63)).corner_radii(px(2.)));
+                if volume {
+                    let h = if hovered || dragging { 5. } else { 4. };
+                    window.paint_quad(
+                        fill(bar(0., width, h + 2.), rgba(0x00000066))
+                            .corner_radii(px((h + 2.) * 0.5)),
+                    );
+                    window.paint_quad(
+                        fill(bar(0., width, h), rgba(0xffffff63)).corner_radii(px(h * 0.5)),
+                    );
+                    if !enabled {
+                        return;
+                    }
+                    if state.value > 0. {
+                        window.paint_quad(
+                            fill(bar(0., center, h), gpui::white()).corner_radii(px(h * 0.5)),
+                        );
+                    }
+                    let radius = if dragging || focused {
+                        7.
+                    } else if hovered {
+                        6.
+                    } else {
+                        5.5
+                    };
+                    window.paint_quad(
+                        fill(
+                            bar(center - radius - 1., radius * 2. + 2., radius * 2. + 2.),
+                            rgba(0x00000066),
+                        )
+                        .corner_radii(px(radius + 1.)),
+                    );
+                    window.paint_quad(
+                        fill(
+                            bar(center - radius, 2. * radius, 2. * radius),
+                            gpui::white(),
+                        )
+                        .corner_radii(px(radius)),
+                    );
+                    return;
+                }
+
+                // YouTube-style segmented chapter bar: crisp chapter gaps and
+                // per-section vertical magnification on hover/scrub, in FinSeerr's palette.
+                let track_left = 7.0_f32;
+                let track_w = (width - 14.).max(1.);
+                let playhead_x = center.clamp(track_left, track_left + track_w);
+                let hover_x = hover_fraction.map(|f| track_left + track_w * f);
+                let segmented = segments.len() > 1;
+                let half_gap = CHAPTER_GAP_PX * 0.5;
+
+                for (index, &(start_f, end_f)) in segments.iter().enumerate() {
+                    let raw_l = track_left + track_w * start_f;
+                    let raw_r = track_left + track_w * end_f;
+                    let seg_l = if index == 0 { raw_l } else { raw_l + half_gap };
+                    let seg_r = if index + 1 == segments.len() {
+                        raw_r
+                    } else {
+                        raw_r - half_gap
+                    };
+                    let seg_w = (seg_r - seg_l).max(1.);
+                    let seg_r = seg_l + seg_w;
+                    let scale = scales.get(index).copied().unwrap_or(0.);
+                    let h = TRACK_REST_HEIGHT + (TRACK_HOVER_HEIGHT - TRACK_REST_HEIGHT) * scale;
+                    let radius = if segmented { 1.5 } else { h * 0.5 };
+
+                    // Subtle dark backing for legibility over bright movie scenes.
+                    window.paint_quad(
+                        fill(bar(seg_l - 0.5, seg_w + 1., h + 2.), rgba(0x00000059))
+                            .corner_radii(px(radius + 0.75)),
+                    );
+                    // Unplayed segment body.
+                    let base_bg = if scale > 0.05 {
+                        rgba(0xffffff52)
+                    } else {
+                        rgba(0xffffff3d)
+                    };
+                    window.paint_quad(fill(bar(seg_l, seg_w, h), base_bg).corner_radii(px(radius)));
+                    if !enabled {
+                        continue;
+                    }
+                    // Hover-ahead preview fill between playhead and hovered position.
+                    if let Some(hx) = hover_x
+                        && hx > playhead_x
+                    {
+                        let p_l = seg_l.max(playhead_x);
+                        let p_r = seg_r.min(hx);
+                        if p_r > p_l {
+                            window.paint_quad(
+                                fill(bar(p_l, p_r - p_l, h), rgba(0xffffff80))
+                                    .corner_radii(px(radius)),
+                            );
+                        }
+                    }
+                    // Played progress within this segment.
+                    if state.value > 0. && playhead_x > seg_l {
+                        let fill_w = (playhead_x.min(seg_r) - seg_l).max(0.);
+                        if fill_w > 0. {
+                            window.paint_quad(
+                                fill(bar(seg_l, fill_w, h), gpui::white()).corner_radii(px(radius)),
+                            );
+                        }
+                    }
+                }
                 if !enabled {
                     return;
                 }
-                if state.value > 0. {
-                    window
-                        .paint_quad(fill(bar(0., center, 4.), gpui::white()).corner_radii(px(2.)));
-                }
-                for fraction in ticks {
-                    window.paint_quad(fill(
-                        bar(7. + (width - 14.) * fraction - 0.75, 1.5, 8.),
-                        rgba(0x17181ccd),
-                    ));
-                }
                 if let Some(fraction) = intermission {
-                    let at = 7. + (width - 14.) * fraction;
+                    let at = track_left + track_w * fraction;
                     window.paint_quad(
                         fill(bar(at - 3.5, 7., 16.), rgba(0x151419d9)).corner_radii(px(3.5)),
                     );
@@ -369,17 +557,23 @@ impl Render for Timeline {
                         fill(bar(at - 2., 4., 13.), rgba(0xffca72ff)).corner_radii(px(2.)),
                     );
                 }
-                let radius = if dragging || focused { 7. } else { 5.5 };
+                let radius = if dragging || focused {
+                    7.5
+                } else if hovered {
+                    6.5
+                } else {
+                    5.
+                };
                 window.paint_quad(
                     fill(
-                        bar(center - radius - 1., radius * 2. + 2., radius * 2. + 2.),
+                        bar(playhead_x - radius - 1., radius * 2. + 2., radius * 2. + 2.),
                         rgba(0x00000066),
                     )
-                    .corner_radii(px(8.)),
+                    .corner_radii(px(radius + 1.)),
                 );
                 window.paint_quad(
                     fill(
-                        bar(center - radius, 2. * radius, 2. * radius),
+                        bar(playhead_x - radius, 2. * radius, 2. * radius),
                         gpui::white(),
                     )
                     .corner_radii(px(radius)),
@@ -423,11 +617,17 @@ impl Render for Timeline {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.finish(cx)))
                     .on_mouse_move(cx.listener(Self::hover))
                     .on_hover(cx.listener(|s, over: &bool, _, cx| {
+                        let was_hovered = s.hovered;
+                        s.hovered = *over;
+                        let mut changed = was_hovered != *over;
                         if !*over && !s.dragging() {
                             s.previews.cancel_active();
                             if s.preview.take().is_some() {
-                                cx.notify();
+                                changed = true;
                             }
+                        }
+                        if changed {
+                            cx.notify();
                         }
                     }))
                     .on_key_down(cx.listener(Self::key))
@@ -502,8 +702,8 @@ impl Render for Timeline {
                             ),
                     );
                 }
-                let tip = (24. + label.chars().count() as f32 * 6.8)
-                    .min(240.)
+                let tip = (30. + label.chars().count() as f32 * 7.2)
+                    .min(280.)
                     .min(width);
                 let left =
                     (width * (value / max) as f32 - tip * 0.5).clamp(0., (width - tip).max(0.));
@@ -512,19 +712,25 @@ impl Render for Timeline {
                         .debug_selector(move || format!("{id}-preview-label"))
                         .absolute()
                         .left(px(left))
-                        .bottom(px(26.))
+                        .bottom(px(28.))
                         .w(px(tip))
                         .truncate()
                         .text_center()
                         .font_family("Geist Mono")
-                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(11.5))
                         .text_color(gpui::white())
-                        .line_height(px(22.))
-                        .px(px(7.))
-                        .rounded(px(6.))
-                        .bg(rgba(0x111218f0))
+                        .line_height(px(24.))
+                        .px(px(10.))
+                        .rounded_full()
+                        .bg(rgba(0x0d0e13e8))
                         .border_1()
-                        .border_color(rgba(0xffffff38))
+                        .border_color(rgba(0xffffff29))
+                        .shadow(vec![
+                            BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.42))
+                                .blur_radius(px(12.))
+                                .spread_radius(px(0.)),
+                        ])
                         .child(label),
                 )
             })
@@ -872,6 +1078,55 @@ mod tests {
                 assert_eq!(s.previews.cached_len(), 0);
                 assert!(s.previews.cached_at(5.0).is_none());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn chapter_segments_expand_only_the_hovered_section(cx: &mut TestAppContext) {
+        let segs = chapter_segments(
+            &[
+                (0., "Intro".into()),
+                (60., "Act I".into()),
+                (180., "Finale".into()),
+            ],
+            240.,
+        );
+        assert_eq!(segs, vec![(0., 0.25), (0.25, 0.75), (0.75, 1.)]);
+        assert_eq!(segment_index_at(&segs, 0.1), Some(0));
+        assert_eq!(segment_index_at(&segs, 0.5), Some(1));
+        assert_eq!(segment_index_at(&segs, 0.9), Some(2));
+        assert_eq!(segment_index_at(&segs, 1.0), Some(2));
+
+        cx.update(|cx| {
+            hik_gpui::init(cx, Default::default());
+            HikUiState::set_reduced_motion(cx, true);
+        });
+        let (track, cx) =
+            cx.add_window_view(|_, cx| Timeline::new("chapter-hover", "Seek", false, cx));
+        cx.update(|w, cx| {
+            track.update(cx, |s, cx| {
+                s.sync(30., 240., true, cx);
+                s.set_chapters(
+                    vec![
+                        (0., "Intro".into()),
+                        (60., "Act I".into()),
+                        (180., "Finale".into()),
+                    ],
+                    cx,
+                );
+            });
+            w.draw(cx).clear(cx);
+        });
+        let bounds = track.read_with(cx, |s, _| s.state.last_bounds.get());
+        let mid_act1 = point(
+            bounds.left() + px(f32::from(bounds.size.width) * 0.5),
+            bounds.center().y,
+        );
+        cx.simulate_mouse_move(mid_act1, None, Default::default());
+        cx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = track.read(cx);
+            assert_eq!(s.segment_scales, vec![0., 1., 0.]);
         });
     }
 }

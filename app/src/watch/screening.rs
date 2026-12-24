@@ -3,7 +3,14 @@ use crate::{cinema::Options, curtains, trailers};
 use gpui::Div;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod flavour;
 mod preparation;
+mod trivia;
+
+fn next_audience_cue_delay(sample: u128) -> Duration {
+    // 3 to 9 minutes between subtle mid-movie theatre audience cues.
+    Duration::from_secs(180 + (sample % 361) as u64)
+}
 
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
@@ -102,6 +109,8 @@ pub(super) struct Screening {
     levelling: bool,
     started: Option<Instant>,
     sound: Option<curtains::Sound>,
+    audience_sound: Option<curtains::Sound>,
+    next_audience_at: Option<Instant>,
     notice: Option<(String, Instant)>,
     at: Option<f64>,
     break_start: Option<Instant>,
@@ -113,6 +122,11 @@ pub(super) struct Screening {
     gain: f64,
     gain_at: Option<Instant>,
     hidden: bool,
+    golden_curtains: bool,
+    break_theme: flavour::BreakTheme,
+    seat_stub: flavour::SeatStub,
+    ticket_rip_started: Option<Instant>,
+    trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
 }
 impl Drop for Screening {
@@ -201,6 +215,7 @@ impl Screening {
         }
         if v == 0. {
             self.sound = None;
+            self.audience_sound = None;
         }
     }
     fn progress(&self) -> f32 {
@@ -377,9 +392,15 @@ impl Session {
         if find {
             screening.prep.begin_finding(options.count.min(8));
         }
+        let golden = curtains::roll_golden();
         screening.options = options;
         screening.at = at;
         screening.gain = 1.;
+        screening.golden_curtains = golden;
+        screening.break_theme = flavour::BreakTheme::random();
+        screening.seat_stub = flavour::SeatStub::random(golden);
+        screening.ticket_rip_started = cinema.then(Instant::now);
+        screening.trivia = trivia::TriviaSession::new(uuid::Uuid::new_v4().as_u128());
         self.watch.screening = screening;
         if find {
             let client = self.catalog.current().unwrap().client.clone();
@@ -402,6 +423,7 @@ impl Playback {
     pub(crate) fn hide_screening(&mut self) {
         let s = &mut self.screening;
         s.hidden = true;
+        s.audience_sound = None;
         if let Some(p) = &s.trailer {
             p.pause();
         }
@@ -421,7 +443,10 @@ impl Playback {
         s.sound = None;
         s.failed_trailer = None;
         s.current_trailer = None;
+        s.ticket_rip_started = None;
         s.preview_state = Snapshot::default();
+        self.seek_hud = None;
+        self.toggle_pulse = None;
         let chapters = self.chapters.clone();
         self.seek.update(cx, |slider, cx| {
             slider.set_chapters(chapters, cx);
@@ -601,6 +626,7 @@ impl Playback {
         if all {
             s.cancel.store(true, Ordering::Release);
             s.queue = Default::default();
+            s.ticket_rip_started = None;
         }
         let volume = self.volume.read(cx).value();
         s.next(w, cx, volume);
@@ -692,6 +718,7 @@ impl Playback {
                     .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
             {
                 s.break_start = Some(Instant::now());
+                s.audience_sound = None;
                 if let Some(p) = &self.engine {
                     p.pause();
                 }
@@ -711,6 +738,33 @@ impl Playback {
                 p.volume(gain * self.volume.read(cx).value());
             }
             cx.notify();
+        }
+        // Optional subtle mid-movie theatre audience ambience (never during pause, break, or fade).
+        if s.options.audience_during_movie
+            && !s.pre_show()
+            && !s.in_break()
+            && !s.hidden
+            && !state.paused
+            && !state.buffering
+            && !state.ended
+            && s.gain >= 0.99
+        {
+            let now = Instant::now();
+            match s.next_audience_at {
+                None => {
+                    s.next_audience_at =
+                        Some(now + next_audience_cue_delay(uuid::Uuid::new_v4().as_u128()));
+                }
+                Some(due) if now >= due => {
+                    let volume = self.volume.read(cx).value();
+                    s.audience_sound = curtains::Sound::play_audience_cue(volume);
+                    s.next_audience_at =
+                        Some(now + next_audience_cue_delay(uuid::Uuid::new_v4().as_u128()));
+                }
+                Some(_) => {}
+            }
+        } else if state.paused || state.buffering || state.ended || s.hidden {
+            s.audience_sound = None;
         }
     }
 }
@@ -752,22 +806,27 @@ impl Session {
             if veil_opacity > 0.001 {
                 layer = layer.child(div().absolute().inset_0().bg(black().opacity(veil_opacity)));
             }
+            let shimmer = if ui.reduced_motion { 0. } else { elapsed_secs };
             match s.options.background.as_str() {
                 "curtains" => {
                     if let Some(resume) = &s.break_resume {
                         if resume.curtains {
-                            layer = layer.child(curtains::reopen(curtain_open, curtain_light));
+                            layer = layer.child(curtains::reopen(
+                                curtain_open,
+                                curtain_light,
+                                s.golden_curtains,
+                                shimmer,
+                            ));
                         } else if veil_opacity > 0.001 {
-                            layer = layer.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .opacity(veil_opacity)
-                                    .child(curtains::stage(0., false)),
-                            );
+                            layer =
+                                layer.child(
+                                    div().absolute().inset_0().opacity(veil_opacity).child(
+                                        curtains::stage(0., false, s.golden_curtains, shimmer),
+                                    ),
+                                );
                         }
                     } else {
-                        layer = layer.child(curtains::stage(0., false));
+                        layer = layer.child(curtains::stage(0., false, s.golden_curtains, shimmer));
                     }
                 }
                 "blur" => {
@@ -824,34 +883,13 @@ impl Session {
             } else {
                 format!("Auto-resumes after {} min", s.options.minutes)
             };
-            // Gentle floating ice cream emojis around the curtains.
-            let phase = if ui.reduced_motion {
-                0.0
-            } else {
-                elapsed_secs * 1.15
-            };
-            let floaters: [(&str, f32, f32, f32, f32, f32); 6] = [
-                ("🍦", 0.14, 0.22, 30., 0.34, 0.0),
-                ("🍨", 0.84, 0.20, 28., 0.30, 1.1),
-                ("🍧", 0.10, 0.72, 26., 0.26, 2.2),
-                ("🍦", 0.88, 0.70, 32., 0.32, 3.3),
-                ("🍨", 0.24, 0.84, 22., 0.22, 4.4),
-                ("🍧", 0.76, 0.82, 24., 0.24, 5.5),
-            ];
-            let mut backdrop_layer = layer;
-            for (glyph, rx, ry, size, alpha, offset) in floaters {
-                let bob = (phase + offset).sin() * 8.0;
-                backdrop_layer = backdrop_layer.child(
-                    div()
-                        .absolute()
-                        .left(gpui::relative(rx))
-                        .top(gpui::relative(ry))
-                        .mt(px(bob))
-                        .text_size(px(size))
-                        .opacity(alpha * intro_opacity)
-                        .child(glyph),
-                );
-            }
+            let backdrop_layer = flavour::paint_break_layer(
+                layer,
+                s.break_theme,
+                elapsed_secs,
+                intro_opacity,
+                ui.reduced_motion,
+            );
             let card = div()
                 .w(px(348.))
                 .max_w(gpui::relative(0.9))
@@ -863,7 +901,11 @@ impl Session {
                 .rounded(px(18.))
                 .bg(gpui::rgba(0x121118d4))
                 .border_1()
-                .border_color(white().opacity(0.14))
+                .border_color(if s.golden_curtains {
+                    gpui::Hsla::from(gpui::rgb(0xf6c453)).opacity(0.38)
+                } else {
+                    white().opacity(0.14)
+                })
                 .shadow(t.float_shadows())
                 .px(px(22.))
                 .pt(px(20.))
@@ -876,7 +918,7 @@ impl Session {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(gpui::rgb(0xf6c453))
-                        .child("●  INTERMISSION  ·  ICE CREAM BREAK 🍦"),
+                        .child(s.break_theme.eyebrow(s.golden_curtains)),
                 )
                 .child(
                     div()
@@ -901,6 +943,17 @@ impl Session {
                         .text_size(px(11.5))
                         .text_color(white().opacity(0.55))
                         .child(hint_line),
+                )
+                .child(
+                    div()
+                        .font_family("Geist Mono")
+                        .text_size(px(10.))
+                        .text_color(if s.golden_curtains {
+                            gpui::Hsla::from(gpui::rgb(0xfde68a)).opacity(0.78)
+                        } else {
+                            white().opacity(0.38)
+                        })
+                        .child(s.seat_stub.label()),
                 )
                 .when(total_secs > 0, |el| {
                     el.child(
@@ -949,7 +1002,139 @@ impl Session {
                             ),
                         ),
                 );
-            return backdrop_layer.child(card);
+            let q = s.trivia.current();
+            let slots = s.trivia.choice_order();
+            let correct_slot = s.trivia.correct_slot();
+            let selected = s.trivia.selected;
+            let mut choices_col = div().w_full().flex().flex_col().gap(px(6.));
+            for (slot, &raw_idx) in slots.iter().enumerate() {
+                let text = q.choices[raw_idx];
+                let label = match selected {
+                    Some(_) if slot == correct_slot => format!("✓  {text}"),
+                    Some(pick) if pick == slot => format!("✗  {text}"),
+                    _ => text.to_owned(),
+                };
+                let btn_id = match slot {
+                    0 => "trivia-choice-0",
+                    1 => "trivia-choice-1",
+                    2 => "trivia-choice-2",
+                    _ => "trivia-choice-3",
+                };
+                let mut btn = HikButton::new(btn_id, label)
+                    .small(true)
+                    .full_width(true)
+                    .disabled(selected.is_some())
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.watch.screening.trivia.choose(slot);
+                        cx.notify();
+                    }));
+                if selected.is_some() && slot == correct_slot {
+                    btn = btn.variant(ButtonVariant::PrimaryCta);
+                }
+                choices_col = choices_col.child(btn);
+            }
+            let score_badge = if s.trivia.answered > 0 {
+                format!("SCORE  {}/{}", s.trivia.correct, s.trivia.answered)
+            } else {
+                "INTERMISSION QUIZ".to_owned()
+            };
+            let trivia_card = div()
+                .debug_selector(|| "break-trivia-card".into())
+                .w(px(348.))
+                .max_w(gpui::relative(0.9))
+                .opacity(intro_opacity)
+                .flex()
+                .flex_col()
+                .justify_between()
+                .gap(px(10.))
+                .rounded(px(18.))
+                .bg(gpui::rgba(0x121118d4))
+                .border_1()
+                .border_color(if s.golden_curtains {
+                    gpui::Hsla::from(gpui::rgb(0xf6c453)).opacity(0.38)
+                } else {
+                    white().opacity(0.14)
+                })
+                .shadow(t.float_shadows())
+                .px(px(20.))
+                .pt(px(18.))
+                .pb(px(16.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0xf6c453))
+                                .child("🎬  MOVIE TRIVIA"),
+                        )
+                        .child(
+                            div()
+                                .font_family("Geist Mono")
+                                .text_size(px(10.))
+                                .text_color(white().opacity(0.55))
+                                .child(score_badge),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(13.))
+                        .line_height(px(18.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(white())
+                        .child(q.prompt),
+                )
+                .child(choices_col)
+                .when_some(selected, |el, pick| {
+                    let prefix = if pick == correct_slot {
+                        "✓ Correct! "
+                    } else {
+                        "Not quite — "
+                    };
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(if pick == correct_slot {
+                                        gpui::rgb(0x86efac).into()
+                                    } else {
+                                        white().opacity(0.76)
+                                    })
+                                    .child(format!("{prefix}{}", q.fact)),
+                            )
+                            .child(
+                                HikButton::new("trivia-next", "Next question")
+                                    .small(true)
+                                    .full_width(true)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.watch.screening.trivia.next_question();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                });
+            let cards = div()
+                .max_w(gpui::relative(0.94))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(16.))
+                .child(card)
+                .when(!self.shell.is_compact(), |el| el.child(trivia_card));
+            return backdrop_layer.child(cards);
         }
         let compact = self.shell.is_compact();
         let prep_revealed = s.preparation_revealed(watch, w, cx);
@@ -1041,10 +1226,28 @@ impl Session {
         }
         if s.phase == Phase::Opening {
             let p = s.progress();
+            let ui = HikUiState::snapshot(cx);
+            let shimmer = if ui.reduced_motion {
+                0.
+            } else {
+                s.started.map_or(0., |t| t.elapsed().as_secs_f32())
+            };
             if s.options.fade {
                 layer = layer.bg(black().opacity(1. - p));
             } else {
-                layer = layer.child(curtains::stage(p, s.options.branding));
+                layer = layer.child(curtains::stage(
+                    p,
+                    s.options.branding,
+                    s.golden_curtains,
+                    shimmer,
+                ));
+                if s.golden_curtains
+                    && !ui.reduced_motion
+                    && w.is_visible()
+                    && !hik_gpui::backend::system::resident(cx)
+                {
+                    w.request_animation_frame();
+                }
             }
             if self.watch.image.is_none() {
                 layer = layer.child(preparation::quiet_preparation_center(
@@ -1081,7 +1284,27 @@ impl Session {
                             s.active_aspect,
                             s.preview_light().unwrap(),
                         ))
-                    });
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "trailer-click-surface".into())
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|v, event: &gpui::MouseDownEvent, w, cx| {
+                                    if event.click_count == 0
+                                        || v.media.open()
+                                        || v.shell.overlays().top(cx).is_some()
+                                    {
+                                        return;
+                                    }
+                                    w.focus(&v.watch.area, cx);
+                                    v.toggle_movie(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
                 if s.preview_state.tracks.boxed && !s.preview_state.tracks.text.is_empty() {
                     let prefs = self.preferences.snapshot();
                     layer = layer.child(caption::overlay(
@@ -1180,6 +1403,9 @@ impl Session {
                                 .top(px(15.))
                                 .left(px(inset))
                                 .right(px(inset))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
                                 .child(header),
                         );
                     } else {
@@ -1188,37 +1414,41 @@ impl Session {
                                 .absolute()
                                 .bottom(px(72.))
                                 .right(px(inset))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
                                 .child(skip_pills),
                         );
                     }
-                    let centre = if s.buffering && !s.paused {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(HikSpinner::new("buffer", "Buffering trailer"))
-                            .child("Buffering…")
-                    } else {
-                        self.centre_controls(compact, cx)
-                    };
-                    layer = layer
-                        .child(
+                    if s.buffering && !s.paused {
+                        layer = layer.child(
                             div()
                                 .absolute()
                                 .inset_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(centre),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom(px(if compact { 6. } else { 11. }))
-                                .left(px(inset))
-                                .right(px(inset))
-                                .child(self.player_footer(compact, w, cx)),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(HikSpinner::new("buffer", "Buffering trailer"))
+                                        .child("Buffering…"),
+                                ),
                         );
+                    }
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .bottom(px(if compact { 6. } else { 11. }))
+                            .left(px(inset))
+                            .right(px(inset))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(self.player_footer(compact, w, cx)),
+                    );
                 }
             } else {
                 layer = layer.child(preparation::quiet_preparation_center(
@@ -1259,6 +1489,22 @@ impl Session {
                 ));
             }
         }
+        if let Some(started) = s.ticket_rip_started {
+            let ui = HikUiState::snapshot(cx);
+            let elapsed = started.elapsed().as_secs_f32();
+            if let Some(rip) = flavour::ticket_rip_overlay(
+                elapsed,
+                &self.watch.title,
+                s.seat_stub,
+                ui.reduced_motion,
+            ) {
+                layer = layer.child(rip);
+                if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
+                {
+                    w.request_animation_frame();
+                }
+            }
+        }
         if compact && !crate::platform::fullscreen(w) {
             layer = layer.child(
                 self.shell
@@ -1278,6 +1524,8 @@ impl Session {
             return None;
         }
         // Episodes have no scheduled break and leave the shared gain at zero.
+        let changeover =
+            s.at.and_then(|at| flavour::reel_changeover_mark(at - self.watch.state.position));
         if s.at.is_some() && s.gain < 1. {
             let live_gain = if !self.watch.state.paused
                 && let Some(updated) = s.gain_at
@@ -1300,8 +1548,12 @@ impl Session {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(black().opacity(1. - live_gain as f32)),
+                    .bg(black().opacity(1. - live_gain as f32))
+                    .children(changeover),
             );
+        }
+        if let Some(mark) = changeover {
+            return Some(mark);
         }
         let banner = div()
             .absolute()
@@ -1524,5 +1776,167 @@ mod tests {
         cx.simulate_click(skip, Default::default());
         draw(cx);
         assert!(view.read_with(cx, |v, _| v.watch.screening.phase == Phase::Opening));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn subtitles_reappear_after_ice_cream_break_and_curtain_reopen(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.page = PageId::Player;
+                v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(image::RgbaImage::new(16, 9))
+                ])));
+                v.watch.screening.options.background = "curtains".into();
+                v.watch.screening.golden_curtains = true;
+                v.watch.screening.at = Some(1800.);
+                v.watch.state.position = 1799.5;
+                v.watch.state.tracks = Arc::new(player::Tracks {
+                    loaded: true,
+                    boxed: true,
+                    text: "Line before ice cream break".into(),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("subtitle-caption").is_some());
+
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let state = Snapshot {
+                    position: 1800.2,
+                    tracks: Arc::clone(&v.watch.state.tracks),
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                v.watch.state = state;
+                assert!(v.watch.screening.in_break());
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("subtitle-caption").is_none());
+
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.resume_feature(cx);
+                if let Some(resume) = &mut v.watch.screening.break_resume {
+                    resume.started = Instant::now() - Duration::from_secs(3);
+                }
+                let state = Snapshot {
+                    position: v.watch.state.position,
+                    tracks: Arc::clone(&v.watch.state.tracks),
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                assert!(!v.watch.screening.in_break());
+            });
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("subtitle-caption").is_some(),
+            "subtitle caption should reappear immediately after break resume"
+        );
+
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.state.tracks = Arc::new(player::Tracks {
+                    loaded: true,
+                    boxed: true,
+                    text: "Line after ice cream break".into(),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("subtitle-caption").is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn all_break_themes_and_ticket_rip_render_cleanly(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+
+        // Ticket rip renders at screening start and clears after TICKET_RIP_DURATION.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.page = PageId::Player;
+                v.watch.title = "Interstellar".into();
+                v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(image::RgbaImage::new(16, 9))
+                ])));
+                v.watch.screening.phase = Phase::Opening;
+                v.watch.screening.golden_curtains = true;
+                v.watch.screening.seat_stub = flavour::SeatStub::from_roll(0, true);
+                v.watch.screening.ticket_rip_started =
+                    Some(Instant::now() - Duration::from_millis(800));
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("cinema-ticket-rip").is_some());
+
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening.ticket_rip_started =
+                    Some(Instant::now() - Duration::from_secs(4));
+                cx.notify();
+            });
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("cinema-ticket-rip").is_none());
+
+        // Every Ice Cream Break theme renders cleanly over curtains without panics.
+        for theme in flavour::BreakTheme::ALL {
+            cx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.watch.screening.phase = Phase::Feature;
+                    v.watch.screening.break_start = Some(Instant::now() - Duration::from_secs(5));
+                    v.watch.screening.break_theme = theme;
+                    v.watch.screening.options.background = "curtains".into();
+                    cx.notify();
+                });
+            });
+            draw(cx);
+            assert!(cx.debug_bounds("resume-feature").is_some(), "{theme:?}");
+            assert!(cx.debug_bounds("break-trivia-card").is_some(), "{theme:?}");
+        }
+
+        // Clicking an answer updates score and reveals the Next question button.
+        let correct_slot = view.read_with(cx, |v, _| v.watch.screening.trivia.correct_slot());
+        let choice_id = match correct_slot {
+            0 => "trivia-choice-0",
+            1 => "trivia-choice-1",
+            2 => "trivia-choice-2",
+            _ => "trivia-choice-3",
+        };
+        let choice_center = cx.debug_bounds(choice_id).unwrap().center();
+        cx.simulate_click(choice_center, Default::default());
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| (
+                v.watch.screening.trivia.answered,
+                v.watch.screening.trivia.correct
+            )),
+            (1, 1)
+        );
+        let next_btn = cx.debug_bounds("trivia-next").unwrap().center();
+        cx.simulate_click(next_btn, Default::default());
+        draw(cx);
+        assert!(view.read_with(cx, |v, _| v.watch.screening.trivia.selected.is_none()));
+
+        // Mid-movie audience delay stays within 3..=9 minutes.
+        for sample in [0u128, 1, 180, 360, 999] {
+            let d = next_audience_cue_delay(sample);
+            assert!((180..=540).contains(&d.as_secs()));
+        }
     }
 }

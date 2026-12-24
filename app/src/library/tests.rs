@@ -453,6 +453,10 @@ fn responsive_card_layout_absorbs_horizontal_space_and_keeps_proportions() {
         assert_eq!(layout.card_width, TARGET_CARD_WIDTH);
         assert!(layout.poster_height.is_finite() && layout.poster_height > 0.0);
         assert_eq!(
+            layout.poster_height,
+            (layout.card_width * POSTER_ASPECT_RATIO).round()
+        );
+        assert_eq!(
             layout.card_height,
             layout.poster_height + CARD_FOOTER_HEIGHT
         );
@@ -504,15 +508,10 @@ fn responsive_card_layout_absorbs_horizontal_space_and_keeps_proportions() {
             layout.poster_height,
             (layout.card_width * POSTER_ASPECT_RATIO).round()
         );
-        let outer_ratio = layout.poster_height / layout.card_width;
+        let poster_ratio = layout.poster_height / layout.card_width;
         assert!(
-            (1.38..=1.48).contains(&outer_ratio),
-            "outer aspect ratio out of range at width={width}: {outer_ratio}"
-        );
-        let inner_ratio = layout.poster_height / (layout.card_width - 14.0);
-        assert!(
-            (1.48..=1.65).contains(&inner_ratio),
-            "inner 2:3 artwork ratio out of range at width={width}: {inner_ratio}"
+            (1.49..=1.51).contains(&poster_ratio),
+            "2:3 movie poster aspect ratio out of range at width={width}: {poster_ratio}"
         );
         assert_eq!(
             layout.card_height - layout.poster_height,

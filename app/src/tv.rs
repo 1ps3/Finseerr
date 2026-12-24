@@ -30,6 +30,13 @@ pub struct Tv {
     last_rendered_epoch: Rc<Cell<Option<u64>>>,
 }
 
+#[derive(Default)]
+struct HoverPlay {
+    hovered: Option<String>,
+    scales: HashMap<String, f32>,
+    last_anim: Option<std::time::Instant>,
+}
+
 struct SeriesScene {
     /// Stable Jellyfin account identifier (`Server.id`, i.e. `"{server_id}:{user_id}"`).
     server_account: String,
@@ -60,6 +67,9 @@ struct SeriesScene {
     prefetched_seasons: HashSet<String>,
     revealed: HashSet<String>,
     images: HashMap<ArtKey, artwork::Artwork>,
+    blurred_thumbs: HashMap<String, Arc<gpui::RenderImage>>,
+    blurred_labels: Rc<std::cell::RefCell<HashMap<String, Arc<gpui::RenderImage>>>>,
+    hover_play: Rc<std::cell::RefCell<HoverPlay>>,
     failed_art: HashSet<ArtKey>,
 }
 
@@ -107,6 +117,9 @@ impl SeriesScene {
             prefetched_seasons: HashSet::new(),
             revealed: HashSet::new(),
             images: HashMap::new(),
+            blurred_thumbs: HashMap::new(),
+            blurred_labels: Rc::default(),
+            hover_play: Rc::default(),
             failed_art: HashSet::new(),
         }
     }
@@ -114,6 +127,12 @@ impl SeriesScene {
     fn release_images(&mut self, cx: &mut App) {
         for (_, image) in self.images.drain() {
             image.release(cx);
+        }
+        for (_, image) in self.blurred_thumbs.drain() {
+            cx.drop_image(image, None);
+        }
+        for (_, image) in self.blurred_labels.borrow_mut().drain() {
+            cx.drop_image(image, None);
         }
     }
 
@@ -1008,6 +1027,75 @@ impl Session {
         cx.notify();
     }
 
+    fn toggle_reveal_all(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = &mut self.tv.active else {
+            return;
+        };
+        let Some(season_id) = scene.selected_season.as_deref() else {
+            return;
+        };
+        let Some(eps) = scene.episodes.get(season_id) else {
+            return;
+        };
+        let unwatched: Vec<String> = eps
+            .iter()
+            .filter(|ep| !ep.played)
+            .map(|ep| ep.id.clone())
+            .collect();
+        if unwatched.is_empty() {
+            return;
+        }
+        let all_revealed = unwatched.iter().all(|id| scene.revealed.contains(id));
+        if all_revealed {
+            for id in unwatched {
+                scene.revealed.remove(&id);
+            }
+        } else {
+            for id in unwatched {
+                scene.revealed.insert(id);
+            }
+        }
+        self.load_series_art(cx);
+        cx.notify();
+    }
+
+    fn open_episode_synopsis(
+        &mut self,
+        season_id: String,
+        episode_id: String,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting || self.shell.overlays().has_modal(cx) {
+            return;
+        }
+        let close_focus = cx.focus_handle().tab_stop(true);
+        let play_focus = cx.focus_handle().tab_stop(true);
+        let scroll = gpui::ScrollHandle::new();
+        self.shell.overlays().clone().present(
+            hik_gpui::foundation::overlay::Layer::new(
+                hik_gpui::foundation::overlay::OverlayKind::Dialog,
+                play_focus.clone(),
+                w.focused(cx),
+            ),
+            w,
+            cx,
+            move |v, _, w, cx| {
+                v.episode_synopsis_panel(
+                    &season_id,
+                    &episode_id,
+                    index,
+                    &play_focus,
+                    &close_focus,
+                    &scroll,
+                    w,
+                    cx,
+                )
+            },
+        );
+    }
+
     fn ensure_season_select(&mut self, w: &Window, cx: &mut Context<Self>) -> Entity<HikSelect> {
         if let Some(select) = &self.tv.season_select {
             return select.clone();
@@ -1061,14 +1149,17 @@ impl Session {
         }
     }
 
-    /// Bounded artwork loader for the series hero and currently visible
-    /// (watched or explicitly revealed, or all when spoiler hiding is off) episode thumbnails.
+    /// Bounded artwork loader for the series hero and all episode thumbnails in
+    /// the selected season (decoding both sharp and spoiler-blurred GPU textures).
     fn load_series_art(&mut self, cx: &mut Context<Self>) {
-        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
         let Some((server_account, jobs)) = self.tv.active.as_mut().map(|scene| {
             let mut desired = HashSet::new();
+            let mut desired_thumbs = HashSet::new();
             let mut jobs = Vec::new();
             let mut enqueue = |key: ArtKey| {
+                if let ArtKey::EpisodeThumb(id) = &key {
+                    desired_thumbs.insert(id.clone());
+                }
                 if desired.insert(key.clone())
                     && !scene.images.contains_key(&key)
                     && !scene.failed_art.contains(&key)
@@ -1087,13 +1178,8 @@ impl Session {
             if let Some(season_id) = scene.selected_season.as_deref()
                 && let Some(eps) = scene.episodes.get(season_id)
             {
-                let preferred = model::pick_preferred_episode(eps);
-                for (idx, ep) in eps.iter().enumerate() {
-                    if ep.has_poster
-                        && (!hide_spoilers
-                            || scene.revealed.contains(&ep.id)
-                            || (Some(idx) == preferred && ep.played))
-                    {
+                for ep in eps {
+                    if ep.has_poster {
                         enqueue(ArtKey::EpisodeThumb(ep.id.clone()));
                     }
                 }
@@ -1104,6 +1190,13 @@ impl Session {
                 let keep = desired.contains(key);
                 if !keep {
                     image.release(cx);
+                }
+                keep
+            });
+            scene.blurred_thumbs.retain(|id, image| {
+                let keep = desired_thumbs.contains(id);
+                if !keep {
+                    cx.drop_image(image.clone(), None);
                 }
                 keep
             });
@@ -1152,22 +1245,24 @@ impl Session {
                     let worker_renderer = renderer.clone();
                     let decoded = executor
                         .spawn(async move {
-                            let (bytes, is_backdrop) = match &worker_key {
+                            let (bytes, is_backdrop, make_blur) = match &worker_key {
                                 ArtKey::SeriesPoster(id) => {
-                                    (worker_client.art(id, "Primary", 500).ok()?, false)
+                                    (worker_client.art(id, "Primary", 500).ok()?, false, false)
                                 }
                                 ArtKey::SeriesBackdrop(id, kind) => {
-                                    (worker_client.art(id, kind, 1920).ok()?, true)
+                                    (worker_client.art(id, kind, 1920).ok()?, true, false)
                                 }
                                 ArtKey::EpisodeThumb(id) => {
-                                    (worker_client.art(id, "Primary", 640).ok()?, false)
+                                    (worker_client.art(id, "Primary", 640).ok()?, false, true)
                                 }
                             };
-                            if is_backdrop {
-                                artwork::Artwork::decode_backdrop(bytes, worker_renderer)
+                            let art = if is_backdrop {
+                                artwork::Artwork::decode_backdrop(bytes, worker_renderer)?
                             } else {
-                                artwork::Artwork::decode(bytes, worker_renderer)
-                            }
+                                artwork::Artwork::decode(bytes, worker_renderer)?
+                            };
+                            let blurred = if make_blur { art.blurred() } else { None };
+                            Some((art, blurred))
                         })
                         .await;
                     let _ = this.update(cx, |v, cx| {
@@ -1178,14 +1273,24 @@ impl Session {
                                 .as_ref()
                                 .is_some_and(|s| s.server_account == account);
                         if !valid {
-                            if let Some(image) = decoded {
+                            if let Some((image, blurred)) = decoded {
                                 image.release(cx);
+                                if let Some(b) = blurred {
+                                    cx.drop_image(b, None);
+                                }
                             }
                             return;
                         }
                         if let Some(scene) = &mut v.tv.active {
                             match decoded {
-                                Some(image) => {
+                                Some((image, blurred)) => {
+                                    if let ArtKey::EpisodeThumb(id) = &key
+                                        && let Some(blur_img) = blurred
+                                        && let Some(old) =
+                                            scene.blurred_thumbs.insert(id.clone(), blur_img)
+                                    {
+                                        cx.drop_image(old, None);
+                                    }
                                     if let Some(old) = scene.images.insert(key, image) {
                                         old.release(cx);
                                     }

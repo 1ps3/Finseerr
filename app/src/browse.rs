@@ -4,6 +4,31 @@ use super::*;
 use gpui::{Div, ScrollHandle, SharedString};
 use hik_gpui::layout::ShellLayout;
 
+pub(crate) fn dynamic_grid(
+    width: f32,
+    target_width: f32,
+    min_width: f32,
+    max_width: f32,
+    gap: f32,
+) -> (usize, f32) {
+    if !width.is_finite() || width <= 0.0 {
+        return (1, target_width);
+    }
+    let cols = if width <= target_width {
+        1
+    } else {
+        (((width + gap) / (target_width + gap)).floor() as usize).max(1)
+    };
+    let total_gaps = cols.saturating_sub(1) as f32 * gap;
+    let raw = (width - total_gaps) / cols as f32;
+    let card_width = if raw.is_finite() {
+        raw.floor().clamp(min_width, max_width)
+    } else {
+        target_width
+    };
+    (cols, card_width)
+}
+
 pub(crate) fn loading_bar(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -165,12 +190,17 @@ impl Session {
             } else {
                 0.
             };
-            let toolbar_height = if self.discovery.width < stack_at {
-                81.
-            } else {
-                36.
-            } + extra_row
-                + if compact { 10. } else { 29. };
+            let toolbar_height =
+                if page == PageId::Details && !compact && self.discovery.width >= 640. {
+                    10.
+                } else {
+                    let base = if self.discovery.width < stack_at {
+                        81.
+                    } else {
+                        36.
+                    };
+                    base + extra_row + if compact { 10. } else { 29. }
+                };
             let grid = HikScrollArea::new("browse-results", scroll)
                 .corner_radius(px(layout.canvas_radius))
                 .map(|area| {

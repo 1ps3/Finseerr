@@ -1,15 +1,188 @@
 //! Native HIK Series screen: hero backdrop + portrait poster, episode-resume CTA,
-//! season dropdown and a featured episode and compact queue.
+//! season dropdown and a responsive spoiler-safe cinema episode card grid.
 use super::*;
 use gpui::{
-    AnyElement, Bounds, Div, Pixels, SharedString, Toggled, black, linear_color_stop,
-    linear_gradient, rgba, svg, white,
+    AnyElement, Div, Font, MouseButton, ObjectFit, Role, ScrollHandle, SharedString, TextRun,
+    Toggled, black, img, linear_color_stop, linear_gradient, rgba, svg, white,
 };
-use hik_gpui::{layout::ShellLayout, tokens::with_alpha};
+use hik_gpui::{
+    foundation::{focus::FocusTrap, overlay::Panel},
+    layout::ShellLayout,
+    tokens::with_alpha,
+};
 
 const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
 const TELEVISION: &[u8] = include_bytes!("../../../artwork/phosphor/television.svg");
-const LOCK: &[u8] = include_bytes!("../../../artwork/phosphor/lock-simple.svg");
+const EYE: &[u8] = include_bytes!("../../../artwork/phosphor/eye.svg");
+const EYE_SLASH: &[u8] = include_bytes!("../../../artwork/phosphor/eye-slash.svg");
+const INFO: &[u8] = include_bytes!("../../../artwork/phosphor/info.svg");
+const PLAY_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg");
+const CLOSE_X: &[u8] = include_bytes!("../../../artwork/phosphor/x.svg");
+
+const BLUR_TEXT_PAD: f32 = 8.;
+
+/// Paint a Gaussian-blurred silhouette shaped with GPUI's real font metrics so
+/// spoiler-hidden title and metadata match the exact pixel position, width,
+/// line height and gold rating placement of the unblurred text.
+fn blurred_footer_image(
+    w: &Window,
+    title: &str,
+    meta: &str,
+    rating_len: usize,
+    avail_w: f32,
+    dark_surface: bool,
+) -> Arc<gpui::RenderImage> {
+    const SCALE: f32 = 2.0;
+    let has_meta = !meta.is_empty();
+    let logical_h = if has_meta { 35.0 } else { 18.0 };
+    let img_w = ((avail_w + BLUR_TEXT_PAD * 2.0) * SCALE).round().max(16.0) as u32;
+    let img_h = ((logical_h + BLUR_TEXT_PAD * 2.0) * SCALE)
+        .round()
+        .max(16.0) as u32;
+    let mut canvas = image::RgbaImage::from_pixel(img_w, img_h, image::Rgba([0, 0, 0, 0]));
+
+    let fill_rect =
+        |img: &mut image::RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, px: [u8; 4]| {
+            let px0 = ((x0 + BLUR_TEXT_PAD) * SCALE).floor().max(0.0) as u32;
+            let py0 = ((y0 + BLUR_TEXT_PAD) * SCALE).floor().max(0.0) as u32;
+            let px1 = ((x1 + BLUR_TEXT_PAD) * SCALE).ceil().min(img_w as f32) as u32;
+            let py1 = ((y1 + BLUR_TEXT_PAD) * SCALE).ceil().min(img_h as f32) as u32;
+            for y in py0..py1 {
+                for x in px0..px1 {
+                    img.put_pixel(x, y, image::Rgba(px));
+                }
+            }
+        };
+
+    let ink_hi = if dark_surface {
+        [255, 255, 255, 240]
+    } else {
+        [52, 54, 62, 220]
+    };
+    let ink_lo = if dark_surface {
+        [235, 237, 242, 195]
+    } else {
+        [88, 92, 102, 175]
+    };
+    // BGRA warm gold matching ratings::gold.
+    let gold = if dark_surface {
+        [21, 204, 250, 235]
+    } else {
+        [9, 119, 180, 225]
+    };
+
+    let base_font = w.text_style().font();
+    let mut paint_line = |text: &str,
+                          font_size: f32,
+                          line_height: f32,
+                          y_offset: f32,
+                          weight: FontWeight,
+                          gold_from: Option<usize>,
+                          default_ink: [u8; 4]| {
+        if text.is_empty() {
+            return;
+        }
+        let run = TextRun {
+            len: text.len(),
+            font: Font {
+                weight,
+                ..base_font.clone()
+            },
+            color: white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped =
+            w.text_system()
+                .shape_line(text.to_owned().into(), px(font_size), &[run], None);
+        let asc = shaped.ascent.as_f32().max(font_size * 0.72);
+        let desc = shaped.descent.as_f32().abs().max(font_size * 0.18);
+        let baseline = y_offset + ((line_height - (asc + desc)) * 0.5).max(0.0) + asc;
+
+        for (byte_idx, ch) in text.char_indices() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            let x0 = shaped.x_for_index(byte_idx).as_f32();
+            if x0 >= avail_w {
+                break;
+            }
+            let x1 = shaped
+                .x_for_index(byte_idx + ch.len_utf8())
+                .as_f32()
+                .min(avail_w);
+            let inset = ((x1 - x0) * 0.08).min(0.45);
+            let gx0 = x0 + inset;
+            let gx1 = (x1 - inset).max(gx0 + 1.0);
+            let (top, bot) = match ch {
+                '·' | '-' | '–' | '—' => (baseline - asc * 0.42, baseline - asc * 0.24),
+                '.' | ',' => (baseline - asc * 0.22, baseline + desc * 0.12),
+                '\'' | '"' | '’' | '‘' | '“' | '”' => {
+                    (baseline - asc * 0.78, baseline - asc * 0.44)
+                }
+                'g' | 'j' | 'p' | 'q' | 'y' => (baseline - asc * 0.56, baseline + desc * 0.75),
+                c if c.is_uppercase()
+                    || c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        'b' | 'd' | 'f' | 'h' | 'i' | 'k' | 'l' | 't' | '!' | '?' | '★' | '&'
+                    ) =>
+                {
+                    (baseline - asc * 0.78, baseline)
+                }
+                _ => (baseline - asc * 0.56, baseline),
+            };
+            let ink = if gold_from.is_some_and(|start| byte_idx >= start) {
+                gold
+            } else {
+                default_ink
+            };
+            fill_rect(&mut canvas, gx0, top, gx1, bot, ink);
+        }
+    };
+
+    paint_line(title, 13.5, 18.0, 0.0, FontWeight::SEMIBOLD, None, ink_hi);
+    if has_meta {
+        let gold_from = (rating_len > 0 && rating_len <= meta.len())
+            .then(|| meta.len().saturating_sub(rating_len));
+        paint_line(
+            meta,
+            11.5,
+            15.0,
+            20.0,
+            FontWeight::NORMAL,
+            gold_from,
+            ink_lo,
+        );
+    }
+
+    let blurred = image::imageops::blur(&canvas, 5.6);
+    Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+        image::Frame::new(blurred)
+    ]))
+}
+
+const EPISODE_GAP: f32 = 14.;
+const EPISODE_TARGET_WIDTH: f32 = 202.;
+const EPISODE_MAX_WIDTH: f32 = 310.;
+const EPISODE_MIN_WIDTH: f32 = 180.;
+
+pub(super) fn episode_grid_layout(width: f32, compact: bool) -> (usize, f32, f32) {
+    let (cols, card_w) = if compact {
+        (1, width.floor().clamp(EPISODE_MIN_WIDTH, EPISODE_MAX_WIDTH))
+    } else {
+        crate::browse::dynamic_grid(
+            width,
+            EPISODE_TARGET_WIDTH,
+            EPISODE_MIN_WIDTH,
+            EPISODE_MAX_WIDTH,
+            EPISODE_GAP,
+        )
+    };
+    let card_h = (card_w * 10. / 16.).round();
+    (cols, card_w, card_h)
+}
 
 fn icon_button(id: impl Into<SharedString>, label: &'static str, data: &'static [u8]) -> HikButton {
     HikButton::new(id, label)
@@ -72,28 +245,6 @@ fn detail_inset(compact: bool, canvas_width: f32) -> f32 {
     }
 }
 
-fn cover_fit(
-    bounds: Bounds<Pixels>,
-    image_width: i32,
-    image_height: i32,
-) -> Option<Bounds<Pixels>> {
-    if image_width <= 0 || image_height <= 0 {
-        return None;
-    }
-    let ratio = image_width as f32 / image_height as f32;
-    let (width, height) = if bounds.size.width >= bounds.size.height * ratio {
-        (bounds.size.width, bounds.size.width / ratio)
-    } else {
-        (bounds.size.height * ratio, bounds.size.height)
-    };
-    let origin = bounds.origin
-        + gpui::point(
-            (bounds.size.width - width) * 0.5,
-            (bounds.size.height - height) * 0.5,
-        );
-    Some(Bounds::new(origin, gpui::size(width, height)))
-}
-
 fn poster_fallback(width: f32, height: f32, t: &HikTheme) -> Div {
     let icon_size = (width * 0.34).clamp(28., 54.);
     div()
@@ -108,116 +259,6 @@ fn poster_fallback(width: f32, height: f32, t: &HikTheme) -> Div {
         .items_center()
         .justify_center()
         .child(logo::mark(icon_size))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn episode_thumbnail(
-    art: Option<&artwork::Artwork>,
-    hidden: bool,
-    progress_pct: Option<f64>,
-    width: Option<f32>,
-    height: f32,
-    compact_thumb: bool,
-    t: &HikTheme,
-) -> Div {
-    let mut frame = div()
-        .relative()
-        .h(px(height))
-        .rounded(px(9.))
-        .overflow_hidden()
-        .bg(t.bg_well)
-        .border_1()
-        .border_color(t.border_subtle);
-    frame = match width {
-        Some(w) => frame.flex_none().w(px(w)),
-        None => frame.w_full(),
-    };
-
-    if hidden {
-        frame = frame.child(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(if compact_thumb { 2. } else { 4. }))
-                .px(px(8.))
-                .child(
-                    svg()
-                        .data(LOCK)
-                        .size(px(if compact_thumb { 15. } else { 18. }))
-                        .text_color(t.text_muted),
-                )
-                .when(!compact_thumb, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child("Thumbnail hidden"),
-                    )
-                }),
-        );
-    } else if let Some(photo) = art {
-        let image = photo.image.clone();
-        frame = frame.child(
-            gpui::canvas(
-                |_, _, _| (),
-                move |bounds, _, w, _| {
-                    let size = image.size(0);
-                    let Some(fitted) = cover_fit(bounds, size.width.0, size.height.0) else {
-                        return;
-                    };
-                    let _ = w.paint_image(
-                        bounds,
-                        fitted,
-                        gpui::Corners::all(px(8.)),
-                        image.clone(),
-                        0,
-                        false,
-                    );
-                },
-            )
-            .size_full(),
-        );
-    } else {
-        frame = frame.child(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .data(TELEVISION)
-                        .size(px(if compact_thumb { 18. } else { 24. }))
-                        .text_color(t.text_muted),
-                ),
-        );
-    }
-
-    if let Some(pct) = progress_pct {
-        frame = frame.child(
-            div()
-                .absolute()
-                .left(px(8.))
-                .right(px(8.))
-                .bottom(px(6.))
-                .h(px(4.))
-                .rounded_full()
-                .bg(black().opacity(0.55))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative((pct / 100.0).clamp(0.0, 1.0) as f32))
-                        .rounded_full()
-                        .bg(t.slider_fill),
-                ),
-        );
-    }
-
-    frame
 }
 
 impl Session {
@@ -637,12 +678,26 @@ impl Session {
             )
     }
 
-    fn season_header(&self, scene: &SeriesScene, t: &HikTheme) -> Div {
+    fn season_header(&self, scene: &SeriesScene, t: &HikTheme, cx: &Context<Self>) -> Div {
         let compact = self.shell.is_compact();
-        let counts = scene
-            .selected_episodes()
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let episodes = scene.selected_episodes();
+        let counts = episodes
             .map(model::season_watch_counts)
             .filter(|(_, total)| *total > 0);
+        let unwatched_reveal = hide_spoilers.then_some(episodes).flatten().and_then(|eps| {
+            let mut total_unwatched = 0usize;
+            let mut revealed_unwatched = 0usize;
+            for ep in eps {
+                if !ep.played {
+                    total_unwatched += 1;
+                    if scene.revealed.contains(&ep.id) {
+                        revealed_unwatched += 1;
+                    }
+                }
+            }
+            (total_unwatched > 0).then_some(revealed_unwatched == total_unwatched)
+        });
 
         let mut left = div()
             .flex()
@@ -693,6 +748,21 @@ impl Session {
             None
         };
 
+        let mut right = div().flex().flex_wrap().items_center().gap(px(8.));
+        if let Some(all_revealed) = unwatched_reveal {
+            let label = if all_revealed {
+                "Blur unwatched"
+            } else {
+                "Reveal all"
+            };
+            right = right.child(
+                HikButton::new("season-reveal-all", label)
+                    .small(true)
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_reveal_all(cx))),
+            );
+        }
+        right = right.children(selector);
+
         div()
             .w_full()
             .flex()
@@ -708,7 +778,7 @@ impl Session {
                     .justify_between()
                     .gap(px(12.))
                     .child(left)
-                    .children(selector),
+                    .child(right),
             )
     }
 
@@ -721,13 +791,17 @@ impl Session {
         index: usize,
         ep: &Movie,
         is_up_next: bool,
+        card_w: f32,
+        card_h: f32,
+        dt: f32,
         t: &HikTheme,
+        w: &Window,
         cx: &Context<Self>,
-    ) -> Div {
-        let compact = self.shell.is_compact();
-        let width = scene.width;
+    ) -> gpui::Stateful<Div> {
         let generation = self.tv.generation;
-        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let ui = HikUiState::snapshot(cx);
+        let choices = self.preferences.snapshot();
+        let hide_spoilers = !choices.disable_episode_spoilers;
         let hidden = hide_spoilers && model::is_spoiler_hidden(ep, &scene.revealed);
         let badge = model::short_episode_badge(season, ep);
         let code = model::episode_code(season, ep);
@@ -740,164 +814,513 @@ impl Session {
         });
         let score = self.rating_badge(None, Some(ep), None).unwrap_or_default();
         let rating_len = score.len();
-        let meta = join_meta(&[&air_date, &ep.runtime, &score]);
-        let expanded = !hide_spoilers || scene.revealed.contains(&ep.id);
-        let sid = season_id.to_owned();
+        let meta = join_meta(&[&ep.runtime, &air_date, &score]);
+
+        let sharp_art = scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone()));
+        let blurred_img = scene.blurred_thumbs.get(&ep.id);
+        let chosen_image = if hidden {
+            blurred_img.cloned()
+        } else {
+            sharp_art.map(|art| art.image.clone())
+        };
+        let has_image = chosen_image.is_some();
+
+        let media = match chosen_image {
+            Some(image) => {
+                let mut m = CardMedia::image(image)
+                    .fit(ObjectFit::Cover)
+                    .position(0.5, 0.5)
+                    .height(px(card_h))
+                    .inset(px(0.))
+                    .radius(px(11.))
+                    .hover_zoom(if hidden {
+                        1.0
+                    } else {
+                        artwork::POSTER_HOVER_SCALE
+                    });
+                m = if choices.hide_wash {
+                    m.blend_strength(0.)
+                } else {
+                    m.blend(CardBlend::ProgressiveBlur)
+                };
+                m
+            }
+            None => CardMedia::element(
+                div()
+                    .size_full()
+                    .rounded(px(11.))
+                    .bg(t.bg_well)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .data(TELEVISION)
+                            .size(px(28.))
+                            .text_color(t.text_muted),
+                    ),
+            )
+            .height(px(card_h))
+            .inset(px(0.))
+            .radius(px(11.))
+            .blend_strength(0.),
+        };
+
+        let left_badge_text = if let Some(pct) = progress_pct {
+            format!("{badge}  ·  {pct:.0}%")
+        } else if is_up_next && !ep.played {
+            format!("{badge}  ·  Up next")
+        } else {
+            badge
+        };
+        let left_badge = div()
+            .h(px(24.))
+            .px(px(7.5))
+            .flex()
+            .items_center()
+            .font_family("Geist Mono")
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(white())
+            .rounded(px(6.))
+            .bg(rgba(0x0b0c12c8))
+            .border_1()
+            .border_color(white().opacity(0.16))
+            .child(left_badge_text);
+
+        let sid_play = season_id.to_owned();
+        let sid_info = season_id.to_owned();
+        let ep_id_info = ep.id.clone();
+        let ep_id_reveal = ep.id.clone();
+        let toggle_id = format!("ep-reveal-{generation}-{}", ep.id);
+        let info_id = format!("ep-info-{generation}-{}", ep.id);
         let play_aria = if ep.resume > 0.0 {
             format!("Resume {code} {title} at {}", watch::time(ep.resume))
         } else {
             format!("Play {code} {title}")
         };
-        let play_id = format!("ep-play-{generation}-{}", ep.id);
-        let toggle_id = format!("ep-reveal-{generation}-{}", ep.id);
-        let ep_id = ep.id.clone();
-        let toggle = cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id, cx));
-        if !is_up_next && !expanded {
-            let label = if ep.played {
-                "Show episode details"
-            } else {
-                "Reveal spoilers"
-            };
-            let status = if ep.resume > 0. {
-                watch::time(ep.resume)
-            } else if ep.played {
-                "✓".into()
-            } else {
-                String::new()
-            };
-            return div()
-                .debug_selector(move || format!("queue-episode-{index}"))
-                .w_full()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(if width < 500. { 6. } else { 12. }))
-                .py(px(7.))
-                .border_t_1()
-                .border_color(t.border_subtle)
-                .text_size(px(12.))
-                .text_color(t.text_secondary)
-                .child(div().flex_none().child(badge))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(title.to_owned()),
-                )
-                .when(!status.is_empty(), |row| {
-                    row.child(div().flex_none().child(status))
-                })
-                .when(width >= 475., |row| {
-                    row.child(div().flex_none().child(ep.runtime.clone()))
-                })
-                .when(width >= 390. && !score.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .w(px(54.))
-                            .flex_none()
-                            .child(ratings::score_text(score, t.id.is_light())),
-                    )
-                })
-                .child(
-                    icon_button(
-                        toggle_id,
-                        label,
-                        if ep.played {
-                            include_bytes!("../../../artwork/phosphor/caret-down.svg")
-                        } else {
-                            include_bytes!("../../../artwork/phosphor/lock-simple-open.svg")
-                        },
-                    )
-                    .small(true)
-                    .aria_label(format!("{label} for {code} {title}"))
-                    .on_click(toggle),
-                )
-                .child(
-                    icon_button(
-                        play_id,
-                        "Play",
-                        include_bytes!("../../../artwork/phosphor/play-fill.svg"),
-                    )
-                    .small(true)
-                    .aria_label(play_aria)
-                    .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid, index, w, cx))),
-                );
-        }
-
-        let thumb_art = (!hidden)
-            .then(|| scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone())))
-            .flatten();
-
-        let (horizontal, thumb_w, thumb_h, compact_thumb) = if !compact && width >= 720. {
-            (
-                true,
-                Some((width * 0.35).min(300.)),
-                (width * 0.35).min(300.) * 9. / 16.,
-                false,
-            )
-        } else if !compact && width >= 520. {
-            (true, Some(176.), 99., false)
-        } else if compact && width >= 360. {
-            (true, Some(120.), 68., true)
+        let reveal_label = if hidden {
+            "Reveal spoilers"
         } else {
-            let h = ((width - 32.).clamp(160., 360.) * 9. / 16.).min(180.);
-            (false, None, h, compact)
+            "Hide spoilers"
+        };
+        let reveal_aria = if hidden {
+            format!("Reveal thumbnail and details for {code}")
+        } else {
+            format!("Hide thumbnail and details for {code}")
         };
 
-        let thumb = episode_thumbnail(
-            thumb_art,
-            hidden,
-            progress_pct,
-            thumb_w,
-            thumb_h,
-            compact_thumb,
-            t,
+        let badge_btn = |id: String, icon: &'static [u8], label: &'static str, aria: String| {
+            HikTooltip::new(label).attach(
+                div()
+                    .id(SharedString::from(id))
+                    .size(px(24.))
+                    .rounded(px(6.))
+                    .bg(rgba(0x0b0c12c8))
+                    .border_1()
+                    .border_color(white().opacity(0.16))
+                    .hover(|s| s.bg(rgba(0x1c1f2be6)).border_color(white().opacity(0.32)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .role(Role::Button)
+                    .aria_label(aria)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(svg().data(icon).size(px(13.)).text_color(white())),
+            )
+        };
+
+        let mut top_right = div().flex().items_center().gap(px(5.));
+        if ep.played {
+            top_right = top_right.child(
+                div()
+                    .h(px(24.))
+                    .px(px(7.5))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(white())
+                    .rounded(px(6.))
+                    .bg(rgba(0x16a34ad9))
+                    .border_1()
+                    .border_color(white().opacity(0.16))
+                    .child("✓ Watched"),
+            );
+        } else if hide_spoilers {
+            top_right = top_right.child(
+                badge_btn(
+                    toggle_id,
+                    if hidden { EYE } else { EYE_SLASH },
+                    reveal_label,
+                    reveal_aria,
+                )
+                .aria_toggled(if hidden {
+                    Toggled::False
+                } else {
+                    Toggled::True
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    v.toggle_reveal(&ep_id_reveal, cx);
+                })),
+            );
+        }
+        top_right = top_right.child(
+            badge_btn(
+                info_id,
+                INFO,
+                "Episode synopsis",
+                format!("Episode synopsis for {code}"),
+            )
+            .on_click(cx.listener(move |v, _, w, cx| {
+                cx.stop_propagation();
+                v.open_episode_synopsis(sid_info.clone(), ep_id_info.clone(), index, w, cx);
+            })),
         );
 
-        let status_pill = if ep.resume > 0.0 {
-            Some(
-                HikStatusPill::new(
-                    format!("ep-status-{generation}-{}", ep.id),
-                    format!("{:.0}% watched", progress_pct.unwrap_or_default()),
-                )
-                .tone(StatusTone::Accent),
-            )
-        } else if ep.played {
-            Some(
-                HikStatusPill::new(format!("ep-status-{generation}-{}", ep.id), "Watched")
-                    .tone(StatusTone::Ok),
-            )
+        let title_color = if has_image { white() } else { t.text_primary };
+        let sub_color = if has_image {
+            white().opacity(0.8)
         } else {
-            None
+            t.text_secondary
         };
 
-        let mut header_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_secondary)
-                    .child(badge),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(120.))
-                    .text_size(px(if compact { 13.5 } else { 15. }))
-                    .line_height(px(if compact { 19. } else { 21. }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child(title.to_owned()),
+        let footer: Div = if hidden {
+            let dark_surface = has_image || !t.id.is_light();
+            let avail_w = (card_w - 22.).round().max(120.);
+            let logical_h = if meta.is_empty() { 18. } else { 35. };
+            let cache_key = format!(
+                "{}:{}:{}:{dark_surface}",
+                ep.id,
+                avail_w as u32,
+                rating_len > 0
             );
-        if let Some(pill) = status_pill {
-            header_row = header_row.child(pill);
+            let blurred_text = {
+                let mut cache = scene.blurred_labels.borrow_mut();
+                cache
+                    .entry(cache_key)
+                    .or_insert_with(|| {
+                        blurred_footer_image(w, title, &meta, rating_len, avail_w, dark_surface)
+                    })
+                    .clone()
+            };
+            div()
+                .debug_selector(move || format!("episode-blurred-text-{index}"))
+                .relative()
+                .w_full()
+                .h(px(logical_h))
+                .child(
+                    img(blurred_text)
+                        .absolute()
+                        .left(px(-BLUR_TEXT_PAD))
+                        .top(px(-BLUR_TEXT_PAD))
+                        .w(px(avail_w + BLUR_TEXT_PAD * 2.))
+                        .h(px(logical_h + BLUR_TEXT_PAD * 2.))
+                        .object_fit(ObjectFit::Fill),
+                )
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(13.5))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(title_color)
+                        .child(title.to_owned()),
+                )
+                .when(!meta.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .text_color(sub_color)
+                            .child(ratings::highlighted(
+                                meta,
+                                rating_len,
+                                !has_image && t.id.is_light(),
+                            )),
+                    )
+                })
+        };
+
+        let play_t = {
+            let mut hover_state = scene.hover_play.borrow_mut();
+            let is_hovered = hover_state.hovered.as_deref() == Some(ep.id.as_str());
+            let target = if is_hovered { 1.0_f32 } else { 0.0_f32 };
+            let scale = hover_state.scales.entry(ep.id.clone()).or_insert(0.);
+            if ui.reduced_motion {
+                *scale = target;
+            } else {
+                let factor = 1. - (-dt * 18.).exp();
+                *scale += (target - *scale) * factor;
+                if (target - *scale).abs() < 0.006 {
+                    *scale = target;
+                } else if w.is_visible() {
+                    w.request_animation_frame();
+                }
+            }
+            *scale
+        };
+
+        let mut card =
+            HikInteractiveCard::new(format!("ep-card-{generation}-{}", ep.id), px(card_w))
+                .height(px(card_h))
+                .radius(px(11.))
+                .border(false)
+                .media(media)
+                .tint(if has_image && !choices.hide_wash {
+                    CardTint::Auto
+                } else {
+                    CardTint::Off
+                })
+                .aria_label(play_aria)
+                .top_left_badge(left_badge)
+                .top_right_badge(top_right)
+                .footer(footer)
+                .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid_play, index, w, cx)));
+
+        if play_t > 0.01 {
+            let ease = 1. - (1. - play_t).powi(3);
+            let glyph = 24. + 10. * ease;
+            card = card.overlay(
+                div()
+                    .debug_selector(move || format!("episode-play-hover-{index}"))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(glyph))
+                            .opacity(play_t)
+                            .child(
+                                svg()
+                                    .data(PLAY_FILL)
+                                    .size(px(glyph))
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(1.5))
+                                    .text_color(black().opacity(0.42)),
+                            )
+                            .child(
+                                svg()
+                                    .data(PLAY_FILL)
+                                    .size(px(glyph))
+                                    .relative()
+                                    .text_color(white()),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(pct) = progress_pct {
+            card = card.overlay(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(3.5))
+                    .bg(black().opacity(0.55))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative((pct / 100.0).clamp(0.0, 1.0) as f32))
+                            .bg(t.slider_fill),
+                    ),
+            );
+        }
+
+        let ep_id_hover = ep.id.clone();
+        div()
+            .id(("ep-card-wrap", index))
+            .debug_selector(move || format!("episode-card-{index}"))
+            .flex_none()
+            .w(px(card_w))
+            .on_hover(cx.listener(move |v, over: &bool, _, cx| {
+                if let Some(scene) = &v.tv.active {
+                    let mut state = scene.hover_play.borrow_mut();
+                    let changed = if *over {
+                        state.hovered.as_deref() != Some(ep_id_hover.as_str())
+                    } else {
+                        state.hovered.as_deref() == Some(ep_id_hover.as_str())
+                    };
+                    if *over {
+                        state.hovered = Some(ep_id_hover.clone());
+                    } else if state.hovered.as_deref() == Some(ep_id_hover.as_str()) {
+                        state.hovered = None;
+                    }
+                    if changed {
+                        state.last_anim = Some(std::time::Instant::now());
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(card)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn episode_synopsis_panel(
+        &self,
+        season_id: &str,
+        episode_id: &str,
+        index: usize,
+        play_focus: &FocusHandle,
+        close_focus: &FocusHandle,
+        scroll: &ScrollHandle,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Panel {
+        let t = &HikUiState::snapshot(cx).theme;
+        let bg = if t.id.is_glass() {
+            t.bg_canvas
+        } else {
+            t.bg_card
+        };
+        let Some(scene) = &self.tv.active else {
+            return Panel::new(
+                div()
+                    .id("episode-synopsis-empty")
+                    .w(px(360.))
+                    .p(px(16.))
+                    .rounded(px(12.))
+                    .bg(bg),
+                FocusTrap::new([close_focus.clone()]),
+            );
+        };
+        let Some(ep) = scene
+            .episodes
+            .get(season_id)
+            .and_then(|eps| eps.iter().find(|e| e.id == episode_id))
+        else {
+            return Panel::new(
+                div()
+                    .id("episode-synopsis-missing")
+                    .w(px(360.))
+                    .p(px(16.))
+                    .rounded(px(12.))
+                    .bg(bg),
+                FocusTrap::new([close_focus.clone()]),
+            );
+        };
+        let season = scene.seasons.iter().find(|s| s.id == season_id);
+        let code = model::episode_code(season, ep);
+        let title = model::episode_title(ep).to_owned();
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let hidden = hide_spoilers && model::is_spoiler_hidden(ep, &scene.revealed);
+        let progress_pct = model::episode_progress_percent(ep);
+        let air_date = model::format_air_date(if ep.premiere.is_empty() {
+            &ep.year
+        } else {
+            &ep.premiere
+        });
+        let score = self.rating_badge(None, Some(ep), None).unwrap_or_default();
+        let rating_len = score.len();
+        let meta = join_meta(&[&air_date, &ep.runtime, &score]);
+        let synopsis = if ep.overview.trim().is_empty() {
+            "No episode synopsis available.".to_owned()
+        } else {
+            ep.overview.trim().to_owned()
+        };
+
+        let card_w = (w.viewport_size().width.as_f32() - 48.).clamp(280., 460.);
+        let hero_h = (card_w * 9. / 16.).round();
+        let hero_img = if hidden {
+            scene.blurred_thumbs.get(&ep.id).cloned()
+        } else {
+            scene
+                .images
+                .get(&ArtKey::EpisodeThumb(ep.id.clone()))
+                .map(|art| art.image.clone())
+        };
+
+        let ep_id_toggle = ep.id.clone();
+        let mut hero = div()
+            .relative()
+            .w_full()
+            .h(px(hero_h))
+            .bg(t.bg_well)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        if let Some(image) = hero_img {
+            hero = hero.child(img(image).size_full().object_fit(ObjectFit::Cover));
+        } else {
+            hero = hero.child(
+                svg()
+                    .data(TELEVISION)
+                    .size(px(34.))
+                    .text_color(t.text_muted),
+            );
+        }
+        if hidden {
+            let toggle_btn = HikButton::new("synopsis-eye-reveal", "Reveal thumbnail")
+                .icon(EYE)
+                .small(true)
+                .tooltip(HikTooltip::new("Reveal thumbnail"))
+                .on_click(cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id_toggle, cx)));
+            hero = hero.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(rgba(0x0c0d14c0))
+                            .border_1()
+                            .border_color(white().opacity(0.22))
+                            .p(px(5.))
+                            .child(toggle_btn),
+                    ),
+            );
+        } else if hide_spoilers && !ep.played {
+            let toggle_btn = HikButton::new("synopsis-eye-hide", "Blur thumbnail")
+                .icon(EYE_SLASH)
+                .small(true)
+                .tooltip(HikTooltip::new("Blur thumbnail"))
+                .on_click(cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id_toggle, cx)));
+            hero = hero.child(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .right(px(10.))
+                    .child(toggle_btn),
+            );
+        }
+        if let Some(pct) = progress_pct {
+            hero = hero.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(4.))
+                    .bg(black().opacity(0.55))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative((pct / 100.0).clamp(0.0, 1.0) as f32))
+                            .bg(t.slider_fill),
+                    ),
+            );
         }
 
         let play_label = if ep.resume > 0.0 {
@@ -905,138 +1328,159 @@ impl Session {
         } else if ep.played {
             "Play again".into()
         } else {
-            "Play".into()
+            "Play Episode".into()
         };
-        let play_variant = if ep.resume > 0.0 || is_up_next {
-            ButtonVariant::PrimaryCta
-        } else {
-            ButtonVariant::Default
-        };
-        let play_button = HikButton::new(play_id, play_label)
+        let sid_play = season_id.to_owned();
+        let play_btn = HikButton::new("synopsis-play", play_label)
+            .variant(ButtonVariant::PrimaryCta)
+            .track_focus(play_focus)
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.shell.overlays().dismiss(w, cx);
+                v.open_episode(&sid_play, index, w, cx);
+            }));
+        let close_btn = HikButton::new("synopsis-close", "Close")
+            .track_focus(close_focus)
+            .on_click(cx.listener(|v, _, w, cx| {
+                v.shell.overlays().dismiss(w, cx);
+                cx.notify();
+            }));
+        let dismiss_x = HikButton::new("synopsis-dismiss", "Close")
+            .icon(CLOSE_X)
             .small(true)
-            .variant(play_variant)
-            .aria_label(play_aria)
-            .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid, index, w, cx)));
+            .tooltip(HikTooltip::new("Close"))
+            .on_click(cx.listener(|v, _, w, cx| {
+                v.shell.overlays().dismiss(w, cx);
+                cx.notify();
+            }));
 
-        let reveal_button = (hide_spoilers && (!ep.played || !is_up_next)).then(|| {
-            let reveal_aria = if ep.played {
-                format!("Collapse {code} {title}")
-            } else if hidden {
-                format!("Reveal summary and thumbnail for {code} {title}")
-            } else {
-                format!("Hide summary and thumbnail for {code} {title}")
-            };
-            HikButton::new(
-                toggle_id,
-                if ep.played {
-                    "Collapse"
-                } else if hidden {
-                    "Reveal spoilers"
-                } else {
-                    "Hide spoilers"
-                },
+        let status_pill = if let Some(pct) = progress_pct {
+            Some(
+                HikStatusPill::new("synopsis-status", format!("{pct:.0}% watched"))
+                    .tone(StatusTone::Accent),
             )
-            .small(true)
-            .aria_label(reveal_aria)
-            .aria_toggled(if hidden {
-                Toggled::False
-            } else {
-                Toggled::True
-            })
-            .on_click(toggle)
-        });
+        } else if ep.played {
+            Some(HikStatusPill::new("synopsis-status", "Watched").tone(StatusTone::Ok))
+        } else {
+            None
+        };
 
-        let summary_h = if compact { 39. } else { 58.5 };
-        let summary_slot = div()
+        let body = div()
             .w_full()
-            .h(px(summary_h))
-            .flex_none()
-            .overflow_hidden()
-            .child(if hidden {
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(19.5))
-                    .text_color(t.text_muted)
-                    .child("Summary hidden to avoid spoilers.")
-            } else if !ep.overview.trim().is_empty() {
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(19.5))
-                    .text_color(t.text_secondary)
-                    .line_clamp(if compact { 2 } else { 3 })
-                    .text_ellipsis()
-                    .child(ep.overview.trim().to_owned())
-            } else {
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(19.5))
-                    .text_color(t.text_muted)
-                    .child("No episode summary available.")
-            });
-
-        let mut details_col = div()
-            .flex_1()
-            .min_w_0()
+            .p(px(18.))
             .flex()
             .flex_col()
-            .gap(px(if compact { 5. } else { 7. }))
-            .child(header_row)
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .font_family("Geist Mono")
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.slider_accent)
+                                            .child(code),
+                                    )
+                                    .children(status_pill),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .line_height(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(title),
+                            ),
+                    )
+                    .child(dismiss_x),
+            )
             .when(!meta.is_empty(), |col| {
                 col.child(
                     div()
                         .text_size(px(12.))
-                        .line_height(px(17.))
                         .text_color(t.text_secondary)
                         .child(ratings::highlighted(meta, rating_len, t.id.is_light())),
                 )
-            });
-
-        details_col = details_col.child(summary_slot).child(
-            div()
-                .w_full()
-                .pt(px(2.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(play_button)
-                .children(reveal_button),
-        );
-
-        let body = if horizontal {
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .gap(px(if compact { 12. } else { 16. }))
-                .child(thumb)
-                .child(details_col)
-        } else {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(thumb)
-                .child(details_col)
-        };
-
-        body.debug_selector(move || format!("expanded-episode-{index}"))
-            .flex_none()
-            .py(px(10.))
-            .when(!is_up_next, |body| {
-                body.border_t_1().border_color(t.border_subtle)
             })
+            .child(
+                HikScrollArea::new("synopsis-scroll", scroll)
+                    .max_height(px(180.))
+                    .fade_bg(bg)
+                    .consume_boundary_scroll(true)
+                    .content(
+                        div()
+                            .w_full()
+                            .text_size(px(13.5))
+                            .line_height(px(21.))
+                            .text_color(t.text_secondary)
+                            .child(synopsis),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(close_btn)
+                    .child(play_btn),
+            );
+
+        let card = div()
+            .id("episode-synopsis-dialog")
+            .debug_selector(|| "episode-synopsis-dialog".into())
+            .w(px(card_w))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .bg(bg)
+            .border_1()
+            .border_color(t.border)
+            .shadow(t.float_shadows())
+            .flex()
+            .flex_col()
+            .child(hero)
+            .child(body);
+
+        Panel::new(
+            card,
+            FocusTrap::new([play_focus.clone(), close_focus.clone()]),
+        )
     }
 
-    fn episodes_section(&self, scene: &SeriesScene, t: &HikTheme, cx: &Context<Self>) -> Div {
+    fn episodes_section(
+        &self,
+        scene: &SeriesScene,
+        t: &HikTheme,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let mut section = div()
             .debug_selector(|| "series-episodes".into())
             .w_full()
+            .min_w_0()
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(12.));
+            .gap(px(14.));
 
         if scene.loading_series {
             return section.child(crate::browse::loading_bar(
@@ -1071,7 +1515,7 @@ impl Session {
             );
         }
 
-        section = section.child(self.season_header(scene, t));
+        section = section.child(self.season_header(scene, t, cx));
 
         let Some(season_id) = scene.selected_season.as_deref() else {
             return section;
@@ -1124,23 +1568,41 @@ impl Session {
         }
 
         let preferred_idx = model::pick_preferred_episode(episodes);
-        let mut list = div().w_full().flex().flex_col();
-        for idx in preferred_idx
-            .into_iter()
-            .chain((0..episodes.len()).filter(|i| Some(*i) != preferred_idx))
-        {
-            list = list.child(self.episode_card(
-                scene,
-                season,
-                season_id,
-                idx,
-                &episodes[idx],
-                Some(idx) == preferred_idx,
-                t,
-                cx,
-            ));
+        let (cols, card_w, card_h) = episode_grid_layout(scene.width, self.shell.is_compact());
+        let dt = {
+            let mut hover_state = scene.hover_play.borrow_mut();
+            let now = std::time::Instant::now();
+            hover_state
+                .last_anim
+                .replace(now)
+                .map_or(0.016, |prev| {
+                    now.saturating_duration_since(prev).as_secs_f32()
+                })
+                .clamp(0.001, 0.05)
+        };
+        let mut grid = div().w_full().flex().flex_col().gap(px(14.));
+        for (row_idx, chunk) in episodes.chunks(cols).enumerate() {
+            let mut row = div().w_full().flex().items_start().gap(px(14.));
+            for (offset, ep) in chunk.iter().enumerate() {
+                let idx = row_idx * cols + offset;
+                row = row.child(self.episode_card(
+                    scene,
+                    season,
+                    season_id,
+                    idx,
+                    ep,
+                    Some(idx) == preferred_idx,
+                    card_w,
+                    card_h,
+                    dt,
+                    t,
+                    w,
+                    cx,
+                ));
+            }
+            grid = grid.child(row);
         }
-        section.child(list)
+        section.child(grid)
     }
 
     /// Render the native TV Series season and episode browser for `PageId::Series`.
@@ -1175,6 +1637,7 @@ impl Session {
             .role(gpui::Role::Group)
             .aria_label(format!("{} episodes", scene.series.title))
             .relative()
+            .min_w_0()
             .flex_none()
             .flex()
             .flex_col()
@@ -1183,7 +1646,7 @@ impl Session {
             .child(self.series_probe(scene, cx))
             .child(self.series_hero(scene, &t, w, cx))
             .children(self.warning(cx))
-            .child(self.episodes_section(scene, &t, cx));
+            .child(self.episodes_section(scene, &t, w, cx));
 
         self.align_series_canvas(body, &t).into_any_element()
     }

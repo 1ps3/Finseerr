@@ -354,14 +354,19 @@ impl Session {
             },
             |_, _, _, _| {},
         )
-        .w_full()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
         .h(px(0.));
 
         let mut root = div()
             .id("requests-page")
             .role(gpui::Role::Group)
             .aria_label("Requests")
+            .relative()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(14.))
@@ -445,15 +450,13 @@ impl Session {
             return root.child(empty);
         }
 
-        let cols = if current_width >= 660. {
-            2usize
-        } else {
-            1usize
-        };
         let gap = 12.;
-        let card_w = ((current_width - gap * (cols - 1) as f32) / cols as f32)
-            .clamp(260., 680.)
-            .floor();
+        let (cols, raw_card_w) = crate::browse::dynamic_grid(current_width, 302., 240., 460., gap);
+        let card_w = if cols == 1 && current_width.is_finite() && current_width > 0. {
+            current_width.floor().max(240.)
+        } else {
+            raw_card_w
+        };
         let mut cards = Vec::with_capacity(visible.len());
         for row in visible {
             let e = &row.entry;
@@ -607,26 +610,22 @@ impl Session {
             cards.push(card);
         }
 
-        let mut list = div().w_full().flex().flex_col().gap(px(gap));
+        let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(gap));
         let mut iter = cards.into_iter();
         loop {
-            let Some(first) = iter.next() else {
+            let batch: Vec<_> = iter.by_ref().take(cols).collect();
+            if batch.is_empty() {
                 break;
-            };
-            if cols == 2 {
-                let mut grid_row = div()
+            }
+            list = list.child(
+                div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_start()
                     .gap(px(gap))
-                    .child(first);
-                if let Some(second) = iter.next() {
-                    grid_row = grid_row.child(second);
-                }
-                list = list.child(grid_row);
-            } else {
-                list = list.child(first);
-            }
+                    .children(batch),
+            );
         }
 
         root.child(list)

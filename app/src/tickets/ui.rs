@@ -393,14 +393,19 @@ impl Session {
             },
             |_, _, _, _| {},
         )
-        .w_full()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
         .h(px(0.));
 
         let mut root = div()
             .id("ticket-book")
             .role(gpui::Role::Group)
             .aria_label("Ticket Book")
+            .relative()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(16.))
@@ -441,11 +446,13 @@ impl Session {
         }
 
         let writing = book.writer.as_ref().is_some_and(|j| !j.is_finished());
-        let cols: usize = if current_width >= 600. { 2 } else { 1 };
         let gap = 16.;
-        let card_w = ((current_width - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .clamp(240., 460.)
-            .floor();
+        let (cols, raw_card_w) = crate::browse::dynamic_grid(current_width, 301., 240., 460., gap);
+        let card_w = if cols == 1 && current_width.is_finite() && current_width > 0. {
+            current_width.floor().max(240.)
+        } else {
+            raw_card_w
+        };
         let card_h = (card_w / 3.0).round();
 
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
@@ -513,7 +520,7 @@ impl Session {
             }
         }
 
-        let mut rows = div().w_full().flex().flex_col().gap(px(gap));
+        let mut rows = div().w_full().min_w_0().flex().flex_col().gap(px(gap));
         let mut iter = cards.into_iter();
         loop {
             let batch: Vec<_> = iter.by_ref().take(cols).collect();
@@ -523,6 +530,7 @@ impl Session {
             rows = rows.child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_start()
                     .gap(px(gap))

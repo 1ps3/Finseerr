@@ -36,6 +36,26 @@ impl Artwork {
         })
     }
 
+    /// Generate a spoiler-blurred GPU image from decoded BGRA pixels on a worker thread.
+    pub fn blurred(&self) -> Option<Arc<RenderImage>> {
+        let size = self.image.size(0);
+        let w = u32::try_from(size.width.0).ok()?;
+        let h = u32::try_from(size.height.0).ok()?;
+        let raw = self.image.as_bytes(0)?;
+        let pic = image::RgbaImage::from_raw(w, h, raw.to_vec())?;
+        let small = image::imageops::thumbnail(&pic, 112, 68);
+        let mut blurred = image::imageops::blur(&small, 4.4);
+        for px in blurred.pixels_mut() {
+            // Subtle dim so the centered eye reveal button and white title pop cleanly.
+            px.0[0] = ((u16::from(px.0[0]) * 212) / 255) as u8;
+            px.0[1] = ((u16::from(px.0[1]) * 212) / 255) as u8;
+            px.0[2] = ((u16::from(px.0[2]) * 212) / 255) as u8;
+        }
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(blurred)
+        ])))
+    }
+
     fn decode_image(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
         let kind = match image::guess_format(&bytes).ok()? {
             image::ImageFormat::Jpeg => ImageFormat::JPEG,
@@ -90,7 +110,7 @@ impl Artwork {
             .radius(px(10.))
             .hover_zoom(POSTER_HOVER_SCALE)
             .blend(CardBlend::Fade)
-            .fade(0.32)
+            .fade(0.10)
     }
 
     /// Fit the frame to the visible poster, including non-standard ratios.

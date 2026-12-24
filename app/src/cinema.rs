@@ -14,6 +14,7 @@ pub struct Options {
     pub branding: bool,
     pub music: bool,
     pub ambience: bool,
+    pub audience_during_movie: bool,
     pub breaks: bool,
     pub threshold: u32,
     pub fallback_percent: u8,
@@ -32,6 +33,7 @@ impl Default for Options {
             branding: true,
             music: true,
             ambience: true,
+            audience_during_movie: false,
             breaks: true,
             threshold: 120,
             fallback_percent: 50,
@@ -178,6 +180,18 @@ pub fn settings(
             |s| &mut s.ambience,
             cx,
         ))
+        .row(
+            switch(
+                "cinema-movie-ambience",
+                "Audience sounds during movie",
+                o,
+                |s| &mut s.audience_during_movie,
+                cx,
+            )
+            .description(
+                "Play occasional subtle popcorn bags, sweet wrappers, coughs, and hushes in the theatre while a movie plays.",
+            ),
+        )
 }
 pub fn break_settings(
     shell: &HikAppShell<Session>,

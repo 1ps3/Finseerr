@@ -38,14 +38,72 @@ impl Cue {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Palette {
+    night: u32,
+    pile: u32,
+    highlight: u32,
+    glint_left: u32,
+    glint_right: u32,
+    caption: u32,
+    rule: u32,
+    sparkle: bool,
+}
+
+impl Palette {
+    const VELVET: Self = Self {
+        night: 0x080315,
+        pile: 0x351563,
+        highlight: 0x753bcf,
+        glint_left: 0x50d8ff,
+        glint_right: 0xae74ff,
+        caption: 0xf9f1ff,
+        rule: 0xe5ceff,
+        sparkle: false,
+    };
+
+    const GOLD: Self = Self {
+        night: 0x160e03,
+        pile: 0x6e4a0c,
+        highlight: 0xd9a126,
+        glint_left: 0xfff0a6,
+        glint_right: 0xffcf5c,
+        caption: 0xfff8e1,
+        rule: 0xf5d47a,
+        sparkle: true,
+    };
+
+    fn for_curtains(golden: bool) -> Self {
+        if golden { Self::GOLD } else { Self::VELVET }
+    }
+}
+
+pub(crate) const fn is_golden_roll(sample: u128) -> bool {
+    sample.is_multiple_of(100)
+}
+
+/// 1-in-100 chance for rare golden curtains on each screening.
+pub(crate) fn roll_golden() -> bool {
+    is_golden_roll(uuid::Uuid::new_v4().as_u128())
+}
+
 /// The last frame is fully transparent. Paint the prepared movie underneath.
-pub(crate) fn stage(progress: f32, branding: bool) -> Div {
-    render_stage(Cue::at(progress, branding))
+pub(crate) fn stage(progress: f32, branding: bool, golden: bool, shimmer: f32) -> Div {
+    let shimmer = if shimmer.is_finite() {
+        shimmer.max(0.)
+    } else {
+        0.
+    };
+    render_stage(
+        Cue::at(progress, branding),
+        Palette::for_curtains(golden),
+        shimmer,
+    )
 }
 
 /// Part the velvet curtains smoothly without the pre-show logo or caption.
 /// `open` runs `0.0` (closed) to `1.0` (fully parted and transparent).
-pub(crate) fn reopen(open: f32, light: f32) -> Div {
+pub(crate) fn reopen(open: f32, light: f32, golden: bool, shimmer: f32) -> Div {
     let open = if open.is_finite() {
         open.clamp(0., 1.)
     } else {
@@ -56,15 +114,24 @@ pub(crate) fn reopen(open: f32, light: f32) -> Div {
     } else {
         0.
     };
-    render_stage(Cue {
-        light,
-        logo: 0.,
-        caption: 0.,
-        open,
-    })
+    let shimmer = if shimmer.is_finite() {
+        shimmer.max(0.)
+    } else {
+        0.
+    };
+    render_stage(
+        Cue {
+            light,
+            logo: 0.,
+            caption: 0.,
+            open,
+        },
+        Palette::for_curtains(golden),
+        shimmer,
+    )
 }
 
-fn render_stage(cue: Cue) -> Div {
+fn render_stage(cue: Cue, palette: Palette, shimmer: f32) -> Div {
     let stage = div().absolute().inset_0().overflow_hidden();
     if cue.open >= 1. {
         return stage;
@@ -80,18 +147,20 @@ fn render_stage(cue: Cue) -> Div {
                     }
                     // One completely opaque backing under the seam while closed.
                     if cue.open == 0. {
-                        w.paint_quad(gpui::fill(bounds, rgb(0x080315)));
+                        w.paint_quad(gpui::fill(bounds, rgb(palette.night)));
                     }
                     for right in [false, true] {
                         Drape {
                             bounds,
                             right,
                             cue: &cue,
+                            palette,
+                            shimmer,
                         }
                         .paint(w);
                     }
                     if cue.caption > 0. {
-                        caption(bounds, cue.caption, w, cx);
+                        caption(bounds, cue.caption, palette, w, cx);
                     }
                 },
             )
@@ -117,7 +186,7 @@ fn render_stage(cue: Cue) -> Div {
         })
 }
 
-fn caption(bounds: Bounds<Pixels>, opacity: f32, w: &mut Window, cx: &mut App) {
+fn caption(bounds: Bounds<Pixels>, opacity: f32, palette: Palette, w: &mut Window, cx: &mut App) {
     let label = "F E A T U R E    P R E S E N T A T I O N";
     let size = (bounds.size.width * 0.029)
         .min(bounds.size.height * 0.084)
@@ -127,7 +196,7 @@ fn caption(bounds: Bounds<Pixels>, opacity: f32, w: &mut Window, cx: &mut App) {
     let run = TextRun {
         len: label.len(),
         font,
-        color: gpui::Hsla::from(rgb(0xf9f1ff)).opacity(opacity),
+        color: gpui::Hsla::from(rgb(palette.caption)).opacity(opacity),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -142,7 +211,7 @@ fn caption(bounds: Bounds<Pixels>, opacity: f32, w: &mut Window, cx: &mut App) {
             point(if side < 0. { x - length } else { x }, bounds.center().y),
             gpui::size(length, px(1.)),
         );
-        let color = Hsla::from(rgb(0xe5ceff));
+        let color = Hsla::from(rgb(palette.rule));
         w.paint_quad(gpui::fill(
             bounds,
             gradient(
@@ -165,6 +234,8 @@ struct Drape<'a> {
     bounds: Bounds<Pixels>,
     right: bool,
     cue: &'a Cue,
+    palette: Palette,
+    shimmer: f32,
 }
 
 impl Drape<'_> {
@@ -212,7 +283,7 @@ impl Drape<'_> {
 
     fn paint(&self, w: &mut Window) {
         let direction = if self.right { 270. } else { 90. };
-        let night = Hsla::from(rgb(0x080315));
+        let night = Hsla::from(rgb(self.palette.night));
         self.band(w, 0., 1., night);
         let folds = 10;
         for i in 0..folds {
@@ -221,18 +292,27 @@ impl Drape<'_> {
             let phase = i as f32 * 2.37 + if self.right { 0.8 } else { 0. };
             let peak = 0.47 + 0.12 * phase.sin();
             let intensity = (0.72 + 0.18 * phase.cos()) * (0.54 + 0.46 * self.cue.light);
-            let violet = Hsla::from(rgb(0x753bcf)).opacity(intensity);
-            let pile = Hsla::from(rgb(0x351563)).opacity(intensity);
+            let highlight = Hsla::from(rgb(self.palette.highlight)).opacity(intensity);
+            let pile = Hsla::from(rgb(self.palette.pile)).opacity(intensity);
             self.band(w, edge(0.), edge(peak), gradient(direction, night, pile));
             self.band(
                 w,
                 edge(peak * 0.42),
                 edge(peak),
-                gradient(direction, violet.opacity(0.), violet),
+                gradient(direction, highlight.opacity(0.), highlight),
             );
-            self.band(w, edge(peak), edge(1.), gradient(direction, violet, night));
-            // Cyan light catches only the raised fibre on the inside folds.
-            let glint = Hsla::from(rgb(if self.right { 0xae74ff } else { 0x50d8ff }));
+            self.band(
+                w,
+                edge(peak),
+                edge(1.),
+                gradient(direction, highlight, night),
+            );
+            // Accent light catches only the raised fibre on the inside folds.
+            let glint = Hsla::from(rgb(if self.right {
+                self.palette.glint_right
+            } else {
+                self.palette.glint_left
+            }));
             let glow = glint.opacity(self.cue.light * (0.06 + 0.33 * along) * intensity);
             self.band(
                 w,
@@ -275,6 +355,77 @@ impl Drape<'_> {
             gradient(direction, night.opacity(0.7), night.opacity(0.)),
         );
         self.band(w, 0.993, 1., gradient(direction, night.opacity(0.), night));
+        if self.palette.sparkle {
+            self.paint_sparkles(w);
+        }
+    }
+
+    fn point_on_edge(&self, u: f32, v: f32) -> Point<Pixels> {
+        let [p0, p1, p2, p3] = self.edge(u);
+        let t = v.clamp(0., 1.);
+        let inv = 1. - t;
+        let b0 = inv * inv * inv;
+        let b1 = 3. * inv * inv * t;
+        let b2 = 3. * inv * t * t;
+        let b3 = t * t * t;
+        point(
+            p0.x * b0 + p1.x * b1 + p2.x * b2 + p3.x * b3,
+            p0.y * b0 + p1.y * b1 + p2.y * b2 + p3.y * b3,
+        )
+    }
+
+    fn paint_sparkles(&self, w: &mut Window) {
+        let folds = 10;
+        let scale = (self.bounds.size.width.as_f32() / 1280.).clamp(0.55, 1.35);
+        let light_boost = 0.42 + 0.58 * self.cue.light;
+        // Scatter subtle woven gold-thread glints along the raised fold crests.
+        for idx in 0..18usize {
+            let fold = (idx * 3 + if self.right { 2 } else { 1 }) % folds;
+            let phase = fold as f32 * 2.37 + if self.right { 0.8 } else { 0. };
+            let peak = 0.47 + 0.12 * phase.sin();
+            let u = (fold as f32 + peak) / folds as f32;
+            let hash = ((idx as u32).wrapping_mul(2654435761)
+                ^ if self.right { 0x9e37_79b9 } else { 0x517c_c1b7 }) as f32
+                / u32::MAX as f32;
+            let v = 0.14 + 0.72 * ((idx as f32 * 0.618_034 + hash * 0.27).fract());
+            let speed = 1.6 + 1.8 * hash;
+            let twinkle = if self.shimmer <= 0. {
+                0.55 + 0.35 * (idx as f32 * 1.9).sin().abs()
+            } else {
+                let wave = (self.shimmer * speed + idx as f32 * 2.13 + phase).sin() * 0.5 + 0.5;
+                wave * wave * wave
+            };
+            let alpha =
+                (twinkle * light_boost * 0.85 * (1. - self.cue.open * 0.65)).clamp(0., 0.92);
+            if alpha < 0.04 {
+                continue;
+            }
+            let center = self.point_on_edge(u, v);
+            let arm = px((4.2 + 5.6 * twinkle) * scale);
+            let waist = arm * 0.22;
+            let mut star = PathBuilder::fill();
+            star.move_to(point(center.x, center.y - arm));
+            star.line_to(point(center.x + waist, center.y - waist));
+            star.line_to(point(center.x + arm, center.y));
+            star.line_to(point(center.x + waist, center.y + waist));
+            star.line_to(point(center.x, center.y + arm));
+            star.line_to(point(center.x - waist, center.y + waist));
+            star.line_to(point(center.x - arm, center.y));
+            star.line_to(point(center.x - waist, center.y - waist));
+            star.close();
+            if let Ok(path) = star.build() {
+                let tint = if idx % 3 == 0 { 0xfffbe0 } else { 0xffdf78 };
+                w.paint_path(path, Hsla::from(rgb(tint)).opacity(alpha));
+            }
+            let core = px((1.4 + 1.4 * twinkle) * scale);
+            w.paint_quad(gpui::fill(
+                Bounds::new(
+                    point(center.x - core, center.y - core),
+                    gpui::size(core * 2., core * 2.),
+                ),
+                Hsla::from(rgb(0xffffff)).opacity(alpha * 0.9),
+            ));
+        }
     }
 }
 
@@ -285,30 +436,47 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn stage_tracks_the_player_across_each_cue(cx: &mut gpui::TestAppContext) {
-        struct Theatre(f32);
+        struct Theatre(f32, bool);
         impl gpui::Render for Theatre {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
                 div()
                     .relative()
                     .size_full()
-                    .child(stage(self.0, true).debug_selector(|| "curtain".into()))
+                    .child(stage(self.0, true, self.1, 1.25).debug_selector(|| "curtain".into()))
             }
         }
-        let (view, cx) = cx.add_window_view(|_, _| Theatre(0.));
-        for (width, height) in [(480., 270.), (1240., 760.), (1920., 804.)] {
-            let screen = gpui::size(px(width), px(height));
-            cx.simulate_resize(screen);
-            for progress in [0., 0.36, 0.62, 0.85, 1.] {
-                cx.update(|w, app| {
-                    view.update(app, |v, cx| {
-                        v.0 = progress;
-                        cx.notify();
+        let (view, cx) = cx.add_window_view(|_, _| Theatre(0., false));
+        for golden in [false, true] {
+            for (width, height) in [(480., 270.), (1240., 760.), (1920., 804.)] {
+                let screen = gpui::size(px(width), px(height));
+                cx.simulate_resize(screen);
+                for progress in [0., 0.36, 0.62, 0.85, 1.] {
+                    cx.update(|w, app| {
+                        view.update(app, |v, cx| {
+                            v.0 = progress;
+                            v.1 = golden;
+                            cx.notify();
+                        });
+                        w.draw(app).clear(app);
                     });
-                    w.draw(app).clear(app);
-                });
-                assert_eq!(cx.debug_bounds("curtain").unwrap().size, screen);
+                    assert_eq!(cx.debug_bounds("curtain").unwrap().size, screen);
+                }
             }
         }
+    }
+
+    #[test]
+    fn golden_curtains_trigger_exactly_one_in_one_hundred() {
+        let hits = (0u128..1000).filter(|&n| is_golden_roll(n)).count();
+        assert_eq!(hits, 10);
+        assert!(is_golden_roll(0));
+        assert!(!is_golden_roll(1));
+        assert!(!is_golden_roll(99));
+        assert!(is_golden_roll(100));
+        assert_ne!(
+            Palette::for_curtains(true).highlight,
+            Palette::for_curtains(false).highlight
+        );
     }
 
     #[test]
@@ -335,6 +503,8 @@ mod tests {
                     bounds,
                     right,
                     cue: &cue,
+                    palette: Palette::VELVET,
+                    shimmer: 0.,
                 }
                 .edge(1.);
                 for (new, prev) in next.iter().zip(old) {

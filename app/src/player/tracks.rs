@@ -1041,6 +1041,19 @@ impl Tracker {
         }
     }
 
+    pub(super) fn on_resume(&mut self, core: &Core) {
+        self.tracks_dirty = true;
+        self.text_dirty = true;
+        let hide = should_hide_mpv_subtitles(self.boxed, &self.current.subtitles);
+        if hide {
+            let _ = core.command(&[c"set", c"sub-visibility", c"no"]);
+            self.sub_hidden = true;
+            if !self.observing_sub_text && core.observe(OBS_SUB_TEXT, c"sub-text") {
+                self.observing_sub_text = true;
+            }
+        }
+    }
+
     fn set_sub_hidden(&mut self, core: &Core, hidden: bool) {
         if self.sub_hidden == hidden {
             return;
@@ -1172,8 +1185,10 @@ impl Tracker {
         }
     }
 
-    pub(super) fn refresh(&mut self, core: &Core) -> Option<Arc<Tracks>> {
-        if !self.tracks_dirty && !self.text_dirty && self.current.boxed == self.boxed {
+    pub(super) fn refresh(&mut self, core: &Core, playing: bool) -> Option<Arc<Tracks>> {
+        let poll_text = playing && should_hide_mpv_subtitles(self.boxed, &self.current.subtitles);
+        if !self.tracks_dirty && !self.text_dirty && !poll_text && self.current.boxed == self.boxed
+        {
             return None;
         }
         if self.tracks_dirty {

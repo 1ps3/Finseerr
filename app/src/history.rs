@@ -203,6 +203,7 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cursor.set_hidden(None, false);
         let gpui::MouseButton::Navigate(direction) = event.button else {
             return;
         };

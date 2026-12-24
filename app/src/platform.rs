@@ -22,10 +22,63 @@ pub fn toggle_fullscreen(window: &mut Window) {
 }
 
 #[cfg(windows)]
-pub use windows::{register_main_window, show_existing};
+pub use windows::{cursor_over_window, register_main_window, show_existing};
 
 #[cfg(not(windows))]
 pub fn register_main_window(_: &Window) {}
+
+#[cfg(not(windows))]
+pub fn cursor_over_window(_: &Window) -> bool {
+    false
+}
+
+/// Balanced OS-level pointer hiding for idle video playback.
+/// Always restores cursor visibility on drop so the pointer can never get stuck hidden.
+#[derive(Default)]
+pub struct CursorHider {
+    hidden: bool,
+}
+
+impl CursorHider {
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn set_hidden(&mut self, window: Option<&Window>, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            if hidden {
+                if !window.is_some_and(windows::cursor_over_window) {
+                    return;
+                }
+                windows::set_cursor_hidden(true);
+            } else {
+                windows::set_cursor_hidden(false);
+            }
+            self.hidden = hidden;
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            let _ = window;
+            objc2_app_kit::NSCursor::setHiddenUntilMouseMoves(hidden);
+            self.hidden = hidden;
+        }
+        #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+        {
+            let _ = window;
+            self.hidden = hidden;
+        }
+    }
+}
+
+impl Drop for CursorHider {
+    fn drop(&mut self) {
+        self.set_hidden(None, false);
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub fn show_existing() -> io::Result<()> {
@@ -169,6 +222,11 @@ fn fit(width: f32, height: f32, ratio: f32) -> gpui::Size<gpui::Pixels> {
 mod windows {
     use super::*;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[cfg(not(test))]
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{GetCursorPos, ShowCursor, WindowFromPoint},
+    };
     use windows_sys::Win32::{
         Foundation::{HWND, RECT},
         UI::{
@@ -200,6 +258,36 @@ mod windows {
             let hwnd = handle.hwnd.get() as HWND;
             // SAFETY: GPUI owns this live window. The property stores only its HWND.
             unsafe { SetPropW(hwnd, OWNER, hwnd) };
+        }
+    }
+
+    pub fn cursor_over_window(window: &Window) -> bool {
+        #[cfg(test)]
+        {
+            let _ = window;
+            false
+        }
+        #[cfg(not(test))]
+        {
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return false;
+            };
+            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                return false;
+            };
+            let hwnd = handle.hwnd.get() as HWND;
+            let mut pt = POINT::default();
+            // SAFETY: GetCursorPos writes to a valid stack POINT; WindowFromPoint reads it.
+            unsafe { GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == hwnd }
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn set_cursor_hidden(hidden: bool) {
+        // SAFETY: ShowCursor updates the calling UI thread's cursor display counter.
+        // CursorHider guarantees balanced 1:1 hide/show calls, including on Drop.
+        unsafe {
+            ShowCursor(if hidden { 0 } else { 1 });
         }
     }
 

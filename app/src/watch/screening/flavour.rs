@@ -1,0 +1,758 @@
+//! Cinema Mode theatre flavour: varied Ice Cream Break animations, opening
+//! perforated ticket rip, seat stub assignment, and 35mm reel changeover cue.
+use gpui::{Div, FontWeight, Hsla, div, prelude::*, px, relative, rgb, rgba, white};
+use hik_gpui::motion::Curve;
+use std::f32::consts::TAU;
+
+/// Intermission backdrop personality rolled once per screening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum BreakTheme {
+    /// Classic softly bobbing ice cream cones and sundaes.
+    #[default]
+    Floaters,
+    /// Treats raining from the top and bouncing along the bottom edge.
+    RainBounce,
+    /// One large ice cream cone bouncing off all four walls like a DVD screensaver.
+    DvdBounce,
+    /// Drive-in snack carousel slowly orbiting the intermission card.
+    SnackCarousel,
+    /// Popcorn and scoops popping upward from the bottom edge like a kettle.
+    PopcornKettle,
+    /// Vintage cinema marquee lights with a snack parade marching along the bottom.
+    LobbyMarquee,
+}
+
+impl BreakTheme {
+    pub(super) const ALL: [Self; 6] = [
+        Self::Floaters,
+        Self::RainBounce,
+        Self::DvdBounce,
+        Self::SnackCarousel,
+        Self::PopcornKettle,
+        Self::LobbyMarquee,
+    ];
+
+    pub(super) fn from_roll(sample: u128) -> Self {
+        Self::ALL[(sample % Self::ALL.len() as u128) as usize]
+    }
+
+    pub(super) fn random() -> Self {
+        Self::from_roll(uuid::Uuid::new_v4().as_u128())
+    }
+
+    pub(super) fn eyebrow(self, golden: bool) -> &'static str {
+        if golden {
+            return "✦  GOLDEN SCREENING  ·  ICE CREAM BREAK 🍦";
+        }
+        match self {
+            Self::Floaters => "●  INTERMISSION  ·  ICE CREAM BREAK 🍦",
+            Self::RainBounce => "●  INTERMISSION  ·  ICE CREAM FORECAST 🍨",
+            Self::DvdBounce => "●  INTERMISSION  ·  WATCH THE CORNERS 🍦",
+            Self::SnackCarousel => "●  INTERMISSION  ·  SNACK BAR ORBIT 🍿",
+            Self::PopcornKettle => "●  INTERMISSION  ·  FRESH FROM THE KETTLE 🍿",
+            Self::LobbyMarquee => "●  INTERMISSION  ·  LET’S ALL GO TO THE LOBBY 🍦",
+        }
+    }
+}
+
+/// Theatre auditorium & seat assigned for one Cinema Mode screening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SeatStub {
+    pub(super) screen: u8,
+    pub(super) row: char,
+    pub(super) seat: u8,
+    pub(super) golden: bool,
+}
+
+impl Default for SeatStub {
+    fn default() -> Self {
+        Self {
+            screen: 1,
+            row: 'G',
+            seat: 12,
+            golden: false,
+        }
+    }
+}
+
+impl SeatStub {
+    pub(super) fn from_roll(sample: u128, golden: bool) -> Self {
+        if golden {
+            return Self {
+                screen: 1,
+                row: 'A',
+                seat: 1,
+                golden: true,
+            };
+        }
+        let screen = ((sample % 8) as u8) + 1;
+        let row_idx = ((sample >> 8) % 10) as u8;
+        let row = (b'C' + row_idx) as char;
+        let seat = (((sample >> 16) % 20) as u8) + 3;
+        Self {
+            screen,
+            row,
+            seat,
+            golden: false,
+        }
+    }
+
+    pub(super) fn random(golden: bool) -> Self {
+        Self::from_roll(uuid::Uuid::new_v4().as_u128(), golden)
+    }
+
+    pub(super) fn label(self) -> String {
+        if self.golden {
+            format!("GOLD CLASS  ·  ROW {}  ·  SEAT {}", self.row, self.seat)
+        } else {
+            format!(
+                "SCREEN {}  ·  ROW {}  ·  SEAT {}",
+                self.screen, self.row, self.seat
+            )
+        }
+    }
+}
+
+/// Gravity-driven vertical height (`0.0` = top, `floor` = resting floor) for a
+/// falling treat that hits the floor and executes three damped bounces.
+fn rain_drop_position(cycle_t: f32, floor: f32) -> (f32, f32) {
+    // Normalize into [0, 1) cycle:
+    //   0.00..0.44: free-fall from -0.08 to floor
+    //   0.44..0.68: bounce 1 (height 0.22)
+    //   0.68..0.84: bounce 2 (height 0.095)
+    //   0.84..0.95: bounce 3 (height 0.036)
+    //   0.95..1.00: settle & fade out
+    let u = cycle_t.rem_euclid(1.);
+    if u < 0.44 {
+        let p = u / 0.44;
+        let y = -0.08 + (floor + 0.08) * p * p;
+        let alpha = (p * 4.).clamp(0., 1.);
+        (y, alpha)
+    } else if u < 0.68 {
+        let p = (u - 0.44) / 0.24;
+        let arc = 4. * p * (1. - p);
+        (floor - 0.22 * arc, 1.)
+    } else if u < 0.84 {
+        let p = (u - 0.68) / 0.16;
+        let arc = 4. * p * (1. - p);
+        (floor - 0.095 * arc, 1.)
+    } else if u < 0.95 {
+        let p = (u - 0.84) / 0.11;
+        let arc = 4. * p * (1. - p);
+        (floor - 0.036 * arc, 1.)
+    } else {
+        let fade = 1. - ((u - 0.95) / 0.05).clamp(0., 1.);
+        (floor, fade)
+    }
+}
+
+/// Triangle-wave reflection on `[lo, hi]` plus the total number of wall hits.
+fn reflect_axis(distance: f32, lo: f32, hi: f32) -> (f32, u32) {
+    let span = (hi - lo).max(0.001);
+    let steps = distance.max(0.) / span;
+    let hits = steps.floor() as u32;
+    let frac = steps.fract();
+    let pos = if hits.is_multiple_of(2) {
+        lo + frac * span
+    } else {
+        hi - frac * span
+    };
+    (pos, hits)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DvdState {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) bounces: u32,
+    pub(super) corner_flash: f32,
+}
+
+pub(super) fn dvd_position(elapsed_secs: f32) -> DvdState {
+    let t = if elapsed_secs.is_finite() {
+        elapsed_secs.max(0.)
+    } else {
+        0.
+    };
+    let (lo_x, hi_x) = (0.04_f32, 0.90_f32);
+    let (lo_y, hi_y) = (0.06_f32, 0.84_f32);
+    // Slightly irrational velocity ratio so the cone sweeps every quadrant and
+    // periodically threatens (and hits!) exact corners.
+    let vx = 0.215;
+    let vy = 0.167;
+    let (x, hx) = reflect_axis(0.18 + t * vx, lo_x, hi_x);
+    let (y, hy) = reflect_axis(0.24 + t * vy, lo_y, hi_y);
+    let edge_dx = (x - lo_x).min(hi_x - x);
+    let edge_dy = (y - lo_y).min(hi_y - y);
+    let corner_dist = edge_dx.max(edge_dy);
+    let corner_flash = if corner_dist < 0.045 {
+        1. - (corner_dist / 0.045)
+    } else {
+        0.
+    };
+    DvdState {
+        x,
+        y,
+        bounces: hx.saturating_add(hy),
+        corner_flash,
+    }
+}
+
+/// Render the chosen Ice Cream Break decorative layer behind the intermission card.
+pub(super) fn paint_break_layer(
+    mut layer: Div,
+    theme: BreakTheme,
+    elapsed_secs: f32,
+    opacity: f32,
+    reduced_motion: bool,
+) -> Div {
+    let t = if reduced_motion {
+        0.0
+    } else if elapsed_secs.is_finite() {
+        elapsed_secs.max(0.0)
+    } else {
+        0.0
+    };
+    match theme {
+        BreakTheme::Floaters => {
+            let phase = t * 1.15;
+            let floaters: [(&str, f32, f32, f32, f32, f32); 6] = [
+                ("🍦", 0.14, 0.22, 30., 0.34, 0.0),
+                ("🍨", 0.84, 0.20, 28., 0.30, 1.1),
+                ("🍧", 0.10, 0.72, 26., 0.26, 2.2),
+                ("🍦", 0.88, 0.70, 32., 0.32, 3.3),
+                ("🍨", 0.24, 0.84, 22., 0.22, 4.4),
+                ("🍧", 0.76, 0.82, 24., 0.24, 5.5),
+            ];
+            for (glyph, rx, ry, size, alpha, offset) in floaters {
+                let bob = (phase + offset).sin() * 8.0;
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(relative(rx))
+                        .top(relative(ry))
+                        .mt(px(bob))
+                        .text_size(px(size))
+                        .opacity(alpha * opacity)
+                        .child(glyph),
+                );
+            }
+        }
+        BreakTheme::RainBounce => {
+            let drops: [(&str, f32, f32, f32, f32, f32); 14] = [
+                ("🍦", 0.05, 0.23, 0.05, 28., 0.42),
+                ("🍨", 0.12, 0.19, 0.41, 24., 0.36),
+                ("🍧", 0.19, 0.25, 0.78, 26., 0.38),
+                ("🧁", 0.27, 0.21, 0.22, 22., 0.32),
+                ("🍦", 0.35, 0.24, 0.63, 25., 0.34),
+                ("🍨", 0.44, 0.18, 0.11, 22., 0.26),
+                ("🍧", 0.54, 0.22, 0.52, 24., 0.26),
+                ("🍦", 0.63, 0.26, 0.87, 26., 0.34),
+                ("🧁", 0.71, 0.20, 0.33, 24., 0.36),
+                ("🍨", 0.79, 0.24, 0.69, 28., 0.40),
+                ("🍦", 0.86, 0.21, 0.16, 30., 0.44),
+                ("🍧", 0.92, 0.25, 0.58, 26., 0.38),
+                ("🍨", 0.09, 0.17, 0.90, 22., 0.30),
+                ("🍦", 0.82, 0.18, 0.47, 24., 0.32),
+            ];
+            let floor = 0.88;
+            for (idx, (glyph, rx, speed, offset, size, alpha)) in drops.into_iter().enumerate() {
+                let cycle = if reduced_motion {
+                    // Calm frozen rain snapshot scattered across air and floor.
+                    (offset + 0.31).fract()
+                } else {
+                    t * speed + offset
+                };
+                let (ry, drop_alpha) = rain_drop_position(cycle, floor);
+                let drift = if reduced_motion {
+                    0.
+                } else {
+                    (cycle * TAU + idx as f32).sin() * 6.
+                };
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(relative(rx))
+                        .top(relative(ry))
+                        .ml(px(drift))
+                        .text_size(px(size))
+                        .opacity(alpha * drop_alpha * opacity)
+                        .child(glyph),
+                );
+            }
+        }
+        BreakTheme::DvdBounce => {
+            let dvd = dvd_position(if reduced_motion { 2.4 } else { t });
+            let palette: [u32; 6] = [
+                0xf6c453, // golden vanilla
+                0xf472b6, // strawberry
+                0x34d399, // mint choc
+                0x38bdf8, // blue moon
+                0xc084fc, // taro
+                0xfb923c, // mango sorbet
+            ];
+            let glow_rgb = palette[(dvd.bounces as usize) % palette.len()];
+            let glow = Hsla::from(rgb(glow_rgb));
+            let halo = div()
+                .absolute()
+                .left(relative(dvd.x))
+                .top(relative(dvd.y))
+                .w(px(84.))
+                .h(px(84.))
+                .rounded_full()
+                .bg(glow.opacity((0.18 + 0.26 * dvd.corner_flash) * opacity))
+                .border_1()
+                .border_color(glow.opacity((0.36 + 0.5 * dvd.corner_flash) * opacity))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().text_size(px(50.)).opacity(0.92 * opacity).child("🍦"));
+            layer = layer.child(halo);
+            if dvd.corner_flash > 0.05 {
+                for (dx, dy) in [(-24., -20.), (66., -18.), (-22., 62.), (64., 60.)] {
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(relative(dvd.x))
+                            .top(relative(dvd.y))
+                            .ml(px(dx))
+                            .mt(px(dy))
+                            .text_size(px(22.))
+                            .opacity(dvd.corner_flash * opacity)
+                            .child("✨"),
+                    );
+                }
+            }
+        }
+        BreakTheme::SnackCarousel => {
+            let snacks = ["🍦", "🍿", "🍨", "🥤", "🍧", "🍫", "🥨", "🧁"];
+            let count = snacks.len() as f32;
+            for (i, glyph) in snacks.into_iter().enumerate() {
+                let angle = (i as f32 / count) * TAU + t * 0.36;
+                let rx = 0.48 + 0.39 * angle.cos();
+                let ry = 0.46 + 0.36 * angle.sin();
+                let depth = 0.5 + 0.5 * angle.sin();
+                let size = 24. + 12. * depth;
+                let alpha = (0.24 + 0.24 * depth) * opacity;
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(relative(rx))
+                        .top(relative(ry))
+                        .text_size(px(size))
+                        .opacity(alpha)
+                        .child(glyph),
+                );
+            }
+        }
+        BreakTheme::PopcornKettle => {
+            let kernels: [(&str, f32, f32, f32, f32, f32, f32); 12] = [
+                ("🍿", 0.08, 0.05, 0.34, 0.02, 0.72, 26.),
+                ("🍦", 0.16, 0.04, 0.28, 0.29, 0.64, 30.),
+                ("🍿", 0.25, -0.06, 0.38, 0.55, 0.78, 24.),
+                ("🍨", 0.33, -0.03, 0.30, 0.81, 0.60, 26.),
+                ("🍿", 0.44, 0.06, 0.35, 0.17, 0.56, 22.),
+                ("🍧", 0.56, -0.05, 0.31, 0.44, 0.58, 24.),
+                ("🍿", 0.66, 0.04, 0.37, 0.71, 0.74, 26.),
+                ("🍦", 0.74, -0.04, 0.29, 0.12, 0.68, 30.),
+                ("🍿", 0.82, -0.07, 0.36, 0.38, 0.76, 26.),
+                ("🍨", 0.89, -0.05, 0.32, 0.64, 0.66, 28.),
+                ("🍿", 0.12, 0.07, 0.33, 0.86, 0.62, 22.),
+                ("🍿", 0.86, -0.03, 0.39, 0.23, 0.64, 24.),
+            ];
+            for (glyph, start_x, drift_x, speed, offset, peak_h, size) in kernels {
+                let u = if reduced_motion {
+                    0.35 + (offset * 0.4)
+                } else {
+                    (t * speed + offset).rem_euclid(1.)
+                };
+                // Parabolic pop arc launching from y = 0.98 up to (0.98 - peak_h) and back.
+                let arc = 4. * u * (1. - u);
+                let ry = 0.98 - peak_h * arc;
+                let rx = (start_x + drift_x * u).clamp(0.03, 0.93);
+                let alpha = (arc * 1.8).clamp(0., 1.) * 0.42 * opacity;
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(relative(rx))
+                        .top(relative(ry))
+                        .text_size(px(size))
+                        .opacity(alpha)
+                        .child(glyph),
+                );
+            }
+        }
+        BreakTheme::LobbyMarquee => {
+            // Chasing warm cinema marquee bulbs along top and bottom edges.
+            let bulbs = 22usize;
+            let step = if reduced_motion {
+                0usize
+            } else {
+                (t * 3.5).floor() as usize
+            };
+            for row_y in [0.035_f32, 0.945_f32] {
+                for i in 0..bulbs {
+                    let rx = 0.04 + (i as f32 / (bulbs - 1) as f32) * 0.92;
+                    let lit = (i + step).is_multiple_of(3);
+                    let bulb_color = if lit { rgb(0xffe082) } else { rgb(0x8c6220) };
+                    let bulb_alpha = if lit { 0.82 } else { 0.30 };
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(relative(rx))
+                            .top(relative(row_y))
+                            .w(px(if lit { 7. } else { 5. }))
+                            .h(px(if lit { 7. } else { 5. }))
+                            .rounded_full()
+                            .bg(Hsla::from(bulb_color).opacity(bulb_alpha * opacity)),
+                    );
+                }
+            }
+            // Cheerful parade of lobby treats marching left-to-right near the bottom.
+            let parade = ["🍦", "🍿", "🍨", "🥤", "🍧", "🍫", "🥨", "🧁"];
+            for (i, glyph) in parade.into_iter().enumerate() {
+                let offset = i as f32 / parade.len() as f32;
+                let rx = if reduced_motion {
+                    0.08 + offset * 0.84
+                } else {
+                    (offset + t * 0.065).rem_euclid(1.12) - 0.06
+                };
+                let hop = if reduced_motion {
+                    0.
+                } else {
+                    ((t * 5.2 + i as f32 * 0.9).sin().abs()) * -7.
+                };
+                let edge_fade = (rx / 0.08).min((1.02 - rx) / 0.08).clamp(0., 1.);
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(relative(rx))
+                        .top(relative(0.84))
+                        .mt(px(hop))
+                        .text_size(px(28.))
+                        .opacity(0.46 * edge_fade * opacity)
+                        .child(glyph),
+                );
+            }
+        }
+    }
+    layer
+}
+
+/// Duration of the opening cinema ticket rip animation (seconds).
+pub(super) const TICKET_RIP_DURATION: f32 = 2.45;
+pub(super) const TICKET_RIP_REDUCED_DURATION: f32 = 1.45;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TicketRipState {
+    pub(super) card_opacity: f32,
+    pub(super) rip_progress: f32,
+    pub(super) stub_dx: f32,
+    pub(super) stub_dy: f32,
+    pub(super) stub_opacity: f32,
+    pub(super) done: bool,
+}
+
+impl TicketRipState {
+    pub(super) fn eval(elapsed: f32, reduced_motion: bool) -> Self {
+        let t = if elapsed.is_finite() {
+            elapsed.max(0.)
+        } else {
+            0.
+        };
+        if reduced_motion {
+            let done = t >= TICKET_RIP_REDUCED_DURATION;
+            let op = if done {
+                0.
+            } else if t < 0.2 {
+                t / 0.2
+            } else if t > 1.15 {
+                1. - (t - 1.15) / 0.30
+            } else {
+                1.
+            };
+            return Self {
+                card_opacity: op.clamp(0., 1.),
+                rip_progress: if t >= 0.45 { 1. } else { 0. },
+                stub_dx: if t >= 0.45 { 14. } else { 0. },
+                stub_dy: if t >= 0.45 { 8. } else { 0. },
+                stub_opacity: if t >= 0.45 { 0.35 * op } else { op }.clamp(0., 1.),
+                done,
+            };
+        }
+        let ease = |from: f32, to: f32| {
+            Curve::MaterialInOut.eval(((t - from) / (to - from)).clamp(0., 1.))
+        };
+        let enter = ease(0.0, 0.34);
+        let exit = 1. - ease(1.75, TICKET_RIP_DURATION);
+        let card_opacity = (enter * exit).clamp(0., 1.);
+        let rip = ease(0.55, 1.38);
+        let stub_fade = 1. - ease(0.95, 1.62);
+        Self {
+            card_opacity,
+            rip_progress: rip,
+            stub_dx: 34. * rip,
+            stub_dy: 22. * rip * rip,
+            stub_opacity: (card_opacity * stub_fade).clamp(0., 1.),
+            done: t >= TICKET_RIP_DURATION,
+        }
+    }
+}
+
+/// Perforated cinema ticket tearing cleanly in half at the start of a Cinema Mode screening.
+pub(super) fn ticket_rip_overlay(
+    elapsed: f32,
+    title: &str,
+    seat: SeatStub,
+    reduced_motion: bool,
+) -> Option<Div> {
+    let st = TicketRipState::eval(elapsed, reduced_motion);
+    if st.done || st.card_opacity <= 0.005 {
+        return None;
+    }
+    let (paper_bg, border_col, accent_col, ink_primary, ink_muted) = if seat.golden {
+        (
+            rgba(0x241907eb),
+            Hsla::from(rgb(0xf5c84c)).opacity(0.68),
+            rgb(0xffe082),
+            white(),
+            Hsla::from(rgb(0xfde68a)).opacity(0.82),
+        )
+    } else {
+        (
+            rgba(0x161224e6),
+            Hsla::from(rgb(0xa78bfa)).opacity(0.45),
+            rgb(0xf6c453),
+            white(),
+            white().opacity(0.68),
+        )
+    };
+    let headline = if seat.golden {
+        "✦  GOLDEN ADMIT ONE"
+    } else {
+        "ADMIT ONE  ·  FINSEERR CINEMA"
+    };
+    let display_title = if title.is_empty() {
+        "Feature Presentation"
+    } else {
+        title
+    };
+    let slide_y = if reduced_motion {
+        0.
+    } else {
+        (1. - st.card_opacity) * 14.
+    };
+
+    // Left main ticket body.
+    let main_half = div()
+        .w(px(244.))
+        .h(px(94.))
+        .px(px(16.))
+        .py(px(12.))
+        .rounded_l(px(12.))
+        .rounded_r(px(3.))
+        .bg(paper_bg)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent_col)
+                .child(headline),
+        )
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_primary)
+                .child(display_title.to_owned()),
+        )
+        .child(
+            div()
+                .font_family("Geist Mono")
+                .text_size(px(10.))
+                .text_color(ink_muted)
+                .child(seat.label()),
+        );
+
+    // Perforation seam (glows softly while the tear zips down it).
+    let seam_glow = if st.rip_progress > 0.02 && st.rip_progress < 0.96 {
+        (st.rip_progress * std::f32::consts::PI).sin()
+    } else {
+        0.
+    };
+    let mut perf = div()
+        .w(px(6.))
+        .h(px(94.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_between()
+        .py(px(8.));
+    for dot in 0..8usize {
+        let dot_pos = dot as f32 / 7.;
+        let torn = st.rip_progress > dot_pos;
+        perf = perf.child(div().w(px(2.)).h(px(5.)).rounded_full().bg(if torn {
+            Hsla::from(rgb(0xffe082)).opacity(0.95 * seam_glow)
+        } else {
+            white().opacity(0.28)
+        }));
+    }
+
+    // Right tear-away stub.
+    let stub = div()
+        .ml(px(st.stub_dx))
+        .mt(px(st.stub_dy))
+        .opacity(st.stub_opacity)
+        .w(px(78.))
+        .h(px(94.))
+        .px(px(10.))
+        .py(px(12.))
+        .rounded_r(px(12.))
+        .rounded_l(px(3.))
+        .bg(paper_bg)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .font_family("Geist Mono")
+                .text_size(px(9.))
+                .text_color(ink_muted)
+                .child("STUB"),
+        )
+        .child(
+            div()
+                .font_family("Geist Mono")
+                .text_size(px(16.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(accent_col)
+                .child(format!("{}{}", seat.row, seat.seat)),
+        )
+        .child(
+            div()
+                .font_family("Geist Mono")
+                .text_size(px(9.))
+                .text_color(ink_muted)
+                .child(if seat.golden { "GOLD" } else { "TONIGHT" }),
+        );
+
+    Some(
+        div()
+            .debug_selector(|| "cinema-ticket-rip".into())
+            .absolute()
+            .bottom(px(56.))
+            .left_0()
+            .right_0()
+            .mt(px(slide_y))
+            .opacity(st.card_opacity)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .child(main_half)
+                    .child(perf)
+                    .child(stub),
+            ),
+    )
+}
+
+/// Classic 35mm cinema reel changeover cue mark ("cigarette burn") flashing
+/// briefly in the top-right corner right before an Ice Cream Break begins.
+pub(super) fn reel_changeover_mark(seconds_to_break: f64) -> Option<Div> {
+    if !seconds_to_break.is_finite() {
+        return None;
+    }
+    let cue =
+        (0.90..=1.15).contains(&seconds_to_break) || (0.20..=0.45).contains(&seconds_to_break);
+    if !cue {
+        return None;
+    }
+    Some(
+        div()
+            .debug_selector(|| "reel-changeover-cue".into())
+            .absolute()
+            .top(px(22.))
+            .right(px(26.))
+            .w(px(14.))
+            .h(px(14.))
+            .rounded_full()
+            .bg(rgba(0x0c0c1088))
+            .border_2()
+            .border_color(white().opacity(0.42)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn break_theme_roll_covers_every_variant() {
+        let mut seen = Vec::new();
+        for n in 0..BreakTheme::ALL.len() as u128 {
+            let theme = BreakTheme::from_roll(n);
+            assert!(!seen.contains(&theme));
+            seen.push(theme);
+            assert!(!theme.eyebrow(false).is_empty());
+            assert!(theme.eyebrow(true).contains("GOLDEN"));
+        }
+        assert_eq!(seen.len(), BreakTheme::ALL.len());
+    }
+
+    #[test]
+    fn rain_bounce_and_dvd_physics_stay_within_viewport_bounds() {
+        for i in 0..200 {
+            let u = i as f32 / 100.;
+            let (y, alpha) = rain_drop_position(u, 0.88);
+            assert!(y.is_finite() && (-0.09..=0.89).contains(&y), "y={y}");
+            assert!((0.0..=1.0).contains(&alpha), "alpha={alpha}");
+        }
+        let mut max_bounces = 0;
+        for step in 0..300 {
+            let dvd = dvd_position(step as f32 * 0.25);
+            assert!((0.04..=0.90).contains(&dvd.x), "x={}", dvd.x);
+            assert!((0.06..=0.84).contains(&dvd.y), "y={}", dvd.y);
+            assert!((0.0..=1.0).contains(&dvd.corner_flash));
+            max_bounces = max_bounces.max(dvd.bounces);
+        }
+        assert!(max_bounces >= 10, "DVD ice cream should bounce off walls");
+    }
+
+    #[test]
+    fn ticket_rip_tears_stub_away_and_finishes_cleanly() {
+        let seat = SeatStub::from_roll(42, false);
+        assert!(seat.label().contains("SCREEN"));
+        assert!(SeatStub::from_roll(0, true).label().contains("GOLD CLASS"));
+
+        let start = TicketRipState::eval(0.1, false);
+        assert!(start.card_opacity > 0. && start.rip_progress == 0. && !start.done);
+        let mid = TicketRipState::eval(1.0, false);
+        assert!(mid.rip_progress > 0.3 && mid.stub_dx > 5. && mid.stub_dy > 1.);
+        let end = TicketRipState::eval(TICKET_RIP_DURATION + 0.1, false);
+        assert!(end.done && end.card_opacity == 0.);
+        assert!(ticket_rip_overlay(0.9, "Interstellar", seat, false).is_some());
+        assert!(ticket_rip_overlay(3.0, "Interstellar", seat, false).is_none());
+    }
+
+    #[test]
+    fn reel_changeover_cue_flashes_only_right_before_intermission() {
+        assert!(reel_changeover_mark(5.0).is_none());
+        assert!(reel_changeover_mark(1.0).is_some());
+        assert!(reel_changeover_mark(0.7).is_none());
+        assert!(reel_changeover_mark(0.3).is_some());
+        assert!(reel_changeover_mark(-0.1).is_none());
+    }
+}

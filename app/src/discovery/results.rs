@@ -109,7 +109,7 @@ impl Session {
         }
         let (cols, width) = d.card_layout();
         let count = row.entries.len();
-        let stride = (width * 1.43).round() + 70.;
+        let stride = ui::card_height(width) + 14.;
         let visible = d.result_range();
         let start = visible.start / cols;
         let total = count.div_ceil(cols);

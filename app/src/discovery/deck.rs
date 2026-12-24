@@ -300,8 +300,8 @@ impl Discovery {
                 365.
             } else {
                 317.
-            };
-            let max = ((self.height - reserve) / 1.43).clamp(105., 199.);
+            } + ui::CARD_FOOTER_HEIGHT;
+            let max = ((self.height - reserve) / 1.5).clamp(105., 199.);
             cols = cols.max(((available + CARD_GAP) / (max + CARD_GAP)).ceil() as usize);
         }
         let width = ((available + CARD_GAP) / cols as f32 - CARD_GAP).floor();
@@ -848,7 +848,7 @@ impl Session {
         };
 
         let (_, card_w) = d.card_layout();
-        let card_h = (card_w * 1.43).round() + 56.;
+        let card_h = ui::card_height(card_w);
         let stage_h = STAGE_PAD_TOP + card_h + pad_bottom;
 
         let (hero_in_opacity, hero_out_opacity, title_opacity) = if let Some(m) = vertical {

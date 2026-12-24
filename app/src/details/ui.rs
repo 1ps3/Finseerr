@@ -460,6 +460,16 @@ impl Session {
             40.
         };
         let rating = self.ratings.details(scene.rating_id(), &view.rating);
+        let name_right_pad = if profile && !self.shell.is_compact() && self.discovery.width >= 640.
+        {
+            if self.discovery.width < 805. {
+                230.
+            } else {
+                280.
+            }
+        } else {
+            0.
+        };
         let mut copy = div()
             .flex()
             .flex_col()
@@ -472,6 +482,8 @@ impl Session {
             .text_color(foreground)
             .child(
                 div()
+                    .w_full()
+                    .when(name_right_pad > 0., |el| el.pr(px(name_right_pad)))
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(name_size))
                     .line_height(px(name_size + 6.))
