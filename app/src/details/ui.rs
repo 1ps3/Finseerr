@@ -166,13 +166,20 @@ impl Scene {
 }
 
 impl Session {
-    fn align_canvas<E: Styled>(&self, el: E, _t: &HikTheme) -> E {
+    fn align_canvas<E: Styled>(&self, el: E, _t: &HikTheme, cx: &Context<Self>) -> E {
         let compact = self.shell.is_compact();
         let inset = layout::detail_inset(compact, self.discovery.width);
-        let (top, right, left) = if compact {
-            (4. - 6., inset - 16., inset - 16.)
+        let top_pad = if compact {
+            4.
+        } else if self.spin_again_button(cx).is_some() {
+            15.
         } else {
-            (15. - 14., inset - 28., inset - 28.)
+            inset
+        };
+        let (top, right, left) = if compact {
+            (top_pad - 6., inset - 16., inset - 16.)
+        } else {
+            (top_pad - 14., inset - 28., inset - 28.)
         };
         el.mt(px(top)).mr(px(right)).ml(px(left))
     }
@@ -391,14 +398,21 @@ impl Session {
             let compact = self.shell.is_compact();
             let layout = ShellLayout::for_theme(t.id);
             let inset = layout::detail_inset(compact, self.discovery.width);
-            let top_bleed = if compact {
-                4.
-            } else if layout.glass {
-                layout.toolbar + 15.
-            } else {
-                15.
-            };
             let has_nav = compact || self.spin_again_button(cx).is_some();
+            let top_pad = if compact {
+                4.
+            } else if has_nav {
+                15.
+            } else {
+                inset
+            };
+            let top_bleed = if compact {
+                top_pad
+            } else if layout.glass {
+                layout.toolbar + top_pad
+            } else {
+                top_pad
+            };
             let poster_top = top_bleed
                 + if has_nav {
                     32. + if narrow { 16. } else { 24. }
@@ -876,7 +890,7 @@ impl Session {
             .text_color(t.text_primary);
         let Some(view) = &scene.view else {
             body = self
-                .align_canvas(body, t)
+                .align_canvas(body, t, cx)
                 .children(self.details_navigation(cx))
                 .children(self.warning(cx));
             if self.busy {
@@ -922,7 +936,7 @@ impl Session {
                 .into_any_element();
         }
         body = self
-            .align_canvas(body, t)
+            .align_canvas(body, t, cx)
             .child(self.detail_probe(scene, None, cx));
         if !view.cast.is_empty() {
             let header = Page::row()

@@ -17,7 +17,6 @@ const EYE: &[u8] = include_bytes!("../../../artwork/phosphor/eye.svg");
 const EYE_SLASH: &[u8] = include_bytes!("../../../artwork/phosphor/eye-slash.svg");
 const INFO: &[u8] = include_bytes!("../../../artwork/phosphor/info.svg");
 const PLAY_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg");
-const CLOSE_X: &[u8] = include_bytes!("../../../artwork/phosphor/x.svg");
 
 const BLUR_TEXT_PAD: f32 = 8.;
 
@@ -262,16 +261,13 @@ fn poster_fallback(width: f32, height: f32, t: &HikTheme) -> Div {
 }
 
 impl Session {
-    fn align_series_canvas<E: Styled>(&self, el: E, t: &HikTheme) -> E {
-        let layout = ShellLayout::for_theme(t.id);
+    fn align_series_canvas<E: Styled>(&self, el: E, _t: &HikTheme) -> E {
         let compact = self.shell.is_compact();
         let inset = detail_inset(compact, self.discovery.width);
         let (top, right, left) = if compact {
             (4. - 6., inset - 16., inset - 16.)
-        } else if layout.glass {
-            (15. - 14., inset - 32., inset - 28.)
         } else {
-            (15. - 24., inset - 28., inset - 28.)
+            (inset - 14., inset - 28., inset - 28.)
         };
         el.mt(px(top)).mr(px(right)).ml(px(left))
     }
@@ -420,9 +416,9 @@ impl Session {
         let top_bleed = if compact {
             4.
         } else if layout.glass {
-            layout.toolbar + 15.
+            layout.toolbar + inset
         } else {
-            15.
+            inset
         };
         let poster_top = top_bleed
             + if compact {
@@ -1220,8 +1216,6 @@ impl Session {
         let season = scene.seasons.iter().find(|s| s.id == season_id);
         let code = model::episode_code(season, ep);
         let title = model::episode_title(ep).to_owned();
-        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
-        let hidden = hide_spoilers && model::is_spoiler_hidden(ep, &scene.revealed);
         let progress_pct = model::episode_progress_percent(ep);
         let air_date = model::format_air_date(if ep.premiere.is_empty() {
             &ep.year
@@ -1239,70 +1233,34 @@ impl Session {
 
         let card_w = (w.viewport_size().width.as_f32() - 48.).clamp(280., 460.);
         let hero_h = (card_w * 9. / 16.).round();
-        let hero_img = if hidden {
-            scene.blurred_thumbs.get(&ep.id).cloned()
-        } else {
-            scene
-                .images
-                .get(&ArtKey::EpisodeThumb(ep.id.clone()))
-                .map(|art| art.image.clone())
-        };
+        let hero_img = scene
+            .images
+            .get(&ArtKey::EpisodeThumb(ep.id.clone()))
+            .map(|art| art.image.clone());
 
-        let ep_id_toggle = ep.id.clone();
         let mut hero = div()
             .relative()
             .w_full()
             .h(px(hero_h))
+            .rounded_t(px(13.))
             .bg(t.bg_well)
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center();
         if let Some(image) = hero_img {
-            hero = hero.child(img(image).size_full().object_fit(ObjectFit::Cover));
+            hero = hero.child(
+                img(image)
+                    .size_full()
+                    .rounded_t(px(13.))
+                    .object_fit(ObjectFit::Cover),
+            );
         } else {
             hero = hero.child(
                 svg()
                     .data(TELEVISION)
                     .size(px(34.))
                     .text_color(t.text_muted),
-            );
-        }
-        if hidden {
-            let toggle_btn = HikButton::new("synopsis-eye-reveal", "Reveal thumbnail")
-                .icon(EYE)
-                .small(true)
-                .tooltip(HikTooltip::new("Reveal thumbnail"))
-                .on_click(cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id_toggle, cx)));
-            hero = hero.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .rounded_full()
-                            .bg(rgba(0x0c0d14c0))
-                            .border_1()
-                            .border_color(white().opacity(0.22))
-                            .p(px(5.))
-                            .child(toggle_btn),
-                    ),
-            );
-        } else if hide_spoilers && !ep.played {
-            let toggle_btn = HikButton::new("synopsis-eye-hide", "Blur thumbnail")
-                .icon(EYE_SLASH)
-                .small(true)
-                .tooltip(HikTooltip::new("Blur thumbnail"))
-                .on_click(cx.listener(move |v, _, _, cx| v.toggle_reveal(&ep_id_toggle, cx)));
-            hero = hero.child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .right(px(10.))
-                    .child(toggle_btn),
             );
         }
         if let Some(pct) = progress_pct {
@@ -1344,14 +1302,6 @@ impl Session {
                 v.shell.overlays().dismiss(w, cx);
                 cx.notify();
             }));
-        let dismiss_x = HikButton::new("synopsis-dismiss", "Close")
-            .icon(CLOSE_X)
-            .small(true)
-            .tooltip(HikTooltip::new("Close"))
-            .on_click(cx.listener(|v, _, w, cx| {
-                v.shell.overlays().dismiss(w, cx);
-                cx.notify();
-            }));
 
         let status_pill = if let Some(pct) = progress_pct {
             Some(
@@ -1374,42 +1324,32 @@ impl Session {
                 div()
                     .w_full()
                     .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(10.))
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(px(4.))
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .font_family("Geist Mono")
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.slider_accent)
-                                            .child(code),
-                                    )
-                                    .children(status_pill),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .line_height(px(22.))
+                                    .font_family("Geist Mono")
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child(title),
-                            ),
+                                    .text_color(t.slider_accent)
+                                    .child(code),
+                            )
+                            .children(status_pill),
                     )
-                    .child(dismiss_x),
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(title),
+                    ),
             )
             .when(!meta.is_empty(), |col| {
                 col.child(

@@ -208,9 +208,16 @@ impl Backdrop {
                         };
                         let frame = cover_frame(w.content_mask().bounds, bounds);
                         w.with_content_mask(Some(ContentMask { bounds: visible }), |w| {
-                            w.paint_quad(fill(paint, fill_color).corner_radii(corners));
                             if let Some(art) = &photo {
-                                paint_cover(w, frame, paint, corners, art);
+                                paint_cover(
+                                    w,
+                                    frame,
+                                    paint,
+                                    photo_corners(corners, paint.size),
+                                    art,
+                                );
+                            } else {
+                                w.paint_quad(fill(paint, fill_color).corner_radii(corners));
                             }
                             paint_scrims(w, bounds, paint, corners, &scrims);
                         });
@@ -232,9 +239,10 @@ impl Backdrop {
                 };
                 let frame = cover_frame(w.content_mask().bounds, bounds);
                 w.with_content_mask(Some(ContentMask { bounds: visible }), |w| {
-                    w.paint_quad(fill(paint, fill_color).corner_radii(corners));
                     if let Some(art) = &previous {
-                        paint_cover(w, frame, paint, corners, art);
+                        paint_cover(w, frame, paint, photo_corners(corners, paint.size), art);
+                    } else {
+                        w.paint_quad(fill(paint, fill_color).corner_radii(corners));
                     }
                 });
             },
@@ -252,7 +260,13 @@ impl Backdrop {
                     };
                     let frame = cover_frame(w.content_mask().bounds, bounds);
                     w.with_content_mask(Some(ContentMask { bounds: visible }), |w| {
-                        paint_cover(w, frame, paint, corners, &incoming);
+                        paint_cover(
+                            w,
+                            frame,
+                            paint,
+                            photo_corners(corners, paint.size),
+                            &incoming,
+                        );
                     });
                 },
             )
@@ -294,6 +308,20 @@ fn cover_frame(clip: Bounds<Pixels>, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     } else {
         bounds
     }
+}
+
+/// Pull rounded backdrop photo corners slightly inward so every anti-aliased
+/// pixel of the un-scrimmed artwork stays fully covered by the outer scrims
+/// instead of leaking bright colour along the canvas corner arc.
+fn photo_corners(corners: Corners<Pixels>, size: gpui::Size<Pixels>) -> Corners<Pixels> {
+    let bump = |r: Pixels| if r > px(0.) { r + px(1.5) } else { r };
+    Corners {
+        top_left: bump(corners.top_left),
+        top_right: bump(corners.top_right),
+        bottom_right: bump(corners.bottom_right),
+        bottom_left: bump(corners.bottom_left),
+    }
+    .clamp_radii_for_quad_size(size)
 }
 
 fn paint_cover(

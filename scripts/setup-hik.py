@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL_PATCHES = [
     ROOT / "scripts/patches/hik-hover-zoom.patch",
     ROOT / "scripts/patches/hik-blur-transition.patch",
+    ROOT / "scripts/patches/hik-opaque-card-corners.patch",
 ]
-PATCHED_KIT_SHA256 = "fa0210a2858eaf82eea420bad8fc8d150831de15da6f01af3ba6caa1466690e8"
+PATCHED_KIT_SHA256 = "6e9b35c6af5ba19d7f20600df211e3d40f49b94a831e42b234d233d263849123"
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 

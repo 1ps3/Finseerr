@@ -1,0 +1,85 @@
+diff --git a/src/widgets/card/lift.rs b/src/widgets/card/lift.rs
+--- a/src/widgets/card/lift.rs
++++ b/src/widgets/card/lift.rs
+@@ -167,7 +167,7 @@ impl HikInteractiveCard {
+                     face_bg.blend(with_alpha(color, wash_strength))
+                 })
+             };
+-            let (panel, color) = media::prepare_media(
++            let (panel, color, opaque_cover) = media::prepare_media(
+                 &self.id,
+                 media,
+                 tint_mode,
+@@ -183,9 +183,16 @@ impl HikInteractiveCard {
+                 window,
+                 cx,
+             );
+-            // The image's own alpha ramp reveals the same surface that
+-            // continues behind the footer. Never wash over the photo twice.
+-            face = face.bg(media_bg(color)).child(panel);
++            // Skip painting a tinted background beneath an opaque full-bleed
++            // image so rounded-corner anti-aliasing blends directly onto the
++            // canvas without leaking the card fill along the corner arc.
++            face = face
++                .bg(if opaque_cover {
++                    gpui::transparent_black()
++                } else {
++                    media_bg(color)
++                })
++                .child(panel);
+             tint = color;
+         } else if let Some(art) = self.projected_art.as_ref() {
+             face = face.child(
+diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
+--- a/src/widgets/card/media.rs
++++ b/src/widgets/card/media.rs
+@@ -1081,12 +1081,12 @@ pub(super) fn prepare_media(
+     surface: MediaSurface,
+     window: &mut Window,
+     cx: &mut App,
+-) -> (AnyElement, Option<Hsla>) {
++) -> (AnyElement, Option<Hsla>, bool) {
+     let explicit = match tint {
+         CardTint::Color(color) => Some(color),
+         _ => None,
+     };
+-    let fallback = |panel| (panel, explicit);
++    let fallback = |panel| (panel, explicit, false);
+     let empty = || fallback(div().absolute().into_any_element());
+     let MediaSurface {
+         width,
+@@ -1210,6 +1210,16 @@ pub(super) fn prepare_media(
+     let fitted_size = prepared.image.size(0);
+     let resizing = [fitted_size.width.0 as u32, fitted_size.height.0 as u32] != geometry.dst;
+     let resize_anchor = (resizing && matches!(media.fit, ObjectFit::Cover)).then_some(media.anchor);
++    let opaque_blend = matches!(
++        geometry.blend,
++        PixelBlend::ProgressiveBlur { .. } | PixelBlend::Fade(0)
++    );
++    let opaque_cover = inset <= 0.
++        && x <= 0.5
++        && y <= 0.5
++        && w >= f32::from(width) - 0.5
++        && h >= f32::from(height) - 0.5
++        && opaque_blend;
+     let slot = div()
+         .absolute()
+         .top(px(inset + y))
+@@ -1225,7 +1235,7 @@ pub(super) fn prepare_media(
+             cx,
+         ))
+         .children(loader);
+-    (slot.into_any_element(), color)
++    (slot.into_any_element(), color, opaque_cover)
+ }
+ 
+ #[cfg(test)]
+@@ -1367,7 +1377,7 @@ mod tests {
+                     .size(px(40.))
+                     .top(if self.clipped { px(80.) } else { px(0.) });
+             for i in 0..self.mounted {
+-                let (element, color) = prepare_media(
++                let (element, color, _) = prepare_media(
+                     &format!("photo-{i}").into(),
+                     CardMedia::image(self.image.clone())
+                         .inset(px(0.))

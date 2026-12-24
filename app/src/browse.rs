@@ -192,7 +192,7 @@ impl Session {
             };
             let toolbar_height =
                 if page == PageId::Details && !compact && self.discovery.width >= 640. {
-                    10.
+                    (inset - 10.).max(0.)
                 } else {
                     let base = if self.discovery.width < stack_at {
                         81.
