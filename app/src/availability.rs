@@ -30,16 +30,18 @@ pub(crate) fn badge(status: &str) -> impl IntoElement + use<> {
     HikTooltip::new(status.to_owned()).attach(
         div()
             .id("availability")
-            .size(px(26.))
-            .rounded_full()
-            .bg(gpui::black().opacity(0.82))
+            .size(px(24.))
+            .rounded(px(6.))
+            .bg(gpui::black().opacity(0.76))
+            .border_1()
+            .border_color(gpui::white().opacity(0.16))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 gpui::svg()
                     .data(icon)
-                    .size(px(17.))
+                    .size(px(14.))
                     .text_color(gpui::rgb(tint)),
             ),
     )

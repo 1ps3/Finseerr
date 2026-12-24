@@ -1,6 +1,6 @@
 //! A local tournament over the current Discovery result set.
 use super::*;
-use bracket::Bracket;
+use bracket::{Bracket, ShowdownScope};
 use gpui::{Div, KeyDownEvent, ScrollHandle};
 
 const UNDO: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-counter-clockwise.svg");
@@ -9,7 +9,7 @@ const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
 
 pub(super) struct Showdown {
     bracket: Option<Bracket>,
-    library_only: bool,
+    scope: ShowdownScope,
     previous: Option<Position>,
     pub(super) scroll: ScrollHandle,
 }
@@ -40,18 +40,21 @@ impl Session {
         let previous = self.discovery.focused;
         self.discovery.showdown = Some(Showdown {
             bracket: None,
-            library_only: false,
+            scope: ShowdownScope::All,
             previous,
             scroll: ScrollHandle::new(),
         });
-        self.deal_showdown(false, w, cx);
+        self.deal_showdown(ShowdownScope::All, w, cx);
     }
 
-    fn deal_showdown(&mut self, library_only: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn deal_showdown(&mut self, scope: ShowdownScope, w: &mut Window, cx: &mut Context<Self>) {
         let d = &mut self.discovery;
         let Some(game) = &mut d.showdown else { return };
-        game.library_only = library_only;
-        game.bracket = Bracket::new(bracket::pool(&d.rows, &d.applied, library_only), 8);
+        game.scope = scope;
+        game.bracket = Bracket::new(
+            bracket::pool_for_scope(&d.rows, &d.applied, scope, &self.watchlist),
+            8,
+        );
         self.refresh_match(w, cx);
     }
 
@@ -198,23 +201,22 @@ impl Session {
                     .child("Movie Showdown"),
             );
         let mut right = div().flex().items_center().gap(px(8.));
-        for (library, id, label) in [
-            (false, "showdown-all", "All matches"),
-            (true, "showdown-owned", "In library"),
+        for (scope, id, label) in [
+            (ShowdownScope::All, "showdown-all", "All matches"),
+            (ShowdownScope::Library, "showdown-owned", "In library"),
+            (ShowdownScope::Watchlist, "showdown-watchlist", "Watchlist"),
         ] {
             right = right.child(
                 HikButton::new(id, label)
                     .small(true)
-                    .when(game.library_only == library, |b| {
-                        b.variant(ButtonVariant::Active)
-                    })
+                    .when(game.scope == scope, |b| b.variant(ButtonVariant::Active))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         if v.discovery
                             .showdown
                             .as_ref()
-                            .is_some_and(|g| g.library_only != library)
+                            .is_some_and(|g| g.scope != scope)
                         {
-                            v.deal_showdown(library, w, cx);
+                            v.deal_showdown(scope, w, cx);
                         }
                     })),
             );
@@ -230,7 +232,7 @@ impl Session {
                     .disabled(game.bracket.is_none())
                     .on_click(cx.listener(|v, _, w, cx| {
                         if let Some(game) = &v.discovery.showdown {
-                            v.deal_showdown(game.library_only, w, cx);
+                            v.deal_showdown(game.scope, w, cx);
                         }
                     })),
             );
@@ -256,10 +258,14 @@ impl Session {
             .gap(px(14.))
             .text_color(t.text_primary);
         let Some(bracket) = &game.bracket else {
-            let hint = if game.library_only {
-                "Try All matches or adjust your Discovery filters."
-            } else {
-                "Go back to Discovery and load more movies or change your filters."
+            let hint = match game.scope {
+                ShowdownScope::Library => "Try All matches or adjust your Discovery filters.",
+                ShowdownScope::Watchlist => {
+                    "Save at least two movies from Discovery to your Watchlist, or try All matches."
+                }
+                ShowdownScope::All => {
+                    "Go back to Discovery and load more movies or change your filters."
+                }
             };
             return body
                 .child(HikEmptyState::new("showdown-empty", "Two movies needed").description(hint))

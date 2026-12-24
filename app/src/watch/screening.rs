@@ -7,9 +7,39 @@ mod flavour;
 mod preparation;
 mod trivia;
 
-fn next_audience_cue_delay(sample: u128) -> Duration {
-    // 3 to 9 minutes between subtle mid-movie theatre audience cues.
-    Duration::from_secs(180 + (sample % 361) as u64)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SectionAudience {
+    /// Not yet rolled for the current movie section.
+    #[default]
+    Pending,
+    /// Rolled 1 subtle cue for this section at the given playback timestamp (seconds).
+    Scheduled(f64),
+    /// Section has completed its roll (either rolled 0 cues, played its 1 cue, or was skipped past).
+    Done,
+}
+
+/// Roll at most one mid-movie audience cue (50/50 chance of 0 vs 1) inside the
+/// playback section `[section_start, section_end]` (in seconds).
+fn roll_section_audience_cue(section_start: f64, section_end: f64, sample: u128) -> Option<f64> {
+    if !section_start.is_finite() || !section_end.is_finite() {
+        return None;
+    }
+    let span = section_end - section_start;
+    if span < 30. {
+        return None;
+    }
+    if (sample & 1) == 0 {
+        return None;
+    }
+    // Leave breathing room after the section starts and before the intermission warning or credits.
+    let mut lo = section_start + (span * 0.15).clamp(45., 300.);
+    let mut hi = section_end - (span * 0.15).clamp(75., 360.);
+    if lo >= hi {
+        lo = section_start + span * 0.25;
+        hi = section_start + span * 0.75;
+    }
+    let frac = ((sample >> 1) % 10_000) as f64 / 10_000.;
+    Some(lo + frac * (hi - lo))
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -109,8 +139,11 @@ pub(super) struct Screening {
     levelling: bool,
     started: Option<Instant>,
     sound: Option<curtains::Sound>,
+    ticket_rip_sound: Option<curtains::Sound>,
     audience_sound: Option<curtains::Sound>,
-    next_audience_at: Option<Instant>,
+    audience_cue: SectionAudience,
+    section_start: f64,
+    movie_duration: f64,
     notice: Option<(String, Instant)>,
     at: Option<f64>,
     break_start: Option<Instant>,
@@ -122,10 +155,12 @@ pub(super) struct Screening {
     gain: f64,
     gain_at: Option<Instant>,
     hidden: bool,
-    golden_curtains: bool,
+    pub(super) golden_curtains: bool,
     break_theme: flavour::BreakTheme,
     seat_stub: flavour::SeatStub,
     ticket_rip_started: Option<Instant>,
+    lobby_slide: Option<(Instant, usize)>,
+    lobby_slide_count: usize,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
 }
@@ -190,6 +225,9 @@ impl Screening {
     pub(super) fn preview_paused(&self) -> Option<bool> {
         (self.phase == Phase::Preview).then_some(self.paused)
     }
+    pub(super) fn cinema_number(&self) -> u8 {
+        self.seat_stub.screen
+    }
     pub(super) fn pre_show(&self) -> bool {
         self.phase != Phase::Feature
     }
@@ -215,6 +253,7 @@ impl Screening {
         }
         if v == 0. {
             self.sound = None;
+            self.ticket_rip_sound = None;
             self.audience_sound = None;
         }
     }
@@ -378,7 +417,8 @@ impl Session {
             })
             .detach();
         }
-        options.fade |= HikUiState::snapshot(cx).reduced_motion;
+        let reduced_motion = HikUiState::snapshot(cx).reduced_motion;
+        options.fade |= reduced_motion;
         let find = cinema && options.count > 0 && self.catalog.current().is_some();
         let mut screening = Screening::default();
         screening.levelling = self.preferences.snapshot().volume_levelling;
@@ -393,13 +433,23 @@ impl Session {
             screening.prep.begin_finding(options.count.min(8));
         }
         let golden = curtains::roll_golden();
+        let play_rip = cinema
+            && options.ambience
+            && (!hik_gpui::backend::system::resident(cx)
+                || self.preferences.snapshot().play_hidden);
+        let volume = self.watch.volume.read(cx).value();
         screening.options = options;
         screening.at = at;
+        screening.section_start = movie.resume.max(0.);
+        screening.movie_duration = movie.duration;
         screening.gain = 1.;
         screening.golden_curtains = golden;
         screening.break_theme = flavour::BreakTheme::random();
         screening.seat_stub = flavour::SeatStub::random(golden);
         screening.ticket_rip_started = cinema.then(Instant::now);
+        if play_rip {
+            screening.ticket_rip_sound = curtains::Sound::play_ticket_rip(reduced_motion, volume);
+        }
         screening.trivia = trivia::TriviaSession::new(uuid::Uuid::new_v4().as_u128());
         self.watch.screening = screening;
         if find {
@@ -423,7 +473,9 @@ impl Playback {
     pub(crate) fn hide_screening(&mut self) {
         let s = &mut self.screening;
         s.hidden = true;
+        s.ticket_rip_sound = None;
         s.audience_sound = None;
+        s.lobby_slide = None;
         if let Some(p) = &s.trailer {
             p.pause();
         }
@@ -441,9 +493,11 @@ impl Playback {
         s.fade = 0.;
         s.started = None;
         s.sound = None;
+        s.ticket_rip_sound = None;
         s.failed_trailer = None;
         s.current_trailer = None;
         s.ticket_rip_started = None;
+        s.lobby_slide = None;
         s.preview_state = Snapshot::default();
         self.seek_hud = None;
         self.toggle_pulse = None;
@@ -483,6 +537,17 @@ impl Playback {
                 if s.failed_trailer.is_some() {
                     return;
                 }
+                if let Some((started, _)) = s.lobby_slide {
+                    let dur =
+                        flavour::lobby_slide_duration(HikUiState::snapshot(cx).reduced_motion);
+                    if started.elapsed().as_secs_f32() >= dur {
+                        s.lobby_slide = None;
+                        s.next(w, cx, volume);
+                        self.show();
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(player) = &s.trailer else { return };
                 let mut state = player.poll();
                 if let Some(error) = state.error.take() {
@@ -512,7 +577,21 @@ impl Playback {
                     return;
                 }
                 if state.ended {
-                    s.next(w, cx, volume);
+                    if s.options.count > 0 {
+                        s.trailer = None;
+                        s.paused = false;
+                        s.buffering = false;
+                        s.current_trailer = None;
+                        if let Some(i) = s.still.take() {
+                            s.light = Default::default();
+                            cx.drop_image(i, Some(w));
+                        }
+                        let slide_idx = s.lobby_slide_count;
+                        s.lobby_slide_count = s.lobby_slide_count.saturating_add(1);
+                        s.lobby_slide = Some((now, slide_idx));
+                    } else {
+                        s.next(w, cx, volume);
+                    }
                     self.show();
                     cx.notify();
                     return;
@@ -616,6 +695,7 @@ impl Playback {
         let image_ready = self.image.is_some();
         let s = &mut self.screening;
         s.prep.clear_hover();
+        s.lobby_slide = None;
         if s.phase == Phase::Opening {
             if !image_ready {
                 s.prep.reveal(Instant::now());
@@ -627,6 +707,7 @@ impl Playback {
             s.cancel.store(true, Ordering::Release);
             s.queue = Default::default();
             s.ticket_rip_started = None;
+            s.ticket_rip_sound = None;
         }
         let volume = self.volume.read(cx).value();
         s.next(w, cx, volume);
@@ -656,6 +737,8 @@ impl Playback {
         let s = &mut self.screening;
         s.break_start = None;
         s.break_resume = None;
+        s.section_start = self.state.position.max(0.);
+        s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
         s.gain_at = None;
         s.fade = 0.;
@@ -705,41 +788,43 @@ impl Playback {
             }
             return;
         }
-        let Some(at) = s.at else { return };
-        let left = at - state.position;
-        if left <= 0. {
-            s.at = None;
-            self.seek.update(cx, |s, cx| s.set_intermission(None, cx));
-            if left >= -1.
-                && self.state.position < at
-                && !state.ended
-                && self
-                    .last_seek
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-            {
-                s.break_start = Some(Instant::now());
-                s.audience_sound = None;
+        if let Some(at) = s.at {
+            let left = at - state.position;
+            if left <= 0. {
+                s.at = None;
+                self.seek.update(cx, |s, cx| s.set_intermission(None, cx));
+                if left >= -1.
+                    && self.state.position < at
+                    && !state.ended
+                    && self
+                        .last_seek
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                {
+                    s.break_start = Some(Instant::now());
+                    s.audience_sound = None;
+                    if let Some(p) = &self.engine {
+                        p.pause();
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            let gain = if s.at.is_some() {
+                left.clamp(0., 1.)
+            } else {
+                1.
+            };
+            if (s.gain - gain).abs() > 0.001 {
+                s.gain = gain;
+                s.gain_at = (gain < 1.).then(Instant::now);
                 if let Some(p) = &self.engine {
-                    p.pause();
+                    p.volume(gain * self.volume.read(cx).value());
                 }
                 cx.notify();
-                return;
             }
         }
-        let gain = if s.at.is_some() {
-            left.clamp(0., 1.)
-        } else {
-            1.
-        };
-        if (s.gain - gain).abs() > 0.001 {
-            s.gain = gain;
-            s.gain_at = (gain < 1.).then(Instant::now);
-            if let Some(p) = &self.engine {
-                p.volume(gain * self.volume.read(cx).value());
-            }
-            cx.notify();
-        }
-        // Optional subtle mid-movie theatre audience ambience (never during pause, break, or fade).
+        // Optional subtle mid-movie theatre audience ambience: at most 1 cue per
+        // movie section (50/50 chance of 0 vs 1), never during pause, break, or fade.
         if s.options.audience_during_movie
             && !s.pre_show()
             && !s.in_break()
@@ -749,19 +834,31 @@ impl Playback {
             && !state.ended
             && s.gain >= 0.99
         {
-            let now = Instant::now();
-            match s.next_audience_at {
-                None => {
-                    s.next_audience_at =
-                        Some(now + next_audience_cue_delay(uuid::Uuid::new_v4().as_u128()));
-                }
-                Some(due) if now >= due => {
+            let duration = if state.duration.is_finite() && state.duration > 0. {
+                state.duration
+            } else {
+                s.movie_duration
+            };
+            let section_end = s.at.unwrap_or(duration);
+            if s.audience_cue == SectionAudience::Pending && section_end > s.section_start {
+                let sample = uuid::Uuid::new_v4().as_u128();
+                s.audience_cue =
+                    match roll_section_audience_cue(s.section_start, section_end, sample) {
+                        Some(pos) => SectionAudience::Scheduled(pos),
+                        None => SectionAudience::Done,
+                    };
+            }
+            if let SectionAudience::Scheduled(target) = s.audience_cue
+                && state.position >= target
+            {
+                let recently_seeked = self
+                    .last_seek
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(2));
+                if !recently_seeked && state.position <= target + 15. {
                     let volume = self.volume.read(cx).value();
                     s.audience_sound = curtains::Sound::play_audience_cue(volume);
-                    s.next_audience_at =
-                        Some(now + next_audience_cue_delay(uuid::Uuid::new_v4().as_u128()));
                 }
-                Some(_) => {}
+                s.audience_cue = SectionAudience::Done;
             }
         } else if state.paused || state.buffering || state.ended || s.hidden {
             s.audience_sound = None;
@@ -883,13 +980,18 @@ impl Session {
             } else {
                 format!("Auto-resumes after {} min", s.options.minutes)
             };
-            let backdrop_layer = flavour::paint_break_layer(
+            let mut backdrop_layer = flavour::paint_break_layer(
                 layer,
                 s.break_theme,
                 elapsed_secs,
                 intro_opacity,
                 ui.reduced_motion,
             );
+            if let Some(lights) =
+                flavour::house_lights_overlay(0.80 * veil_opacity, s.golden_curtains)
+            {
+                backdrop_layer = backdrop_layer.child(lights);
+            }
             let card = div()
                 .w(px(348.))
                 .max_w(gpui::relative(0.9))
@@ -1139,7 +1241,10 @@ impl Session {
         let compact = self.shell.is_compact();
         let prep_revealed = s.preparation_revealed(watch, w, cx);
         let preparing = s.phase == Phase::Finding
-            || (s.phase == Phase::Preview && s.still.is_none() && s.failed_trailer.is_none())
+            || (s.phase == Phase::Preview
+                && s.still.is_none()
+                && s.lobby_slide.is_none()
+                && s.failed_trailer.is_none())
             || (s.phase == Phase::Opening && self.watch.image.is_none());
         let trailer_hud =
             s.phase == Phase::Preview && s.still.is_some() && s.failed_trailer.is_none();
@@ -1248,6 +1353,11 @@ impl Session {
                 {
                     w.request_animation_frame();
                 }
+            }
+            // Smooth house-lights dimming curve as the curtains part for the feature.
+            let house_level = (1. - p * 1.25).clamp(0., 1.);
+            if let Some(lights) = flavour::house_lights_overlay(house_level, s.golden_curtains) {
+                layer = layer.child(lights);
             }
             if self.watch.image.is_none() {
                 layer = layer.child(preparation::quiet_preparation_center(
@@ -1450,7 +1560,33 @@ impl Session {
                             .child(self.player_footer(compact, w, cx)),
                     );
                 }
+            } else if let Some((started, slide_idx)) = s.lobby_slide {
+                let ui = HikUiState::snapshot(cx);
+                layer = layer.child(flavour::lobby_slide_overlay(
+                    slide_idx,
+                    started.elapsed().as_secs_f32(),
+                    s.golden_curtains,
+                    ui.reduced_motion,
+                ));
+                if let Some(lights) = flavour::house_lights_overlay(0.55, s.golden_curtains) {
+                    layer = layer.child(lights);
+                }
+                if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
+                {
+                    w.request_animation_frame();
+                }
+                controls =
+                    controls
+                        .child(Transport::pill("skip-slide", "Next").on_click(
+                            cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
+                        ))
+                        .child(Transport::pill("skip-feature", "Skip to feature").on_click(
+                            cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
+                        ));
             } else {
+                if let Some(lights) = flavour::house_lights_overlay(0.45, s.golden_curtains) {
+                    layer = layer.child(lights);
+                }
                 layer = layer.child(preparation::quiet_preparation_center(
                     prep_revealed.then(|| s.preparation_status(watch)),
                     compact,
@@ -1492,13 +1628,22 @@ impl Session {
         if let Some(started) = s.ticket_rip_started {
             let ui = HikUiState::snapshot(cx);
             let elapsed = started.elapsed().as_secs_f32();
-            if let Some(rip) = flavour::ticket_rip_overlay(
-                elapsed,
-                &self.watch.title,
-                s.seat_stub,
-                ui.reduced_motion,
-            ) {
-                layer = layer.child(rip);
+            let st = flavour::TicketRipState::eval(elapsed, ui.reduced_motion);
+            if !st.done && st.card_opacity > 0.005 {
+                let preview = self.tickets.rip_preview(
+                    &self.watch.title,
+                    s.cinema_number(),
+                    s.golden_curtains,
+                );
+                layer = layer.child(crate::tickets::rip_overlay(
+                    preview,
+                    st.card_opacity,
+                    st.rip_progress,
+                    st.stub_dx,
+                    st.stub_dy,
+                    st.stub_opacity,
+                    ui.reduced_motion,
+                ));
                 if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
                 {
                     w.request_animation_frame();
@@ -1933,10 +2078,57 @@ mod tests {
         draw(cx);
         assert!(view.read_with(cx, |v, _| v.watch.screening.trivia.selected.is_none()));
 
-        // Mid-movie audience delay stays within 3..=9 minutes.
-        for sample in [0u128, 1, 180, 360, 999] {
-            let d = next_audience_cue_delay(sample);
-            assert!((180..=540).contains(&d.as_secs()));
+        // Mid-movie section audience roll is an exact 50/50 of 0 vs 1 cue within safe bounds.
+        let mut hits = 0usize;
+        for sample in 0u128..200 {
+            if let Some(pos) = roll_section_audience_cue(0., 5400., sample) {
+                hits += 1;
+                assert!((300.0..=5040.0).contains(&pos), "pos={pos}");
+            }
         }
+        assert_eq!(hits, 100);
+        assert!(roll_section_audience_cue(0., 20., 1).is_none());
+        let second_half = roll_section_audience_cue(4500., 9000., 5001).unwrap();
+        assert!((4800.0..=8640.0).contains(&second_half));
+
+        // Works even without an intermission (`at = None`) and resets cleanly after a break.
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening.options.audience_during_movie = true;
+                v.watch.screening.phase = Phase::Feature;
+                v.watch.screening.break_start = None;
+                v.watch.screening.break_resume = None;
+                v.watch.screening.at = None;
+                v.watch.screening.gain = 1.;
+                v.watch.screening.section_start = 0.;
+                v.watch.screening.movie_duration = 5400.;
+                v.watch.screening.audience_cue = SectionAudience::Scheduled(1200.);
+                v.watch
+                    .volume
+                    .update(cx, |vol, cx| vol.sync(0., 100., true, cx));
+                let state = Snapshot {
+                    position: 1201.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                assert_eq!(v.watch.screening.audience_cue, SectionAudience::Done);
+                // Rewinding never triggers a second cue in the same section.
+                let rewound = Snapshot {
+                    position: 1100.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&rewound, cx);
+                assert_eq!(v.watch.screening.audience_cue, SectionAudience::Done);
+                // Resuming from an Ice Cream Break opens a new section for a fresh 50/50 roll.
+                v.watch.state.position = 4500.;
+                v.watch.screening.break_start = Some(Instant::now());
+                v.watch.resume_feature(cx);
+                v.watch.finish_break_resume(cx);
+                assert_eq!(v.watch.screening.section_start, 4500.);
+                assert_eq!(v.watch.screening.audience_cue, SectionAudience::Pending);
+            });
+        });
     }
 }

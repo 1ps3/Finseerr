@@ -6,6 +6,8 @@ const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
 const CLOSE: &[u8] = include_bytes!("../../../artwork/phosphor/x.svg");
 const SPIN: &[u8] = include_bytes!("../../../artwork/phosphor/dice-five.svg");
 const TRAILER: &[u8] = include_bytes!("../../../artwork/phosphor/video-camera.svg");
+const WATCHLIST_ADD: &[u8] = include_bytes!("../../../artwork/phosphor/plus.svg");
+const WATCHLIST_SAVED: &[u8] = include_bytes!("../../../artwork/phosphor/check-circle.svg");
 const FILTER: &[u8] = include_bytes!("../../../artwork/phosphor/sliders-horizontal.svg");
 
 fn icon_button(
@@ -284,9 +286,61 @@ impl Session {
         )
     }
 
+    fn watchlist_button(
+        &self,
+        scene: &Scene,
+        view: &View,
+        cx: &Context<Self>,
+    ) -> Option<HikButton> {
+        if matches!(view.action, Action::Profile) {
+            return None;
+        }
+        let entry = match &scene.target {
+            Target::Film(_, movie) => crate::watchlist::WatchlistEntry::from_movie(movie),
+            Target::Title(id, tv) => {
+                crate::watchlist::WatchlistEntry::from_tmdb(*id, *tv, view.title.clone())
+            }
+            _ => return None,
+        };
+        let saved = self.watchlist.contains_entry(&entry);
+        let label = if saved { "In watchlist" } else { "Watchlist" };
+        Some(
+            HikButton::new("detail-watchlist", label)
+                .icon(if saved {
+                    WATCHLIST_SAVED
+                } else {
+                    WATCHLIST_ADD
+                })
+                .when(saved, |b| b.variant(ButtonVariant::Active))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    let added = v.watchlist.toggle(entry.clone());
+                    let msg = if added {
+                        format!("Added {} to Watchlist", entry.title)
+                    } else {
+                        format!("Removed {} from Watchlist", entry.title)
+                    };
+                    v.alerts.host.update(cx, |h, cx| {
+                        h.push_with_options(
+                            Some("watchlist".into()),
+                            msg,
+                            if added {
+                                ToastTone::Ok
+                            } else {
+                                ToastTone::Neutral
+                            },
+                            3200,
+                            cx,
+                        )
+                    });
+                    cx.notify();
+                })),
+        )
+    }
+
     fn title_action(&self, scene: &Scene, view: &View, cx: &Context<Self>) -> Div {
         let row = Page::row().mt(px(5.));
         let trailer = self.movie_trailer_button(scene, view, cx);
+        let watchlist = self.watchlist_button(scene, view, cx);
         match &view.action {
             Action::Play(i, movie) => {
                 let (i, movie, image) = (*i, movie.clone(), scene.image(&view.photo).cloned());
@@ -322,6 +376,7 @@ impl Session {
                         ),
                     )
                 })
+                .children(watchlist)
                 .children(trailer)
             }
             Action::Request(request) => {
@@ -332,6 +387,7 @@ impl Session {
                 {
                     return row
                         .child(status_pill("detail-status", label.clone()))
+                        .children(watchlist)
                         .children(trailer);
                 }
                 let request = request.clone();
@@ -351,11 +407,13 @@ impl Session {
                         cx.listener(move |v, _, w, cx| v.review_request(request.clone(), w, cx)),
                     ),
                 )
+                .children(watchlist)
                 .children(trailer)
                 .children(requested.map(|label| status_pill("detail-status", label)))
             }
             Action::Status(text) => row
                 .child(status_pill("detail-status", text.clone()))
+                .children(watchlist)
                 .children(trailer),
             Action::Profile => row,
         }

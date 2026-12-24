@@ -33,6 +33,7 @@ mod trailers;
 mod transport;
 mod tv;
 mod watch;
+mod watchlist;
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat, Window, div, img,
@@ -128,6 +129,7 @@ struct Session {
     pub(crate) reel: watch::reel::Reel,
     media: watch::MediaControls,
     tickets: tickets::Book,
+    watchlist: watchlist::Watchlist,
     requests: requests::Requests,
     ratings: ratings::Cache,
     _close: Entity<HikCloseActionDialog>,
@@ -367,6 +369,7 @@ impl Session {
         let spotlight = Self::make_spotlight(&shell, window, cx);
         let mut tickets = tickets::Book::new();
         tickets.init_controls(window, cx);
+        let watchlist = watchlist::Watchlist::new();
         let requests = requests::Requests::new(cx);
         let mut session = Self {
             shell,
@@ -393,6 +396,7 @@ impl Session {
             reel: Default::default(),
             media,
             tickets,
+            watchlist,
             requests,
             ratings: Default::default(),
             _close: close,

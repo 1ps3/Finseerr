@@ -270,15 +270,20 @@ impl Library {
             HikSegmentedControl::new(
                 "library-kind",
                 "Library media type",
-                [("all", "All"), ("movies", "Movies"), ("tv", "TV")]
-                    .into_iter()
-                    .map(|(id, label)| SegmentedItem {
-                        id: id.into(),
-                        label: label.into(),
-                        elem_id: format!("library-kind-{id}").into(),
-                        width: None,
-                    })
-                    .collect(),
+                [
+                    ("all", "All"),
+                    ("movies", "Movies"),
+                    ("tv", "TV"),
+                    ("watchlist", "Watchlist"),
+                ]
+                .into_iter()
+                .map(|(id, label)| SegmentedItem {
+                    id: id.into(),
+                    label: label.into(),
+                    elem_id: format!("library-kind-{id}").into(),
+                    width: None,
+                })
+                .collect(),
                 "all",
                 cx,
             )
@@ -1000,6 +1005,7 @@ impl Session {
         library.feed.reset(library.accounts.len(), selected, offset);
         library.feed.filters = self.discovery.local_filters.clone();
         library.feed.kind = kind;
+        library.feed.watchlist = self.watchlist.clone();
         library.titles.clear();
         library.continuing.clear();
         library.selected = 0;

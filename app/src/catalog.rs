@@ -94,6 +94,7 @@ pub struct Catalog {
     pub nickname: Entity<HikTextInput>,
     jf_rename_id: Option<String>,
     jf_rename_input: Entity<HikTextInput>,
+    jf_credentials_open: bool,
     seerr_rename_idx: Option<usize>,
     seerr_rename_input: Entity<HikTextInput>,
     auth: Entity<HikSelect>,
@@ -219,6 +220,7 @@ impl Catalog {
                 HikTextInput::new("jf-rename-input", "Server nickname", "", "Nickname", cx)
                     .compact(true)
             }),
+            jf_credentials_open: false,
             seerr_rename_idx: None,
             seerr_rename_input: cx.new(|cx| {
                 HikTextInput::new(

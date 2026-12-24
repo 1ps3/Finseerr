@@ -15,6 +15,85 @@ impl Episodes {
     }
 }
 
+fn is_intro_chapter(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "intro"
+            | "opening"
+            | "opening credits"
+            | "opening theme"
+            | "title sequence"
+            | "theme"
+            | "theme song"
+            | "op"
+            | "recap"
+            | "previously on"
+    ) || lower.starts_with("intro ")
+        || lower.starts_with("opening ")
+        || lower.ends_with(" intro")
+        || lower.ends_with(" opening")
+}
+
+fn is_credits_chapter(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "credits"
+            | "end credits"
+            | "closing credits"
+            | "closing"
+            | "outro"
+            | "ending"
+            | "ed"
+            | "next episode"
+    ) || lower.starts_with("credits ")
+        || lower.starts_with("end credits")
+        || lower.starts_with("outro ")
+        || lower.ends_with(" credits")
+        || lower.ends_with(" outro")
+}
+
+/// Derive Intro / Credits skip segments from episode chapter names when the
+/// server has no Jellyfin MediaSegments plugin data.
+pub(super) fn segments_from_chapters(
+    chapters: &[(f64, String)],
+    duration: f64,
+) -> Vec<jellyfin::Segment> {
+    if chapters.is_empty() || !duration.is_finite() || duration <= 0. {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, (start, name)) in chapters.iter().enumerate() {
+        if !start.is_finite() || *start < 0. || *start >= duration {
+            continue;
+        }
+        let end = chapters
+            .get(idx + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(duration)
+            .min(duration);
+        let len = end - *start;
+        if len < 5. {
+            continue;
+        }
+        if is_intro_chapter(name) && *start <= duration * 0.45 && len <= 300. {
+            out.push(jellyfin::Segment {
+                credits: false,
+                start: *start,
+                end,
+            });
+        } else if is_credits_chapter(name) && *start >= duration * 0.55 {
+            out.push(jellyfin::Segment {
+                credits: true,
+                start: *start,
+                end,
+            });
+        }
+    }
+    out
+}
+
 fn following(server: &Server, current: &Movie) -> Option<Movie> {
     let series = current.series_id.as_deref()?;
     let number = current.season_number?;
@@ -56,6 +135,7 @@ impl Session {
             && self.tv.active_series_id() == movie.series_id.as_deref()
             && self.tv.active_account() == Some(server.id.as_str());
         self.watch.episodes.next = self.tv.next(&server.id, &movie.id);
+        self.watch.episodes.segments = segments_from_chapters(&movie.chapters, movie.duration);
         let source = server.clone();
         let item = movie.id.clone();
         let worker = cx.background_executor().clone();
@@ -64,7 +144,7 @@ impl Session {
                 .spawn(async move { source.segments(&item).unwrap_or_default() })
                 .await;
             let _ = weak.update(cx, |v, cx| {
-                if v.watch.screening_id == id {
+                if v.watch.screening_id == id && !segments.is_empty() {
                     v.watch.episodes.segments = segments;
                     cx.notify();
                 }
@@ -289,5 +369,24 @@ fn native_episode_resume_segments_and_next() {
             s.error
         );
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod chapter_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn chapter_names_infer_intro_and_credits_segments() {
+        let chapters = vec![
+            (0., "Cold Open".into()),
+            (95., "Opening Credits".into()),
+            (170., "Act I".into()),
+            (2450., "End Credits".into()),
+        ];
+        let segs = segments_from_chapters(&chapters, 2580.);
+        assert_eq!(segs.len(), 2);
+        assert!(!segs[0].credits && segs[0].start == 95. && segs[0].end == 170.);
+        assert!(segs[1].credits && segs[1].start == 2450. && segs[1].end == 2580.);
     }
 }

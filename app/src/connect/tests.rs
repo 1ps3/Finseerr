@@ -467,10 +467,23 @@ fn connect_stay_signed_in_restores_on_startup_and_forgets_cleanly(cx: &mut TestA
             });
         });
         settle(vcx);
+        vcx.update(|_, app| HikUiState::set_reduced_motion(app, true));
         let tab = vcx.debug_bounds("settings-cat-jellyfin").unwrap().center();
         vcx.simulate_click(tab, Default::default());
         settle(vcx);
         assert!(vcx.debug_bounds("jf-stay-signed-in").is_some());
+        assert!(vcx.debug_bounds("forget-jellyfin-saved").is_none());
+        assert!(vcx.debug_bounds("forget-jellyfin-address").is_none());
+        let body = vcx.debug_bounds("settings-body").unwrap().center();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: body,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+            ..Default::default()
+        });
+        settle(vcx);
+        let disclosure = vcx.debug_bounds("jf-saved-credentials").unwrap().center();
+        vcx.simulate_click(disclosure, Default::default());
+        settle(vcx);
         assert!(vcx.debug_bounds("forget-jellyfin-saved").is_some());
         assert!(vcx.debug_bounds("forget-jellyfin-address").is_some());
 

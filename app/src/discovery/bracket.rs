@@ -4,6 +4,33 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 const UNDO_CAP: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShowdownScope {
+    All,
+    Library,
+    Watchlist,
+}
+
+pub(super) fn pool_for_scope(
+    rows: &[Shelf],
+    filters: &Filters,
+    scope: ShowdownScope,
+    watchlist: &crate::watchlist::Watchlist,
+) -> Vec<Position> {
+    let mut choices = pool(rows, filters, scope == ShowdownScope::Library);
+    if scope == ShowdownScope::Watchlist {
+        choices.retain(|&(i, j)| {
+            let entry = &rows[i].entries[j];
+            watchlist.contains_tmdb(entry.item.credit.tmdb, false)
+                || entry
+                    .owned
+                    .as_ref()
+                    .is_some_and(|(_, movie)| watchlist.contains_movie(movie))
+        });
+    }
+    choices
+}
+
 pub(super) fn pool(rows: &[Shelf], filters: &Filters, playable_only: bool) -> Vec<Position> {
     let mut seen: HashMap<super::Key, (usize, bool)> = HashMap::new();
     let mut choices = Vec::new();
@@ -462,5 +489,47 @@ mod tests {
         assert!(capped.winner().is_none());
         capped.undo();
         assert_eq!(capped.remaining(), UNDO_CAP);
+    }
+
+    #[test]
+    fn watchlist_scope_filters_showdown_pool() {
+        let shelf = super::super::Shelf {
+            name: "Trending".into(),
+            entries: vec![
+                entry(101, false, Some(7.5), vec![], None, true, None),
+                entry(
+                    202,
+                    false,
+                    Some(8.0),
+                    vec![],
+                    Some(owned_movie(202, false)),
+                    true,
+                    None,
+                ),
+                entry(303, false, Some(7.8), vec![], None, true, None),
+            ],
+            ..Default::default()
+        };
+        let mut wl = crate::watchlist::Watchlist::open(None);
+        wl.toggle(crate::watchlist::WatchlistEntry::from_tmdb(
+            101,
+            false,
+            "Title 101".into(),
+        ));
+        wl.toggle(crate::watchlist::WatchlistEntry::from_tmdb(
+            303,
+            false,
+            "Title 303".into(),
+        ));
+        let rows = [shelf];
+        let filters = Filters::default();
+        assert_eq!(
+            pool_for_scope(&rows, &filters, ShowdownScope::Watchlist, &wl),
+            vec![(0, 0), (0, 2)]
+        );
+        assert_eq!(
+            pool_for_scope(&rows, &filters, ShowdownScope::Library, &wl),
+            vec![(0, 1)]
+        );
     }
 }

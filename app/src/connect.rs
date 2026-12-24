@@ -1392,26 +1392,34 @@ impl Session {
     ) -> impl IntoElement + use<> {
         let compact = self.shell.is_compact();
         let wide = window.viewport_size().width >= px(810.) && !compact;
+        let heading = if self.auth.restoring {
+            "Signing back in"
+        } else if self.form.pair.is_some() {
+            "Quick Connect"
+        } else if self.library.is_empty() {
+            "Sign in to Jellyfin"
+        } else {
+            "Add a Jellyfin server"
+        };
         let mut form = div()
             .max_w_full()
             .w(px(390.))
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(22.))
-                    .child(if self.auth.restoring {
-                        "Signing back in"
-                    } else if self.form.pair.is_some() {
-                        "Quick Connect"
-                    } else if self.library.is_empty() {
-                        "Sign in to Jellyfin"
+            .child(crate::tickets::box_office_marquee(
+                "BOX OFFICE",
+                heading,
+                Some(
+                    if self.library.is_empty() {
+                        "Connect your Jellyfin library to take your seat"
                     } else {
-                        "Add a Jellyfin server"
-                    }),
-            );
+                        "Add another Jellyfin auditorium to your session"
+                    }
+                    .into(),
+                ),
+                t,
+            ));
         let label = |text: &'static str, field: gpui::AnyElement| {
             div()
                 .w_full()

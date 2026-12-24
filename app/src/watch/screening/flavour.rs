@@ -1,6 +1,8 @@
 //! Cinema Mode theatre flavour: varied Ice Cream Break animations, opening
 //! perforated ticket rip, seat stub assignment, and 35mm reel changeover cue.
-use gpui::{Div, FontWeight, Hsla, div, prelude::*, px, relative, rgb, rgba, white};
+use gpui::{
+    Div, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, white,
+};
 use hik_gpui::motion::Curve;
 use std::f32::consts::TAU;
 
@@ -58,7 +60,7 @@ impl BreakTheme {
 /// Theatre auditorium & seat assigned for one Cinema Mode screening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SeatStub {
-    pub(super) screen: u8,
+    pub(crate) screen: u8,
     pub(super) row: char,
     pub(super) seat: u8,
     pub(super) golden: bool,
@@ -77,15 +79,15 @@ impl Default for SeatStub {
 
 impl SeatStub {
     pub(super) fn from_roll(sample: u128, golden: bool) -> Self {
+        let screen = crate::tickets::roll_cinema_number(sample);
         if golden {
             return Self {
-                screen: 1,
+                screen,
                 row: 'A',
                 seat: 1,
                 golden: true,
             };
         }
-        let screen = ((sample % 8) as u8) + 1;
         let row_idx = ((sample >> 8) % 10) as u8;
         let row = (b'C' + row_idx) as char;
         let seat = (((sample >> 16) % 20) as u8) + 3;
@@ -499,172 +501,167 @@ impl TicketRipState {
     }
 }
 
-/// Perforated cinema ticket tearing cleanly in half at the start of a Cinema Mode screening.
-pub(super) fn ticket_rip_overlay(
+/// Duration of a vintage cinema policy slide shown between pre-show trailers.
+pub(super) const LOBBY_SLIDE_DURATION: f32 = 3.0;
+pub(super) const LOBBY_SLIDE_REDUCED_DURATION: f32 = 1.6;
+
+const LOBBY_SLIDES: [(&str, &str); 6] = [
+    (
+        "Please Silence Your Phones",
+        "No spoilers in the lobby. Next preview begins shortly.",
+    ),
+    (
+        "Please Do Not Feed the Projectionist",
+        "Fresh reels are threaded by hand between features.",
+    ),
+    (
+        "Refreshments Available at Intermission",
+        "Ice cream and popcorn await during your mid-feature break.",
+    ),
+    (
+        "No Spoilers in the Lobby",
+        "Keep plot twists hushed until the house lights come back up.",
+    ),
+    (
+        "Exits Are Located on Both Sides",
+        "Please look around and locate the nearest snack bar.",
+    ),
+    (
+        "Sit Back, Relax & Enjoy the Show",
+        "Dimming the house lights for our next presentation.",
+    ),
+];
+
+pub(super) fn lobby_slide_duration(reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        LOBBY_SLIDE_REDUCED_DURATION
+    } else {
+        LOBBY_SLIDE_DURATION
+    }
+}
+
+/// Vintage framed pre-show policy slide shown briefly between Cinema Mode trailers.
+pub(super) fn lobby_slide_overlay(
+    index: usize,
     elapsed: f32,
-    title: &str,
-    seat: SeatStub,
+    golden: bool,
     reduced_motion: bool,
-) -> Option<Div> {
-    let st = TicketRipState::eval(elapsed, reduced_motion);
-    if st.done || st.card_opacity <= 0.005 {
+) -> Div {
+    let dur = lobby_slide_duration(reduced_motion);
+    let t = if elapsed.is_finite() {
+        elapsed.clamp(0., dur)
+    } else {
+        0.
+    };
+    let opacity = if reduced_motion {
+        1.
+    } else {
+        let fade_in = Curve::MaterialInOut.eval((t / 0.35).clamp(0., 1.));
+        let fade_out = 1. - Curve::MaterialInOut.eval(((t - (dur - 0.40)) / 0.40).clamp(0., 1.));
+        (fade_in * fade_out).clamp(0., 1.)
+    };
+    let (title, subtitle) = LOBBY_SLIDES[index % LOBBY_SLIDES.len()];
+    let accent = if golden { 0xffdf78 } else { 0xe7c78c };
+    let border = Hsla::from(rgb(accent)).opacity(0.45);
+    div()
+        .debug_selector(|| "cinema-lobby-slide".into())
+        .absolute()
+        .inset_0()
+        .bg(rgb(if golden { 0x160e03 } else { 0x0b0714 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(28.))
+        .child(
+            div()
+                .opacity(opacity)
+                .w_full()
+                .max_w(px(500.))
+                .rounded(px(14.))
+                .bg(rgba(0x100c18d9))
+                .border_1()
+                .border_color(border)
+                .p(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(accent)).opacity(0.26))
+                        .px(px(28.))
+                        .py(px(26.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(accent))
+                                .child(if golden {
+                                    "✦  FINSEERR GOLDEN CINEMA  ·  PRE-SHOW  ✦"
+                                } else {
+                                    "FINSEERR CINEMA  ·  PRE-SHOW"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .text_color(rgb(0xfff5dc))
+                                .text_center()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(0xc8baa0))
+                                .text_center()
+                                .child(subtitle),
+                        ),
+                ),
+        )
+}
+
+/// Warm auditorium wall-sconce lighting that dims down as the curtains part
+/// and gently warms back up during intermissions or pauses.
+pub(super) fn house_lights_overlay(intensity: f32, golden: bool) -> Option<Div> {
+    if !intensity.is_finite() || intensity <= 0.01 {
         return None;
     }
-    let (paper_bg, border_col, accent_col, ink_primary, ink_muted) = if seat.golden {
-        (
-            rgba(0x241907eb),
-            Hsla::from(rgb(0xf5c84c)).opacity(0.68),
-            rgb(0xffe082),
-            white(),
-            Hsla::from(rgb(0xfde68a)).opacity(0.82),
-        )
-    } else {
-        (
-            rgba(0x161224e6),
-            Hsla::from(rgb(0xa78bfa)).opacity(0.45),
-            rgb(0xf6c453),
-            white(),
-            white().opacity(0.68),
-        )
-    };
-    let headline = if seat.golden {
-        "✦  GOLDEN ADMIT ONE"
-    } else {
-        "ADMIT ONE  ·  FINSEERR CINEMA"
-    };
-    let display_title = if title.is_empty() {
-        "Feature Presentation"
-    } else {
-        title
-    };
-    let slide_y = if reduced_motion {
-        0.
-    } else {
-        (1. - st.card_opacity) * 14.
-    };
-
-    // Left main ticket body.
-    let main_half = div()
-        .w(px(244.))
-        .h(px(94.))
-        .px(px(16.))
-        .py(px(12.))
-        .rounded_l(px(12.))
-        .rounded_r(px(3.))
-        .bg(paper_bg)
-        .border_1()
-        .border_color(border_col)
-        .flex()
-        .flex_col()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent_col)
-                .child(headline),
-        )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_size(px(14.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ink_primary)
-                .child(display_title.to_owned()),
-        )
-        .child(
-            div()
-                .font_family("Geist Mono")
-                .text_size(px(10.))
-                .text_color(ink_muted)
-                .child(seat.label()),
-        );
-
-    // Perforation seam (glows softly while the tear zips down it).
-    let seam_glow = if st.rip_progress > 0.02 && st.rip_progress < 0.96 {
-        (st.rip_progress * std::f32::consts::PI).sin()
-    } else {
-        0.
-    };
-    let mut perf = div()
-        .w(px(6.))
-        .h(px(94.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_between()
-        .py(px(8.));
-    for dot in 0..8usize {
-        let dot_pos = dot as f32 / 7.;
-        let torn = st.rip_progress > dot_pos;
-        perf = perf.child(div().w(px(2.)).h(px(5.)).rounded_full().bg(if torn {
-            Hsla::from(rgb(0xffe082)).opacity(0.95 * seam_glow)
-        } else {
-            white().opacity(0.28)
-        }));
-    }
-
-    // Right tear-away stub.
-    let stub = div()
-        .ml(px(st.stub_dx))
-        .mt(px(st.stub_dy))
-        .opacity(st.stub_opacity)
-        .w(px(78.))
-        .h(px(94.))
-        .px(px(10.))
-        .py(px(12.))
-        .rounded_r(px(12.))
-        .rounded_l(px(3.))
-        .bg(paper_bg)
-        .border_1()
-        .border_color(border_col)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .font_family("Geist Mono")
-                .text_size(px(9.))
-                .text_color(ink_muted)
-                .child("STUB"),
-        )
-        .child(
-            div()
-                .font_family("Geist Mono")
-                .text_size(px(16.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(accent_col)
-                .child(format!("{}{}", seat.row, seat.seat)),
-        )
-        .child(
-            div()
-                .font_family("Geist Mono")
-                .text_size(px(9.))
-                .text_color(ink_muted)
-                .child(if seat.golden { "GOLD" } else { "TONIGHT" }),
-        );
-
+    let level = intensity.clamp(0., 1.);
+    let sconce = Hsla::from(rgb(if golden { 0xffd56b } else { 0xffb152 }));
+    let edge = sconce.opacity(0.22 * level);
+    let clear = sconce.opacity(0.);
     Some(
         div()
-            .debug_selector(|| "cinema-ticket-rip".into())
+            .debug_selector(|| "cinema-house-lights".into())
             .absolute()
-            .bottom(px(56.))
-            .left_0()
-            .right_0()
-            .mt(px(slide_y))
-            .opacity(st.card_opacity)
-            .flex()
-            .items_center()
-            .justify_center()
+            .inset_0()
             .child(
                 div()
-                    .flex()
-                    .items_start()
-                    .child(main_half)
-                    .child(perf)
-                    .child(stub),
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(110.))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(edge, 0.),
+                        linear_color_stop(clear, 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(110.))
+                    .bg(linear_gradient(
+                        270.,
+                        linear_color_stop(edge, 0.),
+                        linear_color_stop(clear, 1.),
+                    )),
             ),
     )
 }
@@ -743,8 +740,6 @@ mod tests {
         assert!(mid.rip_progress > 0.3 && mid.stub_dx > 5. && mid.stub_dy > 1.);
         let end = TicketRipState::eval(TICKET_RIP_DURATION + 0.1, false);
         assert!(end.done && end.card_opacity == 0.);
-        assert!(ticket_rip_overlay(0.9, "Interstellar", seat, false).is_some());
-        assert!(ticket_rip_overlay(3.0, "Interstellar", seat, false).is_none());
     }
 
     #[test]
@@ -754,5 +749,20 @@ mod tests {
         assert!(reel_changeover_mark(0.7).is_none());
         assert!(reel_changeover_mark(0.3).is_some());
         assert!(reel_changeover_mark(-0.1).is_none());
+    }
+
+    #[test]
+    fn house_lights_and_lobby_slides_handle_bounds_cleanly() {
+        assert!(house_lights_overlay(0.0, false).is_none());
+        assert!(house_lights_overlay(-0.2, true).is_none());
+        assert!(house_lights_overlay(f32::NAN, false).is_none());
+        assert!(house_lights_overlay(0.6, false).is_some());
+        assert!(house_lights_overlay(1.0, true).is_some());
+
+        assert!(lobby_slide_duration(false) > lobby_slide_duration(true));
+        for i in 0..LOBBY_SLIDES.len() {
+            let _ = lobby_slide_overlay(i, 1.0, i % 2 == 0, false);
+            let _ = lobby_slide_overlay(i, 0.5, i % 2 == 1, true);
+        }
     }
 }

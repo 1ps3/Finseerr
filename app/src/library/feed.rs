@@ -13,6 +13,7 @@ pub(crate) enum LibraryKind {
     All,
     Movies,
     Tv,
+    Watchlist,
 }
 
 impl LibraryKind {
@@ -20,13 +21,14 @@ impl LibraryKind {
         match id {
             "movies" => Self::Movies,
             "tv" => Self::Tv,
+            "watchlist" => Self::Watchlist,
             _ => Self::All,
         }
     }
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::All => "all",
+            Self::All | Self::Watchlist => "all",
             Self::Movies => "movies",
             Self::Tv => "tv",
         }
@@ -34,7 +36,7 @@ impl LibraryKind {
 
     pub(crate) fn matches(self, movie: &Movie) -> bool {
         match self {
-            Self::All => !movie.is_episode(),
+            Self::All | Self::Watchlist => !movie.is_episode(),
             Self::Movies => !movie.is_series() && !movie.is_episode(),
             Self::Tv => movie.is_series(),
         }
@@ -45,6 +47,7 @@ impl LibraryKind {
             Self::All => "Loading library",
             Self::Movies => "Loading movies",
             Self::Tv => "Loading TV shows",
+            Self::Watchlist => "Loading watchlist",
         }
     }
 
@@ -53,6 +56,7 @@ impl LibraryKind {
             Self::All => "No titles found",
             Self::Movies => "No movies found",
             Self::Tv => "No TV shows found",
+            Self::Watchlist => "No saved watchlist titles in library",
         }
     }
 
@@ -61,6 +65,7 @@ impl LibraryKind {
             Self::All => "Loading more titles",
             Self::Movies => "Loading more movies",
             Self::Tv => "Loading more TV shows",
+            Self::Watchlist => "Scanning library for watchlist",
         }
     }
 }
@@ -167,6 +172,7 @@ pub(super) struct FeedState {
     pending: HashMap<usize, String>,
     pub(super) filters: crate::discovery::Filters,
     pub(super) kind: LibraryKind,
+    pub(super) watchlist: crate::watchlist::Watchlist,
     pub(super) cursors: Vec<ServerCursor>,
     /// Ordered title indices shown in the main Library grid (newest-first, append-only per generation).
     pub(super) grid: Vec<usize>,
@@ -263,6 +269,7 @@ impl FeedState {
         let before_filter = fresh_rows.len();
         fresh_rows.retain(|(_, movie)| {
             self.kind.matches(movie)
+                && (self.kind != LibraryKind::Watchlist || self.watchlist.contains_movie(movie))
                 && (!self.filters.active() || self.filters.matches_movie(movie))
         });
         let scanning =

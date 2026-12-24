@@ -26,7 +26,34 @@ fn release_dates_have_a_compact_year_fallback() {
     assert_eq!(release_date(""), "");
 }
 
+const MOVIE_TAG_ICON: &[u8] = include_bytes!("../../../artwork/phosphor/film-strip.svg");
+const TV_TAG_ICON: &[u8] = include_bytes!("../../../artwork/phosphor/television-simple.svg");
+const ACTOR_TAG_ICON: &[u8] = include_bytes!("../../../artwork/phosphor/user.svg");
+
 pub(crate) fn media_tag(tag: &'static str) -> Div {
+    let icon = match tag {
+        "MOVIE" => Some(MOVIE_TAG_ICON),
+        "TV" => Some(TV_TAG_ICON),
+        "ACTOR" => Some(ACTOR_TAG_ICON),
+        _ => None,
+    };
+    if let Some(svg_bytes) = icon {
+        return div()
+            .size(px(24.))
+            .rounded(px(6.))
+            .bg(gpui::black().opacity(0.76))
+            .border_1()
+            .border_color(gpui::white().opacity(0.16))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                gpui::svg()
+                    .data(svg_bytes)
+                    .size(px(14.))
+                    .text_color(gpui::white().opacity(0.94)),
+            );
+    }
     div()
         .rounded(px(6.))
         .px(px(6.))

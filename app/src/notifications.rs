@@ -42,22 +42,31 @@ struct History {
     initialized: bool,
 }
 impl History {
-    fn diff(&mut self, rows: Vec<(u64, u8)>) -> Vec<String> {
+    fn diff(&mut self, rows: Vec<(u64, u8)>) -> Vec<(String, ToastTone)> {
         let mut messages = vec![];
         for (id, status) in rows {
             let old = self.known.insert(id, status);
             if !self.initialized || old == Some(status) {
                 continue;
             }
-            let label = match status {
-                1 => "pending",
-                2 => "approved",
-                3 => "declined",
-                4 => "failed",
-                5 => "completed",
+            let (message, tone) = match status {
+                1 => (format!("Seerr request #{id} · pending"), ToastTone::Neutral),
+                2 => (
+                    format!("Box Office · Request #{id} approved"),
+                    ToastTone::Ok,
+                ),
+                3 => (
+                    format!("Seerr request #{id} · declined"),
+                    ToastTone::Neutral,
+                ),
+                4 => (format!("Seerr request #{id} · failed"), ToastTone::Neutral),
+                5 => (
+                    format!("Now Showing · Request #{id} is ready in your library"),
+                    ToastTone::Ok,
+                ),
                 _ => continue,
             };
-            messages.push(format!("Seerr request #{id} · {label}"));
+            messages.push((message, tone));
         }
         self.initialized = true;
         if self.known.len() > 250 {
@@ -101,10 +110,18 @@ impl Session {
                     }
                 }
                 if !notes.is_empty() {
-                    let message = if notes.len() == 1 {
+                    let (message, tone) = if notes.len() == 1 {
                         notes.remove(0)
                     } else {
-                        format!("{} Seerr requests updated", notes.len())
+                        let positive = notes.iter().any(|(_, t)| *t == ToastTone::Ok);
+                        (
+                            format!("Box Office · {} Seerr requests updated", notes.len()),
+                            if positive {
+                                ToastTone::Ok
+                            } else {
+                                ToastTone::Neutral
+                            },
+                        )
                     };
                     let _ = weak.update(cx, |v, cx| {
                         if v.quitting || generation != v.alerts.generation {
@@ -114,13 +131,7 @@ impl Session {
                             return;
                         }
                         v.alerts.host.update(cx, |h, cx| {
-                            h.push_with_options(
-                                Some("requests".into()),
-                                message,
-                                ToastTone::Neutral,
-                                6000,
-                                cx,
-                            )
+                            h.push_with_options(Some("requests".into()), message, tone, 6000, cx)
                         });
                     });
                 }
@@ -140,9 +151,18 @@ mod tests {
         assert_eq!(rows, vec![(5, 1)]);
         let mut h = History::default();
         assert!(h.diff(rows).is_empty());
-        assert_eq!(h.diff(vec![(5, 2)]), ["Seerr request #5 · approved"]);
+        assert_eq!(
+            h.diff(vec![(5, 2)]),
+            [("Box Office · Request #5 approved".into(), ToastTone::Ok)]
+        );
         assert!(h.diff(vec![(5, 2)]).is_empty());
-        assert_eq!(h.diff(vec![(5, 5)]), ["Seerr request #5 · completed"]);
+        assert_eq!(
+            h.diff(vec![(5, 5)]),
+            [(
+                "Now Showing · Request #5 is ready in your library".into(),
+                ToastTone::Ok
+            )]
+        );
         assert!(requests(&json!({}), 4).is_none());
     }
 }

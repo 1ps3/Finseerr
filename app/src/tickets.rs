@@ -12,6 +12,54 @@ use std::{
 };
 mod plate;
 mod ui;
+pub(crate) use ui::{box_office_marquee, rip_overlay};
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Roll a random theatre auditorium / cinema number in `1..=12`.
+pub(crate) const fn roll_cinema_number(sample: u128) -> u8 {
+    ((sample % 12) as u8) + 1
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StampKind {
+    Halloween,
+    Holiday,
+    NewYear,
+    Valentine,
+    LateShow,
+    Matinee,
+    Rewatch,
+    Marathon,
+}
+
+impl StampKind {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Halloween => "HALLOWEEN",
+            Self::Holiday => "HOLIDAY",
+            Self::NewYear => "NEW YEAR",
+            Self::Valentine => "VALENTINE",
+            Self::LateShow => "LATE SHOW",
+            Self::Matinee => "MATINEE",
+            Self::Rewatch => "REWATCH",
+            Self::Marathon => "MARATHON",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TicketStamp {
+    pub(super) kind: StampKind,
+    pub(super) label: &'static str,
+    pub(super) color: u32,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Ticket {
@@ -20,10 +68,167 @@ struct Ticket {
     title: String,
     quality: String,
     cinema: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    golden: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    cinema_number: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    stamp_seed: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    rating: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
     date: String,
     time: String,
     serial: usize,
     screening: usize,
+}
+
+impl Ticket {
+    /// Auditorium / cinema number printed on the stub (`1..=12`).
+    /// Legacy tickets without a persisted number derive a stable varied value.
+    fn display_cinema_number(&self) -> u8 {
+        if self.cinema_number > 0 {
+            return self.cinema_number;
+        }
+        let mut h = (self.serial as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for b in self.key.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h ^= h >> 30;
+        ((h % 12) as u8) + 1
+    }
+
+    /// Permanent seed controlling this ticket's stamp position, tilt, and ink fade.
+    pub(super) fn effective_stamp_seed(&self) -> u64 {
+        if self.stamp_seed != 0 {
+            return self.stamp_seed;
+        }
+        let mut h =
+            (self.serial as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03;
+        for b in self.key.bytes().chain(self.date.bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h ^= h >> 27;
+        h.max(1)
+    }
+
+    /// Group heading like `"December 2026"` parsed from `self.date` (`"24 DEC 2026"`).
+    pub(super) fn month_year(&self) -> String {
+        let mut parts = self.date.split_whitespace();
+        let _day = parts.next();
+        let Some(mon) = parts.next() else {
+            return "Other Screenings".into();
+        };
+        let Some(year) = parts.next() else {
+            return "Other Screenings".into();
+        };
+        let full = match mon.to_ascii_uppercase().as_str() {
+            "JAN" => "January",
+            "FEB" => "February",
+            "MAR" => "March",
+            "APR" => "April",
+            "MAY" => "May",
+            "JUN" => "June",
+            "JUL" => "July",
+            "AUG" => "August",
+            "SEP" => "September",
+            "OCT" => "October",
+            "NOV" => "November",
+            "DEC" => "December",
+            _ => return "Other Screenings".into(),
+        };
+        format!("{full} {year}")
+    }
+
+    /// Seasonal holiday edition stamp based on the date the ticket was earned:
+    /// Halloween (all Oct), Holiday (all Dec), New Year (2 weeks: Jan 1–14),
+    /// and Valentine (Valentine's week: Feb 8–14).
+    pub(super) fn holiday_stamp(&self) -> Option<TicketStamp> {
+        let mut parts = self.date.split_whitespace();
+        let day: u8 = parts.next()?.parse().ok()?;
+        let mon = parts.next()?;
+        match mon.to_ascii_uppercase().as_str() {
+            "OCT" => Some(TicketStamp {
+                kind: StampKind::Halloween,
+                label: StampKind::Halloween.label(),
+                color: 0xff8a3d,
+            }),
+            "DEC" => Some(TicketStamp {
+                kind: StampKind::Holiday,
+                label: StampKind::Holiday.label(),
+                color: 0x8ecaff,
+            }),
+            "JAN" if (1..=14).contains(&day) => Some(TicketStamp {
+                kind: StampKind::NewYear,
+                label: StampKind::NewYear.label(),
+                color: 0xffe082,
+            }),
+            "FEB" if (8..=14).contains(&day) => Some(TicketStamp {
+                kind: StampKind::Valentine,
+                label: StampKind::Valentine.label(),
+                color: 0xf472b6,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Time-of-day screening stamp parsed from `self.time` (e.g. `"11:30 PM"`, `"1:15 PM"`).
+    pub(super) fn time_stamp(&self) -> Option<TicketStamp> {
+        let mut parts = self.time.split_whitespace();
+        let hm = parts.next()?;
+        let period = parts.next()?.to_ascii_uppercase();
+        let hour12: u8 = hm.split(':').next()?.parse().ok()?;
+        if !(1..=12).contains(&hour12) {
+            return None;
+        }
+        let hour24 = match period.as_str() {
+            "AM" => hour12 % 12,
+            "PM" => (hour12 % 12) + 12,
+            _ => return None,
+        };
+        if !(4..23).contains(&hour24) {
+            Some(TicketStamp {
+                kind: StampKind::LateShow,
+                label: StampKind::LateShow.label(),
+                color: 0xa5b4fc,
+            })
+        } else if (6..14).contains(&hour24) {
+            Some(TicketStamp {
+                kind: StampKind::Matinee,
+                label: StampKind::Matinee.label(),
+                color: 0xfbbf24,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// All earned vintage rubber stamps for this stub in display priority order.
+    pub(super) fn stamps(&self, same_day_count: usize) -> Vec<TicketStamp> {
+        let mut out = Vec::new();
+        if let Some(h) = self.holiday_stamp() {
+            out.push(h);
+        }
+        if same_day_count >= 2 {
+            out.push(TicketStamp {
+                kind: StampKind::Marathon,
+                label: StampKind::Marathon.label(),
+                color: 0xfb7185,
+            });
+        }
+        if self.screening >= 2 {
+            out.push(TicketStamp {
+                kind: StampKind::Rewatch,
+                label: StampKind::Rewatch.label(),
+                color: 0x5eead4,
+            });
+        }
+        if let Some(t) = self.time_stamp() {
+            out.push(t);
+        }
+        out
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -37,6 +242,12 @@ struct Coverage {
     account: String,
     key: String,
     cinema: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    golden: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    cinema_number: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    stamp_seed: u64,
     // Integer milliseconds, sorted and disjoint. Never count a replayed
     // portion twice or count time spent waiting in the player.
     ranges: Vec<(u64, u64)>,
@@ -81,9 +292,19 @@ struct Screening {
     title: String,
     quality: String,
     art: Option<artwork::Artwork>,
+    art_revision: u64,
+    started_stamp: (String, String),
     previous: Option<(Instant, u64)>,
     checkpoint: Instant,
     dirty: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct RipPreview {
+    ticket: Ticket,
+    art: Option<artwork::Artwork>,
+    art_revision: u64,
+    sparkle_epoch: Instant,
 }
 
 impl Screening {
@@ -125,7 +346,31 @@ pub(super) enum TicketFilter {
     #[default]
     All,
     Cinema,
+    Golden,
     Standard,
+}
+
+struct InspectState {
+    serial: usize,
+    flipped: bool,
+    same_day_count: usize,
+    note_input: Entity<HikTextInput>,
+    flip_focus: FocusHandle,
+    close_focus: FocusHandle,
+    star_focus: [FocusHandle; 5],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PlateKey {
+    pub(super) serial: usize,
+    pub(super) torn: bool,
+    pub(super) stamps_mask: u8,
+}
+
+#[derive(Default)]
+pub(super) struct PlateCache {
+    pub(super) images: std::collections::HashMap<PlateKey, Arc<gpui::RenderImage>>,
+    pub(super) in_flight: std::collections::HashSet<PlateKey>,
 }
 
 pub(crate) struct Book {
@@ -140,6 +385,12 @@ pub(crate) struct Book {
     edition_control: Option<Entity<HikSegmentedControl>>,
     search_control: Option<Entity<HikSearch>>,
     canvas_width: f32,
+    sparkle_epoch: Instant,
+    inspect: Option<InspectState>,
+    plates: Rc<std::cell::RefCell<PlateCache>>,
+    hovered_serial: Option<usize>,
+    hover_t: std::collections::HashMap<usize, f32>,
+    hover_last: Instant,
 }
 
 fn profile() -> Option<PathBuf> {
@@ -224,6 +475,12 @@ impl Book {
             edition_control: None,
             search_control: None,
             canvas_width: 820.,
+            sparkle_epoch: Instant::now(),
+            inspect: None,
+            plates: Rc::default(),
+            hovered_serial: None,
+            hover_t: Default::default(),
+            hover_last: Instant::now(),
         }
     }
     pub(crate) fn init_controls(&mut self, window: &mut Window, cx: &mut Context<Session>) {
@@ -234,6 +491,7 @@ impl Book {
                 [
                     ("all", "All"),
                     ("cinema", "Cinema Edition"),
+                    ("golden", "Golden"),
                     ("standard", "Standard"),
                 ]
                 .into_iter()
@@ -252,6 +510,7 @@ impl Book {
         cx.subscribe(&edition, |v, _, e: &SegmentedChanged, cx| {
             v.tickets.filter = match e.id.as_ref() {
                 "cinema" => TicketFilter::Cinema,
+                "golden" => TicketFilter::Golden,
                 "standard" => TicketFilter::Standard,
                 _ => TicketFilter::All,
             };
@@ -316,20 +575,116 @@ impl Book {
         progress.key = movie.key.clone();
         if movie.resume <= 0. || progress.ranges.is_empty() {
             progress.cinema = cinema;
+            progress.golden = false;
+            let roll = uuid::Uuid::new_v4().as_u128();
+            progress.cinema_number = roll_cinema_number(roll);
+            progress.stamp_seed = ((roll >> 64) as u64).max(1);
+        } else {
+            if progress.cinema_number == 0 {
+                progress.cinema_number = roll_cinema_number(uuid::Uuid::new_v4().as_u128());
+            }
+            if progress.stamp_seed == 0 {
+                progress.stamp_seed = ((uuid::Uuid::new_v4().as_u128() >> 64) as u64).max(1);
+            }
         }
+        let has_art = art.is_some();
         self.active = Some(Screening {
             progress,
             title: movie.title.clone(),
             quality: short_quality(&quality),
             art,
+            art_revision: u64::from(has_art),
+            started_stamp: local_stamp(),
             previous: None,
             checkpoint: Instant::now(),
             dirty: false,
         });
     }
+    pub(crate) fn rip_preview(
+        &self,
+        fallback_title: &str,
+        cinema_number: u8,
+        golden: bool,
+    ) -> RipPreview {
+        let serial = self.ledger.issued.len() + 1;
+        if let Some(s) = &self.active {
+            let screening = 1 + self
+                .ledger
+                .issued
+                .iter()
+                .filter(|t| t.account == s.progress.account && t.key == s.progress.key)
+                .count();
+            let num = if s.progress.cinema_number > 0 {
+                s.progress.cinema_number
+            } else {
+                cinema_number
+            };
+            return RipPreview {
+                ticket: Ticket {
+                    account: s.progress.account.clone(),
+                    key: s.progress.key.clone(),
+                    title: s.title.clone(),
+                    quality: s.quality.clone(),
+                    cinema: true,
+                    golden: s.progress.golden || golden,
+                    cinema_number: num,
+                    stamp_seed: s.progress.stamp_seed,
+                    rating: 0,
+                    note: String::new(),
+                    date: s.started_stamp.0.clone(),
+                    time: s.started_stamp.1.clone(),
+                    serial,
+                    screening,
+                },
+                art: s.art.clone(),
+                art_revision: s.art_revision,
+                sparkle_epoch: self.sparkle_epoch,
+            };
+        }
+        let (date, time) = local_stamp();
+        let title = if fallback_title.trim().is_empty() {
+            "Feature Presentation".to_owned()
+        } else {
+            fallback_title.to_owned()
+        };
+        RipPreview {
+            ticket: Ticket {
+                account: String::new(),
+                key: String::new(),
+                title,
+                quality: "Original".into(),
+                cinema: true,
+                golden,
+                cinema_number,
+                stamp_seed: 0,
+                rating: 0,
+                note: String::new(),
+                date,
+                time,
+                serial,
+                screening: 1,
+            },
+            art: None,
+            art_revision: 0,
+            sparkle_epoch: self.sparkle_epoch,
+        }
+    }
+    pub(crate) fn set_cinema_number(&mut self, number: u8) {
+        if number > 0
+            && let Some(s) = self.active.as_mut().filter(|s| !s.progress.awarded)
+        {
+            s.progress.cinema_number = number;
+        }
+    }
+    pub(crate) fn mark_golden(&mut self) {
+        if let Some(s) = self.active.as_mut().filter(|s| !s.progress.awarded) {
+            s.progress.golden = true;
+        }
+    }
     pub(crate) fn supply_poster(&mut self, art: artwork::Artwork) {
         if let Some(s) = self.active.as_mut().filter(|s| !s.progress.awarded) {
             s.art = Some(art);
+            s.art_revision = s.art_revision.wrapping_add(1);
         }
     }
     pub(crate) fn sample(&mut self, position: f64, duration: f64, paused: bool) -> bool {
@@ -349,11 +704,26 @@ impl Book {
                 .iter()
                 .filter(|t| t.account == s.progress.account && t.key == s.progress.key)
                 .count();
+            let cinema_number = if s.progress.cinema_number > 0 {
+                s.progress.cinema_number
+            } else {
+                roll_cinema_number(uuid::Uuid::new_v4().as_u128())
+            };
+            let stamp_seed = if s.progress.stamp_seed != 0 {
+                s.progress.stamp_seed
+            } else {
+                ((uuid::Uuid::new_v4().as_u128() >> 64) as u64).max(1)
+            };
             let ticket = Ticket {
                 account: s.progress.account.clone(),
                 key: s.progress.key.clone(),
                 title: s.title.clone(),
                 cinema: s.progress.cinema,
+                golden: s.progress.golden,
+                cinema_number,
+                stamp_seed,
+                rating: 0,
+                note: String::new(),
                 serial: self.ledger.issued.len() + 1,
                 screening,
                 quality: s.quality.clone(),
@@ -370,6 +740,65 @@ impl Book {
             self.save(artwork);
         }
         awarded
+    }
+
+    pub(super) fn set_annotation(
+        &mut self,
+        serial: usize,
+        rating: Option<u8>,
+        note: Option<String>,
+    ) {
+        let Some(ticket) = self.ledger.issued.iter_mut().find(|t| t.serial == serial) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(r) = rating {
+            let clamped = r.min(5);
+            if ticket.rating != clamped {
+                ticket.rating = clamped;
+                changed = true;
+            }
+        }
+        if let Some(n) = note {
+            let clean: String = n
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(140)
+                .collect();
+            if ticket.note != clean {
+                ticket.note = clean;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_ledger_only();
+        }
+    }
+
+    fn persist_ledger_only(&mut self) {
+        let Some(dir) = self.dir.clone() else {
+            return;
+        };
+        let ledger = self.ledger.clone();
+        let prior = self.writer.take();
+        let failed = self.failed.clone();
+        let job = thread::Builder::new()
+            .name("ticket-note-save".into())
+            .spawn(move || {
+                if let Some(old) = prior
+                    && old.join().is_err()
+                {
+                    failed.store(true, Ordering::Release);
+                }
+                if save_ledger(&dir, &ledger).is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+            });
+        match job {
+            Ok(handle) => self.writer = Some(handle),
+            Err(_) => self.failed.store(true, Ordering::Release),
+        }
     }
 
     pub(crate) fn finish_writes(&mut self) -> Option<JoinHandle<()>> {

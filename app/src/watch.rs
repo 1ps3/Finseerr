@@ -664,7 +664,8 @@ impl Session {
         self.watch.identity = Some((server.id.clone(), movie.id.clone()));
         let preview_server = server.clone();
         let preview_item = movie.id.clone();
-        if movie.is_episode() {
+        let is_episode = movie.is_episode();
+        if is_episode {
             self.start_episode(&server, &movie, from_series, cx);
         } else {
             self.tickets
@@ -679,6 +680,13 @@ impl Session {
             crate::platform::toggle_fullscreen(w);
         }
         self.prepare_screening(server, movie, art, options, cinema, cx);
+        if !is_episode && cinema {
+            self.tickets
+                .set_cinema_number(self.watch.screening.cinema_number());
+            if self.watch.screening.golden_curtains {
+                self.tickets.mark_golden();
+            }
+        }
         let watch = &mut self.watch;
         let engine = if cinema {
             Player::prepared(

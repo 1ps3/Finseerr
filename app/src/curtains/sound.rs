@@ -63,6 +63,32 @@ impl Sound {
         Some(Self { stop, worker })
     }
 
+    /// Play the perforated ticket tear cue aligned to the visual ticket-rip
+    /// animation when a Cinema Mode screening begins.
+    pub(crate) fn play_ticket_rip(reduced_motion: bool, volume: f64) -> Option<Self> {
+        if !volume.is_finite() || volume <= 0. {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let worker = thread::Builder::new()
+            .name("finseerr-ticket-rip".into())
+            .spawn(move || {
+                let samples = ticket_rip_samples(reduced_motion);
+                if samples.is_empty() || cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let cue = wav_url(&samples, volume);
+                if !cancelled.load(Ordering::Acquire) {
+                    let _ = crate::player::play_intro(&cue, &cancelled);
+                }
+            })
+            .ok()?
+            .thread()
+            .clone();
+        Some(Self { stop, worker })
+    }
+
     /// Play one subtle random audience sound (bags, cough, throat clear, or hush —
     /// never the ticket tear or projector) in the background while a movie plays.
     pub(crate) fn play_audience_cue(volume: f64) -> Option<Self> {
@@ -207,6 +233,16 @@ fn decode_ima(data: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Render the standalone perforated ticket tear cue aligned to the opening
+/// visual ticket-rip overlay (`0.55 s` normal, `0.45 s` reduced motion).
+fn ticket_rip_samples(reduced_motion: bool) -> Vec<Stereo> {
+    let rip_start = if reduced_motion { 0.42 } else { 0.52 };
+    let total_frames = (RATE * 14) / 10;
+    let mut out = vec![[0.; 2]; total_frames];
+    mix_foley_clip(&mut out, CLIP_TICKET_RIP, rip_start, 0.14, 0.06, 0.70, 0.15);
+    out
+}
+
 /// Render one standalone subtle mid-movie theatre audience cue (2.6 s stereo).
 /// Never includes the opening ticket tear or 16mm projector.
 fn audience_cue_samples(seed_init: u32) -> Vec<Stereo> {
@@ -285,81 +321,185 @@ fn mix_foley_clip(
     }
 }
 
-/// Mix the opening ticket tear, 1 or 2 subtle randomized CC0 audience cues
-/// before the orchestral swell, and an optional 16mm booth projector click/whir
-/// right after FinSeerr's swell that fades smoothly into the movie's audio.
-fn add_cinema_foley(out: &mut [Stereo], seed_init: u32) {
+#[cfg(test)]
+#[cfg(test)]
+const PROJECTOR_DURATION_SECS: f32 = 2.80;
+
+#[derive(Clone, Copy)]
+struct FoleyCue {
+    clip: &'static [u8],
+    start_secs: f32,
+    gain: f32,
+    pan: f32,
+    air_alpha: f32,
+    tail_fade_secs: f32,
+}
+
+struct FoleyPlan {
+    audience: Vec<FoleyCue>,
+    shush: Option<FoleyCue>,
+    projector: Option<FoleyCue>,
+}
+
+/// Plan the randomized CC0 foley for the 8-second curtain reveal (never
+/// includes the ticket tear, which plays separately when the ticket rips).
+///
+/// - When the 16mm projector rolls (~28%), it starts early enough (~4.92–5.12 s)
+///   for the full 2.80 s clip (click + reel whir) to play and fade cleanly into
+///   the opening of the movie at 8.0 s, and pre-projector audience ambience is
+///   scaled back (0 or 1 brief early cue, no shush) to leave room for it.
+/// - Otherwise, 1 or 2 distinct random audience noises play before the curtains
+///   pull (opposite stereo sides when 2), followed by a shush at a 45% chance
+///   from the opposite side of the preceding noise.
+fn plan_opening_foley(seed_init: u32) -> FoleyPlan {
+    const NOISES: [(&[u8], f32, f32); 4] = [
+        (CLIP_POPCORN_BAG, 0.155, 0.58),
+        (CLIP_PLASTIC_BAG, 0.145, 0.58),
+        (CLIP_THROAT_CLEAR, 0.135, 0.46),
+        (CLIP_COUGH, 0.135, 0.46),
+    ];
+
     let mut rng = seed_init.wrapping_mul(0x9e37_79b1) ^ 0x5f37_59df;
-
-    // Crisp perforated ticket tear near the start, matching the opening ticket rip.
-    let rip_start = 0.48 + rand01(&mut rng) * 0.12;
-    mix_foley_clip(out, CLIP_TICKET_RIP, rip_start, 0.12, 0.06, 0.68, 0.46);
-
-    // Choose just 1 (45%) or 2 (55%) understated audience moments before the swell.
-    let two_cues = rand01(&mut rng) >= 0.45;
     let first_pan =
         (0.28 + rand01(&mut rng) * 0.36) * if rand01(&mut rng) < 0.5 { -1. } else { 1. };
-    let other_pan = -first_pan * (0.75 + rand01(&mut rng) * 0.35);
-    let pick_shush = |r: &mut u32| -> &'static [u8] {
-        if rand01(r) < 0.52 {
-            CLIP_HUSH_HALL
-        } else {
-            CLIP_SHH_VOICE
+    let opposite_pan = |pan: f32, r: &mut u32| -pan * (0.75 + rand01(r) * 0.35);
+
+    if rand01(&mut rng) < 0.28 {
+        // Projector lands: leave room in the opening so the entire 2.80 s reel
+        // plays cleanly and fades into the feature start at 8.0 s.
+        let mut audience = Vec::with_capacity(1);
+        if rand01(&mut rng) < 0.55 {
+            let idx = (rand01(&mut rng) * NOISES.len() as f32).min(3.0) as usize;
+            let (clip, gain, air_alpha) = NOISES[idx];
+            audience.push(FoleyCue {
+                clip,
+                start_secs: 0.55 + rand01(&mut rng) * 0.95,
+                gain: gain * 0.85,
+                pan: first_pan,
+                air_alpha,
+                tail_fade_secs: 0.46,
+            });
         }
-    };
-
-    if two_cues {
-        // Natural cinema beat: one brief bag/cough/throat-clear, followed by a quiet shush.
-        let (clip1, gain1, air1) = match (rand01(&mut rng) * 4.0) as usize {
-            0 => (CLIP_POPCORN_BAG, 0.155, 0.58),
-            1 => (CLIP_PLASTIC_BAG, 0.145, 0.58),
-            2 => (CLIP_THROAT_CLEAR, 0.13, 0.46),
-            _ => (CLIP_COUGH, 0.13, 0.46),
+        let proj_start = 4.92 + rand01(&mut rng) * 0.20;
+        let proj_pan = -0.08 + rand01(&mut rng) * 0.16;
+        return FoleyPlan {
+            audience,
+            shush: None,
+            projector: Some(FoleyCue {
+                clip: CLIP_PROJECTOR,
+                start_secs: proj_start,
+                gain: 0.165,
+                pan: proj_pan,
+                air_alpha: 0.56,
+                tail_fade_secs: 0.45,
+            }),
         };
-        let t1 = 0.65 + rand01(&mut rng) * 0.65;
-        mix_foley_clip(out, clip1, t1, gain1, first_pan, air1, 0.46);
-
-        let shush = pick_shush(&mut rng);
-        let t2 = (t1 + 1.15 + rand01(&mut rng) * 0.65).min(3.15);
-        mix_foley_clip(out, shush, t2, 0.16, other_pan, 0.55, 0.46);
-    } else {
-        // Single understated theatre moment before the swell.
-        let (clip, gain, air, t0) = match (rand01(&mut rng) * 6.0) as usize {
-            0 => (CLIP_HUSH_HALL, 0.17, 0.55, 1.55 + rand01(&mut rng) * 1.10),
-            1 => (CLIP_SHH_VOICE, 0.16, 0.55, 1.65 + rand01(&mut rng) * 1.05),
-            2 => (
-                CLIP_POPCORN_BAG,
-                0.155,
-                0.58,
-                0.75 + rand01(&mut rng) * 0.85,
-            ),
-            3 => (
-                CLIP_PLASTIC_BAG,
-                0.145,
-                0.58,
-                0.75 + rand01(&mut rng) * 0.85,
-            ),
-            4 => (
-                CLIP_THROAT_CLEAR,
-                0.14,
-                0.46,
-                0.95 + rand01(&mut rng) * 0.95,
-            ),
-            _ => (CLIP_COUGH, 0.14, 0.46, 0.95 + rand01(&mut rng) * 0.95),
-        };
-        mix_foley_clip(out, clip, t0, gain, first_pan, air, 0.46);
     }
 
-    // Optional 16mm booth projector switch-on & reel whir AFTER the FinSeerr swell
-    // (~5.45s as the curtains part), fading gently into the movie's audio at 8.0s.
-    if rand01(&mut rng) < 0.28 {
-        let proj_start = 5.42 + rand01(&mut rng) * 0.24;
-        mix_foley_clip(out, CLIP_PROJECTOR, proj_start, 0.14, -0.06, 0.52, 0.95);
+    let two_noises = rand01(&mut rng) < 0.50;
+    let has_shush = rand01(&mut rng) < 0.45;
+    let idx1 = (rand01(&mut rng) * NOISES.len() as f32).min(3.0) as usize;
+    let (clip1, gain1, air1) = NOISES[idx1];
+
+    let mut audience = Vec::with_capacity(2);
+    let (last_t, last_pan) = if two_noises {
+        let t1 = 0.55 + rand01(&mut rng) * 0.70;
+        audience.push(FoleyCue {
+            clip: clip1,
+            start_secs: t1,
+            gain: gain1,
+            pan: first_pan,
+            air_alpha: air1,
+            tail_fade_secs: 0.46,
+        });
+
+        let idx2 = (idx1 + 1 + (rand01(&mut rng) * 3.0).min(2.0) as usize) % NOISES.len();
+        let (clip2, gain2, air2) = NOISES[idx2];
+        let pan2 = opposite_pan(first_pan, &mut rng);
+        let t2 = (t1 + 1.20 + rand01(&mut rng) * 0.65).min(3.10);
+        audience.push(FoleyCue {
+            clip: clip2,
+            start_secs: t2,
+            gain: gain2,
+            pan: pan2,
+            air_alpha: air2,
+            tail_fade_secs: 0.46,
+        });
+        (t2, pan2)
+    } else {
+        let t1 = if has_shush {
+            0.65 + rand01(&mut rng) * 1.15
+        } else {
+            0.75 + rand01(&mut rng) * 1.85
+        };
+        audience.push(FoleyCue {
+            clip: clip1,
+            start_secs: t1,
+            gain: gain1,
+            pan: first_pan,
+            air_alpha: air1,
+            tail_fade_secs: 0.46,
+        });
+        (t1, first_pan)
+    };
+
+    let shush = has_shush.then(|| {
+        let (clip, gain) = if rand01(&mut rng) < 0.52 {
+            (CLIP_HUSH_HALL, 0.165)
+        } else {
+            (CLIP_SHH_VOICE, 0.16)
+        };
+        let t_shush = if two_noises {
+            (last_t + 0.95 + rand01(&mut rng) * 0.55).min(4.45)
+        } else {
+            (last_t + 1.05 + rand01(&mut rng) * 0.70).min(3.80)
+        };
+        FoleyCue {
+            clip,
+            start_secs: t_shush,
+            gain,
+            pan: opposite_pan(last_pan, &mut rng),
+            air_alpha: 0.55,
+            tail_fade_secs: 0.46,
+        }
+    });
+
+    FoleyPlan {
+        audience,
+        shush,
+        projector: None,
     }
 }
 
-fn ambience_stem(out: &mut [Stereo], seed_init: u32, stop: &AtomicBool) -> Option<()> {
+/// Mix the planned CC0 cinema foley cues into the stereo auditorium buffer.
+fn add_cinema_foley(out: &mut [Stereo], plan: &FoleyPlan) {
+    for cue in plan
+        .audience
+        .iter()
+        .chain(plan.shush.iter())
+        .chain(plan.projector.iter())
+    {
+        mix_foley_clip(
+            out,
+            cue.clip,
+            cue.start_secs,
+            cue.gain,
+            cue.pan,
+            cue.air_alpha,
+            cue.tail_fade_secs,
+        );
+    }
+}
+
+fn ambience_stem(
+    out: &mut [Stereo],
+    seed_init: u32,
+    has_projector: bool,
+    stop: &AtomicBool,
+) -> Option<()> {
     let mut seed = seed_init ^ 0x33dc98e1;
+    let crowd_scale = if has_projector { 0.72 } else { 1.0 };
+    let cloth_scale = if has_projector { 0.60 } else { 1.0 };
     // Overlapping, wordless voices in the stalls. Break each voice into
     // irregular syllables and let the crowd settle as the logo lights up.
     for _ in 0..13 {
@@ -379,6 +519,7 @@ fn ambience_stem(out: &mut [Stereo], seed_init: u32, stop: &AtomicBool) -> Optio
                 let a = step * i as f32 * (1. - u * 0.03);
                 let voice = 0.38 * a.sin() + 0.44 * (vowel * a).sin() + 0.18 * (a * 7.).sin();
                 let sample = 0.009
+                    * crowd_scale
                     * voice
                     * smooth(u * 6.)
                     * smooth((1. - u) * 2.5)
@@ -395,8 +536,8 @@ fn ambience_stem(out: &mut [Stereo], seed_init: u32, stop: &AtomicBool) -> Optio
     let mut fast = [0.; 2];
     for (i, frame) in out.iter_mut().enumerate() {
         let t = i as f32 / RATE as f32;
-        let house = 0.031 * smooth((3.9 - t) / 2.);
-        let cloth = 0.15 * smooth((t - 5.94) / 0.56) * smooth((7.94 - t) / 1.10);
+        let house = 0.031 * crowd_scale * smooth((3.9 - t) / 2.);
+        let cloth = 0.15 * cloth_scale * smooth((t - 5.94) / 0.56) * smooth((7.94 - t) / 1.10);
         for c in 0..2 {
             let input = noise(&mut seed);
             slow[c] += 0.016 * (input - slow[c]);
@@ -416,12 +557,13 @@ fn mix_with_seed(music: bool, ambience: bool, seed: u32, stop: &AtomicBool) -> O
     if stop.load(Ordering::Acquire) {
         return None;
     }
+    let foley_plan = ambience.then(|| plan_opening_foley(seed));
     let mut out = vec![[0.; 2]; FRAMES];
     if music {
         music_stem(&mut out, stop)?;
     }
-    if ambience {
-        ambience_stem(&mut out, seed, stop)?;
+    if let Some(plan) = &foley_plan {
+        ambience_stem(&mut out, seed, plan.projector.is_some(), stop)?;
     }
     // Short, cross-fed reflections provide depth without a persistent mixer.
     for i in 0..out.len() {
@@ -438,8 +580,8 @@ fn mix_with_seed(music: bool, ambience: bool, seed: u32, stop: &AtomicBool) -> O
     }
     // Layer real CC0 foley AFTER the 59/91 ms reflection loop so crisp transients
     // sit cleanly in the plush theatre without metallic slapback echo.
-    if ambience {
-        add_cinema_foley(&mut out, seed);
+    if let Some(plan) = &foley_plan {
+        add_cinema_foley(&mut out, plan);
     }
     Some(out)
 }
@@ -547,6 +689,80 @@ mod tests {
             assert!(cue.iter().flatten().all(|v| v.is_finite() && v.abs() < 0.4));
             assert!(cue.last().unwrap().iter().all(|v| v.abs() < 1e-6));
         }
+        for reduced_motion in [false, true] {
+            let rip = ticket_rip_samples(reduced_motion);
+            assert!(rip.iter().flatten().any(|v| v.abs() > 0.005));
+            assert!(rip.iter().flatten().all(|v| v.is_finite() && v.abs() < 0.4));
+            assert!(rip.last().unwrap().iter().all(|v| v.abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn opening_foley_excludes_ticket_rip_fits_full_projector_and_balances_non_projector_cues() {
+        let mut projector_hits = 0usize;
+        let mut non_projector = 0usize;
+        let mut shush_hits = 0usize;
+        let mut one_noise_hits = 0usize;
+        let mut two_noise_hits = 0usize;
+        for seed in 1u32..=600 {
+            let plan = plan_opening_foley(seed);
+            for cue in plan
+                .audience
+                .iter()
+                .chain(plan.shush.iter())
+                .chain(plan.projector.iter())
+            {
+                assert!(
+                    !std::ptr::eq(cue.clip, CLIP_TICKET_RIP),
+                    "opening curtains foley must not include the ticket tear"
+                );
+            }
+            if let Some(proj) = plan.projector {
+                projector_hits += 1;
+                assert!(
+                    proj.start_secs + PROJECTOR_DURATION_SECS <= 8.0,
+                    "full 2.80 s projector clip must fit inside the 8 s opening (start={})",
+                    proj.start_secs
+                );
+                assert!(
+                    plan.audience.len() <= 1,
+                    "projector opening should reduce pre-projector audience cues"
+                );
+                assert!(plan.shush.is_none());
+            } else {
+                non_projector += 1;
+                assert!((1..=2).contains(&plan.audience.len()));
+                if plan.audience.len() == 1 {
+                    one_noise_hits += 1;
+                } else {
+                    two_noise_hits += 1;
+                    assert!(!std::ptr::eq(plan.audience[0].clip, plan.audience[1].clip));
+                    assert!(
+                        plan.audience[0].pan.signum() != plan.audience[1].pan.signum(),
+                        "two audience noises should sit on opposite sides"
+                    );
+                }
+                if let Some(shush) = plan.shush {
+                    shush_hits += 1;
+                    let last = plan.audience.last().unwrap();
+                    assert!(shush.start_secs > last.start_secs);
+                    assert!(
+                        shush.pan.signum() != last.pan.signum(),
+                        "shush should answer from the opposite stereo side"
+                    );
+                }
+            }
+        }
+        assert!(
+            (110..=230).contains(&projector_hits),
+            "projector={projector_hits}"
+        );
+        assert!(one_noise_hits > 100 && two_noise_hits > 100);
+        let shush_rate = shush_hits as f32 / non_projector as f32;
+        assert!(
+            (0.35..=0.55).contains(&shush_rate),
+            "expected ~45% shush rate, got {shush_rate:.2}"
+        );
     }
 
     #[test]

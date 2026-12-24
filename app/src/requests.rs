@@ -394,6 +394,7 @@ impl Session {
             .count();
 
         let toolbar = Page::row()
+            .min_h(px(36.))
             .justify_between()
             .child(req.filter_control.clone())
             .when(downloading_count > 0, |el| {
