@@ -263,7 +263,7 @@ impl AuthState {
 
 struct TokenChange {
     key: vault::VaultKey,
-    previous: Option<String>,
+    snapshot: vault::TokenSnapshot,
     label: String,
 }
 
@@ -278,14 +278,10 @@ impl TokenChange {
             return Ok(None);
         }
         let key = vault::VaultKey::new(server.server_id(), server.user_id()).map_err(|_| ())?;
-        let previous = if had_saved {
-            match vault.load_token(&key) {
-                Ok(token) => token,
-                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
-                Err(_) => return Err(()),
-            }
+        let snapshot = if had_saved {
+            vault.snapshot_token(&key, !save).map_err(|_| ())?
         } else {
-            None
+            vault::TokenSnapshot::default()
         };
         let label = if server.username().is_empty() {
             server.name.clone()
@@ -296,21 +292,19 @@ impl TokenChange {
             let encoded =
                 vault::encode_jellyfin_secret(&server.address(), server.token()).map_err(|_| ())?;
             vault.save_token(&key, &label, &encoded).map_err(|_| ())?;
-        } else {
-            vault.forget_token(&key).map_err(|_| ())?;
+        } else if vault.forget_token(&key).is_err() {
+            let _ = vault.restore_token_snapshot(&key, &label, &snapshot);
+            return Err(());
         }
         Ok(Some(Self {
             key,
-            previous,
+            snapshot,
             label,
         }))
     }
 
     fn rollback(self, vault: &dyn vault::Vault) -> std::io::Result<()> {
-        match self.previous {
-            Some(previous) => vault.save_token(&self.key, &self.label, &previous),
-            None => vault.delete_token(&self.key),
-        }
+        vault.restore_token_snapshot(&self.key, &self.label, &self.snapshot)
     }
 }
 
@@ -465,13 +459,15 @@ impl Session {
     }
 
     pub(super) fn connect(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.auth.restoring {
+        if self.busy || self.quitting || self.auth.restoring {
             return;
         }
         let stay_signed_in = self.form.stay_signed_in(cx);
-        if !quick
-            && self.needs_mac_storage_prompt(stay_signed_in)
-            && self.mac_storage_switch_blocked()
+        if (!quick || self.form.pair.is_some())
+            && (self.auth.has_mutation()
+                || self.waiting_for_migration_quit
+                || (self.needs_mac_storage_prompt(stay_signed_in)
+                    && self.mac_storage_switch_blocked()))
         {
             self.fail(
                 "Finishing account setup — try signing in again in a moment.",
@@ -691,11 +687,16 @@ impl Session {
         cx: &mut Context<Self>,
         work: impl FnOnce() -> Result<Option<Server>, String> + Send + 'static,
     ) {
-        if self.busy
-            || self.auth.restoring
-            || self.quitting
-            || self.auth.mutation.upgrade().is_some()
-        {
+        if self.busy || self.auth.restoring || self.quitting {
+            return;
+        }
+        if self.auth.has_mutation() || self.waiting_for_migration_quit {
+            let msg = "Finishing account setup — try signing in again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
+            }
             return;
         }
         if stay_signed_in {
@@ -916,11 +917,16 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy
-            || self.auth.restoring
-            || self.quitting
-            || self.auth.mutation.upgrade().is_some()
-        {
+        if self.busy || self.auth.restoring || self.quitting {
+            return;
+        }
+        if self.auth.has_mutation() || self.waiting_for_migration_quit {
+            let msg = "Finishing account setup — try signing in again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
+            }
             return;
         }
         let connected_ids: std::collections::HashSet<String> = self
@@ -1217,7 +1223,13 @@ impl Session {
             .iter()
             .map(|account| (account.account_id(), account.vault_key()))
             .collect();
-        if targets.is_empty() {
+        let has_local_artifacts = self
+            .auth
+            .store
+            .vault()
+            .has_local_file_artifacts()
+            .unwrap_or(true);
+        if targets.is_empty() && !has_local_artifacts {
             return;
         }
         let Some(lease) = self.auth.begin_mutation() else {
@@ -1230,10 +1242,12 @@ impl Session {
         let bg = cx.background_executor().clone();
         let task = bg.spawn(async move {
             let mut removed = Vec::new();
+            let mut seen = Vec::new();
             let mut failed = false;
             for (id, key_res) in targets {
                 match key_res {
                     Ok(key) => {
+                        seen.push(key.clone());
                         if vault.forget_token(&key).is_ok() {
                             removed.push(id);
                         } else {
@@ -1242,6 +1256,19 @@ impl Session {
                     }
                     Err(_) => removed.push(id),
                 }
+            }
+            match vault.list_local_jellyfin_keys() {
+                Ok(local_keys) => {
+                    for key in local_keys {
+                        if !seen.contains(&key) && vault.forget_token(&key).is_err() {
+                            failed = true;
+                        }
+                    }
+                }
+                Err(_) => failed = true,
+            }
+            if vault.cleanup_local_staging_files().is_err() {
+                failed = true;
             }
             (removed, failed)
         });

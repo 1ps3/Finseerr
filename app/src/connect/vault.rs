@@ -194,6 +194,13 @@ pub(crate) struct VaultMigration {
     pub(crate) previous_dst: Vec<(VaultKey, Option<String>)>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TokenSnapshot {
+    pub(crate) active: Option<String>,
+    pub(crate) inactive_local: Option<String>,
+    pub(crate) inactive_keychain: Option<String>,
+}
+
 pub(crate) trait Vault: Send + Sync {
     /// Persist session data only, never a password.
     fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()>;
@@ -205,9 +212,56 @@ pub(crate) trait Vault: Send + Sync {
     fn delete_token(&self, key: &VaultKey) -> io::Result<()>;
 
     /// Explicit user-requested Forget: remove a credential from every store that
-    /// may hold it and surface failures from any store.
+    /// may hold it, clean abandoned staging files, and surface failures from any store.
     fn forget_token(&self, key: &VaultKey) -> io::Result<()> {
         self.delete_token(key)
+    }
+
+    /// Remove specific Seerr `(address, user_id)` accounts from every store that
+    /// may hold them (preserving unrelated Seerr accounts) and clean abandoned
+    /// staging files, surfacing any failure.
+    fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> io::Result<()> {
+        crate::seerr::saved::remove_accounts_from_store(self, targets)
+    }
+
+    /// Snapshot stored copies of `key` before an in-place change so cancellation
+    /// or partial deletion failure can roll back all affected stores.
+    fn snapshot_token(&self, key: &VaultKey, _include_inactive: bool) -> io::Result<TokenSnapshot> {
+        let active = match self.load_token(key) {
+            Ok(token) => token,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+            Err(err) => return Err(err),
+        };
+        Ok(TokenSnapshot {
+            active,
+            inactive_local: None,
+            inactive_keychain: None,
+        })
+    }
+
+    /// Restore a previously captured [`TokenSnapshot`] across every affected store.
+    fn restore_token_snapshot(
+        &self,
+        key: &VaultKey,
+        label: &str,
+        snapshot: &TokenSnapshot,
+    ) -> io::Result<()> {
+        match &snapshot.active {
+            Some(previous) => self.save_token(key, label, previous),
+            None => self.delete_token(key),
+        }
+    }
+
+    /// Enumerate Jellyfin keys present in the local file store (including any
+    /// unindexed accounts beyond the metadata cap) so Forget All cannot leave
+    /// plaintext credentials behind.
+    fn list_local_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+        Ok(Vec::new())
+    }
+
+    /// Remove abandoned local credential staging files (`.sessions-v1.json.*.tmp`).
+    fn cleanup_local_staging_files(&self) -> io::Result<()> {
+        Ok(())
     }
 
     /// Whether this vault can persist session tokens on this platform.
@@ -460,9 +514,10 @@ pub(crate) fn prepare_ask_to_local(
 }
 
 /// Recover an interrupted `Ask -> LocalFile` migration while `Ask` is still active.
-/// Removes only duplicate entries already present in `keychain` (and reconciles shared
-/// Seerr account arrays by `(address, user_id)` so local-only Seerr accounts survive),
-/// plus cleans up abandoned local staging files.
+/// Removes only exact duplicate entries whose stored value already matches `keychain`
+/// (and reconciles shared Seerr account arrays by `(address, user_id, sid)` so both
+/// disjoint local accounts and distinct valid local sessions survive), plus cleans up
+/// abandoned local staging files.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn reconcile_interrupted_ask_to_local_vaults(
     keychain: &dyn Vault,
@@ -479,7 +534,7 @@ pub(crate) fn reconcile_interrupted_ask_to_local_vaults(
             let Some(local_raw) = local.load_token(&VaultKey::Seerr)? else {
                 continue;
             };
-            match crate::seerr::saved::remove_present_in(&local_raw, &kc_raw)? {
+            match crate::seerr::saved::remove_identical_in(&local_raw, &kc_raw)? {
                 None => duplicated.push(VaultKey::Seerr),
                 Some(remaining) => {
                     local.save_token(&VaultKey::Seerr, "Seerr", &remaining)?;
@@ -490,8 +545,12 @@ pub(crate) fn reconcile_interrupted_ask_to_local_vaults(
                     }
                 }
             }
-        } else if keychain.load_token(key)?.is_some() {
-            duplicated.push(key.clone());
+        } else {
+            let kc_val = keychain.load_token(key)?;
+            let local_val = local.load_token(key)?;
+            if kc_val.is_some() && kc_val == local_val {
+                duplicated.push(key.clone());
+            }
         }
     }
     cleanup_migrated_source(local, &duplicated)?;
@@ -1202,6 +1261,44 @@ pub(crate) mod local_file_vault {
             Ok(())
         }
 
+        fn forget_token(&self, key: &VaultKey) -> io::Result<()> {
+            let mut first_err = self.delete_token(key).err();
+            if let Err(err) = self.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> io::Result<()> {
+            let mut first_err = crate::seerr::saved::remove_accounts_from_store(self, targets).err();
+            if let Err(err) = self.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn list_local_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            Ok(self
+                .list_keys()?
+                .into_iter()
+                .filter(|k| matches!(k, VaultKey::Jellyfin { .. }))
+                .collect())
+        }
+
+        fn cleanup_local_staging_files(&self) -> io::Result<()> {
+            self.cleanup_staging_files()
+        }
+
         fn supported(&self) -> bool {
             self.dir.is_some()
         }
@@ -1280,10 +1377,113 @@ mod macos_adaptive {
             {
                 first_err = Some(err);
             }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
             match first_err {
                 Some(err) => Err(err),
                 None => Ok(()),
             }
+        }
+
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> io::Result<()> {
+            let mut first_err: Option<io::Error> = None;
+            if let Err(err) =
+                crate::seerr::saved::remove_accounts_from_store(&MacKeychainVault, targets)
+            {
+                first_err = Some(err);
+            }
+            if self.local.file_exists()
+                && let Err(err) =
+                    crate::seerr::saved::remove_accounts_from_store(&self.local, targets)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn snapshot_token(
+            &self,
+            key: &VaultKey,
+            include_inactive: bool,
+        ) -> io::Result<super::TokenSnapshot> {
+            let load_opt = |store: &dyn Vault| match store.load_token(key) {
+                Ok(token) => Ok(token),
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => Ok(None),
+                Err(err) => Err(err),
+            };
+            if self.is_local() {
+                let active = load_opt(&self.local)?;
+                let inactive_keychain = if include_inactive {
+                    load_opt(&MacKeychainVault)?
+                } else {
+                    None
+                };
+                Ok(super::TokenSnapshot {
+                    active,
+                    inactive_local: None,
+                    inactive_keychain,
+                })
+            } else {
+                let active = load_opt(&MacKeychainVault)?;
+                let inactive_local = if include_inactive && self.local.file_exists() {
+                    load_opt(&self.local)?
+                } else {
+                    None
+                };
+                Ok(super::TokenSnapshot {
+                    active,
+                    inactive_local,
+                    inactive_keychain: None,
+                })
+            }
+        }
+
+        fn restore_token_snapshot(
+            &self,
+            key: &VaultKey,
+            label: &str,
+            snapshot: &super::TokenSnapshot,
+        ) -> io::Result<()> {
+            let mut first_err = match &snapshot.active {
+                Some(previous) => self.save_token(key, label, previous).err(),
+                None => self.delete_token(key).err(),
+            };
+            if let Some(old_local) = &snapshot.inactive_local
+                && let Err(err) = self.local.save_token(key, label, old_local)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Some(old_kc) = &snapshot.inactive_keychain
+                && let Err(err) = MacKeychainVault.save_token(key, label, old_kc)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn list_local_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            self.local.list_local_jellyfin_keys()
+        }
+
+        fn cleanup_local_staging_files(&self) -> io::Result<()> {
+            self.local.cleanup_staging_files()
         }
 
         fn supported(&self) -> bool {

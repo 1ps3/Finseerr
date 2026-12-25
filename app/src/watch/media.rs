@@ -1049,4 +1049,89 @@ mod tests {
             });
         });
     }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn auto_override_initializes_quality_tier_and_seek_during_switch_queues_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = setup_player(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Finding 6: with Original Quality preference enabled, launching a stream
+                // negotiated with an explicit Auto override must initialize quality_tier to Auto.
+                v.edit_preferences(|p| p.original_quality = true, cx);
+                v.media.sync_default_quality(true, cx);
+                assert_eq!(v.media.quality_tier, QualityTier::Original);
+
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = format!("http://{}", listener.local_addr().unwrap());
+                let worker = std::thread::spawn(move || {
+                    for body in [
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                        r#"{"Id":"s1","ServerName":"Home"}"#,
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#,
+                    ] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                });
+                let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+                let movie = jellyfin::Movie::parse(
+                    &serde_json::json!({
+                        "Id": "m1",
+                        "Type": "Movie",
+                        "Name": "Film",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+                    }),
+                    &server.id,
+                )
+                .unwrap();
+                let source = movie.sources[0].clone();
+                let offer = server
+                    .negotiate_stream(
+                        &movie,
+                        &source,
+                        jellyfin::StreamRequest {
+                            mode: jellyfin::QualityMode::Auto,
+                            max_bitrate_bps: None,
+                            allow_conversion: true,
+                        },
+                    )
+                    .unwrap();
+                worker.join().unwrap();
+                let stream = match offer {
+                    jellyfin::StreamOffer::Ready(s)
+                    | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+                };
+                assert_eq!(stream.quality, jellyfin::QualityMode::Auto);
+
+                v.launch_feature_with_options(
+                    stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+
+                // Finding 7: seeking a seekable outgoing stream while switching quality
+                // must also record pending_transcode_seek so the replacement stream won't jump back.
+                v.watch.state.seekable = true;
+                v.watch.state.duration = 3600.0;
+                v.media.switching_quality = true;
+                v.seek_player_or_trailer(500.0, cx);
+                assert_eq!(v.watch.pending_transcode_seek, Some(500.0));
+            });
+        });
+    }
 }

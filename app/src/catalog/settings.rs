@@ -1281,12 +1281,19 @@ impl Session {
 
     pub fn connect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
+            || self.quitting
             || self.catalog.restoring
             || self.catalog.saving
-            || self.auth.has_mutation()
             || !self.can_manage_accounts()
             || self.catalog.panel != Some(SEERR)
         {
+            return;
+        }
+        if self.auth.has_mutation() || self.waiting_for_migration_quit {
+            self.settings_notice(
+                "Finishing account setup — try signing in again in a moment.",
+                cx,
+            );
             return;
         }
         let form = &self.catalog;
@@ -1794,6 +1801,7 @@ impl Session {
 
     fn sign_in_jellyfin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
+            || self.quitting
             || self.auth.restoring
             || !(self.can_manage_accounts() || self.recovery_sign_in())
             || self.catalog.panel != Some(JELLYFIN)
@@ -1802,7 +1810,10 @@ impl Session {
         }
         let form = &self.catalog.jellyfin;
         let stay_signed_in = form.stay_signed_in(cx);
-        if self.needs_mac_storage_prompt(stay_signed_in) && self.mac_storage_switch_blocked() {
+        if self.auth.has_mutation()
+            || self.waiting_for_migration_quit
+            || (self.needs_mac_storage_prompt(stay_signed_in) && self.mac_storage_switch_blocked())
+        {
             return self.settings_notice(
                 "Finishing account setup — try signing in again in a moment.",
                 cx,
@@ -1901,4 +1912,36 @@ fn settings_helpers_format_host_and_credentials_summary() {
     assert_eq!(credentials_summary(0, 1), "1 server");
     assert_eq!(credentials_summary(2, 1), "2 saved · 1 server");
     assert_eq!(credentials_summary(1, 3), "1 saved · 3 servers");
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn sign_in_jellyfin_blocked_by_active_mutation_preserves_password_and_reports_notice(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.catalog.panel = Some(JELLYFIN);
+            v.catalog
+                .jellyfin
+                .address
+                .update(cx, |s, cx| s.set_text("https://jf.example", cx));
+            v.catalog
+                .jellyfin
+                .username
+                .update(cx, |s, cx| s.set_text("alex", cx));
+            v.catalog
+                .jellyfin
+                .password
+                .update(cx, |s, cx| s.set_text("keep-me", cx));
+            let _lease = v.auth.begin_mutation().expect("acquire mutation lease");
+
+            v.sign_in_jellyfin(w, cx);
+
+            assert_eq!(v.catalog.jellyfin.password.read(cx).text(), "keep-me");
+            assert!(v.catalog.message.contains("Finishing account setup"));
+            assert!(!v.busy);
+        });
+    });
 }

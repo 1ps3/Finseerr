@@ -1967,3 +1967,424 @@ fn blocked_storage_switch_with_login_callback_reports_error_instead_of_dropping_
         });
     });
 }
+
+#[test]
+fn seerr_forget_and_disconnect_clear_both_stores_and_preserve_unrelated_accounts() {
+    struct DualSeerrVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+    }
+    impl Vault for DualSeerrVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
+            let mut first_err =
+                crate::seerr::saved::remove_accounts_from_store(&self.keychain, targets).err();
+            if let Err(err) =
+                crate::seerr::saved::remove_accounts_from_store(&self.local, targets)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    let dir = TempProfile::new();
+    let dual = DualSeerrVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir.path())),
+        keychain: MemoryVault::new(),
+    };
+    let (url_c, worker_c) = crate::seerr::tests::mock(vec![
+        (200, "", json!({"initialized":true})),
+        (200, "Set-Cookie: connect.sid=s%3Ac-live\r\n", json!({"id":3})),
+        (200, "", json!({"id":3})),
+    ]);
+    let client_c = crate::seerr::Seerr::login(&url_c, "carol", "pw", true).unwrap();
+    worker_c.join().unwrap();
+
+    let kc_raw = serde_json::to_string(&json!([
+        {"address":"https://seerr-a.example","user_id":1,"username":"alice","sid":"sid-a-kc","nickname":"A"},
+        {"address":url_c,"user_id":3,"username":"carol","sid":"s%3Ac-live","nickname":"C"}
+    ]))
+    .unwrap();
+    let local_raw = serde_json::to_string(&json!([
+        {"address":"https://seerr-a.example","user_id":1,"username":"alice","sid":"sid-a-local","nickname":"A"},
+        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"sid-b-local","nickname":"B"},
+        {"address":url_c,"user_id":3,"username":"carol","sid":"s%3Ac-old","nickname":"C"}
+    ]))
+    .unwrap();
+    dual.keychain.save_token(&VaultKey::Seerr, "Seerr", &kc_raw).unwrap();
+    dual.local
+        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
+        .unwrap();
+    let staging = dir.path().join(".sessions-v1.json.abandoned.tmp");
+    std::fs::write(&staging, "{}").unwrap();
+
+    // 1. Forget unavailable A removes A from BOTH stores, cleans staging files, and preserves B & C.
+    crate::seerr::saved::forget_unavailable(&dual, &[("https://seerr-a.example".into(), 1)])
+        .unwrap();
+    assert!(!staging.exists());
+    let kc_after_a = dual.keychain.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    let loc_after_a = dual.local.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(!kc_after_a.contains("seerr-a.example") && kc_after_a.contains("s%3Ac-live"));
+    assert!(
+        !loc_after_a.contains("seerr-a.example")
+            && loc_after_a.contains("sid-b-local")
+            && loc_after_a.contains("s%3Ac-old")
+    );
+
+    // 2. Disconnect C removes C from BOTH stores while preserving unrelated local account B.
+    crate::seerr::saved::update(&dual, &client_c, None).unwrap();
+    assert_eq!(dual.keychain.load_token(&VaultKey::Seerr).unwrap(), None);
+    let loc_after_c = dual.local.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(loc_after_c.contains("sid-b-local") && !loc_after_c.contains("s%3Ac-old"));
+
+    // 3. Subsequent Ask -> Keychain migration restores ONLY B; forgotten A and C never return.
+    let mig =
+        vault::prepare_stale_local_to_keychain(&dual.local, &dual.keychain, &[VaultKey::Seerr])
+            .unwrap();
+    vault::cleanup_migrated_source(&dual.local, &mig.copied).unwrap();
+    let final_kc = dual.keychain.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(final_kc.contains("sid-b-local"));
+    assert!(!final_kc.contains("seerr-a.example"));
+    assert!(!final_kc.contains("s%3Ac-"));
+}
+
+#[test]
+fn cancelled_or_partial_forget_relogin_restores_both_stores() {
+    struct DualSnapshotVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+        fail_local_forget: std::sync::atomic::AtomicBool,
+    }
+    impl Vault for DualSnapshotVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn forget_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            let mut first_err = self.keychain.delete_token(key).err();
+            if self
+                .fail_local_forget
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                if first_err.is_none() {
+                    first_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "local locked",
+                    ));
+                }
+            } else if let Err(err) = self.local.delete_token(key)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn snapshot_token(
+            &self,
+            key: &VaultKey,
+            include_inactive: bool,
+        ) -> std::io::Result<vault::TokenSnapshot> {
+            let active = self.keychain.load_token(key)?;
+            let inactive_local = if include_inactive {
+                self.local.load_token(key)?
+            } else {
+                None
+            };
+            Ok(vault::TokenSnapshot {
+                active,
+                inactive_local,
+                inactive_keychain: None,
+            })
+        }
+        fn restore_token_snapshot(
+            &self,
+            key: &VaultKey,
+            label: &str,
+            snapshot: &vault::TokenSnapshot,
+        ) -> std::io::Result<()> {
+            let mut first_err = match &snapshot.active {
+                Some(prev) => self.keychain.save_token(key, label, prev).err(),
+                None => self.keychain.delete_token(key).err(),
+            };
+            if let Some(old_local) = &snapshot.inactive_local
+                && let Err(err) = self.local.save_token(key, label, old_local)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-snap","Name":"Alex"}, "ServerId":"srv-snap", "AccessToken":"tok-new"}),
+        ),
+        (200, json!({"Id":"srv-snap","ServerName":"Home"})),
+    ]);
+    let srv = Server::login(&addr, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+    let key = VaultKey::new("srv-snap", "u-snap").unwrap();
+    let kc_old = vault::encode_jellyfin_secret(&addr, "tok-kc-old").unwrap();
+    let loc_old = vault::encode_jellyfin_secret(&addr, "tok-loc-old").unwrap();
+
+    let dir = TempProfile::new();
+    let dual = DualSnapshotVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir.path())),
+        keychain: MemoryVault::new(),
+        fail_local_forget: std::sync::atomic::AtomicBool::new(false),
+    };
+    // 1. Local-only under Ask: apply(!save) + rollback restores local credential.
+    dual.local.save_token(&key, "Alex", &loc_old).unwrap();
+    let change = super::TokenChange::apply(&dual, &srv, false, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dual.local.load_token(&key).unwrap(), None);
+    change.rollback(&dual).unwrap();
+    assert_eq!(
+        dual.local.load_token(&key).unwrap().as_deref(),
+        Some(loc_old.as_str())
+    );
+    assert_eq!(dual.keychain.load_token(&key).unwrap(), None);
+
+    // 2. Partial deletion failure (Keychain deleted, Local fails): apply automatically restores Keychain.
+    dual.keychain.save_token(&key, "Alex", &kc_old).unwrap();
+    dual.fail_local_forget
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(super::TokenChange::apply(&dual, &srv, false, true).is_err());
+    assert_eq!(
+        dual.keychain.load_token(&key).unwrap().as_deref(),
+        Some(kc_old.as_str())
+    );
+    assert_eq!(
+        dual.local.load_token(&key).unwrap().as_deref(),
+        Some(loc_old.as_str())
+    );
+}
+
+#[test]
+fn interrupted_ask_to_local_preserves_distinct_valid_local_credentials() {
+    let dir = TempProfile::new();
+    let local = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
+    let keychain = MemoryVault::new();
+
+    let jf_key = VaultKey::new("srv-diff", "u-diff").unwrap();
+    let kc_expired = vault::encode_jellyfin_secret("https://jf.example", "tok-expired-kc").unwrap();
+    let loc_valid = vault::encode_jellyfin_secret("https://jf.example", "tok-valid-local").unwrap();
+    keychain.save_token(&jf_key, "u-diff", &kc_expired).unwrap();
+    local.save_token(&jf_key, "u-diff", &loc_valid).unwrap();
+
+    let seerr_kc = serde_json::to_string(&json!([
+        {"address":"https://seerr.example","user_id":1,"username":"alice","sid":"sid-expired-kc","nickname":"A"}
+    ]))
+    .unwrap();
+    let seerr_loc = serde_json::to_string(&json!([
+        {"address":"https://seerr.example","user_id":1,"username":"alice","sid":"sid-valid-local","nickname":"A"},
+        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"sid-b","nickname":"B"}
+    ]))
+    .unwrap();
+    keychain
+        .save_token(&VaultKey::Seerr, "Seerr", &seerr_kc)
+        .unwrap();
+    local
+        .save_token(&VaultKey::Seerr, "Seerr", &seerr_loc)
+        .unwrap();
+
+    // Crash BEFORE copying: Keychain has expired values, Local has distinct valid values -> BOTH preserved!
+    vault::reconcile_interrupted_ask_to_local_vaults(
+        &keychain,
+        &local,
+        &[jf_key.clone(), VaultKey::Seerr],
+    )
+    .unwrap();
+    assert_eq!(
+        local.load_token(&jf_key).unwrap().as_deref(),
+        Some(loc_valid.as_str())
+    );
+    let seerr_after_pre = local.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(seerr_after_pre.contains("sid-valid-local"));
+    assert!(seerr_after_pre.contains("sid-b"));
+
+    // Crash AFTER copying identical Keychain values into Local -> exact duplicates removed, disjoint B preserved!
+    let _ = vault::prepare_ask_to_local(&keychain, &local, &[jf_key.clone(), VaultKey::Seerr])
+        .unwrap();
+    vault::reconcile_interrupted_ask_to_local_vaults(
+        &keychain,
+        &local,
+        &[jf_key.clone(), VaultKey::Seerr],
+    )
+    .unwrap();
+    assert_eq!(local.load_token(&jf_key).unwrap(), None);
+    let seerr_after_post = local.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(!seerr_after_post.contains("sid-expired-kc"));
+    assert!(seerr_after_post.contains("sid-b"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn forget_all_clears_unindexed_local_jellyfin_tokens_and_abandoned_staging_files(
+    cx: &mut TestAppContext,
+) {
+    struct LocalInventoryVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+    }
+    impl Vault for LocalInventoryVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn forget_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            let mut first_err = self.keychain.delete_token(key).err();
+            if let Err(err) = self.local.forget_token(key)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn has_local_file_artifacts(&self) -> std::io::Result<bool> {
+            self.local.has_artifacts()
+        }
+        fn list_local_jellyfin_keys(&self) -> std::io::Result<Vec<VaultKey>> {
+            self.local.list_local_jellyfin_keys()
+        }
+        fn cleanup_local_staging_files(&self) -> std::io::Result<()> {
+            self.local.cleanup_staging_files()
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    let dir = TempProfile::new();
+    let v_impl = Arc::new(LocalInventoryVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir.path())),
+        keychain: MemoryVault::new(),
+    });
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-idx","Name":"Indexed"}, "ServerId":"srv-idx", "AccessToken":"tok-idx"}),
+        ),
+        (200, json!({"Id":"srv-idx","ServerName":"IdxSrv"})),
+    ]);
+    let srv_idx = Server::login(&addr, "Indexed", "pw").unwrap();
+    worker.join().unwrap();
+
+    let indexed_k = VaultKey::new("srv-idx", "u-idx").unwrap();
+    let unindexed_k = VaultKey::new("srv-old", "u-old").unwrap();
+    let indexed_v = vault::encode_jellyfin_secret(&addr, "tok-idx").unwrap();
+    let unindexed_v = vault::encode_jellyfin_secret("https://old.example", "tok-old").unwrap();
+    let seerr_v = serde_json::to_string(&json!([
+        {"address":"https://seerr.example","user_id":1,"username":"alice","sid":"sid-keep","nickname":"Keep"}
+    ]))
+    .unwrap();
+    v_impl.local.save_token(&indexed_k, "idx", &indexed_v).unwrap();
+    v_impl
+        .local
+        .save_token(&unindexed_k, "old", &unindexed_v)
+        .unwrap();
+    v_impl
+        .local
+        .save_token(&VaultKey::Seerr, "Seerr", &seerr_v)
+        .unwrap();
+    let staging = dir.path().join(".sessions-v1.json.ordinary-crash.tmp");
+    std::fs::write(&staging, "{\"jf:old\":\"plaintext\"}").unwrap();
+
+    let mut store = AuthStore::open_at(Some(dir.path()), v_impl.clone());
+    store.commit_saved_connection(&srv_idx).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.forget_all_saved_accounts(false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(v_impl.local.load_token(&indexed_k).unwrap(), None);
+    assert_eq!(v_impl.local.load_token(&unindexed_k).unwrap(), None);
+    assert!(!staging.exists());
+    // Unrelated Seerr sessions remain untouched by Jellyfin Forget All.
+    assert_eq!(
+        v_impl.local.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(seerr_v.as_str())
+    );
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.auth.store.saved_accounts().is_empty());
+            assert!(v.error.is_none());
+        });
+    });
+
+    // If staging cleanup fails (non-regular staging directory), Forget All surfaces the error.
+    let bad_staging = dir.path().join(".sessions-v1.json.bad-dir.tmp");
+    std::fs::create_dir(&bad_staging).unwrap();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.forget_all_saved_accounts(false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.error.is_some());
+        });
+    });
+    std::fs::remove_dir(&bad_staging).unwrap();
+}

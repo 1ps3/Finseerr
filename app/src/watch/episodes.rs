@@ -197,7 +197,7 @@ impl Session {
                         },
                     )
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.watch.seek_to(end);
+                        v.seek_player_or_trailer(end, cx);
                         cx.notify();
                     })),
                 ),

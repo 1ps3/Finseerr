@@ -78,19 +78,23 @@ pub(crate) fn merge_serialized(primary_raw: &str, secondary_raw: &str) -> io::Re
     Ok((encoded, added_any))
 }
 
-/// Remove from `target_raw` any Seerr records whose `(address, user_id)` is
-/// already present in `reference_raw`. Returns `Ok(None)` when no records remain.
+/// Remove from `target_raw` any Seerr records whose `(address, user_id, sid)`
+/// matches an entry in `reference_raw`. Preserves both disjoint accounts and
+/// accounts whose local session cookie differs from Keychain's cookie.
+/// Returns `Ok(None)` when no records remain.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn remove_present_in(
+pub(crate) fn remove_identical_in(
     target_raw: &str,
     reference_raw: &str,
 ) -> io::Result<Option<String>> {
     let mut target = parse(target_raw)?;
     let reference = parse(reference_raw)?;
     target.retain(|record| {
-        !reference
-            .iter()
-            .any(|ref_rec| ref_rec.address == record.address && ref_rec.user_id == record.user_id)
+        !reference.iter().any(|ref_rec| {
+            ref_rec.address == record.address
+                && ref_rec.user_id == record.user_id
+                && ref_rec.sid == record.sid
+        })
     });
     if target.is_empty() {
         return Ok(None);
@@ -99,6 +103,31 @@ pub(crate) fn remove_present_in(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
     validate(&encoded)?;
     Ok(Some(encoded))
+}
+
+/// Remove only the specified `(address, user_id)` Seerr records from `store`,
+/// preserving all unrelated saved Seerr accounts.
+pub(crate) fn remove_accounts_from_store<V: Vault + ?Sized>(
+    store: &V,
+    targets: &[(String, u64)],
+) -> io::Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let Some(raw) = store.load_token(&VaultKey::Seerr)? else {
+        return Ok(());
+    };
+    let mut records = parse(&raw)?;
+    let before = records.len();
+    records.retain(|record| {
+        !targets
+            .iter()
+            .any(|(name, id)| name == &record.address && *id == record.user_id)
+    });
+    if records.len() == before {
+        return Ok(());
+    }
+    write(store, &records)
 }
 
 fn load(vault: &dyn Vault) -> io::Result<Vec<Saved>> {
@@ -120,44 +149,42 @@ pub(crate) fn update_with_nickname(
     save: Option<(&str, &str)>,
 ) -> io::Result<()> {
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((username, nick)) = save else {
+        return vault.forget_seerr_accounts(&[(client.name.clone(), client.user_id)]);
+    };
     let mut records = load(vault)?;
-    let before = records.len();
     let existing_nick = records
         .iter()
         .find(|r| r.address == client.name && r.user_id == client.user_id)
         .map(|r| r.nickname.clone())
         .unwrap_or_default();
     records.retain(|r| r.address != client.name || r.user_id != client.user_id);
-    if let Some((username, nick)) = save {
-        let sid = client
-            .cookie
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("connect.sid="))
-            .and_then(|s| s.split(';').next())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let nickname = if nick.trim().is_empty() {
-            existing_nick
-        } else {
-            nick.trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(80)
-                .collect()
-        };
-        records.insert(
-            0,
-            Saved {
-                address: client.name.clone(),
-                user_id: client.user_id,
-                username: username.into(),
-                sid: sid.into(),
-                nickname,
-            },
-        );
-    } else if records.len() == before {
-        return Ok(());
-    }
+    let sid = client
+        .cookie
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_prefix("connect.sid="))
+        .and_then(|s| s.split(';').next())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let nickname = if nick.trim().is_empty() {
+        existing_nick
+    } else {
+        nick.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect()
+    };
+    records.insert(
+        0,
+        Saved {
+            address: client.name.clone(),
+            user_id: client.user_id,
+            username: username.into(),
+            sid: sid.into(),
+            nickname,
+        },
+    );
     write(vault, &records)
 }
 
@@ -180,7 +207,7 @@ pub(crate) fn set_nickname(vault: &dyn Vault, client: &Seerr, nickname: &str) ->
     Ok(())
 }
 
-fn write(vault: &dyn Vault, records: &[Saved]) -> io::Result<()> {
+fn write<V: Vault + ?Sized>(vault: &V, records: &[Saved]) -> io::Result<()> {
     if records.is_empty() {
         vault.delete_token(&VaultKey::Seerr)
     } else {
@@ -193,13 +220,7 @@ pub(crate) fn forget_unavailable(
     unavailable: &[(String, u64)],
 ) -> io::Result<()> {
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut records = load(vault)?;
-    records.retain(|record| {
-        !unavailable
-            .iter()
-            .any(|(name, id)| name == &record.address && *id == record.user_id)
-    });
-    write(vault, &records)
+    vault.forget_seerr_accounts(unavailable)
 }
 
 #[derive(Default)]

@@ -744,7 +744,7 @@ impl Session {
         if !seamless_switch {
             self.media.cancel_quality_switch();
             self.media
-                .sync_default_quality(self.preferences.snapshot().original_quality, cx);
+                .sync_default_quality(stream.quality == jellyfin::QualityMode::Original, cx);
         }
         self.stop_playback_inner(seamless_switch, w, cx);
         if let Some(id) = preserved_screening_id {
@@ -1505,6 +1505,15 @@ impl Session {
         }
         if self.watch.can_seek() {
             self.watch.seek_to(seconds);
+            if self.media.switching_quality
+                && !self.watch.screening.pre_show()
+                && !self.watch.screening.in_break()
+                && seconds.is_finite()
+                && self.watch.state.duration > 0.
+            {
+                self.watch.pending_transcode_seek =
+                    Some(seconds.clamp(0., self.watch.state.duration));
+            }
         } else if !self.watch.screening.pre_show()
             && !self.watch.screening.in_break()
             && seconds.is_finite()
