@@ -756,17 +756,23 @@ impl Session {
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
-        self.watch.origin = match self.discovery.nav.read(cx).selected() {
-            "player" if recovering || seamless_switch => self.watch.origin,
-            "discovery" => "discovery",
-            "tickets" => "tickets",
-            "requests" => "requests",
-            _ => "library",
-        };
-        self.discovery
-            .nav
-            .update(cx, |nav, cx| nav.set_selected("player", cx));
-        self.go(PageId::Player, cx);
+        let preserve_compact_browsing = seamless_switch && self.shell.is_compact();
+        if !preserve_compact_browsing {
+            self.watch.origin = match self.discovery.nav.read(cx).selected() {
+                "player" if recovering || seamless_switch => self.watch.origin,
+                "discovery" => "discovery",
+                "tickets" => "tickets",
+                "requests" => "requests",
+                _ => "library",
+            };
+            self.discovery
+                .nav
+                .update(cx, |nav, cx| nav.set_selected("player", cx));
+            self.go(PageId::Player, cx);
+        } else {
+            self.error = None;
+            cx.notify();
+        }
         self.watch.identity = Some((server.id.clone(), movie.id.clone()));
         let preview_server = server.clone();
         let preview_item = movie.id.clone();

@@ -2488,3 +2488,418 @@ fn orderly_quit_waits_for_active_credential_mutation_and_rollback(cx: &mut TestA
         });
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_source_cleanup_and_backup_scrubbing_during_forget_all(cx: &mut TestAppContext) {
+    struct BackupAwareVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+        use_local: std::sync::atomic::AtomicBool,
+    }
+    impl Vault for BackupAwareVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            if self.use_local.load(std::sync::atomic::Ordering::Acquire) {
+                self.local.save_token(key, label, token)
+            } else {
+                self.keychain.save_token(key, label, token)
+            }
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            if self.use_local.load(std::sync::atomic::Ordering::Acquire) {
+                self.local.load_token(key)
+            } else {
+                self.keychain.load_token(key)
+            }
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            if self.use_local.load(std::sync::atomic::Ordering::Acquire) {
+                self.local.delete_token(key)
+            } else {
+                self.keychain.delete_token(key)
+            }
+        }
+        fn forget_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            let mut first_err = self.keychain.delete_token(key).err();
+            if let Err(err) = self.local.delete_token(key)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            let backup_res = if self.use_local.load(std::sync::atomic::Ordering::Acquire) {
+                self.local.remove_migration_backup()
+            } else {
+                self.local.delete_token_from_backup(key)
+            };
+            if let Err(err) = backup_res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
+            let mut first_err =
+                crate::seerr::saved::remove_accounts_from_store(&self.keychain, targets).err();
+            if let Err(err) =
+                crate::seerr::saved::remove_accounts_from_store(&self.local, targets)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            let backup_res = if self.use_local.load(std::sync::atomic::Ordering::Acquire) {
+                self.local.remove_migration_backup()
+            } else {
+                self.local.remove_seerr_accounts_from_backup(targets)
+            };
+            if let Err(err) = backup_res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn list_jellyfin_keys(&self) -> std::io::Result<Vec<VaultKey>> {
+            let mut keys = self.keychain.list_jellyfin_keys()?;
+            for key in self.local.list_jellyfin_keys()? {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            Ok(keys)
+        }
+        fn has_local_file_artifacts(&self) -> std::io::Result<bool> {
+            self.local.has_artifacts()
+        }
+        fn cleanup_local_staging_files(&self) -> std::io::Result<()> {
+            self.local.cleanup_staging_files()
+        }
+        fn commit_local_file_migration(&self, migration: &vault::VaultMigration) -> std::io::Result<()> {
+            self.use_local
+                .store(migration.to_local, std::sync::atomic::Ordering::Release);
+            let mut first_err = self.local.remove_migration_backup().err();
+            let src: &dyn Vault = if migration.to_local {
+                &self.keychain
+            } else {
+                &self.local
+            };
+            if let Err(err) = vault::cleanup_migrated_source(src, &migration.copied)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    // 1. Committed Ask -> LocalFile where deleting from Keychain fails MUST still remove
+    //    `sessions-v1.json.pre-migration.bak` independently, and subsequent Forget All leaves no tokens.
+    let dir1 = TempProfile::new();
+    let v1 = Arc::new(BackupAwareVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir1.path())),
+        keychain: MemoryVault::new(),
+        use_local: std::sync::atomic::AtomicBool::new(false),
+    });
+    let jf_k = VaultKey::new("srv-bak", "u-bak").unwrap();
+    let jf_loc = vault::encode_jellyfin_secret("https://bak.example", "tok-local-bak").unwrap();
+    let jf_kc = vault::encode_jellyfin_secret("https://bak.example", "tok-kc-bak").unwrap();
+    v1.local.save_token(&jf_k, "u-bak", &jf_loc).unwrap();
+    v1.keychain.save_token(&jf_k, "u-bak", &jf_kc).unwrap();
+    let mig = vault::prepare_ask_to_local(&v1.keychain, &v1.local, std::slice::from_ref(&jf_k))
+        .unwrap();
+    let backup_path = dir1.path().join("sessions-v1.json.pre-migration.bak");
+    assert!(backup_path.exists());
+    // Fail Keychain source deletion during commit: backup must STILL be deleted!
+    v1.keychain.set_fail_deletes(true);
+    assert!(v1.commit_local_file_migration(&mig).is_err());
+    assert!(!backup_path.exists());
+    // Once Keychain unlocks, Forget All leaves zero plaintext tokens anywhere on disk.
+    v1.keychain.set_fail_deletes(false);
+    let store1 = AuthStore::open_at(Some(dir1.path()), v1.clone());
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store1;
+            v.forget_all_saved_accounts(false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(v1.local.is_empty().unwrap());
+    assert_eq!(v1.keychain.load_token(&jf_k).unwrap(), None);
+
+    // 2. While uncommitted recovery backup is still on disk (`!is_local()`), Forget All scrubs
+    //    Jellyfin keys from the backup and targeted Seerr forget scrubs only the targeted account.
+    let dir2 = TempProfile::new();
+    let v2 = Arc::new(BackupAwareVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir2.path())),
+        keychain: MemoryVault::new(),
+        use_local: std::sync::atomic::AtomicBool::new(false),
+    });
+    let seerr_two = serde_json::to_string(&json!([
+        {"address":"https://seerr-a.example","user_id":1,"username":"alice","sid":"sid-a","nickname":"A"},
+        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"sid-b","nickname":"B"}
+    ]))
+    .unwrap();
+    v2.local.save_token(&jf_k, "u-bak", &jf_loc).unwrap();
+    v2.local
+        .save_token(&VaultKey::Seerr, "Seerr", &seerr_two)
+        .unwrap();
+    v2.local.save_migration_backup().unwrap();
+    let backup2 = dir2.path().join("sessions-v1.json.pre-migration.bak");
+    assert!(backup2.exists());
+
+    // Forget All scrubs Jellyfin from both live file and backup without harming Seerr.
+    let store2 = AuthStore::open_at(Some(dir2.path()), v2.clone());
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store2;
+            v.forget_all_saved_accounts(false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(v2.local.load_token(&jf_k).unwrap(), None);
+    let raw_bak_after_jf = std::fs::read_to_string(&backup2).unwrap();
+    assert!(!raw_bak_after_jf.contains("tok-local-bak"));
+    assert!(raw_bak_after_jf.contains("sid-a") && raw_bak_after_jf.contains("sid-b"));
+
+    // Targeted Seerr forget scrubs ONLY A from both live file and backup, preserving B.
+    crate::seerr::saved::forget_unavailable(v2.as_ref(), &[("https://seerr-a.example".into(), 1)])
+        .unwrap();
+    let raw_bak_after_seerr = std::fs::read_to_string(&backup2).unwrap();
+    assert!(!raw_bak_after_seerr.contains("sid-a"));
+    assert!(raw_bak_after_seerr.contains("sid-b"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn orderly_quit_waits_for_delayed_logout_of_newly_authenticated_sessions(
+    cx: &mut TestAppContext,
+) {
+    // Mock Jellyfin server that blocks `/Sessions/Logout` on a barrier so we can prove
+    // `prepare_quit` does NOT mark `ready_to_quit` until logout actually completes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let (auth_hit_tx, auth_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_auth_tx, allow_auth_rx) = std::sync::mpsc::channel::<()>();
+    let (logout_hit_tx, logout_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_logout_tx, allow_logout_rx) = std::sync::mpsc::channel::<()>();
+    let logout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let logout_done_bg = logout_done.clone();
+    let worker = std::thread::spawn(move || {
+        let handle = |body: String, wait_rx: Option<std::sync::mpsc::Receiver<()>>, hit_tx: Option<std::sync::mpsc::Sender<()>>, mark_done: bool| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            if let Some(tx) = hit_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = wait_rx {
+                let _ = rx.recv();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            if mark_done {
+                logout_done_bg.store(true, std::sync::atomic::Ordering::Release);
+            }
+        };
+        handle(
+            json!({"User":{"Id":"u-q","Name":"QuitTest"},"ServerId":"srv-q","AccessToken":"tok-q"}).to_string(),
+            Some(allow_auth_rx),
+            Some(auth_hit_tx),
+            false,
+        );
+        handle(json!({"Id":"srv-q","ServerName":"QuitSrv"}).to_string(), None, None, false);
+        handle(String::new(), Some(allow_logout_rx), Some(logout_hit_tx), true);
+    });
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let addr_login = addr.clone();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.run_jellyfin_connect(false, false, w, cx, move || {
+                Server::login(&addr_login, "QuitTest", "pw").map(Some)
+            });
+        });
+    });
+    // Wait until login request reached the mock server, then start orderly quit while auth is in flight.
+    pump_until(vcx, &mut |_| auth_hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    // Let login succeed; the stale handler must hold the mutation lease through `/Sessions/Logout`.
+    allow_auth_tx.send(()).unwrap();
+    pump_until(vcx, &mut |_| logout_hit_rx.try_recv().is_ok());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    vcx.run_until_parked();
+    // While logout is still blocked, orderly quit MUST still be waiting!
+    assert!(!logout_done.load(std::sync::atomic::Ordering::Acquire));
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    // Allow logout to finish; now quit completes cleanly AFTER logout finished.
+    allow_logout_tx.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(logout_done.load(std::sync::atomic::Ordering::Acquire));
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
+    });
+    vcx.background_executor.forbid_blocking_threads();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cancelling_restore_during_mutation_phase_notifies_and_reenables_controls(
+    cx: &mut TestAppContext,
+) {
+    struct BlockingDeleteVault {
+        entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl Vault for BlockingDeleteVault {
+        fn save_token(&self, _: &VaultKey, _: &str, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn load_token(&self, _: &VaultKey) -> std::io::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_token(&self, _: &VaultKey) -> std::io::Result<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(())
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let dir = TempProfile::new();
+    let vault = Arc::new(BlockingDeleteVault {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-can","Name":"Alex"},"ServerId":"srv-can","AccessToken":"tok-can"}),
+        ),
+        (200, json!({"Id":"srv-can","ServerName":"Home"})),
+    ]);
+    let srv = Server::login(&addr, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault);
+    store.commit_saved_connection(&srv).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notified_obs = notified.clone();
+    vcx.update(|w, app| {
+        app.observe(&view, move |_, _| {
+            notified_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.restore_saved_accounts(None, false, w, cx);
+        });
+    });
+    // Wait until Phase 2 holds the mutation lease inside `clear_rejected`.
+    pump_until(vcx, &mut |_| entered_rx.try_recv().is_ok());
+    // User clicks "Sign in manually" while Phase 2 mutation is active.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.auth.has_mutation());
+            v.cancel_restore(w, cx);
+            assert!(!v.auth.restoring);
+            assert!(v.auth.has_mutation());
+        });
+    });
+    let notifications_before_release = notified.load(std::sync::atomic::Ordering::SeqCst);
+    release_tx.send(()).unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.auth.has_mutation())
+    });
+    vcx.background_executor.forbid_blocking_threads();
+    // Stale completion MUST have dropped the lease and notified the view so controls re-enable!
+    assert!(notified.load(std::sync::atomic::Ordering::SeqCst) > notifications_before_release);
+}

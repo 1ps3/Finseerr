@@ -1212,6 +1212,7 @@ impl Session {
         let client = self.catalog.connections[i].client.clone();
         let account = client.account_key();
         let needs_vault_cleanup = client.saved
+            || self.auth.store.vault_supported()
             || self.catalog.vault_error
             || self
                 .auth
@@ -1227,17 +1228,34 @@ impl Session {
             self.catalog.saving = true;
             let task = cx
                 .background_executor()
-                .spawn(async move { saved::update(vault.as_ref(), &client, None) });
+                .spawn_blocking(move || saved::update(vault.as_ref(), &client, None));
             cx.spawn_in(w, async move |this, cx| {
                 let result = task.await;
                 let _ = cx.update(|w, cx| {
                     this.update(cx, |v, cx| {
-                        let _lease = lease;
                         v.catalog.saving = false;
-                        if v.quitting {
+                        if v.quitting || v.waiting_for_auth_quit {
+                            if result.is_ok()
+                                && let Some(idx) = v
+                                    .catalog
+                                    .connections
+                                    .iter()
+                                    .position(|c| c.client.account_key() == account)
+                            {
+                                let removed = v.catalog.connections.remove(idx);
+                                cx.background_executor()
+                                    .spawn_blocking(move || {
+                                        let _lease = lease;
+                                        removed.client.logout();
+                                    })
+                                    .detach();
+                            } else {
+                                drop(lease);
+                            }
                             return;
                         }
                         if result.is_err() {
+                            drop(lease);
                             if v.catalog.panel == Some(SEERR) {
                                 v.settings_notice(
                                     "Could not remove the saved Seerr session. Unlock your credential store and retry.",
@@ -1250,7 +1268,9 @@ impl Session {
                             .iter()
                             .position(|c| c.client.account_key() == account)
                         {
-                            v.remove_seerr(idx, w, cx);
+                            v.remove_seerr_with_lease(idx, Some(lease), w, cx);
+                        } else {
+                            drop(lease);
                         }
                         cx.notify();
                     })
@@ -1259,7 +1279,7 @@ impl Session {
             .detach();
             cx.notify();
         } else {
-            self.remove_seerr(i, w, cx);
+            self.remove_seerr_with_lease(i, None, w, cx);
         }
     }
 
@@ -1280,7 +1300,13 @@ impl Session {
         }
     }
 
-    fn remove_seerr(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn remove_seerr_with_lease(
+        &mut self,
+        i: usize,
+        lease: Option<crate::connect::MutationLease>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let removed = self.catalog.connections.remove(i);
         self.refresh_alerts(cx);
         self.catalog.sent = self
@@ -1299,7 +1325,10 @@ impl Session {
             self.finish_request_review(w, cx);
         }
         cx.background_executor()
-            .spawn(async move { removed.client.logout() })
+            .spawn_blocking(move || {
+                let _lease = lease;
+                removed.client.logout();
+            })
             .detach();
         self.sync_seerr_accounts(w, cx);
         self.sync_discovery_selectors(w, cx);
@@ -1455,6 +1484,7 @@ impl Session {
     ) {
         if self.busy
             || self.quitting
+            || self.waiting_for_auth_quit
             || self.catalog.restoring
             || self.catalog.saving
             || self.auth.has_mutation()
@@ -1463,32 +1493,59 @@ impl Session {
         {
             return;
         }
+        let Some(lease) = self.auth.begin_mutation() else {
+            if self.catalog.panel == Some(SEERR) {
+                self.settings_notice(
+                    "Credential storage is busy. Wait a moment and try connecting again.",
+                    cx,
+                );
+            }
+            return;
+        };
         let form_user = username.clone();
         let form_nick = nickname.clone();
         self.busy = true;
         self.settings_notice("Connecting…", cx);
         let epoch = self.epoch;
         let bg = cx.background_executor().clone();
-        let login_task = bg.spawn(async move { Seerr::login(&address, &username, &password, local) });
+        let login_task =
+            bg.spawn_blocking(move || Seerr::login(&address, &username, &password, local));
         cx.spawn_in(w, async move |this, cx| {
             let result = login_task.await;
+            let bg_for_logout = bg.clone();
+            let mut result_slot = Some(result);
+            let mut lease_slot = Some(lease);
             let _ = cx.update(|w, cx| {
                 this.update(cx, |v, cx| {
+                    let result = result_slot.take().unwrap();
+                    let lease = lease_slot.take().unwrap();
                     if v.epoch == epoch {
                         v.busy = false;
                     }
-                    if v.quitting || v.epoch != epoch || v.catalog.generation != generation {
+                    if v.quitting
+                        || v.waiting_for_auth_quit
+                        || v.epoch != epoch
+                        || v.catalog.generation != generation
+                    {
                         if let Ok(client) = result {
-                            cx.background_executor()
-                                .spawn(async move { client.logout() })
+                            bg_for_logout
+                                .spawn_blocking(move || {
+                                    let _lease = lease;
+                                    client.logout();
+                                })
                                 .detach();
+                        } else {
+                            drop(lease);
                         }
                         cx.notify();
                         return;
                     }
                     let client = match result {
                         Ok(client) => client,
-                        Err(message) => return v.settings_notice(message, cx),
+                        Err(message) => {
+                            drop(lease);
+                            return v.settings_notice(message, cx);
+                        }
                     };
                     let username = form_user;
                     let nickname = form_nick;
@@ -1498,6 +1555,7 @@ impl Session {
                         .iter()
                         .position(|c| c.client.same_account(&client));
                     let needs_update = stay
+                        || v.auth.store.vault_supported()
                         || v.catalog.vault_error
                         || v.catalog.unavailable.contains(&client.account_key())
                         || existing.is_some_and(|i| v.catalog.connections[i].client.saved)
@@ -1507,26 +1565,15 @@ impl Session {
                             .has_local_file_artifacts()
                             .unwrap_or(true);
                     if !needs_update {
+                        drop(lease);
                         v.accept_seerr(client, username, nickname, false, w, cx);
                         return;
                     }
-                    let Some(lease) = v.auth.begin_mutation() else {
-                        cx.background_executor()
-                            .spawn(async move { client.logout() })
-                            .detach();
-                        if v.catalog.panel == Some(SEERR) {
-                            v.settings_notice(
-                                "Credential storage is busy. Wait a moment and try connecting again.",
-                                cx,
-                            );
-                        }
-                        cx.notify();
-                        return;
-                    };
                     let vault = v.auth.store.vault();
                     let mut client = client;
                     v.catalog.saving = true;
-                    let task = cx.background_executor().spawn(async move {
+                    let bg_for_save_logout = bg_for_logout.clone();
+                    let task = cx.background_executor().spawn_blocking(move || {
                         let result = saved::update_with_nickname(
                             vault.as_ref(),
                             &client,
@@ -1537,51 +1584,97 @@ impl Session {
                     });
                     cx.spawn_in(w, async move |this, cx| {
                         let (client, username, nickname, result) = task.await;
-                        let _ = cx.update(|w, cx| {
-                            this.update(cx, |v, cx| {
-                                let _lease = lease;
-                                v.catalog.saving = false;
-                                if v.quitting {
-                                    if !client.saved {
-                                        cx.background_executor()
-                                            .spawn(async move { client.logout() })
-                                            .detach();
+                        let mut client_slot = Some(client);
+                        let mut lease_slot = Some(lease);
+                        let updated = cx
+                            .update(|w, cx| {
+                                this.update(cx, |v, cx| {
+                                    let client = client_slot.take().unwrap();
+                                    let lease = lease_slot.take().unwrap();
+                                    v.catalog.saving = false;
+                                    if v.quitting || v.waiting_for_auth_quit {
+                                        if !client.saved {
+                                            bg_for_save_logout
+                                                .spawn_blocking(move || {
+                                                    let _lease = lease;
+                                                    client.logout();
+                                                })
+                                                .detach();
+                                        } else {
+                                            drop(lease);
+                                        }
+                                        cx.notify();
+                                        return;
                                     }
-                                    return;
-                                }
-                                v.catalog.vault_error = result.is_err();
-                                let existing_idx = v
-                                    .catalog
-                                    .connections
-                                    .iter()
-                                    .position(|c| c.client.same_account(&client));
-                                if result.is_ok() {
-                                    let account = client.account_key();
-                                    v.catalog.unavailable.retain(|k| k != &account);
-                                } else if let Some(i) = existing_idx
-                                    && v.catalog.connections[i].client.saved
-                                {
-                                    if !v.catalog.connections[i].client.same_session(&client) {
-                                        cx.background_executor()
-                                            .spawn(async move { client.logout() })
-                                            .detach();
+                                    v.catalog.vault_error = result.is_err();
+                                    let existing_idx = v
+                                        .catalog
+                                        .connections
+                                        .iter()
+                                        .position(|c| c.client.same_account(&client));
+                                    if result.is_ok() {
+                                        let account = client.account_key();
+                                        v.catalog.unavailable.retain(|k| k != &account);
+                                    } else if let Some(i) = existing_idx
+                                        && v.catalog.connections[i].client.saved
+                                    {
+                                        if !v.catalog.connections[i].client.same_session(&client) {
+                                            bg_for_save_logout
+                                                .spawn_blocking(move || {
+                                                    let _lease = lease;
+                                                    client.logout();
+                                                })
+                                                .detach();
+                                        } else {
+                                            drop(lease);
+                                        }
+                                        if v.catalog.panel == Some(SEERR) {
+                                            v.settings_notice(
+                                                "Could not change the saved session. Your previous connection is still active.",
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                        return;
                                     }
-                                    if v.catalog.panel == Some(SEERR) {
-                                        v.settings_notice(
-                                            "Could not change the saved session. Your previous connection is still active.",
-                                            cx,
-                                        );
-                                    }
-                                    cx.notify();
-                                    return;
-                                }
-                                v.accept_seerr(client, username, nickname, result.is_err(), w, cx);
+                                    drop(lease);
+                                    v.accept_seerr(
+                                        client,
+                                        username,
+                                        nickname,
+                                        result.is_err(),
+                                        w,
+                                        cx,
+                                    );
+                                })
                             })
-                        });
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_some();
+                        if !updated
+                            && let (Some(client), Some(lease)) =
+                                (client_slot.take(), lease_slot.take())
+                            && !client.saved
+                        {
+                            bg_for_save_logout
+                                .spawn_blocking(move || {
+                                    let _lease = lease;
+                                    client.logout();
+                                })
+                                .detach();
+                        }
                     })
                     .detach();
                 })
             });
+            if let (Some(Ok(client)), Some(lease)) = (result_slot.take(), lease_slot.take()) {
+                bg_for_logout
+                    .spawn_blocking(move || {
+                        let _lease = lease;
+                        client.logout();
+                    })
+                    .detach();
+            }
         })
         .detach();
     }
@@ -2137,4 +2230,203 @@ fn settings_jellyfin_exposes_cleanup_action_with_empty_metadata(cx: &mut gpui::T
     });
     vcx.update(|w, app| w.draw(app).clear(app));
     assert!(vcx.debug_bounds("forget-all-jellyfin-saved").is_some());
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn post_migration_unsaved_seerr_login_and_disconnect_do_not_resurrect_account(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::connect::vault::{Vault, VaultKey};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "finseerr-seerr-postmig-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let local = crate::connect::vault::local_file_vault::LocalFileVault::new(Some(tmp.clone()));
+    let keychain = std::sync::Arc::new(crate::connect::vault::MemoryVault::new());
+
+    let (url_a, server_a) = crate::seerr::tests::mock(vec![
+        (200, "", serde_json::json!({"initialized":true})),
+        (200, "Set-Cookie: connect.sid=s%3Aa-temp\r\n", serde_json::json!({"id":1})),
+        (200, "", serde_json::json!({"id":1})),
+        (200, "", serde_json::json!({"status":"ok"})),
+    ]);
+    let (url_b, server_b) = crate::seerr::tests::mock(vec![
+        (200, "", serde_json::json!({"initialized":true})),
+        (200, "", serde_json::json!({"id":2,"permissions":17})),
+    ]);
+
+    // 1. Start in Ask mode with Seerr accounts [A, B] saved only in the local file.
+    let local_raw = serde_json::to_string(&serde_json::json!([
+        {"address":url_a,"user_id":1,"username":"alice","sid":"s%3Aa-old","nickname":"A"},
+        {"address":url_b,"user_id":2,"username":"bob","sid":"s%3Ab-saved","nickname":"B"}
+    ]))
+    .unwrap();
+    local
+        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
+        .unwrap();
+
+    // 2. Migrate Ask -> Keychain (copies [A, B] into Keychain and empties local file).
+    let mig = crate::connect::vault::prepare_stale_local_to_keychain(
+        &local,
+        keychain.as_ref(),
+        &[VaultKey::Seerr],
+    )
+    .unwrap();
+    crate::connect::vault::cleanup_migrated_source(&local, &mig.copied).unwrap();
+    assert!(local.is_empty().unwrap());
+    assert!(keychain.load_token(&VaultKey::Seerr).unwrap().is_some());
+
+    // 3. Sign into A with Stay signed in disabled (`stay = false`), then Disconnect A.
+    //    Notice `connections`, `unavailable`, `vault_error`, and local artifacts are all empty/false!
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store =
+                crate::connect::store::AuthStore::open_at(Some(tmp.clone()), keychain.clone());
+            v.catalog.panel = Some(SEERR);
+            v.catalog
+                .address
+                .update(cx, |s, cx| s.set_text(&url_a, cx));
+            v.catalog.user.update(cx, |s, cx| s.set_text("alice", cx));
+            v.catalog
+                .password
+                .update(cx, |s, cx| s.set_text("pw", cx));
+            v.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
+            v.connect_seerr(w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert!(!v.catalog.connections[0].client.saved);
+            v.disconnect_seerr(w, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // 4. Restart restore reads Keychain: B restores cleanly and forgotten A NEVER returns.
+    let restored = saved::restore(keychain.as_ref());
+    assert_eq!(restored.accounts.len(), 1);
+    assert_eq!(restored.accounts[0].0.account_key().1, 2);
+    assert!(restored.unavailable.is_empty());
+    let _ = server_a.join();
+    let _ = server_b.join();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn orderly_quit_waits_for_delayed_seerr_login_logout(cx: &mut gpui::TestAppContext) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (auth_hit_tx, auth_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_auth_tx, allow_auth_rx) = std::sync::mpsc::channel::<()>();
+    let (logout_hit_tx, logout_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_logout_tx, allow_logout_rx) = std::sync::mpsc::channel::<()>();
+    let logout_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let logout_done_bg = logout_done.clone();
+
+    let worker = std::thread::spawn(move || {
+        let respond = |listener: &std::net::TcpListener,
+                       extra_headers: &str,
+                       body: &str,
+                       hit_tx: Option<std::sync::mpsc::Sender<()>>,
+                       wait_rx: Option<std::sync::mpsc::Receiver<()>>| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            if let Some(tx) = hit_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = wait_rx {
+                let _ = rx.recv();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        };
+        respond(
+            &listener,
+            "",
+            r#"{"initialized":true}"#,
+            Some(auth_hit_tx),
+            Some(allow_auth_rx),
+        );
+        respond(
+            &listener,
+            "Set-Cookie: connect.sid=s%3Aquit-test\r\n",
+            r#"{"id":9}"#,
+            None,
+            None,
+        );
+        respond(&listener, "", r#"{"id":9}"#, None, None);
+        respond(
+            &listener,
+            "",
+            r#"{"status":"ok"}"#,
+            Some(logout_hit_tx),
+            Some(allow_logout_rx),
+        );
+        logout_done_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut gpui::VisualTestContext,
+                      cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.catalog.panel = Some(SEERR);
+            v.catalog.address.update(cx, |s, cx| s.set_text(&url, cx));
+            v.catalog.user.update(cx, |s, cx| s.set_text("alice", cx));
+            v.catalog.password.update(cx, |s, cx| s.set_text("pw", cx));
+            v.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
+            v.connect_seerr(w, cx);
+        });
+    });
+    pump_until(vcx, &mut |_| auth_hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    allow_auth_tx.send(()).unwrap();
+    pump_until(vcx, &mut |_| logout_hit_rx.try_recv().is_ok());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    vcx.run_until_parked();
+    assert!(!logout_done.load(std::sync::atomic::Ordering::Acquire));
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    allow_logout_tx.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(logout_done.load(std::sync::atomic::Ordering::Acquire));
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
+    });
+    vcx.background_executor.forbid_blocking_threads();
 }

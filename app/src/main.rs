@@ -1118,7 +1118,7 @@ impl Session {
             }
             self.waiting_for_auth_quit = true;
             self.quitting_flag.set(true);
-            let wait = cx.background_executor().spawn(async move {
+            let wait = cx.background_executor().spawn_blocking(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 if let Some(active) = active_migration {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());

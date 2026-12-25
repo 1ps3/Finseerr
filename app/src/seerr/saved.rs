@@ -78,6 +78,31 @@ pub(crate) fn merge_serialized(primary_raw: &str, secondary_raw: &str) -> io::Re
     Ok((encoded, added_any))
 }
 
+/// Remove only the specified `(address, user_id)` Seerr records from a
+/// serialized Seerr JSON array. Returns `Ok(None)` if no records remain or
+/// `Ok(Some((encoded, changed)))` otherwise.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn remove_accounts_from_serialized(
+    raw: &str,
+    targets: &[(String, u64)],
+) -> io::Result<Option<(String, bool)>> {
+    let mut records = parse(raw)?;
+    let before = records.len();
+    records.retain(|record| {
+        !targets
+            .iter()
+            .any(|(name, id)| name == &record.address && *id == record.user_id)
+    });
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let changed = records.len() != before;
+    let encoded = serde_json::to_string(&records)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+    validate(&encoded)?;
+    Ok(Some((encoded, changed)))
+}
+
 /// Remove only the specified `(address, user_id)` Seerr records from `store`,
 /// preserving all unrelated saved Seerr accounts.
 pub(crate) fn remove_accounts_from_store<V: Vault + ?Sized>(

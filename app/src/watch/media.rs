@@ -1223,4 +1223,127 @@ mod tests {
             });
         });
     }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn compact_transcode_seek_preserves_library_page_on_expand(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps2","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps2&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if playback_calls >= 2 {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_offer = server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap();
+        let initial_stream = match initial_offer {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+
+        let saved_epoch = vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Launch initial feature, then browse back to Library while keeping player alive.
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.go(PageId::Library, cx);
+                v.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("library", cx));
+                // Enter Compact mode from Library.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+                let epoch = v.epoch;
+                // Trigger a seamless transcode seek inside Compact mode.
+                v.switch_quality_at(v.media.quality_tier, None, 240.0, w, cx);
+                epoch
+            })
+        });
+        vcx.run_until_parked();
+        worker.join().unwrap();
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Seamless replacement in Compact mode MUST complete and preserve Library page, nav, and epoch.
+                assert!(!v.media.switching_quality);
+                assert!(v.watch.engine.is_some());
+                assert!(v.watch.retry.active_target().is_some());
+                assert!(v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+                assert_eq!(v.discovery.nav.read(cx).selected(), "library");
+                assert_eq!(v.epoch, saved_epoch);
+                // Expanding out of Compact mode returns cleanly to Library.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(!v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+            });
+        });
+    }
 }

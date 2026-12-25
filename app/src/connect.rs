@@ -805,13 +805,17 @@ impl Session {
         let recovering = from_settings && self.recovery_sign_in();
         let vault = self.auth.store.vault();
         let bg = cx.background_executor().clone();
-        let auth_task = bg.spawn(async move { work() });
+        let auth_task = bg.spawn_blocking(work);
         cx.spawn_in(window, async move |this, cx| {
             let result = auth_task.await;
             let bg_for_vault = bg.clone();
+            let mut result_slot = Some(result);
+            let mut lease_slot = Some(lease);
             let pending = cx
                 .update(|_, cx| {
                     this.update(cx, |view, cx| {
+                        let result = result_slot.take().unwrap();
+                        let lease = lease_slot.take().unwrap();
                         let stale = view.quitting
                             || view.waiting_for_auth_quit
                             || view.epoch != epoch
@@ -823,23 +827,41 @@ impl Session {
                                 cx.notify();
                             }
                             if let Ok(Some(server)) = result {
-                                bg_for_vault.spawn(async move { server.logout() }).detach();
+                                bg_for_vault
+                                    .spawn_blocking(move || {
+                                        let _lease = lease;
+                                        server.logout();
+                                    })
+                                    .detach();
+                            } else {
+                                drop(lease);
                             }
                             return None;
                         }
                         match result {
-                            Ok(Some(server)) if recovering && !view.watch.retry.accepts_sign_in(&server) => {
+                            Ok(Some(server))
+                                if recovering && !view.watch.retry.accepts_sign_in(&server) =>
+                            {
                                 view.busy = false;
                                 view.catalog.jellyfin.pair = None;
-                                view.settings_notice("Use the same Jellyfin server and account to resume this session.", cx);
-                                bg_for_vault.spawn(async move { server.logout() }).detach();
+                                view.settings_notice(
+                                    "Use the same Jellyfin server and account to resume this session.",
+                                    cx,
+                                );
+                                bg_for_vault
+                                    .spawn_blocking(move || {
+                                        let _lease = lease;
+                                        server.logout();
+                                    })
+                                    .detach();
                                 None
                             }
                             Ok(Some(server)) => {
                                 let had_saved = view.auth.store.saved_account(&server.id).is_some();
-                                Some((server, had_saved))
+                                Some((server, had_saved, lease))
                             }
                             Ok(None) => {
+                                drop(lease);
                                 view.busy = false;
                                 if from_settings {
                                     view.settings_notice("Still waiting for approval.", cx);
@@ -852,6 +874,7 @@ impl Session {
                                 None
                             }
                             Err(message) => {
+                                drop(lease);
                                 view.busy = false;
                                 if from_settings {
                                     view.settings_notice(message, cx);
@@ -867,15 +890,29 @@ impl Session {
                 })
                 .ok()
                 .flatten();
-            let Some((server, had_saved)) = pending else {
+            let Some((server, had_saved, lease)) = pending else {
+                // Window or session entity dropped while auth was in flight: keep the
+                // mutation lease held until logout of the newly created session finishes.
+                if let (Some(Ok(Some(server))), Some(lease)) =
+                    (result_slot.take(), lease_slot.take())
+                {
+                    bg_for_vault
+                        .spawn_blocking(move || {
+                            let _lease = lease;
+                            server.logout();
+                        })
+                        .detach();
+                }
                 return;
             };
 
             let vault_for_op = vault.clone();
             let account = server.clone();
-            let vault_outcome = bg.spawn(async move {
-                TokenChange::apply(vault_for_op.as_ref(), &account, stay_signed_in, had_saved)
-            }).await;
+            let vault_outcome = bg
+                .spawn_blocking(move || {
+                    TokenChange::apply(vault_for_op.as_ref(), &account, stay_signed_in, had_saved)
+                })
+                .await;
 
             let bg_for_cleanup = bg.clone();
             let vault_for_drop = vault.clone();
@@ -899,7 +936,7 @@ impl Session {
                                 cx.notify();
                             }
                             bg_for_cleanup
-                                .spawn(async move {
+                                .spawn_blocking(move || {
                                     let _lease = lease;
                                     if let Ok(Some(change)) = vault_outcome {
                                         let _ = change.rollback(vault.as_ref());
@@ -921,7 +958,7 @@ impl Session {
                                     && let Some(change) = change
                                 {
                                     bg_for_cleanup
-                                        .spawn(async move {
+                                        .spawn_blocking(move || {
                                             let _lease = lease;
                                             let _ = change.rollback(vault.as_ref());
                                         })
@@ -976,7 +1013,7 @@ impl Session {
                     (vault_outcome.take(), lease_slot.take(), server_slot.take())
                 {
                     bg_for_cleanup
-                        .spawn(async move {
+                        .spawn_blocking(move || {
                             let _lease = lease;
                             if let Ok(Some(change)) = vault_outcome {
                                 let _ = change.rollback(vault_for_drop.as_ref());
@@ -1048,7 +1085,7 @@ impl Session {
         let epoch = self.epoch;
         let panel = self.jellyfin_settings_generation();
         let bg = cx.background_executor().clone();
-        let task = bg.spawn(async move {
+        let task = bg.spawn_blocking(move || {
             let batch = store::restore_accounts(accounts.clone(), vault.clone());
             (batch, accounts, vault)
         });
@@ -1090,7 +1127,7 @@ impl Session {
                     return;
                 }
                 batch = bg
-                    .spawn(async move {
+                    .spawn_blocking(move || {
                         if !batch.revoked.is_empty() || !batch.clear_active_only.is_empty() {
                             store::clear_rejected(&mut batch, &accounts, vault.as_ref());
                         }
@@ -1103,8 +1140,9 @@ impl Session {
             }
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |view, cx| {
-                    let _lease = mutation;
+                    drop(mutation);
                     if !current(view, cx) {
+                        cx.notify();
                         return;
                     }
                     view.auth.restoring = false;
