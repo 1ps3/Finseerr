@@ -16,6 +16,11 @@ impl Alerts {
             generation: 0,
         }
     }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 pub(crate) fn requests(data: &serde_json::Value, user: u64) -> Option<Vec<(u64, u8)>> {

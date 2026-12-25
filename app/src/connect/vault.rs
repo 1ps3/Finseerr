@@ -213,6 +213,12 @@ pub(crate) trait Vault: Send + Sync {
     /// Switch between OS Keychain and profile-local file storage on macOS.
     fn set_local_file(&self, _local: bool) {}
 
+    /// Whether macOS local-file credential artifacts (`sessions-v1.json` or
+    /// abandoned `.sessions-v1.json.*.tmp` staging files) exist on disk.
+    fn has_local_file_artifacts(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Expand metadata keys with the actual on-disk local credential inventory
     /// so no plaintext credentials can be missed during migration or cleanup.
     fn expand_migration_keys(&self, _to_local: bool, keys: &[VaultKey]) -> io::Result<Vec<VaultKey>> {
@@ -262,6 +268,78 @@ pub(crate) fn reconcile_local_migration_keys(
         }
     }
     Ok(merged)
+}
+
+/// Reconcile lingering local-file credentials when Keychain is already active
+/// (e.g., `Ask -> Keychain` on an upgraded profile). Missing keys are copied and
+/// verified into Keychain; keys already present in Keychain are preserved untouched,
+/// and all local entries are scheduled for source cleanup on commit.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn prepare_stale_local_to_keychain(
+    local: &dyn Vault,
+    keychain: &dyn Vault,
+    keys: &[VaultKey],
+) -> Result<VaultMigration, PrepareMigrationError> {
+    let fail = |cause: io::Error, previous_dst: &[(VaultKey, Option<String>)]| {
+        let rollback_failed = rollback_store_migration(keychain, previous_dst).is_err();
+        PrepareMigrationError {
+            cause,
+            rollback_failed,
+        }
+    };
+    let mut copied = Vec::new();
+    let mut previous_dst: Vec<(VaultKey, Option<String>)> = Vec::new();
+    for key in keys {
+        let value = match local.load_token(key) {
+            Ok(Some(value)) => value,
+            Ok(None) => continue,
+            Err(err) => return Err(fail(err, &previous_dst)),
+        };
+        match keychain.load_token(key) {
+            Ok(Some(_)) => {
+                // Keep live Keychain entry intact; still delete stale local copy on commit.
+                copied.push(key.clone());
+            }
+            Ok(None) => {
+                previous_dst.push((key.clone(), None));
+                if let Err(err) = keychain.save_token(key, &key.account_id(), &value) {
+                    return Err(fail(err, &previous_dst));
+                }
+                match keychain.load_token(key) {
+                    Ok(Some(verified)) if verified == value => copied.push(key.clone()),
+                    Ok(_) => {
+                        return Err(fail(
+                            io::Error::other("Migrated credential verification failed"),
+                            &previous_dst,
+                        ));
+                    }
+                    Err(err) => return Err(fail(err, &previous_dst)),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                previous_dst.push((key.clone(), None));
+                if let Err(err) = keychain.save_token(key, &key.account_id(), &value) {
+                    return Err(fail(err, &previous_dst));
+                }
+                match keychain.load_token(key) {
+                    Ok(Some(verified)) if verified == value => copied.push(key.clone()),
+                    Ok(_) => {
+                        return Err(fail(
+                            io::Error::other("Migrated credential verification failed"),
+                            &previous_dst,
+                        ));
+                    }
+                    Err(err) => return Err(fail(err, &previous_dst)),
+                }
+            }
+            Err(err) => return Err(fail(err, &previous_dst)),
+        }
+    }
+    Ok(VaultMigration {
+        to_local: false,
+        copied,
+        previous_dst,
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -667,11 +745,78 @@ pub(crate) mod local_file_vault {
             }
         }
 
+        #[cfg(any(target_os = "macos", test))]
+        fn staging_file_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+            let dir_meta = match fs::symlink_metadata(dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Invalid FinSeerr profile directory",
+                ));
+            }
+            let prefix = format!(".{FILE_NAME}.");
+            let mut paths = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(s) = name.to_str()
+                    && s.starts_with(&prefix)
+                    && s.ends_with(".tmp")
+                {
+                    paths.push(entry.path());
+                }
+            }
+            Ok(paths)
+        }
+
         #[cfg(all(target_os = "macos", not(test)))]
         pub(crate) fn file_exists(&self) -> bool {
             self.dir
                 .as_deref()
                 .is_some_and(|dir| fs::symlink_metadata(dir.join(FILE_NAME)).is_ok())
+        }
+
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn has_artifacts(&self) -> io::Result<bool> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(false);
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if fs::symlink_metadata(dir.join(FILE_NAME)).is_ok() {
+                return Ok(true);
+            }
+            Ok(!Self::staging_file_paths(dir)?.is_empty())
+        }
+
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn cleanup_staging_files(&self) -> io::Result<()> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(());
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            for path in Self::staging_file_paths(dir)? {
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Refusing to remove non-regular credential staging file",
+                    ));
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
         }
 
         #[cfg(any(target_os = "macos", test))]
@@ -692,7 +837,7 @@ pub(crate) mod local_file_vault {
                 return Ok(true);
             };
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            Ok(self.read_map(dir)?.is_empty())
+            Ok(self.read_map(dir)?.is_empty() && Self::staging_file_paths(dir)?.is_empty())
         }
 
         fn read_map(&self, dir: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -935,6 +1080,10 @@ mod macos_adaptive {
             self.use_local_file.store(local, Ordering::Release);
         }
 
+        fn has_local_file_artifacts(&self) -> io::Result<bool> {
+            self.local.has_artifacts()
+        }
+
         fn expand_migration_keys(
             &self,
             _to_local: bool,
@@ -948,12 +1097,45 @@ mod macos_adaptive {
             to_local: bool,
             keys: &[VaultKey],
         ) -> Result<VaultMigration, super::PrepareMigrationError> {
-            if self.is_local() == to_local {
-                return Ok(VaultMigration {
-                    to_local,
-                    copied: Vec::new(),
-                    previous_dst: Vec::new(),
-                });
+            let current_local = self.is_local();
+            if current_local == to_local {
+                if to_local {
+                    return Ok(VaultMigration {
+                        to_local,
+                        copied: Vec::new(),
+                        previous_dst: Vec::new(),
+                    });
+                }
+                let has_artifacts = match self.local.has_artifacts() {
+                    Ok(v) => v,
+                    Err(cause) => {
+                        return Err(super::PrepareMigrationError {
+                            cause,
+                            rollback_failed: false,
+                        });
+                    }
+                };
+                if !has_artifacts {
+                    return Ok(VaultMigration {
+                        to_local,
+                        copied: Vec::new(),
+                        previous_dst: Vec::new(),
+                    });
+                }
+                let keys = match super::reconcile_local_migration_keys(&self.local, keys) {
+                    Ok(keys) => keys,
+                    Err(cause) => {
+                        return Err(super::PrepareMigrationError {
+                            cause,
+                            rollback_failed: false,
+                        });
+                    }
+                };
+                return super::prepare_stale_local_to_keychain(
+                    &self.local,
+                    &MacKeychainVault,
+                    &keys,
+                );
             }
             let keys = match super::reconcile_local_migration_keys(&self.local, keys) {
                 Ok(keys) => keys,
@@ -990,10 +1172,13 @@ mod macos_adaptive {
                 &self.local
             };
             cleanup_migrated_source(src, &migration.copied)?;
-            if !migration.to_local && !self.local.is_empty()? {
-                return Err(io::Error::other(
-                    "Unaccounted credentials remain in local session file after Keychain migration",
-                ));
+            if !migration.to_local {
+                self.local.cleanup_staging_files()?;
+                if !self.local.is_empty()? {
+                    return Err(io::Error::other(
+                        "Unaccounted credentials remain in local session file after Keychain migration",
+                    ));
+                }
             }
             Ok(())
         }
@@ -1008,6 +1193,7 @@ mod macos_adaptive {
             if local {
                 let all_keys = super::reconcile_local_migration_keys(&self.local, keys)?;
                 cleanup_migrated_source(&self.local, &all_keys)?;
+                self.local.cleanup_staging_files()?;
                 if !self.local.is_empty()? {
                     return Err(io::Error::other(
                         "Local session file still contains credentials after inactive cleanup",

@@ -1049,3 +1049,142 @@ fn local_migration_inventory_includes_unindexed_credentials_and_rejects_unaccoun
     let bad_local = vault::local_file_vault::LocalFileVault::new(Some(bad_dir.path()));
     assert!(vault::reconcile_local_migration_keys(&bad_local, &[]).is_err());
 }
+
+#[test]
+fn ask_to_keychain_reconciles_unindexed_local_entry_and_abandoned_staging_files() {
+    let dir = TempProfile::new();
+    let local = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
+    let keychain = MemoryVault::new();
+    let existing_key = VaultKey::new("srv1", "u1").unwrap();
+    let unindexed_key = VaultKey::new("srv2", "u2").unwrap();
+    let live_kc = vault::encode_jellyfin_secret("https://a.example", "tok-live-kc").unwrap();
+    let stale_local = vault::encode_jellyfin_secret("https://a.example", "tok-stale-local").unwrap();
+    let only_local = vault::encode_jellyfin_secret("https://b.example", "tok-only-local").unwrap();
+
+    keychain.save_token(&existing_key, "u1", &live_kc).unwrap();
+    local.save_token(&existing_key, "u1", &stale_local).unwrap();
+    local.save_token(&unindexed_key, "u2", &only_local).unwrap();
+
+    // Simulate an abandoned atomic-write staging file left by an earlier crash.
+    let abandoned_tmp = dir.path().join(".sessions-v1.json.abandoned1234.tmp");
+    fs::write(&abandoned_tmp, r#"{"jellyfin:srv2:u2":"plaintext"}"#).unwrap();
+    assert!(local.has_artifacts().unwrap());
+    assert!(!local.is_empty().unwrap());
+
+    // Metadata has no entries (upgraded profile with Ask); inventory reconciliation must find both.
+    let expanded = vault::reconcile_local_migration_keys(&local, &[]).unwrap();
+    assert!(expanded.contains(&existing_key));
+    assert!(expanded.contains(&unindexed_key));
+
+    let prepared = vault::prepare_stale_local_to_keychain(&local, &keychain, &expanded).unwrap();
+    // Live Keychain entry is preserved untouched; unindexed local entry is migrated to Keychain.
+    assert_eq!(
+        keychain.load_token(&existing_key).unwrap().as_deref(),
+        Some(live_kc.as_str())
+    );
+    assert_eq!(
+        keychain.load_token(&unindexed_key).unwrap().as_deref(),
+        Some(only_local.as_str())
+    );
+
+    // Deleting canonical keys alone must NOT count as empty while the abandoned staging file exists.
+    vault::cleanup_migrated_source(&local, &prepared.copied).unwrap();
+    assert!(!local.is_empty().unwrap());
+    assert!(local.has_artifacts().unwrap());
+
+    // Cleaning up staging files completes removal and satisfies emptiness verification.
+    local.cleanup_staging_files().unwrap();
+    assert!(!abandoned_tmp.exists());
+    assert!(local.is_empty().unwrap());
+    assert!(!local.has_artifacts().unwrap());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_final_quit_flush_cleans_unsaved_sessions_and_preserves_saved_bookkeeping(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (addr_unsaved, w_unsaved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-temp","Name":"Temp"}, "ServerId":"srv-temp", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"srv-temp","ServerName":"TempSrv"})),
+    ]);
+    let (addr_saved, w_saved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-saved","Name":"Saved"}, "ServerId":"srv-saved", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"srv-saved","ServerName":"SavedSrv"})),
+    ]);
+    let unsaved_srv = Server::login(&addr_unsaved, "Temp", "pw").unwrap();
+    let saved_srv = Server::login(&addr_saved, "Saved", "pw").unwrap();
+    let saved_id = saved_srv.id.clone();
+    let unsaved_id = unsaved_srv.id.clone();
+
+    let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    store.commit_saved_connection(&saved_srv).unwrap();
+
+    let mut unsaved_seerr = crate::catalog::Connection::sample();
+    unsaved_seerr.label = "Unsaved Seerr".into();
+    unsaved_seerr.client.saved = false;
+    let mut saved_seerr = crate::catalog::Connection::sample();
+    saved_seerr.label = "Saved Seerr".into();
+    saved_seerr.client.saved = true;
+    let saved_seerr_id = saved_seerr.id;
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.library.push_account_for_test(unsaved_srv);
+            v.library.push_account_for_test(saved_srv);
+            v.catalog.connections.push(unsaved_seerr);
+            v.catalog.connections.push(saved_seerr);
+            v.catalog.active = 1;
+            v.catalog.test_mark_sent(0, false, 100);
+            v.catalog.test_mark_sent(1, false, 200);
+            let alerts_before = v.alerts.generation();
+            v.logged_out_unsaved_on_quit = true;
+            v.page = PageId::Player;
+
+            v.handle_quit_persistence_failure(Some(w), cx);
+
+            // Saved Jellyfin + Seerr survive; unsaved ones are removed cleanly without duplicate logouts.
+            assert_eq!(v.library.servers().len(), 1);
+            assert_eq!(v.library.servers()[0].id, saved_id);
+            assert!(!v.library.servers().iter().any(|s| s.id == unsaved_id));
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert_eq!(v.catalog.connections[0].id, saved_seerr_id);
+            assert_eq!(v.catalog.active, 0);
+
+            // Seerr request history was remapped from index 1 -> index 0 and unsaved index 0 was dropped.
+            let unsaved_req = crate::catalog::Request {
+                title: "Unsaved".into(),
+                id: 100,
+                tv: false,
+            };
+            let saved_req = crate::catalog::Request {
+                title: "Saved".into(),
+                id: 200,
+                tv: false,
+            };
+            assert!(v.catalog.requested(&unsaved_req).is_none());
+            assert_eq!(
+                v.catalog.requested(&saved_req).as_deref(),
+                Some("Requested from Saved Seerr")
+            );
+
+            // Alerts polling refreshed, player navigated away, and error banner surfaced.
+            assert!(v.alerts.generation() > alerts_before);
+            assert!(v.page == PageId::Library);
+            assert!(v.error.is_some());
+        });
+    });
+    // Neither Jellyfin mock received a duplicate logout request during failure recovery.
+    assert_eq!(w_unsaved.join().unwrap().len(), 2);
+    assert_eq!(w_saved.join().unwrap().len(), 2);
+}

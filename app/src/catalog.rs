@@ -273,6 +273,16 @@ impl Catalog {
     pub(crate) fn has_panel(&self) -> bool {
         self.panel.is_some()
     }
+    pub(crate) fn clear_jf_rename_for(&mut self, account_id: &str) {
+        if self.jf_rename_id.as_deref() == Some(account_id) {
+            self.jf_rename_id = None;
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn test_mark_sent(&mut self, index: usize, tv: bool, id: u64) {
+        self.sent.entry((index, tv, id)).or_default();
+    }
     pub fn current(&self) -> Option<&Connection> {
         self.connections.get(self.active)
     }

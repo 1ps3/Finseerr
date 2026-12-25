@@ -1231,6 +1231,48 @@ impl Session {
         }
     }
 
+    pub(crate) fn drop_unsaved_seerr_after_quit_failure(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut removed_any = false;
+        for i in (0..self.catalog.connections.len()).rev() {
+            if !self.catalog.connections[i].client.saved {
+                self.catalog.connections.remove(i);
+                self.catalog.sent = self
+                    .catalog
+                    .sent
+                    .drain()
+                    .filter(|((index, _, _), _)| *index != i)
+                    .map(|((index, tv, id), seasons)| {
+                        ((index - usize::from(index > i), tv, id), seasons)
+                    })
+                    .collect();
+                if self.catalog.active >= i {
+                    self.catalog.active = self.catalog.active.saturating_sub(1);
+                }
+                removed_any = true;
+            }
+        }
+        if self.catalog.active >= self.catalog.connections.len() {
+            self.catalog.active = self.catalog.connections.len().saturating_sub(1);
+        }
+        if !removed_any {
+            return;
+        }
+        self.refresh_alerts(cx);
+        self.catalog.changed = true;
+        self.details.forget_catalog_history(cx);
+        self.requests.invalidate(cx);
+        if let Some(w) = window {
+            if self.page == PageId::Request {
+                self.finish_request_review(w, cx);
+            }
+            self.sync_seerr_accounts(w, cx);
+        }
+    }
+
     pub fn connect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.catalog.restoring

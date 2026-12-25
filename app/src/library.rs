@@ -500,6 +500,10 @@ impl Library {
     pub fn servers(&self) -> Vec<Server> {
         self.accounts.clone()
     }
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn push_account_for_test(&mut self, server: Server) {
+        self.accounts.push(server);
+    }
 
     pub fn is_empty(&self) -> bool {
         self.accounts.is_empty()
@@ -577,6 +581,15 @@ impl Library {
         w: &mut Window,
         cx: &mut App,
     ) -> Option<(usize, Server)> {
+        self.remove_account_opt(account_id, Some(w), cx)
+    }
+
+    pub(crate) fn remove_account_opt(
+        &mut self,
+        account_id: &str,
+        w: Option<&mut Window>,
+        cx: &mut App,
+    ) -> Option<(usize, Server)> {
         let pos = self.accounts.iter().position(|s| s.id == account_id)?;
         let removed = self.accounts.remove(pos);
         self.titles.clear();
@@ -605,48 +618,18 @@ impl Library {
         self.card_focus.clear();
         self.continue_focus.clear();
         let evicted = self.posters.clear();
-        drop_posters(evicted, Some(w), cx);
         let evicted_rail = self.rail_backdrops.clear();
-        drop_posters(evicted_rail, Some(w), cx);
-        Some((pos, removed))
-    }
-
-    pub(crate) fn drop_accounts_by_id(&mut self, account_ids: &[String], cx: &mut App) {
-        let before = self.accounts.len();
-        self.accounts
-            .retain(|server| !account_ids.iter().any(|id| id == &server.id));
-        if self.accounts.len() == before {
-            return;
+        match w {
+            Some(w) => {
+                drop_posters(evicted, Some(w), cx);
+                drop_posters(evicted_rail, Some(w), cx);
+            }
+            None => {
+                drop_posters(evicted, None, cx);
+                drop_posters(evicted_rail, None, cx);
+            }
         }
-        self.titles.clear();
-        self.continuing.clear();
-        self.series_names.clear();
-        self.account_filter = None;
-        self.selected = 0;
-        self.choice = None;
-        self.quality_prompt = None;
-        self.source_previous_selected = None;
-        self.lookup = Default::default();
-        self.feed.reset(self.accounts.len(), None, 0);
-        self.initial_offset = 0;
-        self.initial_pending = !self.accounts.is_empty();
-        self.generation += 1;
-        self.batch_seq += 1;
-        self.speed_generation += 1;
-        self.loading_more_epoch = None;
-        self.more_interrupted = false;
-        self.poster_workers = 0;
-        self.poster_queue.clear();
-        self.poster_in_flight.clear();
-        self.rail_backdrop_workers = 0;
-        self.rail_backdrop_queue.clear();
-        self.rail_backdrop_in_flight.clear();
-        self.card_focus.clear();
-        self.continue_focus.clear();
-        let evicted = self.posters.clear();
-        drop_posters(evicted, None, cx);
-        let evicted_rail = self.rail_backdrops.clear();
-        drop_posters(evicted_rail, None, cx);
+        Some((pos, removed))
     }
 
     fn active(&self) -> Option<&Title> {

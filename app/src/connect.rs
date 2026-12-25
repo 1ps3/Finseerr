@@ -408,6 +408,7 @@ impl Session {
                         if !v.quitting {
                             v.finish_startup_auth(window, cx);
                         }
+                        cx.notify();
                     });
                 });
             })

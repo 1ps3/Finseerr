@@ -1064,6 +1064,48 @@ impl Session {
         self.stop_playback_inner(false, w, cx);
     }
 
+    pub(crate) fn clear_playback_for_quit(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.media.cancel_quality_switch();
+        self.watch.retry.clear();
+        self.cancel_sleep_timer(cx);
+        self.watch
+            .seek
+            .update(cx, |timeline, cx| timeline.clear_preview_source(cx));
+        self.tickets.stop();
+        if let Some(w) = window {
+            if self.media.open()
+                && let Some(dialog) = self.media.dialog.take()
+            {
+                let host = self.shell.overlays();
+                if host.top(cx).is_some_and(|kind| kind.is_transient_popup()) {
+                    host.dismiss(w, cx);
+                }
+                host.dismiss_instance(dialog, w, cx);
+            }
+            self.watch.screening.drop_images(w, cx);
+            if let Some(frame) = self.watch.image.take() {
+                cx.drop_image(frame, Some(w));
+            }
+        } else {
+            self.watch.image = None;
+        }
+        self.locked = false;
+        self.watch.identity = None;
+        self.watch.light = Default::default();
+        self.watch.surface.set(None);
+        self.watch.video_hovered = false;
+        self.watch.video_bounds.set(None);
+        self.watch.last_controls_visible = false;
+        self.watch.seek_hud = None;
+        self.watch.toggle_pulse = None;
+        self.watch.pending_transcode_seek = None;
+        self.cursor.set_hidden(None, false);
+    }
+
     fn stop_playback_inner(
         &mut self,
         preserve_session_controls: bool,

@@ -319,10 +319,20 @@ impl Session {
                     std::io::ErrorKind::WouldBlock => {}
                     _ => {
                         let owner = report_owner.clone();
+                        let handle = window.window_handle();
                         cx.defer(move |cx| {
-                            let _ = owner.update(cx, |v, cx| {
-                                v.handle_quit_persistence_failure(cx);
-                            });
+                            if handle
+                                .update(cx, |_, window, cx| {
+                                    let _ = owner.update(cx, |v, cx| {
+                                        v.handle_quit_persistence_failure(Some(window), cx);
+                                    });
+                                })
+                                .is_err()
+                            {
+                                let _ = owner.update(cx, |v, cx| {
+                                    v.handle_quit_persistence_failure(None, cx);
+                                });
+                            }
                         });
                         return;
                     }
@@ -494,23 +504,40 @@ impl Session {
         if let Err(error) = Lifecycle::request_quit(cx)
             && error.kind() != std::io::ErrorKind::Interrupted
         {
-            let _ = owner.update(cx, |v, cx| {
-                v.handle_quit_persistence_failure(cx);
-            });
+            if let Some(handle) = cx.windows().into_iter().next() {
+                if handle
+                    .update(cx, |_, window, cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            v.handle_quit_persistence_failure(Some(window), cx);
+                        });
+                    })
+                    .is_err()
+                {
+                    let _ = owner.update(cx, |v, cx| {
+                        v.handle_quit_persistence_failure(None, cx);
+                    });
+                }
+            } else {
+                let _ = owner.update(cx, |v, cx| {
+                    v.handle_quit_persistence_failure(None, cx);
+                });
+            }
         }
     }
 
-    fn handle_quit_persistence_failure(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_quit_persistence_failure(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.quitting = false;
         self.waiting_for_migration_quit = false;
         self.quitting_flag.set(false);
         self.ready_to_quit = false;
         self.busy = false;
+        self.clear_playback_for_quit(window.as_deref_mut(), cx);
         if std::mem::take(&mut self.logged_out_unsaved_on_quit) {
-            self.catalog.connections.retain(|c| c.client.saved);
-            if self.catalog.active >= self.catalog.connections.len() {
-                self.catalog.active = self.catalog.connections.len().saturating_sub(1);
-            }
+            self.drop_unsaved_seerr_after_quit_failure(window.as_deref_mut(), cx);
             let unsaved_ids: Vec<String> = self
                 .auth
                 .unsaved_servers(self.library.servers())
@@ -518,13 +545,40 @@ impl Session {
                 .map(|s| s.id)
                 .collect();
             if !unsaved_ids.is_empty() {
-                self.library.drop_accounts_by_id(&unsaved_ids, cx);
-                self.details.clear(cx);
-                self.tv.clear(cx);
+                let mut active_detail_removed = false;
+                let mut active_series_removed = false;
+                for id in &unsaved_ids {
+                    if let Some((pos, removed)) =
+                        self.library.remove_account_opt(id, window.as_deref_mut(), cx)
+                    {
+                        self.catalog.clear_jf_rename_for(id);
+                        active_detail_removed |= self.details.on_jellyfin_account_removed(pos, cx);
+                        self.history.on_jellyfin_account_removed(pos, &removed.id);
+                        if self.tv.active_account() == Some(removed.id.as_str()) {
+                            self.tv.clear(cx);
+                            active_series_removed = true;
+                        }
+                    }
+                }
                 self.discovery.invalidate_connections(cx);
+                if let Some(w) = window.as_deref_mut() {
+                    self.library.refresh_server_selector(w, cx, true);
+                    self.sync_jellyfin_settings(w, cx);
+                }
                 if self.library.servers().is_empty() {
+                    self.details.clear(cx);
+                    self.tv.clear(cx);
+                    if let Some(w) = window {
+                        self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
+                    }
                     self.go(PageId::Connect, cx);
-                } else if matches!(self.page, PageId::Details | PageId::Series | PageId::Player) {
+                } else if (self.page == PageId::Details && active_detail_removed)
+                    || (self.page == PageId::Series && active_series_removed)
+                    || self.page == PageId::Player
+                {
+                    self.discovery
+                        .nav
+                        .update(cx, |nav, cx| nav.set_selected("library", cx));
                     self.go(PageId::Library, cx);
                 }
             }
@@ -583,7 +637,20 @@ impl Session {
         };
         let current_local = current == preferences::MacTokenStorage::LocalFile;
         let next_local = mode == preferences::MacTokenStorage::LocalFile;
-        if current_local == next_local {
+        let has_local_artifacts = self
+            .auth
+            .store
+            .vault()
+            .has_local_file_artifacts()
+            .unwrap_or(true);
+        let has_pending_journal = self
+            .auth
+            .store
+            .dir()
+            .is_some_and(connect::vault::has_migration_journal);
+        if current_local == next_local
+            && (next_local || (!has_local_artifacts && !has_pending_journal))
+        {
             let mut choices = self.preferences.snapshot();
             choices.mac_token_storage = mode;
             if self
@@ -995,6 +1062,7 @@ impl Session {
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
+        self.clear_playback_for_quit(None, cx);
         let servers = self.auth.unsaved_servers(self.library.servers());
         let seerr_clients: Vec<_> = self
             .catalog
