@@ -175,7 +175,7 @@ struct Session {
     busy: bool,
     epoch: u64,
     quitting: bool,
-    waiting_for_migration_quit: bool,
+    waiting_for_auth_quit: bool,
     logged_out_unsaved_on_quit: bool,
     quitting_flag: Rc<Cell<bool>>,
     ready_to_quit: bool,
@@ -414,12 +414,17 @@ impl Session {
             if let Some(ref active) = migration {
                 active.gate.request_cancel();
             }
+            let mutation = view.auth.active_mutation();
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
-                // GPUI's final shutdown hook grants ~200 ms; if migration is still blocked
-                // on Keychain past that budget, the on-disk journal recovers on next launch.
+                // GPUI's final shutdown hook grants ~200 ms; if migration or an active
+                // credential transaction is still blocked past that budget, the on-disk
+                // journal recovers on next launch.
                 if let Some(active) = migration {
-                    let _ = active.done.recv_timeout(Duration::from_millis(150));
+                    let _ = active.done.recv_timeout(Duration::from_millis(120));
+                }
+                if let Some(tracker) = mutation {
+                    let _ = tracker.wait_timeout(Duration::from_millis(80));
                 }
                 if let Some(writer) = tickets {
                     let _ = writer.join();
@@ -483,7 +488,7 @@ impl Session {
             busy: false,
             epoch: 0,
             quitting: false,
-            waiting_for_migration_quit: false,
+            waiting_for_auth_quit: false,
             logged_out_unsaved_on_quit: false,
             quitting_flag,
             ready_to_quit: false,
@@ -530,7 +535,7 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         self.quitting = false;
-        self.waiting_for_migration_quit = false;
+        self.waiting_for_auth_quit = false;
         self.quitting_flag.set(false);
         self.ready_to_quit = false;
         self.busy = false;
@@ -648,7 +653,7 @@ impl Session {
     pub(crate) fn mac_storage_switch_blocked(&self) -> bool {
         self.busy
             || self.quitting
-            || self.waiting_for_migration_quit
+            || self.waiting_for_auth_quit
             || self.auth.restoring
             || self.auth.has_mutation()
             || self.catalog.is_busy()
@@ -886,7 +891,7 @@ impl Session {
                         .update(|_, cx| {
                             this.update(cx, |v, cx| {
                                 gate.authorize_commit(|| {
-                                    if v.quitting || v.waiting_for_migration_quit {
+                                    if v.quitting || v.waiting_for_auth_quit {
                                         return false;
                                     }
                                     let mut choices = v.preferences.snapshot();
@@ -1099,31 +1104,50 @@ impl Session {
             self.auth.cancel_pending();
             return true;
         }
-        if self.quitting || self.waiting_for_migration_quit {
+        if self.quitting || self.waiting_for_auth_quit {
             return false;
         }
-        // Complete any active credential migration wait BEFORE touching cursor/reel,
-        // setting `quitting`, or stopping playback/sessions so a timeout leaves playback
-        // monitoring, pending callbacks, and live sessions completely intact.
-        if let Some(active) = self.active_migration.take() {
-            active.gate.request_cancel();
-            self.waiting_for_migration_quit = true;
+        // Complete any active credential migration or ordinary credential mutation/rollback
+        // BEFORE touching cursor/reel, setting `quitting`, or stopping playback/sessions so
+        // a timeout leaves playback monitoring, pending callbacks, and live sessions intact.
+        let active_migration = self.active_migration.take();
+        let active_mutation = self.auth.active_mutation();
+        if active_migration.is_some() || active_mutation.is_some() {
+            if let Some(ref active) = active_migration {
+                active.gate.request_cancel();
+            }
+            self.waiting_for_auth_quit = true;
             self.quitting_flag.set(true);
             let wait = cx.background_executor().spawn(async move {
-                match active.done.recv_timeout(Duration::from_secs(10)) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(active),
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                if let Some(active) = active_migration {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    match active.done.recv_timeout(remaining) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            return (Some(active), true);
+                        }
+                    }
                 }
+                if let Some(tracker) = active_mutation {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if !tracker.wait_timeout(remaining) {
+                        return (None, true);
+                    }
+                }
+                (None, false)
             });
             cx.spawn(async move |this, cx| {
-                let timed_out = wait.await;
+                let (still_migrating, timed_out) = wait.await;
                 let _ = this.update(cx, |v, cx| {
-                    v.waiting_for_migration_quit = false;
+                    v.waiting_for_auth_quit = false;
                     v.quitting_flag.set(false);
-                    if let Some(still_running) = timed_out {
+                    if let Some(still_running) = still_migrating {
                         v.active_migration = Some(still_running);
+                    }
+                    if timed_out {
                         v.fail(
-                            "Still finishing credential storage cleanup. Wait a moment and try quitting again.",
+                            "Still finishing credential cleanup. Wait a moment and try quitting again.",
                             cx,
                         );
                         return;

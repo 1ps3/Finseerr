@@ -1134,4 +1134,93 @@ mod tests {
             });
         });
     }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn changing_default_quality_setting_preserves_active_stream_tier(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = setup_player(cx);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = format!("http://{}", listener.local_addr().unwrap());
+                let worker = std::thread::spawn(move || {
+                    for body in [
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                        r#"{"Id":"s1","ServerName":"Home"}"#,
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#,
+                    ] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                });
+                let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+                let movie = jellyfin::Movie::parse(
+                    &serde_json::json!({
+                        "Id": "m1",
+                        "Type": "Movie",
+                        "Name": "Film",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+                    }),
+                    &server.id,
+                )
+                .unwrap();
+                let source = movie.sources[0].clone();
+                let offer = server
+                    .negotiate_stream(
+                        &movie,
+                        &source,
+                        jellyfin::StreamRequest {
+                            mode: jellyfin::QualityMode::Auto,
+                            max_bitrate_bps: None,
+                            allow_conversion: true,
+                        },
+                    )
+                    .unwrap();
+                worker.join().unwrap();
+                let stream = match offer {
+                    jellyfin::StreamOffer::Ready(s)
+                    | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+                };
+                v.launch_feature_with_options(
+                    stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+                assert!(v.watch.retry.active_target().is_some());
+                // Open Playback settings and flip Streaming quality to Original Quality.
+                assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+                v.settings.update(cx, |sheet, cx| {
+                    let _ = sheet.select("playback", w, cx);
+                });
+            });
+        });
+        vcx.update(|w, app| w.draw(app).clear(app));
+        // Toggle the streaming quality preference via the UI control.
+        let bounds = vcx.debug_bounds("stream-quality").expect("stream-quality control");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        vcx.update(|w, app| w.draw(app).clear(app));
+        vcx.simulate_keystrokes("down enter");
+        vcx.update(|w, app| w.draw(app).clear(app));
+        vcx.update(|_, app| {
+            view.update(app, |v, _| {
+                assert!(v.preferences.snapshot().original_quality);
+                // Active stream tier MUST remain Auto until next movie launch.
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+            });
+        });
+    }
 }

@@ -1140,8 +1140,8 @@ fn ask_to_keychain_reconciles_unindexed_local_entry_and_abandoned_staging_files(
             assert!(self.local.is_empty()?);
             Ok(())
         }
-        fn reconcile_interrupted_ask_to_local(&self, keys: &[VaultKey]) -> std::io::Result<()> {
-            vault::reconcile_interrupted_ask_to_local_vaults(&self.keychain, &self.local, keys)
+        fn reconcile_interrupted_ask_to_local(&self, _keys: &[VaultKey]) -> std::io::Result<()> {
+            vault::reconcile_interrupted_ask_to_local_vaults(&self.local)
         }
     }
 
@@ -1234,15 +1234,16 @@ fn ask_to_keychain_reconciles_unindexed_local_entry_and_abandoned_staging_files(
         ask_vault.local.load_token(&kc_k).unwrap().as_deref(),
         Some(kc_v.as_str())
     );
-    // Rollback of Ask -> LocalFile removes only newly copied Keychain entries and preserves local-only.
-    vault::rollback_store_migration(&ask_vault.local, &ask_mig.previous_dst).unwrap();
+    // Rollback of Ask -> LocalFile restores the durable pre-migration backup atomically.
+    assert!(ask_vault.local.restore_migration_backup().unwrap());
+    let _ = ask_mig;
     assert_eq!(ask_vault.local.load_token(&kc_k).unwrap(), None);
     assert_eq!(
         ask_vault.local.load_token(&local_only_k).unwrap().as_deref(),
         Some(local_only_v.as_str())
     );
-    // Simulate interruption during Preparing (preference still Ask): recovery removes
-    // the duplicated Keychain entry and any abandoned staging file, preserving local-only.
+    // Simulate interruption during Preparing (preference still Ask): recovery restores
+    // the pre-migration backup and cleans any abandoned staging file, preserving local-only.
     let _ = vault::prepare_ask_to_local(&ask_vault.keychain, &ask_vault.local, &ask_keys).unwrap();
     let ask_path = ask_dir.path();
     let ask_tmp = ask_path.join(".sessions-v1.json.interrupted.tmp");
@@ -1267,10 +1268,11 @@ fn ask_to_keychain_reconciles_unindexed_local_entry_and_abandoned_staging_files(
         ask_vault.keychain.load_token(&kc_k).unwrap().as_deref(),
         Some(kc_v.as_str())
     );
-    // Normal commit of Ask -> LocalFile retains local-only and cleans Keychain.
+    // Normal commit of Ask -> LocalFile retains local-only, cleans Keychain, and removes backup.
     let ask_mig2 =
         vault::prepare_ask_to_local(&ask_vault.keychain, &ask_vault.local, &ask_keys).unwrap();
     vault::cleanup_migrated_source(&ask_vault.keychain, &ask_mig2.copied).unwrap();
+    ask_vault.local.remove_migration_backup().unwrap();
     assert_eq!(ask_vault.keychain.load_token(&kc_k).unwrap(), None);
     assert_eq!(
         ask_vault.local.load_token(&local_only_k).unwrap().as_deref(),
@@ -1641,27 +1643,27 @@ fn ask_migrations_preserve_disjoint_seerr_accounts() {
     assert!(merged_loc.contains("sid-a-new"));
     assert!(!merged_loc.contains("sid-a-old"));
     assert!(merged_loc.contains("sid-b-local"));
-    // Rollback restores Local's prior [A-old, B].
-    vault::rollback_store_migration(&local2, &mig_loc.previous_dst).unwrap();
+    // Rollback restores Local's prior [A-old, B] atomically from durable backup.
+    assert!(local2.restore_migration_backup().unwrap());
+    let _ = mig_loc;
     assert_eq!(
         local2.load_token(&VaultKey::Seerr).unwrap().as_deref(),
         Some(local_raw.as_str())
     );
 
-    // 3. Interrupted Ask -> LocalFile recovery (both pre-copy and post-copy) removes Keychain
-    //    duplicates from Local while preserving local-only account B.
+    // 3. Interrupted Ask -> LocalFile recovery (both pre-copy and post-copy) preserves local-only B.
     let local_only_b = serde_json::to_string(&json!([
         {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"sid-b-local","nickname":"B"}
     ]))
     .unwrap();
-    // 3a. Interrupted BEFORE copying (Keychain=[A-new], Local=[B]).
+    // 3a. Interrupted BEFORE copying (Keychain=[A-new], Local=[B], no backup yet).
     local2
         .save_token(&VaultKey::Seerr, "Seerr", &local_only_b)
         .unwrap();
-    vault::reconcile_interrupted_ask_to_local_vaults(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
+    vault::reconcile_interrupted_ask_to_local_vaults(&local2).unwrap();
     let after_pre = local2.load_token(&VaultKey::Seerr).unwrap().unwrap();
     assert!(after_pre.contains("sid-b-local") && !after_pre.contains("sid-a-new"));
-    // 3b. Interrupted AFTER copying merged [A-new, B] into Local.
+    // 3b. Interrupted AFTER copying merged [A-new, B] into Local -> backup restores exact [B]!
     let _ = vault::prepare_ask_to_local(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
     assert!(
         local2
@@ -1670,7 +1672,7 @@ fn ask_migrations_preserve_disjoint_seerr_accounts() {
             .unwrap()
             .contains("sid-a-new")
     );
-    vault::reconcile_interrupted_ask_to_local_vaults(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
+    vault::reconcile_interrupted_ask_to_local_vaults(&local2).unwrap();
     let after_post = local2.load_token(&VaultKey::Seerr).unwrap().unwrap();
     assert!(after_post.contains("sid-b-local") && !after_post.contains("sid-a-new"));
     assert_eq!(
@@ -2233,12 +2235,7 @@ fn interrupted_ask_to_local_preserves_distinct_valid_local_credentials() {
         .unwrap();
 
     // Crash BEFORE copying: Keychain has expired values, Local has distinct valid values -> BOTH preserved!
-    vault::reconcile_interrupted_ask_to_local_vaults(
-        &keychain,
-        &local,
-        &[jf_key.clone(), VaultKey::Seerr],
-    )
-    .unwrap();
+    vault::reconcile_interrupted_ask_to_local_vaults(&local).unwrap();
     assert_eq!(
         local.load_token(&jf_key).unwrap().as_deref(),
         Some(loc_valid.as_str())
@@ -2247,19 +2244,30 @@ fn interrupted_ask_to_local_preserves_distinct_valid_local_credentials() {
     assert!(seerr_after_pre.contains("sid-valid-local"));
     assert!(seerr_after_pre.contains("sid-b"));
 
-    // Crash AFTER copying identical Keychain values into Local -> exact duplicates removed, disjoint B preserved!
+    // Crash AFTER `prepare_ask_to_local` overwrote Local with expired Keychain values:
+    // durable pre-migration backup MUST restore BOTH distinct valid Jellyfin AND Seerr credentials!
     let _ = vault::prepare_ask_to_local(&keychain, &local, &[jf_key.clone(), VaultKey::Seerr])
         .unwrap();
-    vault::reconcile_interrupted_ask_to_local_vaults(
-        &keychain,
-        &local,
-        &[jf_key.clone(), VaultKey::Seerr],
-    )
-    .unwrap();
-    assert_eq!(local.load_token(&jf_key).unwrap(), None);
+    assert_eq!(
+        local.load_token(&jf_key).unwrap().as_deref(),
+        Some(kc_expired.as_str())
+    );
+    vault::reconcile_interrupted_ask_to_local_vaults(&local).unwrap();
+    assert_eq!(
+        local.load_token(&jf_key).unwrap().as_deref(),
+        Some(loc_valid.as_str())
+    );
     let seerr_after_post = local.load_token(&VaultKey::Seerr).unwrap().unwrap();
-    assert!(!seerr_after_post.contains("sid-expired-kc"));
+    assert!(seerr_after_post.contains("sid-valid-local"));
     assert!(seerr_after_post.contains("sid-b"));
+    assert!(!seerr_after_post.contains("sid-expired-kc"));
+
+    // Also verify idempotency if recovery runs a second time after backup was already restored.
+    vault::reconcile_interrupted_ask_to_local_vaults(&local).unwrap();
+    assert_eq!(
+        local.load_token(&jf_key).unwrap().as_deref(),
+        Some(loc_valid.as_str())
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -2296,8 +2304,14 @@ fn forget_all_clears_unindexed_local_jellyfin_tokens_and_abandoned_staging_files
         fn has_local_file_artifacts(&self) -> std::io::Result<bool> {
             self.local.has_artifacts()
         }
-        fn list_local_jellyfin_keys(&self) -> std::io::Result<Vec<VaultKey>> {
-            self.local.list_local_jellyfin_keys()
+        fn list_jellyfin_keys(&self) -> std::io::Result<Vec<VaultKey>> {
+            let mut keys = self.keychain.list_jellyfin_keys()?;
+            for key in self.local.list_jellyfin_keys()? {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            Ok(keys)
         }
         fn cleanup_local_staging_files(&self) -> std::io::Result<()> {
             self.local.cleanup_staging_files()
@@ -2326,9 +2340,12 @@ fn forget_all_clears_unindexed_local_jellyfin_tokens_and_abandoned_staging_files
     worker.join().unwrap();
 
     let indexed_k = VaultKey::new("srv-idx", "u-idx").unwrap();
-    let unindexed_k = VaultKey::new("srv-old", "u-old").unwrap();
+    let unindexed_local_k = VaultKey::new("srv-old", "u-old").unwrap();
+    let unindexed_kc_k = VaultKey::new("srv-migrated", "u-migrated").unwrap();
     let indexed_v = vault::encode_jellyfin_secret(&addr, "tok-idx").unwrap();
     let unindexed_v = vault::encode_jellyfin_secret("https://old.example", "tok-old").unwrap();
+    let unindexed_kc_v =
+        vault::encode_jellyfin_secret("https://mig.example", "tok-migrated").unwrap();
     let seerr_v = serde_json::to_string(&json!([
         {"address":"https://seerr.example","user_id":1,"username":"alice","sid":"sid-keep","nickname":"Keep"}
     ]))
@@ -2336,7 +2353,11 @@ fn forget_all_clears_unindexed_local_jellyfin_tokens_and_abandoned_staging_files
     v_impl.local.save_token(&indexed_k, "idx", &indexed_v).unwrap();
     v_impl
         .local
-        .save_token(&unindexed_k, "old", &unindexed_v)
+        .save_token(&unindexed_local_k, "old", &unindexed_v)
+        .unwrap();
+    v_impl
+        .keychain
+        .save_token(&unindexed_kc_k, "migrated", &unindexed_kc_v)
         .unwrap();
     v_impl
         .local
@@ -2358,7 +2379,8 @@ fn forget_all_clears_unindexed_local_jellyfin_tokens_and_abandoned_staging_files
     vcx.run_until_parked();
 
     assert_eq!(v_impl.local.load_token(&indexed_k).unwrap(), None);
-    assert_eq!(v_impl.local.load_token(&unindexed_k).unwrap(), None);
+    assert_eq!(v_impl.local.load_token(&unindexed_local_k).unwrap(), None);
+    assert_eq!(v_impl.keychain.load_token(&unindexed_kc_k).unwrap(), None);
     assert!(!staging.exists());
     // Unrelated Seerr sessions remain untouched by Jellyfin Forget All.
     assert_eq!(
@@ -2387,4 +2409,82 @@ fn forget_all_clears_unindexed_local_jellyfin_tokens_and_abandoned_staging_files
         });
     });
     std::fs::remove_dir(&bad_staging).unwrap();
+}
+
+#[test]
+fn cancelled_saved_login_preserves_unindexed_vault_credential() {
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-unidx","Name":"Alex"}, "ServerId":"srv-unidx", "AccessToken":"tok-replacement"}),
+        ),
+        (200, json!({"Id":"srv-unidx","ServerName":"Home"})),
+    ]);
+    let srv = Server::login(&addr, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+
+    let vault = MemoryVault::new();
+    let key = VaultKey::new("srv-unidx", "u-unidx").unwrap();
+    let original = vault::encode_jellyfin_secret(&addr, "tok-original-unindexed").unwrap();
+    vault.save_token(&key, "Alex", &original).unwrap();
+
+    // `had_saved = false` (missing metadata), yet vault holds `original`:
+    // save + rollback MUST restore `original` instead of deleting it.
+    let change = super::TokenChange::apply(&vault, &srv, true, false)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        vault.load_token(&key).unwrap().as_deref(),
+        Some(original.as_str())
+    );
+    change.rollback(&vault).unwrap();
+    assert_eq!(
+        vault.load_token(&key).unwrap().as_deref(),
+        Some(original.as_str())
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn startup_forget_does_not_silently_cancel_restore_while_mutation_active(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.restoring = true;
+            let _lease = v.auth.begin_mutation().expect("acquire mutation lease");
+            v.forget_all_saved_accounts(false, w, cx);
+            assert!(v.auth.restoring);
+            assert!(
+                v.error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Finishing credential cleanup"))
+            );
+        });
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn orderly_quit_waits_for_active_credential_mutation_and_rollback(cx: &mut TestAppContext) {
+    let (view, vcx) = crate::tests::setup(cx);
+    let lease = vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let lease = v.auth.begin_mutation().expect("acquire mutation lease");
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+            lease
+        })
+    });
+    // Releasing the credential mutation lease allows orderly quit to proceed cleanly.
+    drop(lease);
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(!v.waiting_for_auth_quit);
+            assert!(v.ready_to_quit);
+        });
+    });
 }

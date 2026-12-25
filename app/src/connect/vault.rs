@@ -47,7 +47,7 @@ impl VaultKey {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn from_macos_account(account: &str) -> io::Result<Self> {
         if account == "seerr:sessions:v1" {
             return Ok(Self::Seerr);
@@ -252,10 +252,10 @@ pub(crate) trait Vault: Send + Sync {
         }
     }
 
-    /// Enumerate Jellyfin keys present in the local file store (including any
-    /// unindexed accounts beyond the metadata cap) so Forget All cannot leave
-    /// plaintext credentials behind.
-    fn list_local_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+    /// Enumerate all FinSeerr-owned Jellyfin keys across active and inactive
+    /// credential stores (including any unindexed accounts beyond the metadata cap)
+    /// so Forget All cannot leave credentials behind.
+    fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
         Ok(Vec::new())
     }
 
@@ -452,17 +452,27 @@ pub(crate) fn prepare_stale_local_to_keychain(
 }
 
 /// Migrate from `Ask` to `LocalFile` on an upgraded profile that may still hold
-/// legitimate local-only credentials alongside Keychain credentials. Keychain entries
-/// are copied and verified into `local` (with rollback snapshots), while local-only
-/// entries absent from Keychain are preserved untouched.
+/// legitimate local-only credentials alongside Keychain credentials. Saves a
+/// durable pre-migration backup of the local file before mutating it so both
+/// rollback and crash recovery restore distinct valid local Jellyfin and Seerr
+/// credentials byte-for-byte.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn prepare_ask_to_local(
     keychain: &dyn Vault,
-    local: &dyn Vault,
+    local: &local_file_vault::LocalFileVault,
     keys: &[VaultKey],
 ) -> Result<VaultMigration, PrepareMigrationError> {
-    let fail = |cause: io::Error, previous_dst: &[(VaultKey, Option<String>)]| {
-        let rollback_failed = rollback_store_migration(local, previous_dst).is_err();
+    if let Err(cause) = local.save_migration_backup() {
+        return Err(PrepareMigrationError {
+            cause,
+            rollback_failed: false,
+        });
+    }
+    let fail = |cause: io::Error| {
+        let rollback_failed = local
+            .restore_migration_backup()
+            .and_then(|_| local.cleanup_staging_files())
+            .is_err();
         PrepareMigrationError {
             cause,
             rollback_failed,
@@ -474,36 +484,35 @@ pub(crate) fn prepare_ask_to_local(
         let value = match keychain.load_token(key) {
             Ok(Some(value)) => value,
             Ok(None) => continue,
-            Err(err) => return Err(fail(err, &previous_dst)),
+            Err(err) => return Err(fail(err)),
         };
         let prev = match local.load_token(key) {
             Ok(existing) => existing,
             Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
-            Err(err) => return Err(fail(err, &previous_dst)),
+            Err(err) => return Err(fail(err)),
         };
         let to_write = if matches!(key, VaultKey::Seerr)
             && let Some(local_existing) = prev.as_deref()
         {
             match crate::seerr::saved::merge_serialized(&value, local_existing) {
                 Ok((merged, _)) => merged,
-                Err(err) => return Err(fail(err, &previous_dst)),
+                Err(err) => return Err(fail(err)),
             }
         } else {
             value
         };
         previous_dst.push((key.clone(), prev));
         if let Err(err) = local.save_token(key, &key.account_id(), &to_write) {
-            return Err(fail(err, &previous_dst));
+            return Err(fail(err));
         }
         match local.load_token(key) {
             Ok(Some(verified)) if verified == to_write => copied.push(key.clone()),
             Ok(_) => {
-                return Err(fail(
-                    io::Error::other("Migrated credential verification failed"),
-                    &previous_dst,
-                ));
+                return Err(fail(io::Error::other(
+                    "Migrated credential verification failed",
+                )));
             }
-            Err(err) => return Err(fail(err, &previous_dst)),
+            Err(err) => return Err(fail(err)),
         }
     }
     Ok(VaultMigration {
@@ -514,46 +523,14 @@ pub(crate) fn prepare_ask_to_local(
 }
 
 /// Recover an interrupted `Ask -> LocalFile` migration while `Ask` is still active.
-/// Removes only exact duplicate entries whose stored value already matches `keychain`
-/// (and reconciles shared Seerr account arrays by `(address, user_id, sid)` so both
-/// disjoint local accounts and distinct valid local sessions survive), plus cleans up
-/// abandoned local staging files.
+/// Atomically restores the durable pre-migration backup (preserving distinct valid
+/// local Jellyfin and Seerr credentials byte-for-byte even after in-place writes
+/// began) and cleans up abandoned local staging files.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn reconcile_interrupted_ask_to_local_vaults(
-    keychain: &dyn Vault,
     local: &local_file_vault::LocalFileVault,
-    keys: &[VaultKey],
 ) -> io::Result<()> {
-    let all_keys = reconcile_local_migration_keys(local, keys)?;
-    let mut duplicated = Vec::new();
-    for key in &all_keys {
-        if matches!(key, VaultKey::Seerr) {
-            let Some(kc_raw) = keychain.load_token(&VaultKey::Seerr)? else {
-                continue;
-            };
-            let Some(local_raw) = local.load_token(&VaultKey::Seerr)? else {
-                continue;
-            };
-            match crate::seerr::saved::remove_identical_in(&local_raw, &kc_raw)? {
-                None => duplicated.push(VaultKey::Seerr),
-                Some(remaining) => {
-                    local.save_token(&VaultKey::Seerr, "Seerr", &remaining)?;
-                    if local.load_token(&VaultKey::Seerr)?.as_deref() != Some(remaining.as_str()) {
-                        return Err(io::Error::other(
-                            "Seerr local reconciliation verification failed",
-                        ));
-                    }
-                }
-            }
-        } else {
-            let kc_val = keychain.load_token(key)?;
-            let local_val = local.load_token(key)?;
-            if kc_val.is_some() && kc_val == local_val {
-                duplicated.push(key.clone());
-            }
-        }
-    }
-    cleanup_migrated_source(local, &duplicated)?;
+    let _ = local.restore_migration_backup()?;
     local.cleanup_staging_files()?;
     Ok(())
 }
@@ -1001,6 +978,7 @@ pub(crate) mod local_file_vault {
     };
 
     const FILE_NAME: &str = "sessions-v1.json";
+    const MIGRATION_BACKUP: &str = "sessions-v1.json.pre-migration.bak";
     const MAX_BYTES: u64 = 256 * 1024;
 
     pub(crate) struct LocalFileVault {
@@ -1057,10 +1035,174 @@ pub(crate) mod local_file_vault {
                 return Ok(false);
             };
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if fs::symlink_metadata(dir.join(FILE_NAME)).is_ok() {
+            if fs::symlink_metadata(dir.join(FILE_NAME)).is_ok()
+                || fs::symlink_metadata(dir.join(MIGRATION_BACKUP)).is_ok()
+            {
                 return Ok(true);
             }
             Ok(!Self::staging_file_paths(dir)?.is_empty())
+        }
+
+        /// Atomically capture a durable private (`0600`) backup of the current
+        /// local credential map before modifying `sessions-v1.json` during an
+        /// `Ask -> LocalFile` migration. An empty `{}` backup records that no
+        /// local file existed prior to migration.
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn save_migration_backup(&self) -> io::Result<()> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "FinSeerr profile folder unavailable",
+                ));
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            fs::create_dir_all(dir)?;
+            let dir_meta = fs::symlink_metadata(dir)?;
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Invalid FinSeerr profile directory",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            let backup_path = dir.join(MIGRATION_BACKUP);
+            if let Ok(meta) = fs::symlink_metadata(&backup_path) {
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid local credential migration backup",
+                    ));
+                }
+                return Ok(());
+            }
+            let map = self.read_map(dir)?;
+            let mut bytes = serde_json::to_vec_pretty(&map)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+            if bytes.len() as u64 > MAX_BYTES {
+                super::zeroize_bytes(&mut bytes);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Local credential migration backup exceeds size limit",
+                ));
+            }
+            let tmp = dir.join(format!(
+                ".{MIGRATION_BACKUP}.{}.tmp",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
+            super::zeroize_bytes(&mut bytes);
+            if let Err(err) = write_res {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            drop(file);
+            if let Err(err) = fs::rename(&tmp, &backup_path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        /// Atomically restore `sessions-v1.json` from the pre-migration backup
+        /// (or delete it if the backup recorded `{}`). Returns `Ok(true)` if a
+        /// backup was restored, `Ok(false)` if no backup was present.
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn restore_migration_backup(&self) -> io::Result<bool> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(false);
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let backup_path = dir.join(MIGRATION_BACKUP);
+            let meta = match fs::symlink_metadata(&backup_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid local credential migration backup",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Local credential migration backup permissions are too broad",
+                    ));
+                }
+            }
+            let raw = fs::read_to_string(&backup_path)?;
+            let map: BTreeMap<String, String> = serde_json::from_str(&raw).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Corrupt local credential migration backup",
+                )
+            })?;
+            let path = dir.join(FILE_NAME);
+            if let Ok(dst_meta) = fs::symlink_metadata(&path)
+                && dst_meta.file_type().is_symlink()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing to overwrite symlinked session file",
+                ));
+            }
+            if map.is_empty() {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                match fs::remove_file(&backup_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                fs::rename(&backup_path, &path)?;
+            }
+            Ok(true)
+        }
+
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn remove_migration_backup(&self) -> io::Result<()> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(());
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let backup_path = dir.join(MIGRATION_BACKUP);
+            let meta = match fs::symlink_metadata(&backup_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing to remove non-regular credential backup file",
+                ));
+            }
+            match fs::remove_file(&backup_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
         }
 
         #[cfg(any(target_os = "macos", test))]
@@ -1108,7 +1250,9 @@ pub(crate) mod local_file_vault {
                 return Ok(true);
             };
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            Ok(self.read_map(dir)?.is_empty() && Self::staging_file_paths(dir)?.is_empty())
+            Ok(self.read_map(dir)?.is_empty()
+                && fs::symlink_metadata(dir.join(MIGRATION_BACKUP)).is_err()
+                && Self::staging_file_paths(dir)?.is_empty())
         }
 
         fn read_map(&self, dir: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -1287,7 +1431,7 @@ pub(crate) mod local_file_vault {
             }
         }
 
-        fn list_local_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+        fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
             Ok(self
                 .list_keys()?
                 .into_iter()
@@ -1478,8 +1622,16 @@ mod macos_adaptive {
             }
         }
 
-        fn list_local_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
-            self.local.list_local_jellyfin_keys()
+        fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            let mut keys = MacKeychainVault.list_jellyfin_keys()?;
+            if self.local.file_exists() {
+                for key in self.local.list_jellyfin_keys()? {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            Ok(keys)
         }
 
         fn cleanup_local_staging_files(&self) -> io::Result<()> {
@@ -1526,7 +1678,13 @@ mod macos_adaptive {
             _to_local: bool,
             keys: &[VaultKey],
         ) -> io::Result<Vec<VaultKey>> {
-            super::reconcile_local_migration_keys(&self.local, keys)
+            let mut merged = super::reconcile_local_migration_keys(&self.local, keys)?;
+            for key in MacKeychainVault.list_jellyfin_keys()? {
+                if !merged.contains(&key) {
+                    merged.push(key);
+                }
+            }
+            Ok(merged)
         }
 
         fn reconcile_local_to_keychain(&self, keys: &[VaultKey]) -> io::Result<()> {
@@ -1541,6 +1699,7 @@ mod macos_adaptive {
                 super::prepare_stale_local_to_keychain(&self.local, &MacKeychainVault, &all_keys)
                     .map_err(|err| err.cause)?;
             cleanup_migrated_source(&self.local, &migration.copied)?;
+            self.local.remove_migration_backup()?;
             self.local.cleanup_staging_files()?;
             if !self.local.is_empty()? {
                 return Err(io::Error::other(
@@ -1550,14 +1709,14 @@ mod macos_adaptive {
             Ok(())
         }
 
-        fn reconcile_interrupted_ask_to_local(&self, keys: &[VaultKey]) -> io::Result<()> {
+        fn reconcile_interrupted_ask_to_local(&self, _keys: &[VaultKey]) -> io::Result<()> {
             if self.is_local() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Refusing to revert local store while local file is active",
                 ));
             }
-            super::reconcile_interrupted_ask_to_local_vaults(&MacKeychainVault, &self.local, keys)
+            super::reconcile_interrupted_ask_to_local_vaults(&self.local)
         }
 
         fn prepare_local_file_migration(
@@ -1616,12 +1775,14 @@ mod macos_adaptive {
         }
 
         fn rollback_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {
-            let dst: &dyn Vault = if migration.to_local {
-                &self.local
-            } else {
-                &MacKeychainVault
-            };
-            rollback_store_migration(dst, &migration.previous_dst)
+            if migration.to_local {
+                if self.local.restore_migration_backup()? {
+                    self.local.cleanup_staging_files()?;
+                    return Ok(());
+                }
+                return rollback_store_migration(&self.local, &migration.previous_dst);
+            }
+            rollback_store_migration(&MacKeychainVault, &migration.previous_dst)
         }
 
         fn commit_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {
@@ -1633,13 +1794,12 @@ mod macos_adaptive {
                 &self.local
             };
             cleanup_migrated_source(src, &migration.copied)?;
-            if !migration.to_local {
-                self.local.cleanup_staging_files()?;
-                if !self.local.is_empty()? {
-                    return Err(io::Error::other(
-                        "Unaccounted credentials remain in local session file after Keychain migration",
-                    ));
-                }
+            self.local.remove_migration_backup()?;
+            self.local.cleanup_staging_files()?;
+            if !migration.to_local && !self.local.is_empty()? {
+                return Err(io::Error::other(
+                    "Unaccounted credentials remain in local session file after Keychain migration",
+                ));
             }
             Ok(())
         }
@@ -1654,6 +1814,7 @@ mod macos_adaptive {
             if local {
                 let all_keys = super::reconcile_local_migration_keys(&self.local, keys)?;
                 cleanup_migrated_source(&self.local, &all_keys)?;
+                self.local.remove_migration_backup()?;
                 self.local.cleanup_staging_files()?;
                 if !self.local.is_empty()? {
                     return Err(io::Error::other(
@@ -1662,7 +1823,9 @@ mod macos_adaptive {
                 }
                 Ok(())
             } else {
-                cleanup_migrated_source(&MacKeychainVault, keys)
+                cleanup_migrated_source(&MacKeychainVault, keys)?;
+                self.local.remove_migration_backup()?;
+                self.local.cleanup_staging_files()
             }
         }
     }
@@ -1725,8 +1888,8 @@ pub(super) mod windows_vault {
     use windows_sys::Win32::{
         Foundation::{ERROR_NOT_FOUND, GetLastError},
         Security::Credentials::{
-            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
-            CredReadW, CredWriteW,
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW,
+            CredEnumerateW, CredFree, CredReadW, CredWriteW,
         },
     };
 
@@ -1882,6 +2045,95 @@ pub(super) mod windows_vault {
             Ok(())
         }
 
+        fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Windows Credential Manager is disabled in tests",
+                ));
+            }
+            let filter = to_wide_nul(&format!("{}:jellyfin:*", crate::ID.product));
+            let mut count: u32 = 0;
+            let mut creds: *mut *mut CREDENTIALW = ptr::null_mut();
+            // SAFETY: `filter` is NUL-terminated UTF-16; `count` and `creds` are valid out-pointers.
+            let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut creds) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Ok(Vec::new());
+                }
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            struct CredArrayGuard {
+                ptr: *mut *mut CREDENTIALW,
+                count: usize,
+            }
+            impl Drop for CredArrayGuard {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        // SAFETY: `self.ptr` was allocated by `CredEnumerateW` with `self.count` items.
+                        unsafe {
+                            let entries = std::slice::from_raw_parts(self.ptr, self.count);
+                            for &entry in entries {
+                                if !entry.is_null() {
+                                    let cred = &*entry;
+                                    if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0
+                                    {
+                                        let blob = std::slice::from_raw_parts_mut(
+                                            cred.CredentialBlob,
+                                            cred.CredentialBlobSize as usize,
+                                        );
+                                        super::zeroize_bytes(blob);
+                                    }
+                                }
+                            }
+                            CredFree(self.ptr as *const c_void);
+                        }
+                    }
+                }
+            }
+            let guard = CredArrayGuard {
+                ptr: creds,
+                count: count as usize,
+            };
+            if guard.ptr.is_null() || guard.count == 0 {
+                return Ok(Vec::new());
+            }
+            let prefix = format!("{}:", crate::ID.product);
+            let mut keys = Vec::new();
+            // SAFETY: `guard.ptr` points to `guard.count` valid `*mut CREDENTIALW` pointers.
+            let entries = unsafe { std::slice::from_raw_parts(guard.ptr, guard.count) };
+            for &entry in entries {
+                if entry.is_null() {
+                    continue;
+                }
+                // SAFETY: `entry` is non-null and owned by `guard`.
+                let target_ptr = unsafe { (*entry).TargetName };
+                if target_ptr.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                // SAFETY: `TargetName` is a NUL-terminated UTF-16 string.
+                while unsafe { *target_ptr.add(len) } != 0 {
+                    len += 1;
+                }
+                // SAFETY: `len` UTF-16 units precede the NUL terminator.
+                let wide = unsafe { std::slice::from_raw_parts(target_ptr, len) };
+                let Ok(target) = String::from_utf16(wide) else {
+                    continue;
+                };
+                if let Some(account) = target.strip_prefix(&prefix)
+                    && let Ok(key @ VaultKey::Jellyfin { .. }) =
+                        VaultKey::from_macos_account(account)
+                    && !keys.contains(&key)
+                {
+                    keys.push(key);
+                }
+            }
+            Ok(keys)
+        }
+
         fn supported(&self) -> bool {
             true
         }
@@ -1901,6 +2153,7 @@ pub(super) mod macos_vault {
     type CFAllocatorRef = *const c_void;
     type CFStringRef = *const c_void;
     type CFDataRef = *const c_void;
+    type CFArrayRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFMutableDictionaryRef = *mut c_void;
     type CFIndex = isize;
@@ -1918,6 +2171,11 @@ pub(super) mod macos_vault {
         static kCFTypeDictionaryValueCallBacks: u8;
         static kCFBooleanTrue: CFTypeRef;
 
+        fn CFArrayGetTypeID() -> CFTypeID;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> CFTypeRef;
         fn CFDictionaryCreateMutable(
             allocator: CFAllocatorRef,
             capacity: CFIndex,
@@ -1929,6 +2187,15 @@ pub(super) mod macos_vault {
             key: *const c_void,
             value: *const c_void,
         );
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut u8,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -1954,9 +2221,11 @@ pub(super) mod macos_vault {
         static kSecAttrAccessible: CFStringRef;
         static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFStringRef;
         static kSecValueData: CFStringRef;
+        static kSecReturnAttributes: CFStringRef;
         static kSecReturnData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
+        static kSecMatchLimitAll: CFStringRef;
 
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
@@ -2068,6 +2337,63 @@ pub(super) mod macos_vault {
 
     fn keychain_error(status: OSStatus) -> io::Error {
         io::Error::other(format!("macOS Keychain error ({status})"))
+    }
+
+    fn extract_cf_string(raw: CFTypeRef) -> Option<String> {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
+            return None;
+        }
+        // SAFETY: Type ID was verified to be CFString.
+        let len = unsafe { CFStringGetLength(raw) };
+        if len < 0 {
+            return None;
+        }
+        // SAFETY: `len >= 0` is a valid CFString length.
+        let max_bytes = unsafe { CFStringGetMaximumSizeForEncoding(len, CF_STRING_ENCODING_UTF8) };
+        if max_bytes < 0 {
+            return None;
+        }
+        let buf_len = usize::try_from(max_bytes.checked_add(1)?).ok()?;
+        if buf_len == 0 || buf_len > 16 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `buf` has capacity `buf_len` for UTF-8 C string output.
+        let ok = unsafe {
+            CFStringGetCString(
+                raw,
+                buf.as_mut_ptr(),
+                CFIndex::try_from(buf_len).ok()?,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
+    }
+
+    fn collect_jellyfin_key_from_dict(dict: CFTypeRef, keys: &mut Vec<VaultKey>) {
+        if dict.is_null() {
+            return;
+        }
+        // SAFETY: `dict` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+            return;
+        }
+        // SAFETY: Type ID was verified to be CFDictionary; `kSecAttrAccount` is a valid key.
+        let account_raw = unsafe { CFDictionaryGetValue(dict, kSecAttrAccount) };
+        if let Some(account) = extract_cf_string(account_raw)
+            && let Ok(key @ VaultKey::Jellyfin { .. }) = VaultKey::from_macos_account(&account)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
     }
 
     impl Vault for MacKeychainVault {
@@ -2200,6 +2526,50 @@ pub(super) mod macos_vault {
             }
         }
 
+        fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS Keychain is disabled in tests",
+                ));
+            }
+            let service = cf_string(crate::ID.product)?;
+            let mut query = CfDict::new(4)?;
+            // SAFETY: CoreFoundation and Security framework globals are valid CFTypeRef constants.
+            unsafe {
+                query.set(kSecClass, kSecClassGenericPassword);
+                query.set(kSecAttrService, service.as_ptr());
+                query.set(kSecReturnAttributes, kCFBooleanTrue);
+                query.set(kSecMatchLimit, kSecMatchLimitAll);
+            }
+            let mut result: CFTypeRef = ptr::null();
+            // SAFETY: `query` is a valid dictionary and `result` receives a retained CFTypeRef.
+            let status = unsafe { SecItemCopyMatching(query.as_ref(), &mut result) };
+            if status == ERR_SEC_ITEM_NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            if status != ERR_SEC_SUCCESS {
+                return Err(keychain_error(status));
+            }
+            let owned = CfOwned::new(result)?;
+            let mut keys = Vec::new();
+            // SAFETY: `owned` is a non-null CoreFoundation object.
+            let type_id = unsafe { CFGetTypeID(owned.as_ptr()) };
+            // SAFETY: Checking against CoreFoundation type IDs.
+            if unsafe { type_id == CFArrayGetTypeID() } {
+                // SAFETY: Type ID was verified to be CFArray.
+                let count = unsafe { CFArrayGetCount(owned.as_ptr()) };
+                for idx in 0..count {
+                    // SAFETY: `idx` is within `0..count`.
+                    let item = unsafe { CFArrayGetValueAtIndex(owned.as_ptr(), idx) };
+                    collect_jellyfin_key_from_dict(item, &mut keys);
+                }
+            } else {
+                collect_jellyfin_key_from_dict(owned.as_ptr(), &mut keys);
+            }
+            Ok(keys)
+        }
+
         fn supported(&self) -> bool {
             true
         }
@@ -2290,6 +2660,17 @@ impl Vault for MemoryVault {
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
         Ok(())
+    }
+
+    fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|k| matches!(k, VaultKey::Jellyfin { .. }))
+            .cloned()
+            .collect())
     }
 
     fn supported(&self) -> bool {

@@ -48,7 +48,9 @@ pub(super) fn quality(
     cx.subscribe(&field, |v, _, e: &SelectChanged, cx| {
         let original = e.0.value == "original";
         v.edit_preferences(|s| s.original_quality = original, cx);
-        v.media.sync_default_quality(original, cx);
+        if v.watch.engine.is_none() && v.watch.retry.active_target().is_none() {
+            v.media.sync_default_quality(original, cx);
+        }
         cx.notify();
     })
     .detach();

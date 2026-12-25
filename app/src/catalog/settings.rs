@@ -491,10 +491,40 @@ pub fn jellyfin_settings(
                     let v = view.read(cx);
                     let saved = v.auth.store.saved_accounts();
                     let remembered = v.auth.store.remembered_addresses();
+                    let locked = v.busy
+                        || v.auth.restoring
+                        || v.auth.has_mutation()
+                        || !v.can_manage_accounts();
                     if saved.is_empty() && remembered.is_empty() {
-                        return div().text_role(TextRole::Secondary, t).child("None");
+                        if !v.auth.store.vault_supported()
+                            && !v
+                                .auth
+                                .store
+                                .vault()
+                                .has_local_file_artifacts()
+                                .unwrap_or(false)
+                        {
+                            return div().text_role(TextRole::Secondary, t).child("None");
+                        }
+                        return div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div().text_role(TextRole::Secondary, t).child("None"))
+                            .child(
+                                action(
+                                    "forget-all-jellyfin-saved",
+                                    "Clear stored sign-ins",
+                                    &forget_all,
+                                    &owner,
+                                    Session::forget_all_jellyfin_settings,
+                                )
+                                .small(true)
+                                .variant(ButtonVariant::DangerSoft)
+                                .disabled(locked),
+                            );
                     }
-                    let locked = v.busy || v.auth.restoring || !v.can_manage_accounts();
                     let open = v.catalog.jf_credentials_open;
                     let summary = credentials_summary(saved.len(), remembered.len());
                     let toggle_owner = owner.clone();
@@ -505,8 +535,11 @@ pub fn jellyfin_settings(
                         let already_connected = selected_id.as_deref().is_some_and(|id| {
                             v.library.servers().iter().any(|server| server.id == id)
                         });
-                        let mut buttons = div().flex().flex_wrap().justify_end().gap(px(6.));
-                        buttons = buttons
+                        let buttons = div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(6.))
                             .child(
                                 action(
                                     "reconnect-jellyfin-saved",
@@ -529,9 +562,8 @@ pub fn jellyfin_settings(
                                 .small(true)
                                 .variant(ButtonVariant::DangerSoft)
                                 .disabled(locked || selected_id.is_none()),
-                            );
-                        if saved.len() > 1 {
-                            buttons = buttons.child(
+                            )
+                            .child(
                                 action(
                                     "forget-all-jellyfin-saved",
                                     "Forget all",
@@ -543,7 +575,6 @@ pub fn jellyfin_settings(
                                 .variant(ButtonVariant::DangerSoft)
                                 .disabled(locked),
                             );
-                        }
                         body = body.child(
                             div()
                                 .flex()
@@ -557,8 +588,47 @@ pub fn jellyfin_settings(
                                 .child(div().w_full().child(saved_select.clone()))
                                 .child(buttons),
                         );
+                    } else if v.auth.store.vault_supported()
+                        || v.auth
+                            .store
+                            .vault()
+                            .has_local_file_artifacts()
+                            .unwrap_or(false)
+                    {
+                        body = body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_role(TextRole::Caption, t)
+                                        .child("No indexed saved sign-ins"),
+                                )
+                                .child(
+                                    action(
+                                        "forget-all-jellyfin-saved",
+                                        "Clear stored sign-ins",
+                                        &forget_all,
+                                        &owner,
+                                        Session::forget_all_jellyfin_settings,
+                                    )
+                                    .small(true)
+                                    .variant(ButtonVariant::DangerSoft)
+                                    .disabled(locked),
+                                ),
+                        );
                     }
-                    if !saved.is_empty() && !remembered.is_empty() {
+                    if !remembered.is_empty()
+                        && (!saved.is_empty()
+                            || v.auth.store.vault_supported()
+                            || v.auth
+                                .store
+                                .vault()
+                                .has_local_file_artifacts()
+                                .unwrap_or(false))
+                    {
                         body = body.child(div().h(px(1.)).w_full().bg(t.border_subtle));
                     }
                     if !remembered.is_empty() {
@@ -1141,7 +1211,15 @@ impl Session {
         let i = self.catalog.active;
         let client = self.catalog.connections[i].client.clone();
         let account = client.account_key();
-        if client.saved {
+        let needs_vault_cleanup = client.saved
+            || self.catalog.vault_error
+            || self
+                .auth
+                .store
+                .vault()
+                .has_local_file_artifacts()
+                .unwrap_or(true);
+        if needs_vault_cleanup {
             let Some(lease) = self.auth.begin_mutation() else {
                 return;
             };
@@ -1289,7 +1367,7 @@ impl Session {
         {
             return;
         }
-        if self.auth.has_mutation() || self.waiting_for_migration_quit {
+        if self.auth.has_mutation() || self.waiting_for_auth_quit {
             self.settings_notice(
                 "Finishing account setup — try signing in again in a moment.",
                 cx,
@@ -1422,7 +1500,12 @@ impl Session {
                     let needs_update = stay
                         || v.catalog.vault_error
                         || v.catalog.unavailable.contains(&client.account_key())
-                        || existing.is_some_and(|i| v.catalog.connections[i].client.saved);
+                        || existing.is_some_and(|i| v.catalog.connections[i].client.saved)
+                        || v.auth
+                            .store
+                            .vault()
+                            .has_local_file_artifacts()
+                            .unwrap_or(true);
                     if !needs_update {
                         v.accept_seerr(client, username, nickname, false, w, cx);
                         return;
@@ -1811,7 +1894,7 @@ impl Session {
         let form = &self.catalog.jellyfin;
         let stay_signed_in = form.stay_signed_in(cx);
         if self.auth.has_mutation()
-            || self.waiting_for_migration_quit
+            || self.waiting_for_auth_quit
             || (self.needs_mac_storage_prompt(stay_signed_in) && self.mac_storage_switch_blocked())
         {
             return self.settings_notice(
@@ -1944,4 +2027,114 @@ fn sign_in_jellyfin_blocked_by_active_mutation_preserves_password_and_reports_no
             assert!(!v.busy);
         });
     });
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn unsaved_seerr_disconnect_clears_inactive_local_copy_and_preserves_other_accounts(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::connect::vault::{Vault, VaultKey};
+    struct DualSeerrDisconnectVault {
+        local: crate::connect::vault::local_file_vault::LocalFileVault,
+        keychain: crate::connect::vault::MemoryVault,
+    }
+    impl Vault for DualSeerrDisconnectVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
+            let mut first_err = saved::remove_accounts_from_store(&self.keychain, targets).err();
+            if let Err(err) = saved::remove_accounts_from_store(&self.local, targets)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.local.cleanup_staging_files()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn has_local_file_artifacts(&self) -> std::io::Result<bool> {
+            self.local.has_artifacts()
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "finseerr-seerr-disc-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let dual = std::sync::Arc::new(DualSeerrDisconnectVault {
+        local: crate::connect::vault::local_file_vault::LocalFileVault::new(Some(tmp.clone())),
+        keychain: crate::connect::vault::MemoryVault::new(),
+    });
+    let (url_a, server_a) = crate::seerr::tests::mock(vec![
+        (200, "", serde_json::json!({"initialized":true})),
+        (200, "Set-Cookie: connect.sid=s%3Aa-sess\r\n", serde_json::json!({"id":1})),
+        (200, "", serde_json::json!({"id":1})),
+        (200, "", serde_json::json!({"status":"ok"})),
+    ]);
+    let client_a = crate::seerr::Seerr::login(&url_a, "alice", "pw", true).unwrap();
+    assert!(!client_a.saved);
+    let local_raw = serde_json::to_string(&serde_json::json!([
+        {"address":url_a,"user_id":1,"username":"alice","sid":"s%3Aa-local","nickname":"A"},
+        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"s%3Ab-local","nickname":"B"}
+    ]))
+    .unwrap();
+    dual.local
+        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
+        .unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = crate::connect::store::AuthStore::open_at(Some(tmp.clone()), dual.clone());
+            v.catalog.connections.push(Connection::new(client_a, "alice".into(), "A".into()));
+            v.catalog.active = 0;
+            v.disconnect_seerr(w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let remaining = dual.local.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(!remaining.contains("s%3Aa-local"));
+    assert!(remaining.contains("s%3Ab-local"));
+    let _ = server_a.join();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn settings_jellyfin_exposes_cleanup_action_with_empty_metadata(cx: &mut gpui::TestAppContext) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.simulate_resize(crate::WindowSpec::DESKTOP_SIZE);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.auth.store.saved_accounts().is_empty());
+            assert!(v.auth.store.remembered_addresses().is_empty());
+            assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+            v.settings.update(cx, |sheet, cx| {
+                let _ = sheet.select(JELLYFIN, w, cx);
+            });
+        });
+    });
+    vcx.update(|w, app| w.draw(app).clear(app));
+    assert!(vcx.debug_bounds("forget-all-jellyfin-saved").is_some());
 }

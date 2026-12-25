@@ -44,7 +44,7 @@ impl PlaybackTarget {
 }
 
 impl Retry {
-    pub(super) fn active_target(
+    pub(crate) fn active_target(
         &self,
     ) -> Option<(Server, Movie, jellyfin::Source, Option<artwork::Artwork>)> {
         let t = self.captured.as_ref()?;

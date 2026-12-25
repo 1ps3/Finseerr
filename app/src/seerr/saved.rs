@@ -78,33 +78,6 @@ pub(crate) fn merge_serialized(primary_raw: &str, secondary_raw: &str) -> io::Re
     Ok((encoded, added_any))
 }
 
-/// Remove from `target_raw` any Seerr records whose `(address, user_id, sid)`
-/// matches an entry in `reference_raw`. Preserves both disjoint accounts and
-/// accounts whose local session cookie differs from Keychain's cookie.
-/// Returns `Ok(None)` when no records remain.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn remove_identical_in(
-    target_raw: &str,
-    reference_raw: &str,
-) -> io::Result<Option<String>> {
-    let mut target = parse(target_raw)?;
-    let reference = parse(reference_raw)?;
-    target.retain(|record| {
-        !reference.iter().any(|ref_rec| {
-            ref_rec.address == record.address
-                && ref_rec.user_id == record.user_id
-                && ref_rec.sid == record.sid
-        })
-    });
-    if target.is_empty() {
-        return Ok(None);
-    }
-    let encoded = serde_json::to_string(&target)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
-    validate(&encoded)?;
-    Ok(Some(encoded))
-}
-
 /// Remove only the specified `(address, user_id)` Seerr records from `store`,
 /// preserving all unrelated saved Seerr accounts.
 pub(crate) fn remove_accounts_from_store<V: Vault + ?Sized>(
