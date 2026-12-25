@@ -447,8 +447,24 @@ mod chapter_fallback_tests {
                 // Countdown entry must cancel any in-flight quality switch.
                 assert!(!v.media.switching_quality);
                 assert_ne!(v.media.switch_generation, prev_switch_gen);
-                // Ended / counting-down playback must NOT request a Compact monitor restart.
+                // Ended / counting-down playback must NOT request a Compact monitor restart,
+                // even while the playback engine is still present.
                 assert!(!v.watch.needs_monitor());
+                assert!(Playback::should_monitor_state(
+                    true, false, false, false, false, false
+                ));
+                assert!(!Playback::should_monitor_state(
+                    true, false, true, false, false, false
+                ));
+                assert!(!Playback::should_monitor_state(
+                    true, false, false, false, true, false
+                ));
+                assert!(!Playback::should_monitor_state(
+                    true, false, false, true, false, false
+                ));
+                assert!(!Playback::should_monitor_state(
+                    true, false, false, false, false, true
+                ));
 
                 // Second call to start_countdown must be idempotent and keep the original deadline.
                 assert!(v.start_countdown(w, cx));

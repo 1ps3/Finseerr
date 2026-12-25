@@ -175,6 +175,8 @@ struct Session {
     busy: bool,
     epoch: u64,
     quitting: bool,
+    waiting_for_migration_quit: bool,
+    logged_out_unsaved_on_quit: bool,
     quitting_flag: Rc<Cell<bool>>,
     ready_to_quit: bool,
     pending_stops: Vec<watch::Finish>,
@@ -319,11 +321,7 @@ impl Session {
                         let owner = report_owner.clone();
                         cx.defer(move |cx| {
                             let _ = owner.update(cx, |v, cx| {
-                                v.quitting = false;
-                                v.quitting_flag.set(false);
-                                v.ready_to_quit = false;
-                                v.busy = false;
-                                v.fail("Could not save your preferences before quitting.", cx);
+                                v.handle_quit_persistence_failure(cx);
                             });
                         });
                         return;
@@ -475,6 +473,8 @@ impl Session {
             busy: false,
             epoch: 0,
             quitting: false,
+            waiting_for_migration_quit: false,
+            logged_out_unsaved_on_quit: false,
             quitting_flag,
             ready_to_quit: false,
             pending_stops: vec![],
@@ -495,13 +495,41 @@ impl Session {
             && error.kind() != std::io::ErrorKind::Interrupted
         {
             let _ = owner.update(cx, |v, cx| {
-                v.quitting = false;
-                v.quitting_flag.set(false);
-                v.ready_to_quit = false;
-                v.busy = false;
-                v.fail("Could not save your preferences before quitting.", cx);
+                v.handle_quit_persistence_failure(cx);
             });
         }
+    }
+
+    fn handle_quit_persistence_failure(&mut self, cx: &mut Context<Self>) {
+        self.quitting = false;
+        self.waiting_for_migration_quit = false;
+        self.quitting_flag.set(false);
+        self.ready_to_quit = false;
+        self.busy = false;
+        if std::mem::take(&mut self.logged_out_unsaved_on_quit) {
+            self.catalog.connections.retain(|c| c.client.saved);
+            if self.catalog.active >= self.catalog.connections.len() {
+                self.catalog.active = self.catalog.connections.len().saturating_sub(1);
+            }
+            let unsaved_ids: Vec<String> = self
+                .auth
+                .unsaved_servers(self.library.servers())
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            if !unsaved_ids.is_empty() {
+                self.library.drop_accounts_by_id(&unsaved_ids, cx);
+                self.details.clear(cx);
+                self.tv.clear(cx);
+                self.discovery.invalidate_connections(cx);
+                if self.library.servers().is_empty() {
+                    self.go(PageId::Connect, cx);
+                } else if matches!(self.page, PageId::Details | PageId::Series | PageId::Player) {
+                    self.go(PageId::Library, cx);
+                }
+            }
+        }
+        self.fail("Could not save your preferences before quitting.", cx);
     }
 
     fn remember_close_action(&mut self, action: preferences::CloseAction, cx: &mut Context<Self>) {
@@ -537,6 +565,7 @@ impl Session {
         }
         if self.busy
             || self.quitting
+            || self.waiting_for_migration_quit
             || self.auth.restoring
             || self.auth.has_mutation()
             || self.catalog.is_busy()
@@ -628,7 +657,10 @@ impl Session {
                     let _ = prepared_tx.send(PrepareStatus::Cancelled);
                     return;
                 }
-                if let Err(err) = connect::vault::write_migration_journal(dir, next_local, &keys) {
+            }
+            let keys = match vault.expand_migration_keys(next_local, &keys) {
+                Ok(expanded) => expanded,
+                Err(err) => {
                     let _ = prepared_tx.send(PrepareStatus::Failed(
                         connect::vault::PrepareMigrationError {
                             cause: err,
@@ -637,6 +669,17 @@ impl Session {
                     ));
                     return;
                 }
+            };
+            if let Some(dir) = profile_dir.as_deref()
+                && let Err(err) = connect::vault::write_migration_journal(dir, next_local, &keys)
+            {
+                let _ = prepared_tx.send(PrepareStatus::Failed(
+                    connect::vault::PrepareMigrationError {
+                        cause: err,
+                        rollback_failed: false,
+                    },
+                ));
+                return;
             }
             let migration = match vault.prepare_local_file_migration(next_local, &keys) {
                 Ok(migration) => migration,
@@ -691,7 +734,7 @@ impl Session {
                         .update(|_, cx| {
                             this.update(cx, |v, cx| {
                                 gate.authorize_commit(|| {
-                                    if v.quitting {
+                                    if v.quitting || v.waiting_for_migration_quit {
                                         return false;
                                     }
                                     let mut choices = v.preferences.snapshot();
@@ -819,6 +862,7 @@ impl Session {
                     }
                     match outcome {
                         Some(MigrationOutcome::Committed { cleanup_ok: true }) => {
+                            v.auth.startup_warning = None;
                             if !v.quitting
                                 && let Some(run) = on_complete
                             {
@@ -889,8 +933,6 @@ impl Session {
     // GPUI's final shutdown hook has a short deadline. Drain progress reports
     // before asking the platform to terminate, including Quit from the tray.
     fn prepare_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        self.cursor.set_hidden(None, false);
-        self.reel.clear(cx);
         // The GPUI test platform's quit() is a no-op. Observe the lifecycle
         // request here, before control passes to the platform.
         #[cfg(test)]
@@ -899,14 +941,15 @@ impl Session {
             self.auth.cancel_pending();
             return true;
         }
-        if self.quitting {
+        if self.quitting || self.waiting_for_migration_quit {
             return false;
         }
-        // Complete any active credential migration wait BEFORE irreversible quit cleanup
-        // (stopping playback / logging out sessions) so a timeout never destroys live sessions.
+        // Complete any active credential migration wait BEFORE touching cursor/reel,
+        // setting `quitting`, or stopping playback/sessions so a timeout leaves playback
+        // monitoring, pending callbacks, and live sessions completely intact.
         if let Some(active) = self.active_migration.take() {
             active.gate.request_cancel();
-            self.quitting = true;
+            self.waiting_for_migration_quit = true;
             self.quitting_flag.set(true);
             let wait = cx.background_executor().spawn(async move {
                 match active.done.recv_timeout(Duration::from_secs(10)) {
@@ -917,19 +960,16 @@ impl Session {
             cx.spawn(async move |this, cx| {
                 let timed_out = wait.await;
                 let _ = this.update(cx, |v, cx| {
+                    v.waiting_for_migration_quit = false;
+                    v.quitting_flag.set(false);
                     if let Some(still_running) = timed_out {
                         v.active_migration = Some(still_running);
-                        v.quitting = false;
-                        v.quitting_flag.set(false);
-                        v.ready_to_quit = false;
                         v.fail(
                             "Still finishing credential storage cleanup. Wait a moment and try quitting again.",
                             cx,
                         );
                         return;
                     }
-                    v.quitting = false;
-                    v.quitting_flag.set(false);
                     if v.begin_quit_cleanup(cx) {
                         let owner = cx.weak_entity();
                         cx.defer(move |cx| Self::finish_quit_request(owner, cx));
@@ -944,6 +984,13 @@ impl Session {
     }
 
     fn begin_quit_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
+        // Preflight preference persistence before irreversible playback stop and session logouts.
+        if self.preferences.flush().is_err() {
+            self.fail("Could not save your preferences before quitting.", cx);
+            return false;
+        }
+        self.cursor.set_hidden(None, false);
+        self.reel.clear(cx);
         self.auth.cancel_pending();
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
@@ -956,6 +1003,7 @@ impl Session {
             .filter(|c| !c.client.saved)
             .map(|c| c.client.clone())
             .collect();
+        self.logged_out_unsaved_on_quit = !servers.is_empty() || !seerr_clients.is_empty();
         if tickets.is_none() && stops.is_empty() && servers.is_empty() && seerr_clients.is_empty() {
             self.ready_to_quit = true;
             return true;
@@ -1057,18 +1105,27 @@ impl Session {
     }
 
     fn warning_banner(&self, cx: &Context<Self>) -> Option<HikBanner> {
-        self.error.as_ref().map(|msg| {
-            HikBanner::new("notice", msg.clone())
+        let (msg, clears_startup) = match (&self.error, &self.auth.startup_warning) {
+            (Some(err), Some(startup)) => (format!("{startup} {err}"), true),
+            (Some(err), None) => (err.clone(), false),
+            (None, Some(startup)) => (startup.clone(), true),
+            (None, None) => return None,
+        };
+        Some(
+            HikBanner::new("notice", msg)
                 .tone(BannerTone::Warn)
                 .action(
                     HikButton::new("dismiss", "Dismiss")
                         .small(true)
-                        .on_click(cx.listener(|v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, _, cx| {
                             v.error = None;
+                            if clears_startup {
+                                v.auth.startup_warning = None;
+                            }
                             cx.notify();
                         })),
-                )
-        })
+                ),
+        )
     }
 
     pub(crate) fn finish_ended_playback(

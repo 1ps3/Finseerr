@@ -365,13 +365,26 @@ impl Playback {
     pub(crate) fn is_active(&self) -> bool {
         self.engine.is_some()
     }
+    pub(super) fn should_monitor_state(
+        has_engine: bool,
+        monitor_running: bool,
+        ended: bool,
+        has_error: bool,
+        counting_down: bool,
+        retry_active: bool,
+    ) -> bool {
+        has_engine && !monitor_running && !ended && !has_error && !counting_down && !retry_active
+    }
+
     pub(crate) fn needs_monitor(&self) -> bool {
-        self.engine.is_some()
-            && !self.monitor_running
-            && !self.state.ended
-            && self.state.error.is_none()
-            && !self.episodes.counting_down()
-            && !self.retry.is_active()
+        Self::should_monitor_state(
+            self.engine.is_some(),
+            self.monitor_running,
+            self.state.ended,
+            self.state.error.is_some(),
+            self.episodes.counting_down(),
+            self.retry.is_active(),
+        )
     }
     pub(crate) fn is_playing_account(&self, server_id: &str) -> bool {
         self.identity

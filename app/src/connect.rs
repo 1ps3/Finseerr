@@ -421,20 +421,15 @@ impl Session {
     fn finish_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth.store.has_saved_accounts() {
             self.restore_saved_accounts(None, false, window, cx);
-        } else {
-            if let Some(msg) = self.auth.startup_warning.take() {
-                self.fail(msg, cx);
-            }
-            if let Some(first) = self
-                .auth
-                .store
-                .remembered_addresses()
-                .first()
-                .map(|entry| entry.address.clone())
-                && self.form.prefill_address(&first, cx)
-            {
-                window.focus(&self.form.username.focus_handle(cx), cx);
-            }
+        } else if let Some(first) = self
+            .auth
+            .store
+            .remembered_addresses()
+            .first()
+            .map(|entry| entry.address.clone())
+            && self.form.prefill_address(&first, cx)
+        {
+            window.focus(&self.form.username.focus_handle(cx), cx);
         }
     }
 
@@ -987,15 +982,7 @@ impl Session {
                     if !batch.revoked.is_empty() {
                         view.auth.store.prune_revoked(&batch.revoked);
                     }
-                    let notice = match (
-                        view.auth.startup_warning.take(),
-                        format_restore_notice(&batch),
-                    ) {
-                        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
+                    let notice = format_restore_notice(&batch);
                     let mut restored = Vec::new();
                     for mut server in batch.connected {
                         if view.library.servers().iter().any(|s| s.id == server.id) {

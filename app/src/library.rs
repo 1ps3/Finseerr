@@ -611,6 +611,44 @@ impl Library {
         Some((pos, removed))
     }
 
+    pub(crate) fn drop_accounts_by_id(&mut self, account_ids: &[String], cx: &mut App) {
+        let before = self.accounts.len();
+        self.accounts
+            .retain(|server| !account_ids.iter().any(|id| id == &server.id));
+        if self.accounts.len() == before {
+            return;
+        }
+        self.titles.clear();
+        self.continuing.clear();
+        self.series_names.clear();
+        self.account_filter = None;
+        self.selected = 0;
+        self.choice = None;
+        self.quality_prompt = None;
+        self.source_previous_selected = None;
+        self.lookup = Default::default();
+        self.feed.reset(self.accounts.len(), None, 0);
+        self.initial_offset = 0;
+        self.initial_pending = !self.accounts.is_empty();
+        self.generation += 1;
+        self.batch_seq += 1;
+        self.speed_generation += 1;
+        self.loading_more_epoch = None;
+        self.more_interrupted = false;
+        self.poster_workers = 0;
+        self.poster_queue.clear();
+        self.poster_in_flight.clear();
+        self.rail_backdrop_workers = 0;
+        self.rail_backdrop_queue.clear();
+        self.rail_backdrop_in_flight.clear();
+        self.card_focus.clear();
+        self.continue_focus.clear();
+        let evicted = self.posters.clear();
+        drop_posters(evicted, None, cx);
+        let evicted_rail = self.rail_backdrops.clear();
+        drop_posters(evicted_rail, None, cx);
+    }
+
     fn active(&self) -> Option<&Title> {
         self.titles.get(self.selected)
     }

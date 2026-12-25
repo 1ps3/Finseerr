@@ -46,6 +46,26 @@ impl VaultKey {
             Self::Seerr => self.account_id(),
         }
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn from_macos_account(account: &str) -> io::Result<Self> {
+        if account == "seerr:sessions:v1" {
+            return Ok(Self::Seerr);
+        }
+        let Some(rest) = account.strip_prefix("jellyfin:") else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unrecognized credential entry in local session file",
+            ));
+        };
+        let Some((server_id, user_id)) = rest.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed Jellyfin credential entry in local session file",
+            ));
+        };
+        Self::new(server_id, user_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +75,12 @@ pub(crate) enum MigrationDecision {
     Cancel,
 }
 
+struct GateState {
+    decision: MigrationDecision,
+    #[cfg(test)]
+    waiters: usize,
+}
+
 /// Mutual-exclusion handshake between the background migration worker and
 /// foreground preference persistence / quit cancellation. Once `Commit` is
 /// authorized (after durable preference flush), cancellation cannot overturn it;
@@ -62,7 +88,7 @@ pub(crate) enum MigrationDecision {
 /// `quitting` is later reset after a timeout.
 #[derive(Clone)]
 pub(crate) struct MigrationGate {
-    state: Arc<(std::sync::Mutex<MigrationDecision>, std::sync::Condvar)>,
+    state: Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)>,
 }
 
 impl MigrationGate {
@@ -70,7 +96,11 @@ impl MigrationGate {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new((
-                std::sync::Mutex::new(MigrationDecision::Pending),
+                std::sync::Mutex::new(GateState {
+                    decision: MigrationDecision::Pending,
+                    #[cfg(test)]
+                    waiters: 0,
+                }),
                 std::sync::Condvar::new(),
             )),
         }
@@ -80,9 +110,9 @@ impl MigrationGate {
     /// Returns `false` if commit was already authorized.
     pub(crate) fn request_cancel(&self) -> bool {
         let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        match *guard {
+        match guard.decision {
             MigrationDecision::Pending => {
-                *guard = MigrationDecision::Cancel;
+                guard.decision = MigrationDecision::Cancel;
                 self.state.1.notify_all();
                 true
             }
@@ -99,11 +129,11 @@ impl MigrationGate {
         F: FnOnce() -> bool,
     {
         let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard != MigrationDecision::Pending {
+        if guard.decision != MigrationDecision::Pending {
             return false;
         }
         let ok = authorize();
-        *guard = if ok {
+        guard.decision = if ok {
             MigrationDecision::Commit
         } else {
             MigrationDecision::Cancel
@@ -114,16 +144,38 @@ impl MigrationGate {
 
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn is_cancelled(&self) -> bool {
-        *self.state.0.lock().unwrap_or_else(|e| e.into_inner()) == MigrationDecision::Cancel
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decision
+            == MigrationDecision::Cancel
     }
 
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn wait_decision(&self) -> MigrationDecision {
         let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard == MigrationDecision::Pending {
+        #[cfg(test)]
+        {
+            guard.waiters += 1;
+            self.state.1.notify_all();
+        }
+        while guard.decision == MigrationDecision::Pending {
             guard = self.state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        *guard
+        #[cfg(test)]
+        {
+            guard.waiters -= 1;
+        }
+        guard.decision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_blocked(&self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.waiters == 0 {
+            guard = self.state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -161,6 +213,12 @@ pub(crate) trait Vault: Send + Sync {
     /// Switch between OS Keychain and profile-local file storage on macOS.
     fn set_local_file(&self, _local: bool) {}
 
+    /// Expand metadata keys with the actual on-disk local credential inventory
+    /// so no plaintext credentials can be missed during migration or cleanup.
+    fn expand_migration_keys(&self, _to_local: bool, keys: &[VaultKey]) -> io::Result<Vec<VaultKey>> {
+        Ok(keys.to_vec())
+    }
+
     /// Phase 1: Copy and verify credentials into the destination store without deleting source.
     fn prepare_local_file_migration(
         &self,
@@ -189,6 +247,21 @@ pub(crate) trait Vault: Send + Sync {
     fn cleanup_inactive_store(&self, _local: bool, _keys: &[VaultKey]) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn reconcile_local_migration_keys(
+    local: &local_file_vault::LocalFileVault,
+    metadata_keys: &[VaultKey],
+) -> io::Result<Vec<VaultKey>> {
+    let local_keys = local.list_keys()?;
+    let mut merged = Vec::with_capacity(metadata_keys.len() + local_keys.len());
+    for key in metadata_keys.iter().chain(local_keys.iter()) {
+        if !merged.contains(key) {
+            merged.push(key.clone());
+        }
+    }
+    Ok(merged)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -601,6 +674,27 @@ pub(crate) mod local_file_vault {
                 .is_some_and(|dir| fs::symlink_metadata(dir.join(FILE_NAME)).is_ok())
         }
 
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn list_keys(&self) -> io::Result<Vec<VaultKey>> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(Vec::new());
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let map = self.read_map(dir)?;
+            map.keys()
+                .map(|account| VaultKey::from_macos_account(account))
+                .collect()
+        }
+
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn is_empty(&self) -> io::Result<bool> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(true);
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(self.read_map(dir)?.is_empty())
+        }
+
         fn read_map(&self, dir: &Path) -> io::Result<BTreeMap<String, String>> {
             let dir_meta = match fs::symlink_metadata(dir) {
                 Ok(m) => m,
@@ -841,6 +935,14 @@ mod macos_adaptive {
             self.use_local_file.store(local, Ordering::Release);
         }
 
+        fn expand_migration_keys(
+            &self,
+            _to_local: bool,
+            keys: &[VaultKey],
+        ) -> io::Result<Vec<VaultKey>> {
+            super::reconcile_local_migration_keys(&self.local, keys)
+        }
+
         fn prepare_local_file_migration(
             &self,
             to_local: bool,
@@ -853,12 +955,21 @@ mod macos_adaptive {
                     previous_dst: Vec::new(),
                 });
             }
+            let keys = match super::reconcile_local_migration_keys(&self.local, keys) {
+                Ok(keys) => keys,
+                Err(cause) => {
+                    return Err(super::PrepareMigrationError {
+                        cause,
+                        rollback_failed: false,
+                    });
+                }
+            };
             let (src, dst): (&dyn Vault, &dyn Vault) = if to_local {
                 (&MacKeychainVault, &self.local)
             } else {
                 (&self.local, &MacKeychainVault)
             };
-            prepare_store_migration(src, dst, to_local, keys)
+            prepare_store_migration(src, dst, to_local, &keys)
         }
 
         fn rollback_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {
@@ -878,7 +989,13 @@ mod macos_adaptive {
             } else {
                 &self.local
             };
-            cleanup_migrated_source(src, &migration.copied)
+            cleanup_migrated_source(src, &migration.copied)?;
+            if !migration.to_local && !self.local.is_empty()? {
+                return Err(io::Error::other(
+                    "Unaccounted credentials remain in local session file after Keychain migration",
+                ));
+            }
+            Ok(())
         }
 
         fn cleanup_inactive_store(&self, local: bool, keys: &[VaultKey]) -> io::Result<()> {
@@ -888,12 +1005,18 @@ mod macos_adaptive {
                     "Refusing to clear the active credential store",
                 ));
             }
-            let target: &dyn Vault = if local {
-                &self.local
+            if local {
+                let all_keys = super::reconcile_local_migration_keys(&self.local, keys)?;
+                cleanup_migrated_source(&self.local, &all_keys)?;
+                if !self.local.is_empty()? {
+                    return Err(io::Error::other(
+                        "Local session file still contains credentials after inactive cleanup",
+                    ));
+                }
+                Ok(())
             } else {
-                &MacKeychainVault
-            };
-            cleanup_migrated_source(target, keys)
+                cleanup_migrated_source(&MacKeychainVault, keys)
+            }
         }
     }
 }

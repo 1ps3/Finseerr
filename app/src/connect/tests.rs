@@ -988,13 +988,14 @@ fn migration_gate_blocks_late_commit_after_timeout_and_preserves_authorized_comm
     assert_eq!(src.load_token(&key).unwrap().as_deref(), Some(secret.as_str()));
     assert_eq!(dst.load_token(&key).unwrap(), None);
 
-    // 2. Cancellation wakes a worker already blocked in `wait_decision()` without foreground help.
+    // 2. Cancellation deterministically wakes a worker already blocked inside `wait_decision()`.
     let wait_gate = vault::MigrationGate::new();
     let worker_wait_gate = wait_gate.clone();
     let (decision_tx, decision_rx) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
         let _ = decision_tx.send(worker_wait_gate.wait_decision());
     });
+    wait_gate.wait_until_blocked();
     assert!(wait_gate.request_cancel());
     assert_eq!(
         decision_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -1007,4 +1008,44 @@ fn migration_gate_blocks_late_commit_after_timeout_and_preserves_authorized_comm
     assert!(commit_gate.authorize_commit(|| true));
     assert!(!commit_gate.request_cancel());
     assert_eq!(commit_gate.wait_decision(), vault::MigrationDecision::Commit);
+}
+
+#[test]
+fn local_migration_inventory_includes_unindexed_credentials_and_rejects_unaccounted_keys() {
+    let dir = TempProfile::new();
+    let local = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
+    let dst = MemoryVault::new();
+    let indexed = VaultKey::new("srv1", "u1").unwrap();
+    let unindexed = VaultKey::new("srv2", "u2").unwrap();
+    let s1 = vault::encode_jellyfin_secret("https://a.example", "tok-1").unwrap();
+    let s2 = vault::encode_jellyfin_secret("https://b.example", "tok-2").unwrap();
+    local.save_token(&indexed, "u1", &s1).unwrap();
+    local.save_token(&unindexed, "u2", &s2).unwrap();
+
+    // Metadata only lists `indexed`, yet inventory reconciliation discovers `unindexed` too.
+    let expanded =
+        vault::reconcile_local_migration_keys(&local, std::slice::from_ref(&indexed)).unwrap();
+    assert!(expanded.contains(&indexed));
+    assert!(expanded.contains(&unindexed));
+
+    let prepared = vault::prepare_store_migration(&local, &dst, false, &expanded).unwrap();
+    vault::cleanup_migrated_source(&local, &prepared.copied).unwrap();
+    assert!(local.is_empty().unwrap());
+    assert_eq!(dst.load_token(&indexed).unwrap().as_deref(), Some(s1.as_str()));
+    assert_eq!(
+        dst.load_token(&unindexed).unwrap().as_deref(),
+        Some(s2.as_str())
+    );
+
+    // Unrecognized entry in local session file must fail closed instead of being left behind silently.
+    let bad_dir = TempProfile::new();
+    let bad_file = bad_dir.path().join("sessions-v1.json");
+    fs::write(&bad_file, r#"{"unknown:entry":"secret"}"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bad_local = vault::local_file_vault::LocalFileVault::new(Some(bad_dir.path()));
+    assert!(vault::reconcile_local_migration_keys(&bad_local, &[]).is_err());
 }
