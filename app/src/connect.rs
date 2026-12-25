@@ -370,9 +370,12 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
 
 impl Session {
     pub(super) fn begin_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active_local = self.preferences.snapshot().mac_token_storage
-            == crate::preferences::MacTokenStorage::LocalFile;
+        let storage = self.preferences.snapshot().mac_token_storage;
+        let active_local = storage == crate::preferences::MacTokenStorage::LocalFile;
         self.auth.store.set_mac_local_file(active_local);
+        self.auth
+            .store
+            .set_mac_storage_ask(storage == crate::preferences::MacTokenStorage::Ask);
         let supported = self.auth.store.vault_supported();
         self.form.set_stay_signed_in_enabled(supported, cx);
         self.catalog

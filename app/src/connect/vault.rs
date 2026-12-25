@@ -219,20 +219,43 @@ pub(crate) trait Vault: Send + Sync {
         Ok(false)
     }
 
+    /// Prevent `delete_token` from touching the local file while macOS storage
+    /// preference is still `Ask`.
+    fn set_preserve_local_on_delete(&self, _preserve: bool) {}
+
+    /// Whether a valid credential exists in the inactive macOS local file for `key`
+    /// while Keychain/`Ask` is active.
+    fn has_inactive_local_token(&self, _key: &VaultKey) -> bool {
+        false
+    }
+
     /// Expand metadata keys with the actual on-disk local credential inventory
     /// so no plaintext credentials can be missed during migration or cleanup.
     fn expand_migration_keys(&self, _to_local: bool, keys: &[VaultKey]) -> io::Result<Vec<VaultKey>> {
         Ok(keys.to_vec())
     }
 
+    /// Reconcile local-only credentials into Keychain before cleaning up local
+    /// artifacts (used when recovering an interrupted `Ask -> Keychain` reconciliation).
+    fn reconcile_local_to_keychain(&self, _keys: &[VaultKey]) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Recover an interrupted `Ask -> LocalFile` migration while `Ask` is still active:
+    /// delete only duplicate local copies that are already present in Keychain plus
+    /// abandoned staging files, preserving local-only credentials untouched.
+    fn reconcile_interrupted_ask_to_local(&self, _keys: &[VaultKey]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Phase 1: Copy and verify credentials into the destination store without deleting source.
     fn prepare_local_file_migration(
         &self,
-        to_local: bool,
+        op: MigrationOp,
         _keys: &[VaultKey],
     ) -> Result<VaultMigration, PrepareMigrationError> {
         Ok(VaultMigration {
-            to_local,
+            to_local: op.target_local(),
             copied: Vec::new(),
             previous_dst: Vec::new(),
         })
@@ -342,6 +365,58 @@ pub(crate) fn prepare_stale_local_to_keychain(
     })
 }
 
+/// Migrate from `Ask` to `LocalFile` on an upgraded profile that may still hold
+/// legitimate local-only credentials alongside Keychain credentials. Keychain entries
+/// are copied and verified into `local` (with rollback snapshots), while local-only
+/// entries absent from Keychain are preserved untouched.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn prepare_ask_to_local(
+    keychain: &dyn Vault,
+    local: &dyn Vault,
+    keys: &[VaultKey],
+) -> Result<VaultMigration, PrepareMigrationError> {
+    let fail = |cause: io::Error, previous_dst: &[(VaultKey, Option<String>)]| {
+        let rollback_failed = rollback_store_migration(local, previous_dst).is_err();
+        PrepareMigrationError {
+            cause,
+            rollback_failed,
+        }
+    };
+    let mut copied = Vec::new();
+    let mut previous_dst: Vec<(VaultKey, Option<String>)> = Vec::new();
+    for key in keys {
+        let value = match keychain.load_token(key) {
+            Ok(Some(value)) => value,
+            Ok(None) => continue,
+            Err(err) => return Err(fail(err, &previous_dst)),
+        };
+        let prev = match local.load_token(key) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+            Err(err) => return Err(fail(err, &previous_dst)),
+        };
+        previous_dst.push((key.clone(), prev));
+        if let Err(err) = local.save_token(key, &key.account_id(), &value) {
+            return Err(fail(err, &previous_dst));
+        }
+        match local.load_token(key) {
+            Ok(Some(verified)) if verified == value => copied.push(key.clone()),
+            Ok(_) => {
+                return Err(fail(
+                    io::Error::other("Migrated credential verification failed"),
+                    &previous_dst,
+                ));
+            }
+            Err(err) => return Err(fail(err, &previous_dst)),
+        }
+    }
+    Ok(VaultMigration {
+        to_local: true,
+        copied,
+        previous_dst,
+    })
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn prepare_store_migration(
     src: &dyn Vault,
@@ -419,6 +494,31 @@ pub(crate) fn prepare_store_migration(
 const MIGRATION_JOURNAL: &str = "vault-migration-v1.json";
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum MigrationOp {
+    Switch { target_local: bool },
+    ReconcileLocalToKeychain,
+    ReconcileAskToLocal,
+}
+
+impl MigrationOp {
+    pub(crate) fn target_local(self) -> bool {
+        match self {
+            Self::Switch { target_local } => target_local,
+            Self::ReconcileLocalToKeychain => false,
+            Self::ReconcileAskToLocal => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MigrationPhase {
+    Preparing,
+    CleaningSource,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum JournalKey {
@@ -448,15 +548,18 @@ impl JournalKey {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MigrationJournal {
-    target_local: bool,
+    op: MigrationOp,
+    phase: MigrationPhase,
     keys: Vec<JournalKey>,
 }
 
-/// Record non-secret migration intent atomically before touching destination storage so
-/// an interrupted migration (crash, forced exit, or failed rollback) can be cleaned up on next launch.
+/// Record non-secret migration intent and phase atomically before touching
+/// destination storage so an interrupted migration (crash, forced exit, or
+/// failed rollback) can be safely recovered on next launch without data loss.
 pub(crate) fn write_migration_journal(
     dir: &std::path::Path,
-    target_local: bool,
+    op: MigrationOp,
+    phase: MigrationPhase,
     keys: &[VaultKey],
 ) -> io::Result<()> {
     use std::io::Write;
@@ -483,7 +586,8 @@ pub(crate) fn write_migration_journal(
         ));
     }
     let journal = MigrationJournal {
-        target_local,
+        op,
+        phase,
         keys: keys.iter().map(JournalKey::from_vault_key).collect(),
     };
     let bytes = serde_json::to_vec(&journal)
@@ -556,15 +660,41 @@ pub(crate) fn reconcile_interrupted_migration(
             "Corrupt credential migration journal",
         )
     })?;
-    let _target_local = journal.target_local;
     let keys: Vec<VaultKey> = journal
         .keys
         .into_iter()
         .map(JournalKey::into_vault_key)
         .collect::<io::Result<_>>()?;
-    // Whether preference committed (target_local == active_local) or not (target_local != active_local),
-    // any lingering copies live in the inactive store (!active_local).
-    vault.cleanup_inactive_store(!active_local, &keys)?;
+    match journal.op {
+        MigrationOp::ReconcileLocalToKeychain => {
+            if !active_local {
+                // Never delete local credentials until every entry is verified or
+                // migrated into Keychain (even if interrupted during Preparing).
+                let _phase = journal.phase;
+                vault.reconcile_local_to_keychain(&keys)?;
+            } else {
+                vault.cleanup_inactive_store(false, &keys)?;
+            }
+        }
+        MigrationOp::ReconcileAskToLocal => {
+            let _phase = journal.phase;
+            if active_local {
+                // Committed to LocalFile: all Keychain entries were verified in Local.
+                vault.cleanup_inactive_store(false, &keys)?;
+            } else {
+                // Still on Ask: undo only Keychain duplicates in Local without losing
+                // local-only credentials.
+                vault.reconcile_interrupted_ask_to_local(&keys)?;
+            }
+        }
+        MigrationOp::Switch { target_local } => {
+            // For a true backend switch, active_local always identifies the authoritative
+            // store (either pre-commit source if target_local != active_local, or
+            // post-commit destination if target_local == active_local).
+            let _ = (target_local, journal.phase);
+            vault.cleanup_inactive_store(!active_local, &keys)?;
+        }
+    }
     remove_migration_journal(dir)?;
     Ok(true)
 }
@@ -1014,6 +1144,7 @@ mod macos_adaptive {
 
     pub(super) struct MacAdaptiveVault {
         use_local_file: AtomicBool,
+        preserve_local_on_delete: AtomicBool,
         local: LocalFileVault,
     }
 
@@ -1021,6 +1152,7 @@ mod macos_adaptive {
         pub(super) fn new(profile_dir: Option<PathBuf>) -> Self {
             Self {
                 use_local_file: AtomicBool::new(false),
+                preserve_local_on_delete: AtomicBool::new(false),
                 local: LocalFileVault::new(profile_dir),
             }
         }
@@ -1053,7 +1185,9 @@ mod macos_adaptive {
                 let _ = MacKeychainVault.delete_token(key);
             } else {
                 MacKeychainVault.delete_token(key)?;
-                if self.local.file_exists() {
+                if !self.preserve_local_on_delete.load(Ordering::Acquire)
+                    && self.local.file_exists()
+                {
                     let _ = self.local.delete_token(key);
                 }
             }
@@ -1080,6 +1214,18 @@ mod macos_adaptive {
             self.use_local_file.store(local, Ordering::Release);
         }
 
+        fn set_preserve_local_on_delete(&self, preserve: bool) {
+            self.preserve_local_on_delete
+                .store(preserve, Ordering::Release);
+        }
+
+        fn has_inactive_local_token(&self, key: &VaultKey) -> bool {
+            self.preserve_local_on_delete.load(Ordering::Acquire)
+                && !self.is_local()
+                && self.local.file_exists()
+                && !matches!(self.local.load_token(key), Ok(None))
+        }
+
         fn has_local_file_artifacts(&self) -> io::Result<bool> {
             self.local.has_artifacts()
         }
@@ -1092,51 +1238,51 @@ mod macos_adaptive {
             super::reconcile_local_migration_keys(&self.local, keys)
         }
 
+        fn reconcile_local_to_keychain(&self, keys: &[VaultKey]) -> io::Result<()> {
+            if self.is_local() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Refusing to reconcile local store into Keychain while local file is active",
+                ));
+            }
+            let all_keys = super::reconcile_local_migration_keys(&self.local, keys)?;
+            let migration =
+                super::prepare_stale_local_to_keychain(&self.local, &MacKeychainVault, &all_keys)
+                    .map_err(|err| err.cause)?;
+            cleanup_migrated_source(&self.local, &migration.copied)?;
+            self.local.cleanup_staging_files()?;
+            if !self.local.is_empty()? {
+                return Err(io::Error::other(
+                    "Local session file still contains credentials after Keychain reconciliation",
+                ));
+            }
+            Ok(())
+        }
+
+        fn reconcile_interrupted_ask_to_local(&self, keys: &[VaultKey]) -> io::Result<()> {
+            if self.is_local() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Refusing to revert local store while local file is active",
+                ));
+            }
+            let all_keys = super::reconcile_local_migration_keys(&self.local, keys)?;
+            let mut duplicated = Vec::new();
+            for key in &all_keys {
+                if MacKeychainVault.load_token(key)?.is_some() {
+                    duplicated.push(key.clone());
+                }
+            }
+            cleanup_migrated_source(&self.local, &duplicated)?;
+            self.local.cleanup_staging_files()?;
+            Ok(())
+        }
+
         fn prepare_local_file_migration(
             &self,
-            to_local: bool,
+            op: super::MigrationOp,
             keys: &[VaultKey],
         ) -> Result<VaultMigration, super::PrepareMigrationError> {
-            let current_local = self.is_local();
-            if current_local == to_local {
-                if to_local {
-                    return Ok(VaultMigration {
-                        to_local,
-                        copied: Vec::new(),
-                        previous_dst: Vec::new(),
-                    });
-                }
-                let has_artifacts = match self.local.has_artifacts() {
-                    Ok(v) => v,
-                    Err(cause) => {
-                        return Err(super::PrepareMigrationError {
-                            cause,
-                            rollback_failed: false,
-                        });
-                    }
-                };
-                if !has_artifacts {
-                    return Ok(VaultMigration {
-                        to_local,
-                        copied: Vec::new(),
-                        previous_dst: Vec::new(),
-                    });
-                }
-                let keys = match super::reconcile_local_migration_keys(&self.local, keys) {
-                    Ok(keys) => keys,
-                    Err(cause) => {
-                        return Err(super::PrepareMigrationError {
-                            cause,
-                            rollback_failed: false,
-                        });
-                    }
-                };
-                return super::prepare_stale_local_to_keychain(
-                    &self.local,
-                    &MacKeychainVault,
-                    &keys,
-                );
-            }
             let keys = match super::reconcile_local_migration_keys(&self.local, keys) {
                 Ok(keys) => keys,
                 Err(cause) => {
@@ -1146,12 +1292,45 @@ mod macos_adaptive {
                     });
                 }
             };
-            let (src, dst): (&dyn Vault, &dyn Vault) = if to_local {
-                (&MacKeychainVault, &self.local)
-            } else {
-                (&self.local, &MacKeychainVault)
-            };
-            prepare_store_migration(src, dst, to_local, &keys)
+            match op {
+                super::MigrationOp::ReconcileLocalToKeychain => {
+                    let has_artifacts = match self.local.has_artifacts() {
+                        Ok(v) => v,
+                        Err(cause) => {
+                            return Err(super::PrepareMigrationError {
+                                cause,
+                                rollback_failed: false,
+                            });
+                        }
+                    };
+                    if !has_artifacts {
+                        return Ok(VaultMigration {
+                            to_local: false,
+                            copied: Vec::new(),
+                            previous_dst: Vec::new(),
+                        });
+                    }
+                    super::prepare_stale_local_to_keychain(&self.local, &MacKeychainVault, &keys)
+                }
+                super::MigrationOp::ReconcileAskToLocal => {
+                    super::prepare_ask_to_local(&MacKeychainVault, &self.local, &keys)
+                }
+                super::MigrationOp::Switch { target_local } => {
+                    if self.is_local() == target_local {
+                        return Ok(VaultMigration {
+                            to_local: target_local,
+                            copied: Vec::new(),
+                            previous_dst: Vec::new(),
+                        });
+                    }
+                    let (src, dst): (&dyn Vault, &dyn Vault) = if target_local {
+                        (&MacKeychainVault, &self.local)
+                    } else {
+                        (&self.local, &MacKeychainVault)
+                    };
+                    prepare_store_migration(src, dst, target_local, &keys)
+                }
+            }
         }
 
         fn rollback_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {

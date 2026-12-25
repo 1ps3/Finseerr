@@ -341,6 +341,10 @@ impl AuthStore {
         self.vault.set_local_file(local);
     }
 
+    pub(crate) fn set_mac_storage_ask(&self, ask: bool) {
+        self.vault.set_preserve_local_on_delete(ask);
+    }
+
     pub(crate) fn take_load_error(&mut self) -> Option<String> {
         self.load_error.take()
     }
@@ -642,6 +646,13 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                     };
                     let raw_secret = match vault.load_token(&key) {
                         Ok(Some(secret)) => secret,
+                        Ok(None) if vault.has_inactive_local_token(&key) => {
+                            return Outcome::Unavailable(
+                                label,
+                                "Saved sign-in is in FinSeerr’s local file. Choose macOS Keychain or Local app file in Settings → General to reconnect."
+                                    .into(),
+                            );
+                        }
                         Ok(None) => return Outcome::Revoked(account_id, label),
                         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                             return Outcome::Revoked(account_id, label);

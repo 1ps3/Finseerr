@@ -185,8 +185,11 @@ impl Discovery {
         .detach();
         cx.subscribe_in(&seerr, window, |v, _, e: &SelectChanged, w, cx| {
             if v.page == PageId::Discovery
-                && let Ok(idx) = e.0.value.parse::<usize>()
-                && idx < v.catalog.connections.len()
+                && let Some(idx) = v
+                    .catalog
+                    .connections
+                    .iter()
+                    .position(|c| catalog::Catalog::connection_value(c) == e.0.value.as_ref())
                 && idx != v.catalog.active
             {
                 v.catalog.active = idx;
@@ -355,10 +358,8 @@ impl Session {
         self.discovery.nav.read(cx).selected() == "discovery"
     }
 
-    pub fn return_discovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.go(PageId::Discovery, cx);
+    pub(crate) fn sync_discovery_selectors(&self, w: &mut Window, cx: &mut Context<Self>) {
         let servers = self.library.servers();
-        let scope = servers.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         let mut items = vec![SelectItem::new("all", "All Jellyfin servers")];
         items.extend(
             servers
@@ -373,19 +374,35 @@ impl Session {
                 s.set_by_value("all", cx);
             }
         });
-        let active = self.catalog.active.to_string();
+        let active = self
+            .catalog
+            .connections
+            .get(self.catalog.active)
+            .map(catalog::Catalog::connection_value);
         let catalogs = self
             .catalog
             .connections
             .iter()
-            .enumerate()
-            .map(|(i, c)| SelectItem::new(i.to_string(), c.label.clone()))
+            .map(|c| SelectItem::new(catalog::Catalog::connection_value(c), c.label.clone()))
             .collect();
         self.discovery.seerr.update(cx, |s, cx| {
             s.replace_items(catalogs, w, cx)
-                .expect("unique Seerr indices");
-            s.set_by_value(&active, cx);
+                .expect("unique Seerr accounts");
+            if let Some(active) = active.as_deref() {
+                s.set_by_value(active, cx);
+            }
         });
+    }
+
+    pub fn return_discovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.go(PageId::Discovery, cx);
+        let scope = self
+            .library
+            .servers()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>();
+        self.sync_discovery_selectors(w, cx);
         if scope != self.discovery.scope {
             self.discovery.invalidate_connections(cx);
             self.discovery.scope = scope;

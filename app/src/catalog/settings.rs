@@ -1213,6 +1213,7 @@ impl Session {
             .map(|((index, tv, id), seasons)| ((index - usize::from(index > i), tv, id), seasons))
             .collect();
         self.catalog.active = i.saturating_sub(1);
+        self.catalog.seerr_rename_idx = None;
         self.catalog.changed = true;
         self.details.forget_catalog_history(cx);
         self.requests.invalidate(cx);
@@ -1223,6 +1224,7 @@ impl Session {
             .spawn(async move { removed.client.logout() })
             .detach();
         self.sync_seerr_accounts(w, cx);
+        self.sync_discovery_selectors(w, cx);
         if self.catalog.panel == Some(SEERR) {
             self.settings_notice("", cx);
             w.focus(&self.catalog.address.focus_handle(cx), cx);
@@ -1235,7 +1237,7 @@ impl Session {
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut removed_any = false;
         for i in (0..self.catalog.connections.len()).rev() {
             if !self.catalog.connections[i].client.saved {
@@ -1259,18 +1261,22 @@ impl Session {
             self.catalog.active = self.catalog.connections.len().saturating_sub(1);
         }
         if !removed_any {
-            return;
+            return false;
         }
+        self.catalog.seerr_rename_idx = None;
         self.refresh_alerts(cx);
         self.catalog.changed = true;
         self.details.forget_catalog_history(cx);
         self.requests.invalidate(cx);
+        self.discovery.invalidate(cx);
         if let Some(w) = window {
             if self.page == PageId::Request {
                 self.finish_request_review(w, cx);
             }
             self.sync_seerr_accounts(w, cx);
+            self.sync_discovery_selectors(w, cx);
         }
+        true
     }
 
     pub fn connect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -1551,6 +1557,7 @@ impl Session {
         }
         self.library.refresh_server_selector(w, cx, true);
         self.sync_jellyfin_settings(w, cx);
+        self.sync_discovery_selectors(w, cx);
         self.discovery.invalidate_connections(cx);
         self.catalog.changed = true;
         if self.library.servers().is_empty() {

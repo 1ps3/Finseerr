@@ -904,7 +904,13 @@ fn migration_surfaces_phase1_rollback_failure_and_journal_reconciles_inactive_st
     };
     dual.keychain.save_token(&k1, "u1", &s1).unwrap();
     dual.local.save_token(&k1, "u1", &s1).unwrap();
-    vault::write_migration_journal(&dir_path, true, &[k1.clone(), VaultKey::Seerr]).unwrap();
+    vault::write_migration_journal(
+        &dir_path,
+        vault::MigrationOp::Switch { target_local: true },
+        vault::MigrationPhase::Preparing,
+        &[k1.clone(), VaultKey::Seerr],
+    )
+    .unwrap();
     assert!(vault::has_migration_journal(&dir_path));
 
     // Failing cleanup must keep the journal on disk for retry on next launch.
@@ -1097,6 +1103,191 @@ fn ask_to_keychain_reconciles_unindexed_local_entry_and_abandoned_staging_files(
     assert!(!abandoned_tmp.exists());
     assert!(local.is_empty().unwrap());
     assert!(!local.has_artifacts().unwrap());
+
+    // Interrupted `ReconcileLocalToKeychain` journal must migrate/verify local-only credentials
+    // into Keychain BEFORE deleting local entries (never blindly clearing the only copy).
+    struct ReconcilingVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+    }
+    impl Vault for ReconcilingVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+        fn has_inactive_local_token(&self, key: &VaultKey) -> bool {
+            self.local.load_token(key).ok().flatten().is_some()
+        }
+        fn reconcile_local_to_keychain(&self, keys: &[VaultKey]) -> std::io::Result<()> {
+            let all = vault::reconcile_local_migration_keys(&self.local, keys)?;
+            let migration =
+                vault::prepare_stale_local_to_keychain(&self.local, &self.keychain, &all)
+                    .map_err(|err| err.cause)?;
+            vault::cleanup_migrated_source(&self.local, &migration.copied)?;
+            self.local.cleanup_staging_files()?;
+            assert!(self.local.is_empty()?);
+            Ok(())
+        }
+        fn reconcile_interrupted_ask_to_local(&self, keys: &[VaultKey]) -> std::io::Result<()> {
+            let all = vault::reconcile_local_migration_keys(&self.local, keys)?;
+            let mut duplicated = Vec::new();
+            for key in &all {
+                if self.keychain.load_token(key)?.is_some() {
+                    duplicated.push(key.clone());
+                }
+            }
+            vault::cleanup_migrated_source(&self.local, &duplicated)?;
+            self.local.cleanup_staging_files()?;
+            Ok(())
+        }
+    }
+
+    let rec_dir = TempProfile::new();
+    let rec_vault = Arc::new(ReconcilingVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(rec_dir.path())),
+        keychain: MemoryVault::new(),
+    });
+    let only_local_key = VaultKey::new("srv-rec", "u-rec").unwrap();
+    let only_local_val =
+        vault::encode_jellyfin_secret("https://rec.example", "tok-only-local-rec").unwrap();
+    rec_vault
+        .local
+        .save_token(&only_local_key, "u-rec", &only_local_val)
+        .unwrap();
+
+    // 1. Startup restore while `Ask` is active must preserve local-only indexed accounts
+    //    as Unavailable (NEVER Revoked / NEVER deleting the local copy).
+    let saved_account = store::SavedAccount {
+        server_id: "srv-rec".into(),
+        user_id: "u-rec".into(),
+        device_id: "dev-1".into(),
+        address: "https://rec.example".into(),
+        server_name: "RecSrv".into(),
+        username: "Alex".into(),
+        nickname: String::new(),
+    };
+    let batch = restore_accounts(vec![saved_account], rec_vault.clone());
+    assert!(batch.revoked.is_empty());
+    assert_eq!(batch.unavailable.len(), 1);
+    assert_eq!(
+        rec_vault.local.load_token(&only_local_key).unwrap().as_deref(),
+        Some(only_local_val.as_str())
+    );
+
+    // 2. Interrupted `ReconcileLocalToKeychain` journal during Preparing migrates the
+    //    local-only token into Keychain first and only then removes the local file.
+    let rec_path = rec_dir.path();
+    vault::write_migration_journal(
+        &rec_path,
+        vault::MigrationOp::ReconcileLocalToKeychain,
+        vault::MigrationPhase::Preparing,
+        std::slice::from_ref(&only_local_key),
+    )
+    .unwrap();
+    assert!(
+        vault::reconcile_interrupted_migration(&rec_path, false, rec_vault.as_ref()).unwrap()
+    );
+    assert!(!vault::has_migration_journal(&rec_path));
+    assert!(rec_vault.local.is_empty().unwrap());
+    assert_eq!(
+        rec_vault
+            .keychain
+            .load_token(&only_local_key)
+            .unwrap()
+            .as_deref(),
+        Some(only_local_val.as_str())
+    );
+
+    // 3. `Ask -> LocalFile` preserves local-only credentials while copying Keychain
+    //    credentials, and rollback restores the exact pre-migration local state.
+    let ask_dir = TempProfile::new();
+    let ask_vault = Arc::new(ReconcilingVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(ask_dir.path())),
+        keychain: MemoryVault::new(),
+    });
+    let local_only_k = VaultKey::new("srv-loc", "u-loc").unwrap();
+    let local_only_v =
+        vault::encode_jellyfin_secret("https://loc.example", "tok-local-only").unwrap();
+    let kc_k = VaultKey::new("srv-kc", "u-kc").unwrap();
+    let kc_v = vault::encode_jellyfin_secret("https://kc.example", "tok-kc-only").unwrap();
+    ask_vault
+        .local
+        .save_token(&local_only_k, "u-loc", &local_only_v)
+        .unwrap();
+    ask_vault.keychain.save_token(&kc_k, "u-kc", &kc_v).unwrap();
+
+    let ask_keys = vault::reconcile_local_migration_keys(
+        &ask_vault.local,
+        std::slice::from_ref(&kc_k),
+    )
+    .unwrap();
+    let ask_mig =
+        vault::prepare_ask_to_local(&ask_vault.keychain, &ask_vault.local, &ask_keys).unwrap();
+    assert_eq!(
+        ask_vault.local.load_token(&local_only_k).unwrap().as_deref(),
+        Some(local_only_v.as_str())
+    );
+    assert_eq!(
+        ask_vault.local.load_token(&kc_k).unwrap().as_deref(),
+        Some(kc_v.as_str())
+    );
+    // Rollback of Ask -> LocalFile removes only newly copied Keychain entries and preserves local-only.
+    vault::rollback_store_migration(&ask_vault.local, &ask_mig.previous_dst).unwrap();
+    assert_eq!(ask_vault.local.load_token(&kc_k).unwrap(), None);
+    assert_eq!(
+        ask_vault.local.load_token(&local_only_k).unwrap().as_deref(),
+        Some(local_only_v.as_str())
+    );
+    // Simulate interruption during Preparing (preference still Ask): recovery removes
+    // the duplicated Keychain entry and any abandoned staging file, preserving local-only.
+    let _ = vault::prepare_ask_to_local(&ask_vault.keychain, &ask_vault.local, &ask_keys).unwrap();
+    let ask_path = ask_dir.path();
+    let ask_tmp = ask_path.join(".sessions-v1.json.interrupted.tmp");
+    std::fs::write(&ask_tmp, "{}").unwrap();
+    vault::write_migration_journal(
+        &ask_path,
+        vault::MigrationOp::ReconcileAskToLocal,
+        vault::MigrationPhase::Preparing,
+        &ask_keys,
+    )
+    .unwrap();
+    assert!(
+        vault::reconcile_interrupted_migration(&ask_path, false, ask_vault.as_ref()).unwrap()
+    );
+    assert!(!ask_tmp.exists());
+    assert_eq!(ask_vault.local.load_token(&kc_k).unwrap(), None);
+    assert_eq!(
+        ask_vault.local.load_token(&local_only_k).unwrap().as_deref(),
+        Some(local_only_v.as_str())
+    );
+    assert_eq!(
+        ask_vault.keychain.load_token(&kc_k).unwrap().as_deref(),
+        Some(kc_v.as_str())
+    );
+    // Normal commit of Ask -> LocalFile retains local-only and cleans Keychain.
+    let ask_mig2 =
+        vault::prepare_ask_to_local(&ask_vault.keychain, &ask_vault.local, &ask_keys).unwrap();
+    vault::cleanup_migrated_source(&ask_vault.keychain, &ask_mig2.copied).unwrap();
+    assert_eq!(ask_vault.keychain.load_token(&kc_k).unwrap(), None);
+    assert_eq!(
+        ask_vault.local.load_token(&local_only_k).unwrap().as_deref(),
+        Some(local_only_v.as_str())
+    );
+    assert_eq!(
+        ask_vault.local.load_token(&kc_k).unwrap().as_deref(),
+        Some(kc_v.as_str())
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -1185,6 +1376,71 @@ fn failed_final_quit_flush_cleans_unsaved_sessions_and_preserves_saved_bookkeepi
         });
     });
     // Neither Jellyfin mock received a duplicate logout request during failure recovery.
+    assert_eq!(w_unsaved.join().unwrap().len(), 2);
+    assert_eq!(w_saved.join().unwrap().len(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_final_quit_with_source_picker_open_over_unsaved_detail_draws_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (addr_unsaved, w_unsaved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-temp","Name":"Temp"}, "ServerId":"srv-temp", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"srv-temp","ServerName":"TempSrv"})),
+    ]);
+    let (addr_saved, w_saved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-saved","Name":"Saved"}, "ServerId":"srv-saved", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"srv-saved","ServerName":"SavedSrv"})),
+    ]);
+    let unsaved_srv = Server::login(&addr_unsaved, "Temp", "pw").unwrap();
+    let saved_srv = Server::login(&addr_saved, "Saved", "pw").unwrap();
+    let saved_id = saved_srv.id.clone();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault);
+    store.commit_saved_connection(&saved_srv).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    let movie = Movie::parse(
+        &json!({
+            "Id": "mov-temp",
+            "Type": "Movie",
+            "Name": "Temp Movie",
+            "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+        }),
+        &unsaved_srv.id,
+    )
+    .unwrap();
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.library.push_account_for_test(unsaved_srv);
+            v.library.push_account_for_test(saved_srv);
+            v.go(PageId::Details, cx);
+            v.play_detail(0, movie, None, w, cx);
+            assert!(v.page == PageId::Sources);
+            v.logged_out_unsaved_on_quit = true;
+
+            v.handle_quit_persistence_failure(Some(w), cx);
+
+            assert!(v.page == PageId::Library);
+            assert_eq!(v.library.servers().len(), 1);
+            assert_eq!(v.library.servers()[0].id, saved_id);
+            assert!(v.error.is_some());
+        });
+    });
+    // Drawing the recovered window must succeed without panicking on an empty detail scene stack.
+    vcx.run_until_parked();
+    vcx.update(|w, app| w.draw(app).clear(app));
     assert_eq!(w_unsaved.join().unwrap().len(), 2);
     assert_eq!(w_saved.join().unwrap().len(), 2);
 }

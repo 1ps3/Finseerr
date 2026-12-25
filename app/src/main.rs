@@ -535,16 +535,41 @@ impl Session {
         self.quitting_flag.set(false);
         self.ready_to_quit = false;
         self.busy = false;
+        if self.page == PageId::Sources {
+            if let Some(w) = window.as_deref_mut() {
+                self.close_sources(w, cx);
+            } else {
+                self.library.choice = None;
+                self.library.quality_prompt = None;
+                self.page = self.displayed_page();
+            }
+        }
+        if self.page == PageId::Request {
+            if let Some(w) = window.as_deref_mut() {
+                self.finish_request_review(w, cx);
+            } else {
+                self.catalog.clear_review();
+                self.page = self.request_origin();
+            }
+        }
         self.clear_playback_for_quit(window.as_deref_mut(), cx);
+        if self.page == PageId::Player && !self.library.servers().is_empty() {
+            self.discovery
+                .nav
+                .update(cx, |nav, cx| nav.set_selected("library", cx));
+            self.go(PageId::Library, cx);
+        }
         if std::mem::take(&mut self.logged_out_unsaved_on_quit) {
-            self.drop_unsaved_seerr_after_quit_failure(window.as_deref_mut(), cx);
+            let removed_seerr =
+                self.drop_unsaved_seerr_after_quit_failure(window.as_deref_mut(), cx);
             let unsaved_ids: Vec<String> = self
                 .auth
                 .unsaved_servers(self.library.servers())
                 .into_iter()
                 .map(|s| s.id)
                 .collect();
-            if !unsaved_ids.is_empty() {
+            let removed_jf = !unsaved_ids.is_empty();
+            if removed_jf {
                 let mut active_detail_removed = false;
                 let mut active_series_removed = false;
                 for id in &unsaved_ids {
@@ -564,22 +589,41 @@ impl Session {
                 if let Some(w) = window.as_deref_mut() {
                     self.library.refresh_server_selector(w, cx, true);
                     self.sync_jellyfin_settings(w, cx);
+                    self.sync_discovery_selectors(w, cx);
                 }
                 if self.library.servers().is_empty() {
                     self.details.clear(cx);
                     self.tv.clear(cx);
-                    if let Some(w) = window {
+                    if let Some(w) = window.as_deref_mut() {
                         self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
                     }
                     self.go(PageId::Connect, cx);
-                } else if (self.page == PageId::Details && active_detail_removed)
-                    || (self.page == PageId::Series && active_series_removed)
+                } else if (self.page == PageId::Details
+                    && (active_detail_removed || !self.details.is_open()))
+                    || (self.page == PageId::Series
+                        && (active_series_removed || !self.tv.is_open()))
                     || self.page == PageId::Player
                 {
                     self.discovery
                         .nav
                         .update(cx, |nav, cx| nav.set_selected("library", cx));
                     self.go(PageId::Library, cx);
+                }
+            }
+            if !self.library.servers().is_empty()
+                && let Some(w) = window
+            {
+                if self.page == PageId::Library && removed_jf {
+                    self.library_return(w, cx);
+                } else if removed_seerr || removed_jf {
+                    match self.page {
+                        PageId::Discovery => self.return_discovery(w, cx),
+                        PageId::Requests if removed_seerr => self.refresh_requests(w, cx),
+                        PageId::Details if removed_seerr && self.details.is_open() => {
+                            self.reload_detail(w, cx);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -669,6 +713,9 @@ impl Session {
                 return;
             }
             self.auth.store.set_mac_local_file(next_local);
+            self.auth
+                .store
+                .set_mac_storage_ask(mode == preferences::MacTokenStorage::Ask);
             if let Some(select) = &self.mac_storage_select {
                 select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
             }
@@ -704,6 +751,15 @@ impl Session {
         });
         self.busy = true;
         let worker_gate = gate.clone();
+        let migration_op = if current == preferences::MacTokenStorage::Ask && next_local {
+            connect::vault::MigrationOp::ReconcileAskToLocal
+        } else if !next_local && !current_local {
+            connect::vault::MigrationOp::ReconcileLocalToKeychain
+        } else {
+            connect::vault::MigrationOp::Switch {
+                target_local: next_local,
+            }
+        };
         // Dedicated worker owns prior-journal reconciliation -> journal write -> Phase 1 ->
         // commit/rollback -> journal cleanup independently of the foreground UI continuation.
         std::thread::spawn(move || {
@@ -738,7 +794,12 @@ impl Session {
                 }
             };
             if let Some(dir) = profile_dir.as_deref()
-                && let Err(err) = connect::vault::write_migration_journal(dir, next_local, &keys)
+                && let Err(err) = connect::vault::write_migration_journal(
+                    dir,
+                    migration_op,
+                    connect::vault::MigrationPhase::Preparing,
+                    &keys,
+                )
             {
                 let _ = prepared_tx.send(PrepareStatus::Failed(
                     connect::vault::PrepareMigrationError {
@@ -748,7 +809,7 @@ impl Session {
                 ));
                 return;
             }
-            let migration = match vault.prepare_local_file_migration(next_local, &keys) {
+            let migration = match vault.prepare_local_file_migration(migration_op, &keys) {
                 Ok(migration) => migration,
                 Err(err) => {
                     if !err.rollback_failed
@@ -771,6 +832,14 @@ impl Session {
                 worker_gate.wait_decision()
             };
             let outcome = if decision == connect::vault::MigrationDecision::Commit {
+                if let Some(dir) = profile_dir.as_deref() {
+                    let _ = connect::vault::write_migration_journal(
+                        dir,
+                        migration_op,
+                        connect::vault::MigrationPhase::CleaningSource,
+                        &keys,
+                    );
+                }
                 let cleanup_ok = vault.commit_local_file_migration(&migration).is_ok();
                 if cleanup_ok
                     && let Some(dir) = profile_dir.as_deref()
@@ -929,6 +998,9 @@ impl Session {
                     }
                     match outcome {
                         Some(MigrationOutcome::Committed { cleanup_ok: true }) => {
+                            v.auth
+                                .store
+                                .set_mac_storage_ask(mode == preferences::MacTokenStorage::Ask);
                             v.auth.startup_warning = None;
                             if !v.quitting
                                 && let Some(run) = on_complete
@@ -937,6 +1009,9 @@ impl Session {
                             }
                         }
                         Some(MigrationOutcome::Committed { cleanup_ok: false }) => {
+                            v.auth
+                                .store
+                                .set_mac_storage_ask(mode == preferences::MacTokenStorage::Ask);
                             if !v.quitting {
                                 report_failure(
                                     v,
