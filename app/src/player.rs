@@ -771,6 +771,11 @@ fn play(
         (c"cover-art-auto", c"no"),
         (c"load-unsafe-playlists", c"no"),
         (c"cookies", c"no"),
+        // Both bundled libmpv builds use OS-native TLS (Schannel on Windows,
+        // Secure Transport on macOS) and trust system roots automatically.
+        // Do NOT set `tls-ca-file`: FFmpeg Secure Transport opens that path
+        // through `ffio_open_whitelist`, which fails when `protocol_whitelist`
+        // excludes `file` for HTTPS trailer streams.
         (c"tls-verify", c"yes"),
         (c"vo", c"libmpv"),
         (c"hwdec", c"auto-safe"),
@@ -782,14 +787,6 @@ fn play(
         if unsafe { (api.set_option_string)(handle, key.as_ptr(), val.as_ptr()) } < 0 {
             return Err(INIT);
         }
-    }
-    #[cfg(target_os = "macos")]
-    if std::path::Path::new("/etc/ssl/cert.pem").is_file()
-        && unsafe {
-            (api.set_option_string)(handle, c"tls-ca-file".as_ptr(), c"/etc/ssl/cert.pem".as_ptr())
-        } < 0
-    {
-        return Err(INIT);
     }
     if !disable_builtin_scripts(api, handle) {
         return Err(INIT);
@@ -1713,6 +1710,52 @@ mod tests {
                 "clip:audio.wav".into()
             }],
         ));
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_https_trailer_reaches_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !quit.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                socket.set_nonblocking(false).unwrap();
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 5];
+                let n = socket.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(buf[..n].to_vec());
+                return;
+            }
+        });
+        let player = Player::trailer(crate::trailers::Trailer::new(
+            "HTTPS".into(),
+            crate::trailers::Media::Public {
+                url: format!("https://{addr}/trailer.m3u8"),
+                audio: None,
+                headers: vec![
+                    ("User-Agent".into(), "FinSeerr test".into()),
+                    ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+                ],
+            },
+        ));
+        let received = rx.recv_timeout(Duration::from_secs(10));
+        drop(player);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let bytes = received.expect("expected libmpv to connect to the HTTPS trailer endpoint");
+        assert!(
+            bytes.len() >= 3 && bytes[0] == 0x16 && bytes[1] == 0x03,
+            "expected TLS ClientHello after TCP connect (not pre-handshake protocol_whitelist rejection), got {bytes:02x?}"
+        );
     }
 
     #[test]
