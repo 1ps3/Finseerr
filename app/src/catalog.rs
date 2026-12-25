@@ -283,6 +283,11 @@ impl Catalog {
     pub(crate) fn test_mark_sent(&mut self, index: usize, tv: bool, id: u64) {
         self.sent.entry((index, tv, id)).or_default();
     }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn set_restoring_for_test(&mut self, restoring: bool) {
+        self.restoring = restoring;
+    }
     pub fn current(&self) -> Option<&Connection> {
         self.connections.get(self.active)
     }

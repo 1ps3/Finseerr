@@ -201,8 +201,14 @@ pub(crate) trait Vault: Send + Sync {
     /// Load a previously stored Jellyfin session token, or `Ok(None)` if absent.
     fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>>;
 
-    /// Delete a stored token if present. Missing entries succeed.
+    /// Delete a stored token from the currently active store if present. Missing entries succeed.
     fn delete_token(&self, key: &VaultKey) -> io::Result<()>;
+
+    /// Explicit user-requested Forget: remove a credential from every store that
+    /// may hold it and surface failures from any store.
+    fn forget_token(&self, key: &VaultKey) -> io::Result<()> {
+        self.delete_token(key)
+    }
 
     /// Whether this vault can persist session tokens on this platform.
     fn supported(&self) -> bool;
@@ -219,9 +225,9 @@ pub(crate) trait Vault: Send + Sync {
         Ok(false)
     }
 
-    /// Prevent `delete_token` from touching the local file while macOS storage
-    /// preference is still `Ask`.
-    fn set_preserve_local_on_delete(&self, _preserve: bool) {}
+    /// Record whether macOS credential storage is currently in `Ask` mode so
+    /// startup restore can preserve local-only credentials without pruning metadata.
+    fn set_mac_storage_ask(&self, _ask: bool) {}
 
     /// Whether a valid credential exists in the inactive macOS local file for `key`
     /// while Keychain/`Ask` is active.
@@ -319,9 +325,35 @@ pub(crate) fn prepare_stale_local_to_keychain(
             Err(err) => return Err(fail(err, &previous_dst)),
         };
         match keychain.load_token(key) {
-            Ok(Some(_)) => {
-                // Keep live Keychain entry intact; still delete stale local copy on commit.
-                copied.push(key.clone());
+            Ok(Some(kc_existing)) => {
+                if matches!(key, VaultKey::Seerr) {
+                    let (merged, added_any) =
+                        match crate::seerr::saved::merge_serialized(&kc_existing, &value) {
+                            Ok(res) => res,
+                            Err(err) => return Err(fail(err, &previous_dst)),
+                        };
+                    if !added_any {
+                        copied.push(key.clone());
+                        continue;
+                    }
+                    previous_dst.push((key.clone(), Some(kc_existing)));
+                    if let Err(err) = keychain.save_token(key, &key.account_id(), &merged) {
+                        return Err(fail(err, &previous_dst));
+                    }
+                    match keychain.load_token(key) {
+                        Ok(Some(verified)) if verified == merged => copied.push(key.clone()),
+                        Ok(_) => {
+                            return Err(fail(
+                                io::Error::other("Migrated credential verification failed"),
+                                &previous_dst,
+                            ));
+                        }
+                        Err(err) => return Err(fail(err, &previous_dst)),
+                    }
+                } else {
+                    // Keep live Keychain entry intact; still delete stale local copy on commit.
+                    copied.push(key.clone());
+                }
             }
             Ok(None) => {
                 previous_dst.push((key.clone(), None));
@@ -395,12 +427,22 @@ pub(crate) fn prepare_ask_to_local(
             Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
             Err(err) => return Err(fail(err, &previous_dst)),
         };
+        let to_write = if matches!(key, VaultKey::Seerr)
+            && let Some(local_existing) = prev.as_deref()
+        {
+            match crate::seerr::saved::merge_serialized(&value, local_existing) {
+                Ok((merged, _)) => merged,
+                Err(err) => return Err(fail(err, &previous_dst)),
+            }
+        } else {
+            value
+        };
         previous_dst.push((key.clone(), prev));
-        if let Err(err) = local.save_token(key, &key.account_id(), &value) {
+        if let Err(err) = local.save_token(key, &key.account_id(), &to_write) {
             return Err(fail(err, &previous_dst));
         }
         match local.load_token(key) {
-            Ok(Some(verified)) if verified == value => copied.push(key.clone()),
+            Ok(Some(verified)) if verified == to_write => copied.push(key.clone()),
             Ok(_) => {
                 return Err(fail(
                     io::Error::other("Migrated credential verification failed"),
@@ -415,6 +457,46 @@ pub(crate) fn prepare_ask_to_local(
         copied,
         previous_dst,
     })
+}
+
+/// Recover an interrupted `Ask -> LocalFile` migration while `Ask` is still active.
+/// Removes only duplicate entries already present in `keychain` (and reconciles shared
+/// Seerr account arrays by `(address, user_id)` so local-only Seerr accounts survive),
+/// plus cleans up abandoned local staging files.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn reconcile_interrupted_ask_to_local_vaults(
+    keychain: &dyn Vault,
+    local: &local_file_vault::LocalFileVault,
+    keys: &[VaultKey],
+) -> io::Result<()> {
+    let all_keys = reconcile_local_migration_keys(local, keys)?;
+    let mut duplicated = Vec::new();
+    for key in &all_keys {
+        if matches!(key, VaultKey::Seerr) {
+            let Some(kc_raw) = keychain.load_token(&VaultKey::Seerr)? else {
+                continue;
+            };
+            let Some(local_raw) = local.load_token(&VaultKey::Seerr)? else {
+                continue;
+            };
+            match crate::seerr::saved::remove_present_in(&local_raw, &kc_raw)? {
+                None => duplicated.push(VaultKey::Seerr),
+                Some(remaining) => {
+                    local.save_token(&VaultKey::Seerr, "Seerr", &remaining)?;
+                    if local.load_token(&VaultKey::Seerr)?.as_deref() != Some(remaining.as_str()) {
+                        return Err(io::Error::other(
+                            "Seerr local reconciliation verification failed",
+                        ));
+                    }
+                }
+            }
+        } else if keychain.load_token(key)?.is_some() {
+            duplicated.push(key.clone());
+        }
+    }
+    cleanup_migrated_source(local, &duplicated)?;
+    local.cleanup_staging_files()?;
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1144,7 +1226,7 @@ mod macos_adaptive {
 
     pub(super) struct MacAdaptiveVault {
         use_local_file: AtomicBool,
-        preserve_local_on_delete: AtomicBool,
+        mac_storage_ask: AtomicBool,
         local: LocalFileVault,
     }
 
@@ -1152,7 +1234,7 @@ mod macos_adaptive {
         pub(super) fn new(profile_dir: Option<PathBuf>) -> Self {
             Self {
                 use_local_file: AtomicBool::new(false),
-                preserve_local_on_delete: AtomicBool::new(false),
+                mac_storage_ask: AtomicBool::new(false),
                 local: LocalFileVault::new(profile_dir),
             }
         }
@@ -1181,17 +1263,27 @@ mod macos_adaptive {
 
         fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
             if self.is_local() {
-                self.local.delete_token(key)?;
-                let _ = MacKeychainVault.delete_token(key);
+                self.local.delete_token(key)
             } else {
-                MacKeychainVault.delete_token(key)?;
-                if !self.preserve_local_on_delete.load(Ordering::Acquire)
-                    && self.local.file_exists()
-                {
-                    let _ = self.local.delete_token(key);
-                }
+                MacKeychainVault.delete_token(key)
             }
-            Ok(())
+        }
+
+        fn forget_token(&self, key: &VaultKey) -> io::Result<()> {
+            let mut first_err: Option<io::Error> = None;
+            if let Err(err) = MacKeychainVault.delete_token(key) {
+                first_err = Some(err);
+            }
+            if self.local.file_exists()
+                && let Err(err) = self.local.delete_token(key)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         fn supported(&self) -> bool {
@@ -1214,13 +1306,12 @@ mod macos_adaptive {
             self.use_local_file.store(local, Ordering::Release);
         }
 
-        fn set_preserve_local_on_delete(&self, preserve: bool) {
-            self.preserve_local_on_delete
-                .store(preserve, Ordering::Release);
+        fn set_mac_storage_ask(&self, ask: bool) {
+            self.mac_storage_ask.store(ask, Ordering::Release);
         }
 
         fn has_inactive_local_token(&self, key: &VaultKey) -> bool {
-            self.preserve_local_on_delete.load(Ordering::Acquire)
+            self.mac_storage_ask.load(Ordering::Acquire)
                 && !self.is_local()
                 && self.local.file_exists()
                 && !matches!(self.local.load_token(key), Ok(None))
@@ -1266,16 +1357,7 @@ mod macos_adaptive {
                     "Refusing to revert local store while local file is active",
                 ));
             }
-            let all_keys = super::reconcile_local_migration_keys(&self.local, keys)?;
-            let mut duplicated = Vec::new();
-            for key in &all_keys {
-                if MacKeychainVault.load_token(key)?.is_some() {
-                    duplicated.push(key.clone());
-                }
-            }
-            cleanup_migrated_source(&self.local, &duplicated)?;
-            self.local.cleanup_staging_files()?;
-            Ok(())
+            super::reconcile_interrupted_ask_to_local_vaults(&MacKeychainVault, &self.local, keys)
         }
 
         fn prepare_local_file_migration(

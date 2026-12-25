@@ -1290,6 +1290,14 @@ impl Session {
             return;
         }
         let form = &self.catalog;
+        let stay = form.stay.read(cx).value();
+        if self.needs_mac_storage_prompt(stay) && self.mac_storage_switch_blocked() {
+            self.settings_notice(
+                "Finishing account setup — try signing in again in a moment.",
+                cx,
+            );
+            return;
+        }
         let address = form
             .address
             .read(cx)
@@ -1310,7 +1318,6 @@ impl Session {
             self.settings_notice("Enter the Seerr address, account and password.", cx);
             return;
         }
-        let stay = form.stay.read(cx).value();
         if stay {
             let normalized = crate::jellyfin::normalize_address(&address)
                 .unwrap_or_else(|_| address.clone());
@@ -1794,10 +1801,16 @@ impl Session {
             return;
         }
         let form = &self.catalog.jellyfin;
+        let stay_signed_in = form.stay_signed_in(cx);
+        if self.needs_mac_storage_prompt(stay_signed_in) && self.mac_storage_switch_blocked() {
+            return self.settings_notice(
+                "Finishing account setup — try signing in again in a moment.",
+                cx,
+            );
+        }
         let address = form.address.read(cx).text().trim().to_owned();
         let username = form.username.read(cx).text().trim().to_owned();
         let password = form.password.read(cx).text().to_owned();
-        let stay_signed_in = form.stay_signed_in(cx);
         form.erase_password(cx);
         let pair = form.pair.clone();
         if pair.is_none() && (address.is_empty() || username.is_empty()) {

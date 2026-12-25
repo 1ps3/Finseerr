@@ -364,12 +364,11 @@ impl Session {
         items.extend(
             servers
                 .iter()
-                .enumerate()
-                .map(|(i, s)| SelectItem::new(i.to_string(), s.name.clone())),
+                .map(|s| SelectItem::new(format!("server:{}", s.id), s.name.clone())),
         );
         self.discovery.jelly.update(cx, |s, cx| {
             s.replace_items(items, w, cx)
-                .expect("unique Jellyfin indices");
+                .expect("unique Jellyfin servers");
             if s.selected().is_none() {
                 s.set_by_value("all", cx);
             }
@@ -1022,5 +1021,91 @@ impl Session {
             move || server.movie_details(&m),
             move |v, info, w, cx| v.play_detail(i, info.movie, image, w, cx),
         );
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod selector_tests {
+    use crate::jellyfin::Server;
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    fn mock_server(srv_id: &'static str, user_id: &'static str, name: &'static str) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let responses = vec![
+            json!({"User":{"Id":user_id,"Name":name}, "ServerId":srv_id, "AccessToken":"tok"})
+                .to_string(),
+            json!({"Id":srv_id,"ServerName":name}).to_string(),
+        ];
+        let worker = std::thread::spawn(move || {
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+        let srv = Server::login(&addr, name, "pw").unwrap();
+        worker.join().unwrap();
+        srv
+    }
+
+    #[gpui::test]
+    fn discovery_jellyfin_selector_preserves_account_identity_across_removals(
+        cx: &mut TestAppContext,
+    ) {
+        let srv_a = mock_server("srv-a", "u-a", "Alpha");
+        let srv_b = mock_server("srv-b", "u-b", "Beta");
+        let srv_c = mock_server("srv-c", "u-c", "Gamma");
+        let id_a = srv_a.id.clone();
+        let id_b = srv_b.id.clone();
+
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.library.push_account_for_test(srv_a);
+                v.library.push_account_for_test(srv_b);
+                v.library.push_account_for_test(srv_c);
+                v.sync_discovery_selectors(w, cx);
+                v.discovery
+                    .jelly
+                    .update(cx, |s, cx| s.set_by_value(&format!("server:{id_b}"), cx));
+
+                // Removing Alpha shifts Beta from index 1 -> 0; selector MUST still stay on Beta.
+                assert!(v.library.remove_account(&id_a, w, cx).is_some());
+                v.sync_discovery_selectors(w, cx);
+                assert_eq!(
+                    v.discovery
+                        .jelly
+                        .read(cx)
+                        .selected()
+                        .map(|item| item.value.to_string())
+                        .as_deref(),
+                    Some(format!("server:{id_b}").as_str())
+                );
+                let scoped = v.discovery_accounts(cx);
+                assert_eq!(scoped.len(), 1);
+                assert_eq!(scoped[0].0, 0);
+                assert_eq!(scoped[0].1.id, id_b);
+
+                // Removing Beta itself falls back cleanly to "all".
+                assert!(v.library.remove_account(&id_b, w, cx).is_some());
+                v.sync_discovery_selectors(w, cx);
+                assert_eq!(
+                    v.discovery
+                        .jelly
+                        .read(cx)
+                        .selected()
+                        .map(|item| item.value.to_string())
+                        .as_deref(),
+                    Some("all")
+                );
+            });
+        });
     }
 }

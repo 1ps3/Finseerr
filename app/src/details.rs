@@ -255,6 +255,10 @@ impl Details {
     pub fn is_open(&self) -> bool {
         !self.pages.is_empty()
     }
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn has_loaded_view(&self) -> bool {
+        self.pages.last().is_some_and(|s| s.view.is_some())
+    }
     pub(crate) fn current_target(&self) -> Option<Target> {
         self.pages.last().map(|scene| scene.target.clone())
     }

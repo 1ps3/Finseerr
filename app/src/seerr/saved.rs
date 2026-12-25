@@ -56,6 +56,51 @@ pub(crate) fn validate(raw: &str) -> io::Result<()> {
     parse(raw).map(drop)
 }
 
+/// Merge two serialized Seerr session arrays by normalized `(address, user_id)`.
+/// Records in `primary_raw` take precedence on conflicts; disjoint records in
+/// `secondary_raw` are preserved after them. Returns `(merged_json, added_any)`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn merge_serialized(primary_raw: &str, secondary_raw: &str) -> io::Result<(String, bool)> {
+    let mut merged = parse(primary_raw)?;
+    let secondary = parse(secondary_raw)?;
+    let mut added_any = false;
+    for record in secondary {
+        if !merged.iter().any(|existing| {
+            existing.address == record.address && existing.user_id == record.user_id
+        }) {
+            merged.push(record);
+            added_any = true;
+        }
+    }
+    let encoded = serde_json::to_string(&merged)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+    validate(&encoded)?;
+    Ok((encoded, added_any))
+}
+
+/// Remove from `target_raw` any Seerr records whose `(address, user_id)` is
+/// already present in `reference_raw`. Returns `Ok(None)` when no records remain.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn remove_present_in(
+    target_raw: &str,
+    reference_raw: &str,
+) -> io::Result<Option<String>> {
+    let mut target = parse(target_raw)?;
+    let reference = parse(reference_raw)?;
+    target.retain(|record| {
+        !reference
+            .iter()
+            .any(|ref_rec| ref_rec.address == record.address && ref_rec.user_id == record.user_id)
+    });
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let encoded = serde_json::to_string(&target)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+    validate(&encoded)?;
+    Ok(Some(encoded))
+}
+
 fn load(vault: &dyn Vault) -> io::Result<Vec<Saved>> {
     match vault.load_token(&VaultKey::Seerr)? {
         None => Ok(vec![]),

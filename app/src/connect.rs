@@ -297,7 +297,7 @@ impl TokenChange {
                 vault::encode_jellyfin_secret(&server.address(), server.token()).map_err(|_| ())?;
             vault.save_token(&key, &label, &encoded).map_err(|_| ())?;
         } else {
-            vault.delete_token(&key).map_err(|_| ())?;
+            vault.forget_token(&key).map_err(|_| ())?;
         }
         Ok(Some(Self {
             key,
@@ -369,7 +369,12 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
 }
 
 impl Session {
-    pub(super) fn begin_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_startup_auth(
+        &mut self,
+        window: &mut Window,
+        restore_seerr: bool,
+        cx: &mut Context<Self>,
+    ) {
         let storage = self.preferences.snapshot().mac_token_storage;
         let active_local = storage == crate::preferences::MacTokenStorage::LocalFile;
         self.auth.store.set_mac_local_file(active_local);
@@ -385,7 +390,7 @@ impl Session {
             self.error = Some(error);
         }
         self.sync_jellyfin_settings(window, cx);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", test))]
         if let Some(dir) = self.auth.store.dir().map(std::path::Path::to_path_buf)
             && vault::has_migration_journal(&dir)
             && let Some(lease) = self.auth.begin_mutation()
@@ -409,7 +414,7 @@ impl Session {
                             );
                         }
                         if !v.quitting {
-                            v.finish_startup_auth(window, cx);
+                            v.finish_startup_auth(window, restore_seerr, cx);
                         }
                         cx.notify();
                     });
@@ -419,10 +424,18 @@ impl Session {
             cx.notify();
             return;
         }
-        self.finish_startup_auth(window, cx);
+        self.finish_startup_auth(window, restore_seerr, cx);
     }
 
-    fn finish_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_startup_auth(
+        &mut self,
+        window: &mut Window,
+        restore_seerr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if restore_seerr {
+            self.restore_seerr(window, cx);
+        }
         if self.auth.store.has_saved_accounts() {
             self.restore_saved_accounts(None, false, window, cx);
         } else if let Some(first) = self
@@ -448,17 +461,27 @@ impl Session {
         self.busy = false;
         self.error = None;
         self.auth.store = store;
-        self.begin_startup_auth(window, cx);
+        self.begin_startup_auth(window, false, cx);
     }
 
     pub(super) fn connect(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.auth.restoring {
             return;
         }
+        let stay_signed_in = self.form.stay_signed_in(cx);
+        if !quick
+            && self.needs_mac_storage_prompt(stay_signed_in)
+            && self.mac_storage_switch_blocked()
+        {
+            self.fail(
+                "Finishing account setup — try signing in again in a moment.",
+                cx,
+            );
+            return;
+        }
         let address = self.form.address.read(cx).text().trim().to_owned();
         let user = self.form.username.read(cx).text().trim().to_owned();
         let password = self.form.password.read(cx).text().to_owned();
-        let stay_signed_in = self.form.stay_signed_in(cx);
         self.form.erase_password(cx);
         if let Some(pair) = self.form.pair.clone() {
             self.run_jellyfin_connect(stay_signed_in, false, window, cx, move || pair.complete());
@@ -676,6 +699,15 @@ impl Session {
             return;
         }
         if stay_signed_in {
+            if self.needs_mac_storage_prompt(true) && self.mac_storage_switch_blocked() {
+                let msg = "Finishing account setup — try signing in again in a moment.";
+                if from_settings {
+                    self.settings_notice(msg, cx);
+                } else {
+                    self.fail(msg, cx);
+                }
+                return;
+            }
             let epoch = self.epoch;
             let catalog_gen = self.jellyfin_settings_generation();
             let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
@@ -950,7 +982,10 @@ impl Session {
                 true
             };
             let mut mutation = None;
-            if !batch.revoked.is_empty() || !batch.upgrade_tokens.is_empty() {
+            if !batch.revoked.is_empty()
+                || !batch.clear_active_only.is_empty()
+                || !batch.upgrade_tokens.is_empty()
+            {
                 mutation = this
                     .update(cx, |view, cx| {
                         if !current(view, cx) {
@@ -965,7 +1000,7 @@ impl Session {
                 }
                 batch = bg
                     .spawn(async move {
-                        if !batch.revoked.is_empty() {
+                        if !batch.revoked.is_empty() || !batch.clear_active_only.is_empty() {
                             store::clear_rejected(&mut batch, &accounts, vault.as_ref());
                         }
                         if !batch.upgrade_tokens.is_empty() {
@@ -1086,7 +1121,7 @@ impl Session {
         let bg = cx.background_executor().clone();
         let task = bg.spawn(async move {
             match key_res {
-                Ok(key) => vault.delete_token(&key).map_err(|_| ()),
+                Ok(key) => vault.forget_token(&key).map_err(|_| ()),
                 Err(_) => Ok(()),
             }
         });
@@ -1199,7 +1234,7 @@ impl Session {
             for (id, key_res) in targets {
                 match key_res {
                     Ok(key) => {
-                        if vault.delete_token(&key).is_ok() {
+                        if vault.forget_token(&key).is_ok() {
                             removed.push(id);
                         } else {
                             failed = true;
@@ -1302,7 +1337,7 @@ impl Session {
             for (id, key_res) in linked {
                 match key_res {
                     Ok(key) => {
-                        if vault.delete_token(&key).is_ok() {
+                        if vault.forget_token(&key).is_ok() {
                             removed.push(id);
                         } else {
                             failed = true;

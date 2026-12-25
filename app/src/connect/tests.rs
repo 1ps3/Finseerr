@@ -760,6 +760,7 @@ fn legacy_raw_jellyfin_token_upgrades_to_origin_bound_on_restore() {
     let mut failed_batch = store::RestoreBatch {
         connected: Vec::new(),
         revoked: Vec::new(),
+        clear_active_only: Vec::new(),
         expired_labels: Vec::new(),
         unavailable: Vec::new(),
         upgrade_tokens: vec![(
@@ -1140,16 +1141,7 @@ fn ask_to_keychain_reconciles_unindexed_local_entry_and_abandoned_staging_files(
             Ok(())
         }
         fn reconcile_interrupted_ask_to_local(&self, keys: &[VaultKey]) -> std::io::Result<()> {
-            let all = vault::reconcile_local_migration_keys(&self.local, keys)?;
-            let mut duplicated = Vec::new();
-            for key in &all {
-                if self.keychain.load_token(key)?.is_some() {
-                    duplicated.push(key.clone());
-                }
-            }
-            vault::cleanup_migrated_source(&self.local, &duplicated)?;
-            self.local.cleanup_staging_files()?;
-            Ok(())
+            vault::reconcile_interrupted_ask_to_local_vaults(&self.keychain, &self.local, keys)
         }
     }
 
@@ -1443,4 +1435,535 @@ fn failed_final_quit_with_source_picker_open_over_unsaved_detail_draws_cleanly(
     vcx.update(|w, app| w.draw(app).clear(app));
     assert_eq!(w_unsaved.join().unwrap().len(), 2);
     assert_eq!(w_saved.join().unwrap().len(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn explicit_forget_actions_clear_local_credentials_under_ask_and_surface_errors(
+    cx: &mut TestAppContext,
+) {
+    struct AskDualVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+        ask: std::sync::atomic::AtomicBool,
+    }
+    impl Vault for AskDualVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn forget_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            let mut first_err = self.keychain.delete_token(key).err();
+            if let Err(err) = self.local.delete_token(key)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+        fn set_mac_storage_ask(&self, ask: bool) {
+            self.ask.store(ask, std::sync::atomic::Ordering::Release);
+        }
+        fn has_inactive_local_token(&self, key: &VaultKey) -> bool {
+            self.ask.load(std::sync::atomic::Ordering::Acquire)
+                && !matches!(self.local.load_token(key), Ok(None))
+        }
+    }
+
+    let dir = TempProfile::new();
+    let dual = Arc::new(AskDualVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir.path())),
+        keychain: MemoryVault::new(),
+        ask: std::sync::atomic::AtomicBool::new(true),
+    });
+
+    let make_srv = |srv_id: &'static str, user_id: &'static str, name: &'static str| {
+        let (addr, worker) = mock_jellyfin(vec![
+            (
+                200,
+                json!({"User":{"Id":user_id,"Name":name}, "ServerId":srv_id, "AccessToken":"tok-local"}),
+            ),
+            (200, json!({"Id":srv_id,"ServerName":name})),
+        ]);
+        let srv = Server::login(&addr, name, "pw").unwrap();
+        worker.join().unwrap();
+        srv
+    };
+    let s1 = make_srv("srv-f1", "u-f1", "One");
+    let s2 = make_srv("srv-f2", "u-f2", "Two");
+    let s3 = make_srv("srv-f3", "u-f3", "Three");
+    let k1 = VaultKey::new("srv-f1", "u-f1").unwrap();
+    let k2 = VaultKey::new("srv-f2", "u-f2").unwrap();
+    let k3 = VaultKey::new("srv-f3", "u-f3").unwrap();
+    for (srv, key) in [(&s1, &k1), (&s2, &k2), (&s3, &k3)] {
+        let sec = vault::encode_jellyfin_secret(&srv.address(), srv.token()).unwrap();
+        dual.local.save_token(key, &srv.id, &sec).unwrap();
+    }
+
+    let mut store = AuthStore::open_at(Some(dir.path()), dual.clone());
+    store.commit_saved_connection(&s1).unwrap();
+    store.commit_saved_connection(&s2).unwrap();
+    store.commit_saved_connection(&s3).unwrap();
+    let s1_id = s1.id.clone();
+    let s2_addr = s2.address();
+    let s3_id = s3.id.clone();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.auth.store.set_mac_storage_ask(true);
+            // 1. Explicit Forget single account clears local plaintext token + metadata.
+            v.forget_saved_account(s1_id.clone(), false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(dual.local.load_token(&k1).unwrap(), None);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.auth.store.saved_account(&s1_id).is_none());
+            // 2. Explicit Forget remembered address clears linked local token + metadata.
+            v.forget_remembered_address(s2_addr.clone(), false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(dual.local.load_token(&k2).unwrap(), None);
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.auth.store.accounts_for_address(&s2_addr).is_empty());
+        });
+    });
+
+    // 3. If local deletion fails (corrupt local file), Forget MUST fail loudly and keep metadata.
+    let corrupt_path = dir.path().join("sessions-v1.json");
+    let saved_json = std::fs::read(&corrupt_path).unwrap();
+    std::fs::write(&corrupt_path, b"not-valid-json").unwrap();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.forget_saved_account(s3_id.clone(), false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.error.is_some());
+            assert!(v.auth.store.saved_account(&s3_id).is_some());
+        });
+    });
+
+    // Restore valid file and verify Forget All removes the remaining local credential + metadata.
+    std::fs::write(&corrupt_path, saved_json).unwrap();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.error = None;
+            v.forget_all_saved_accounts(false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(dual.local.load_token(&k3).unwrap(), None);
+    assert!(dual.local.is_empty().unwrap());
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.auth.store.saved_accounts().is_empty());
+            assert!(v.error.is_none());
+        });
+    });
+}
+
+#[test]
+fn ask_migrations_preserve_disjoint_seerr_accounts() {
+    let kc_raw = serde_json::to_string(&json!([
+        {"address":"https://seerr-a.example","user_id":1,"username":"alice","sid":"sid-a-new","nickname":"A-new"}
+    ]))
+    .unwrap();
+    let local_raw = serde_json::to_string(&json!([
+        {"address":"https://seerr-a.example","user_id":1,"username":"alice","sid":"sid-a-old","nickname":"A-old"},
+        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"sid-b-local","nickname":"B"}
+    ]))
+    .unwrap();
+
+    // 1. Ask -> Keychain merges disjoint local account B into Keychain while keeping Keychain's A-new.
+    let dir1 = TempProfile::new();
+    let local1 = vault::local_file_vault::LocalFileVault::new(Some(dir1.path()));
+    let kc1 = MemoryVault::new();
+    kc1.save_token(&VaultKey::Seerr, "Seerr", &kc_raw).unwrap();
+    local1
+        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
+        .unwrap();
+    let mig_kc =
+        vault::prepare_stale_local_to_keychain(&local1, &kc1, &[VaultKey::Seerr]).unwrap();
+    let merged_kc = kc1.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(merged_kc.contains("sid-a-new"));
+    assert!(!merged_kc.contains("sid-a-old"));
+    assert!(merged_kc.contains("sid-b-local"));
+    // Rollback restores Keychain's original [A-new] and leaves Local untouched.
+    vault::rollback_store_migration(&kc1, &mig_kc.previous_dst).unwrap();
+    assert_eq!(
+        kc1.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(kc_raw.as_str())
+    );
+    assert_eq!(
+        local1.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(local_raw.as_str())
+    );
+    // Commit merges and cleans up local.
+    let mig_kc2 =
+        vault::prepare_stale_local_to_keychain(&local1, &kc1, &[VaultKey::Seerr]).unwrap();
+    vault::cleanup_migrated_source(&local1, &mig_kc2.copied).unwrap();
+    assert!(local1.is_empty().unwrap());
+    let final_kc = kc1.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(final_kc.contains("sid-a-new") && final_kc.contains("sid-b-local"));
+
+    // 2. Ask -> LocalFile merges [A-new] + [A-old, B] into Local [A-new, B], with exact rollback.
+    let dir2 = TempProfile::new();
+    let local2 = vault::local_file_vault::LocalFileVault::new(Some(dir2.path()));
+    let kc2 = MemoryVault::new();
+    kc2.save_token(&VaultKey::Seerr, "Seerr", &kc_raw).unwrap();
+    local2
+        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
+        .unwrap();
+    let mig_loc = vault::prepare_ask_to_local(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
+    let merged_loc = local2.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(merged_loc.contains("sid-a-new"));
+    assert!(!merged_loc.contains("sid-a-old"));
+    assert!(merged_loc.contains("sid-b-local"));
+    // Rollback restores Local's prior [A-old, B].
+    vault::rollback_store_migration(&local2, &mig_loc.previous_dst).unwrap();
+    assert_eq!(
+        local2.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(local_raw.as_str())
+    );
+
+    // 3. Interrupted Ask -> LocalFile recovery (both pre-copy and post-copy) removes Keychain
+    //    duplicates from Local while preserving local-only account B.
+    let local_only_b = serde_json::to_string(&json!([
+        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"sid-b-local","nickname":"B"}
+    ]))
+    .unwrap();
+    // 3a. Interrupted BEFORE copying (Keychain=[A-new], Local=[B]).
+    local2
+        .save_token(&VaultKey::Seerr, "Seerr", &local_only_b)
+        .unwrap();
+    vault::reconcile_interrupted_ask_to_local_vaults(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
+    let after_pre = local2.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(after_pre.contains("sid-b-local") && !after_pre.contains("sid-a-new"));
+    // 3b. Interrupted AFTER copying merged [A-new, B] into Local.
+    let _ = vault::prepare_ask_to_local(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
+    assert!(
+        local2
+            .load_token(&VaultKey::Seerr)
+            .unwrap()
+            .unwrap()
+            .contains("sid-a-new")
+    );
+    vault::reconcile_interrupted_ask_to_local_vaults(&kc2, &local2, &[VaultKey::Seerr]).unwrap();
+    let after_post = local2.load_token(&VaultKey::Seerr).unwrap().unwrap();
+    assert!(after_post.contains("sid-b-local") && !after_post.contains("sid-a-new"));
+    assert_eq!(
+        kc2.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(kc_raw.as_str())
+    );
+}
+
+#[test]
+fn rejected_keychain_entry_preserves_local_credential_and_metadata_under_ask() {
+    struct CorruptOrRejectedVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+        force_invalid_key: Option<VaultKey>,
+        deleted_active: std::sync::Mutex<Vec<VaultKey>>,
+    }
+    impl Vault for CorruptOrRejectedVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            if self.force_invalid_key.as_ref() == Some(key) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt keychain item",
+                ));
+            }
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.deleted_active.lock().unwrap().push(key.clone());
+            self.keychain.delete_token(key)
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+        fn has_inactive_local_token(&self, key: &VaultKey) -> bool {
+            !matches!(self.local.load_token(key), Ok(None))
+        }
+    }
+
+    // 1. Corrupt Keychain entry (`InvalidData`) while valid local token exists.
+    let dir1 = TempProfile::new();
+    let k1 = VaultKey::new("srv-c", "u-c").unwrap();
+    let v1 = Arc::new(CorruptOrRejectedVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir1.path())),
+        keychain: MemoryVault::new(),
+        force_invalid_key: Some(k1.clone()),
+        deleted_active: Default::default(),
+    });
+    let local_secret1 =
+        vault::encode_jellyfin_secret("https://c.example", "tok-valid-local-1").unwrap();
+    v1.local.save_token(&k1, "u-c", &local_secret1).unwrap();
+    let acc1 = store::SavedAccount {
+        server_id: "srv-c".into(),
+        user_id: "u-c".into(),
+        device_id: "dev-keep-1".into(),
+        address: "https://c.example".into(),
+        server_name: "CorruptSrv".into(),
+        username: "Alex".into(),
+        nickname: String::new(),
+    };
+    let mut batch1 = restore_accounts(vec![acc1.clone()], v1.clone());
+    assert!(batch1.revoked.is_empty());
+    assert_eq!(batch1.clear_active_only, vec![acc1.account_id()]);
+    assert_eq!(batch1.unavailable.len(), 1);
+    store::clear_rejected(&mut batch1, &[acc1], v1.as_ref());
+    assert_eq!(*v1.deleted_active.lock().unwrap(), vec![k1.clone()]);
+    assert_eq!(
+        v1.local.load_token(&k1).unwrap().as_deref(),
+        Some(local_secret1.as_str())
+    );
+
+    // 2. Expired/HTTP 401 Keychain token while valid local token exists.
+    let (addr, worker) = mock_jellyfin(vec![
+        (200, json!({"Id":"srv-401","ServerName":"RejectedSrv"})),
+        (401, json!({})),
+    ]);
+    let dir2 = TempProfile::new();
+    let k2 = VaultKey::new("srv-401", "u-401").unwrap();
+    let v2 = Arc::new(CorruptOrRejectedVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir2.path())),
+        keychain: MemoryVault::new(),
+        force_invalid_key: None,
+        deleted_active: Default::default(),
+    });
+    let expired_kc = vault::encode_jellyfin_secret(&addr, "tok-expired-kc").unwrap();
+    let valid_local = vault::encode_jellyfin_secret(&addr, "tok-valid-local-2").unwrap();
+    v2.keychain.save_token(&k2, "u-401", &expired_kc).unwrap();
+    v2.local.save_token(&k2, "u-401", &valid_local).unwrap();
+    let acc2 = store::SavedAccount {
+        server_id: "srv-401".into(),
+        user_id: "u-401".into(),
+        device_id: "dev-keep-2".into(),
+        address: addr,
+        server_name: "RejectedSrv".into(),
+        username: "Sam".into(),
+        nickname: String::new(),
+    };
+    let mut batch2 = restore_accounts(vec![acc2.clone()], v2.clone());
+    assert!(batch2.revoked.is_empty());
+    assert_eq!(batch2.clear_active_only, vec![acc2.account_id()]);
+    assert_eq!(batch2.unavailable.len(), 1);
+    store::clear_rejected(&mut batch2, &[acc2], v2.as_ref());
+    assert_eq!(v2.keychain.load_token(&k2).unwrap(), None);
+    assert_eq!(
+        v2.local.load_token(&k2).unwrap().as_deref(),
+        Some(valid_local.as_str())
+    );
+    worker.join().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn startup_seerr_restore_waits_for_interrupted_migration_recovery(cx: &mut TestAppContext) {
+    struct StartupReconcileVault {
+        local: vault::local_file_vault::LocalFileVault,
+        keychain: MemoryVault,
+    }
+    impl Vault for StartupReconcileVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+        fn reconcile_local_to_keychain(&self, keys: &[VaultKey]) -> std::io::Result<()> {
+            let all = vault::reconcile_local_migration_keys(&self.local, keys)?;
+            let mig = vault::prepare_stale_local_to_keychain(&self.local, &self.keychain, &all)
+                .map_err(|e| e.cause)?;
+            vault::cleanup_migrated_source(&self.local, &mig.copied)?;
+            self.local.cleanup_staging_files()?;
+            Ok(())
+        }
+    }
+
+    let (seerr_url, seerr_worker) = crate::seerr::tests::mock(vec![
+        (200, "", json!({"initialized":true})),
+        (200, "", json!({"id":7,"permissions":17})),
+    ]);
+    let dir = TempProfile::new();
+    let v_impl = Arc::new(StartupReconcileVault {
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir.path())),
+        keychain: MemoryVault::new(),
+    });
+    let seerr_payload = serde_json::to_string(&json!([
+        {"address":seerr_url,"user_id":7,"username":"migrated","sid":"s%3Amigrated","nickname":"Migrated"}
+    ]))
+    .unwrap();
+    v_impl
+        .local
+        .save_token(&VaultKey::Seerr, "Seerr", &seerr_payload)
+        .unwrap();
+    vault::write_migration_journal(
+        &dir.path(),
+        vault::MigrationOp::ReconcileLocalToKeychain,
+        vault::MigrationPhase::Preparing,
+        &[VaultKey::Seerr],
+    )
+    .unwrap();
+
+    let store = AuthStore::open_at(Some(dir.path()), v_impl.clone());
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.begin_startup_auth(w, true, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vault::has_migration_journal(&dir.path()));
+    assert!(v_impl.local.is_empty().unwrap());
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert_eq!(v.catalog.connections[0].client.account_key().1, 7);
+            assert!(!v.catalog.is_busy());
+        });
+    });
+    seerr_worker.join().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_final_quit_reloads_and_draws_surviving_detail_page_cleanly(cx: &mut TestAppContext) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (addr_unsaved, w_unsaved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-temp","Name":"Temp"}, "ServerId":"srv-temp", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"srv-temp","ServerName":"TempSrv"})),
+    ]);
+    let detail_json = json!({
+        "Id": "mov-saved",
+        "Type": "Movie",
+        "Name": "Saved Film",
+        "ProductionYear": 2024,
+        "Overview": "Survives failed quit."
+    });
+    let (addr_saved, w_saved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-saved","Name":"Saved"}, "ServerId":"srv-saved", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"srv-saved","ServerName":"SavedSrv"})),
+        (200, detail_json.clone()),
+        (200, json!({"Items": []})),
+        (200, detail_json),
+        (200, json!({"Items": []})),
+    ]);
+    let unsaved_srv = Server::login(&addr_unsaved, "Temp", "pw").unwrap();
+    let saved_srv = Server::login(&addr_saved, "Saved", "pw").unwrap();
+    let saved_id = saved_srv.id.clone();
+    let saved_movie = Arc::new(
+        Movie::parse(
+            &json!({"Id":"mov-saved","Type":"Movie","Name":"Saved Film"}),
+            &saved_id,
+        )
+        .unwrap(),
+    );
+    let mut store = AuthStore::open_at(Some(dir.path()), vault);
+    store.commit_saved_connection(&saved_srv).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.library.push_account_for_test(unsaved_srv);
+            v.library.push_account_for_test(saved_srv);
+            v.open_pick(0, false, Some((1, saved_movie)), w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.page == PageId::Details);
+            assert!(v.details.has_loaded_view());
+            v.logged_out_unsaved_on_quit = true;
+
+            v.handle_quit_persistence_failure(Some(w), cx);
+
+            assert!(v.page == PageId::Details);
+            assert!(v.details.is_open());
+            assert_eq!(v.library.servers().len(), 1);
+            assert_eq!(v.library.servers()[0].id, saved_id);
+            assert!(v.error.is_some());
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.page == PageId::Details);
+            assert!(v.details.has_loaded_view());
+            assert!(v.error.is_some());
+        });
+    });
+    vcx.update(|w, app| w.draw(app).clear(app));
+    assert_eq!(w_unsaved.join().unwrap().len(), 2);
+    assert!(w_saved.join().unwrap().len() >= 4);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn blocked_storage_switch_with_login_callback_reports_error_instead_of_dropping_silently(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.catalog.set_restoring_for_test(true);
+            assert!(v.mac_storage_switch_blocked());
+            v.switch_mac_token_storage_then(
+                crate::preferences::MacTokenStorage::Keychain,
+                w,
+                Some(Box::new(|_, _, _| {})),
+                cx,
+            );
+            assert!(v.error.is_some());
+        });
+    });
 }

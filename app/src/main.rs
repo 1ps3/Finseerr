@@ -494,8 +494,7 @@ impl Session {
             #[cfg(test)]
             hide_override: None,
         };
-        session.begin_startup_auth(window, cx);
-        session.restore_seerr(window, cx);
+        session.begin_startup_auth(window, true, cx);
         session.start_update_check(cx);
         session
     }
@@ -619,7 +618,7 @@ impl Session {
                     match self.page {
                         PageId::Discovery => self.return_discovery(w, cx),
                         PageId::Requests if removed_seerr => self.refresh_requests(w, cx),
-                        PageId::Details if removed_seerr && self.details.is_open() => {
+                        PageId::Details if self.details.is_open() => {
                             self.reload_detail(w, cx);
                         }
                         _ => {}
@@ -637,6 +636,22 @@ impl Session {
         self.edit_preferences(|settings| settings.close_action = action, cx);
         self.close_select
             .update(cx, |select, cx| select.set_by_value(action.id(), cx));
+    }
+
+    pub(crate) fn needs_mac_storage_prompt(&self, stay_signed_in: bool) -> bool {
+        cfg!(target_os = "macos")
+            && stay_signed_in
+            && self.auth.store.vault_supported()
+            && self.preferences.snapshot().mac_token_storage == preferences::MacTokenStorage::Ask
+    }
+
+    pub(crate) fn mac_storage_switch_blocked(&self) -> bool {
+        self.busy
+            || self.quitting
+            || self.waiting_for_migration_quit
+            || self.auth.restoring
+            || self.auth.has_mutation()
+            || self.catalog.is_busy()
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -661,24 +676,25 @@ impl Session {
         if mode == current {
             return;
         }
-        if self.busy
-            || self.quitting
-            || self.waiting_for_migration_quit
-            || self.auth.restoring
-            || self.auth.has_mutation()
-            || self.catalog.is_busy()
-        {
-            if let Some(select) = &self.mac_storage_select {
-                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-            }
-            return;
-        }
         let report_failure = |v: &mut Session, msg: &'static str, cx: &mut Context<Session>| {
             if v.catalog.has_panel() {
                 v.settings_notice(msg, cx);
             }
             v.fail(msg, cx);
         };
+        if self.mac_storage_switch_blocked() {
+            if let Some(select) = &self.mac_storage_select {
+                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+            }
+            if on_complete.is_some() {
+                report_failure(
+                    self,
+                    "Finishing account setup — try signing in again in a moment.",
+                    cx,
+                );
+            }
+            return;
+        }
         let current_local = current == preferences::MacTokenStorage::LocalFile;
         let next_local = mode == preferences::MacTokenStorage::LocalFile;
         let has_local_artifacts = self
