@@ -1124,6 +1124,7 @@ impl Session {
     fn disconnect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.catalog.saving
+            || self.auth.has_mutation()
             || self.catalog.current().is_none()
             || !self.can_manage_accounts()
         {
@@ -1133,6 +1134,9 @@ impl Session {
         let client = self.catalog.connections[i].client.clone();
         let account = client.account_key();
         if client.saved {
+            let Some(lease) = self.auth.begin_mutation() else {
+                return;
+            };
             let vault = self.auth.store.vault();
             self.catalog.saving = true;
             let task = cx
@@ -1142,6 +1146,7 @@ impl Session {
                 let result = task.await;
                 let _ = cx.update(|w, cx| {
                     this.update(cx, |v, cx| {
+                        let _lease = lease;
                         v.catalog.saving = false;
                         if v.quitting {
                             return;
@@ -1173,6 +1178,9 @@ impl Session {
     }
 
     fn refresh_after_seerr_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page == PageId::Request {
+            self.finish_request_review(w, cx);
+        }
         if self.settings.read(cx).is_open() {
             return;
         }
@@ -1200,6 +1208,9 @@ impl Session {
         self.catalog.changed = true;
         self.details.forget_catalog_history(cx);
         self.requests.invalidate(cx);
+        if self.page == PageId::Request {
+            self.finish_request_review(w, cx);
+        }
         cx.background_executor()
             .spawn(async move { removed.client.logout() })
             .detach();
@@ -1216,6 +1227,7 @@ impl Session {
         if self.busy
             || self.catalog.restoring
             || self.catalog.saving
+            || self.auth.has_mutation()
             || !self.can_manage_accounts()
             || self.catalog.panel != Some(SEERR)
         {
@@ -1297,6 +1309,7 @@ impl Session {
             || self.quitting
             || self.catalog.restoring
             || self.catalog.saving
+            || self.auth.has_mutation()
             || !self.can_manage_accounts()
             || self.catalog.generation != generation
         {
@@ -1344,6 +1357,19 @@ impl Session {
                         v.accept_seerr(client, username, nickname, false, w, cx);
                         return;
                     }
+                    let Some(lease) = v.auth.begin_mutation() else {
+                        cx.background_executor()
+                            .spawn(async move { client.logout() })
+                            .detach();
+                        if v.catalog.panel == Some(SEERR) {
+                            v.settings_notice(
+                                "Credential storage is busy. Wait a moment and try connecting again.",
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                        return;
+                    };
                     let vault = v.auth.store.vault();
                     let mut client = client;
                     v.catalog.saving = true;
@@ -1360,6 +1386,7 @@ impl Session {
                         let (client, username, nickname, result) = task.await;
                         let _ = cx.update(|w, cx| {
                             this.update(cx, |v, cx| {
+                                let _lease = lease;
                                 v.catalog.saving = false;
                                 if v.quitting {
                                     if !client.saved {
@@ -1440,7 +1467,11 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.auth.restoring || !self.can_manage_accounts() {
+        if self.busy
+            || self.auth.restoring
+            || self.auth.has_mutation()
+            || !self.can_manage_accounts()
+        {
             return;
         }
         let Some((removed_pos, removed)) = self.library.remove_account(account_id, w, cx) else {
@@ -1460,6 +1491,8 @@ impl Session {
         let active_playback_removed = self.watch.is_playing_account(&removed.id);
         if active_playback_removed || self.library.servers().is_empty() {
             self.stop_playback(w, cx);
+        } else {
+            self.watch.retry.on_jellyfin_account_removed(&removed.id);
         }
         if !self.auth.is_session_saved(&removed) {
             cx.background_executor()
@@ -1492,7 +1525,7 @@ impl Session {
     }
 
     fn commit_seerr_nickname(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.catalog.saving {
+        if self.busy || self.catalog.saving || self.auth.has_mutation() {
             return;
         }
         let raw = self.catalog.seerr_rename_input.read(cx).text().to_owned();
@@ -1512,6 +1545,14 @@ impl Session {
         self.catalog.changed = true;
         self.sync_seerr_accounts(w, cx);
         if let Some(client) = saved_client {
+            let Some(lease) = self.auth.begin_mutation() else {
+                self.settings_notice(
+                    "Updated nickname for now; credential storage is busy.",
+                    cx,
+                );
+                cx.notify();
+                return;
+            };
             let vault = self.auth.store.vault();
             let nick_copy = clean.clone();
             self.catalog.saving = true;
@@ -1521,6 +1562,7 @@ impl Session {
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |v, cx| {
+                    let _lease = lease;
                     v.catalog.saving = false;
                     if v.quitting {
                         return;
@@ -1588,6 +1630,9 @@ impl Session {
         let entry = Connection::new(client, username, final_nick);
         self.details.forget_catalog_history(cx);
         self.requests.invalidate(cx);
+        if self.page == PageId::Request {
+            self.finish_request_review(w, cx);
+        }
         if idx == self.catalog.connections.len() {
             self.catalog.connections.push(entry);
         } else {
@@ -1640,6 +1685,7 @@ impl Session {
     fn quick_connect_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.auth.restoring
+            || self.auth.has_mutation()
             || !(self.can_manage_accounts() || self.recovery_sign_in())
             || self.catalog.panel != Some(JELLYFIN)
         {

@@ -48,6 +48,13 @@ impl VaultKey {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct PrepareMigrationError {
+    #[allow(dead_code)]
+    pub(crate) cause: io::Error,
+    pub(crate) rollback_failed: bool,
+}
+
 pub(crate) struct VaultMigration {
     pub(crate) to_local: bool,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -80,7 +87,7 @@ pub(crate) trait Vault: Send + Sync {
         &self,
         to_local: bool,
         _keys: &[VaultKey],
-    ) -> io::Result<VaultMigration> {
+    ) -> Result<VaultMigration, PrepareMigrationError> {
         Ok(VaultMigration {
             to_local,
             copied: Vec::new(),
@@ -98,6 +105,12 @@ pub(crate) trait Vault: Send + Sync {
         self.set_local_file(migration.to_local);
         Ok(())
     }
+
+    /// Delete keys from the inactive macOS store during interrupted-migration recovery.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn cleanup_inactive_store(&self, _local: bool, _keys: &[VaultKey]) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -106,43 +119,42 @@ pub(crate) fn prepare_store_migration(
     dst: &dyn Vault,
     to_local: bool,
     keys: &[VaultKey],
-) -> io::Result<VaultMigration> {
+) -> Result<VaultMigration, PrepareMigrationError> {
+    let fail = |cause: io::Error, previous_dst: &[(VaultKey, Option<String>)]| {
+        let rollback_failed = rollback_store_migration(dst, previous_dst).is_err();
+        PrepareMigrationError {
+            cause,
+            rollback_failed,
+        }
+    };
     let mut copied = Vec::new();
     let mut previous_dst: Vec<(VaultKey, Option<String>)> = Vec::new();
     for key in keys {
         let value = match src.load_token(key) {
             Ok(value) => value,
-            Err(err) => {
-                let _ = rollback_store_migration(dst, &previous_dst);
-                return Err(err);
-            }
+            Err(err) => return Err(fail(err, &previous_dst)),
         };
         let (dst_had_entry, prev) = match dst.load_token(key) {
             Ok(Some(existing)) => (true, Some(existing)),
             Ok(None) => (false, None),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => (true, None),
-            Err(err) => {
-                let _ = rollback_store_migration(dst, &previous_dst);
-                return Err(err);
-            }
+            Err(err) => return Err(fail(err, &previous_dst)),
         };
         match value {
             Some(value) => {
                 previous_dst.push((key.clone(), prev));
                 if let Err(err) = dst.save_token(key, &key.account_id(), &value) {
-                    let _ = rollback_store_migration(dst, &previous_dst);
-                    return Err(err);
+                    return Err(fail(err, &previous_dst));
                 }
                 match dst.load_token(key) {
                     Ok(Some(verified)) if verified == value => copied.push(key.clone()),
                     Ok(_) => {
-                        let _ = rollback_store_migration(dst, &previous_dst);
-                        return Err(io::Error::other("Migrated credential verification failed"));
+                        return Err(fail(
+                            io::Error::other("Migrated credential verification failed"),
+                            &previous_dst,
+                        ));
                     }
-                    Err(err) => {
-                        let _ = rollback_store_migration(dst, &previous_dst);
-                        return Err(err);
-                    }
+                    Err(err) => return Err(fail(err, &previous_dst)),
                 }
             }
             None => {
@@ -151,21 +163,19 @@ pub(crate) fn prepare_store_migration(
                 }
                 previous_dst.push((key.clone(), prev));
                 if let Err(err) = dst.delete_token(key) {
-                    let _ = rollback_store_migration(dst, &previous_dst);
-                    return Err(err);
+                    return Err(fail(err, &previous_dst));
                 }
                 match dst.load_token(key) {
                     Ok(None) => {}
                     Ok(Some(_)) => {
-                        let _ = rollback_store_migration(dst, &previous_dst);
-                        return Err(io::Error::other(
-                            "Stale destination credential removal verification failed",
+                        return Err(fail(
+                            io::Error::other(
+                                "Stale destination credential removal verification failed",
+                            ),
+                            &previous_dst,
                         ));
                     }
-                    Err(err) => {
-                        let _ = rollback_store_migration(dst, &previous_dst);
-                        return Err(err);
-                    }
+                    Err(err) => return Err(fail(err, &previous_dst)),
                 }
             }
         }
@@ -175,6 +185,162 @@ pub(crate) fn prepare_store_migration(
         copied,
         previous_dst,
     })
+}
+
+const MIGRATION_JOURNAL: &str = "vault-migration-v1.json";
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum JournalKey {
+    Jellyfin { server_id: String, user_id: String },
+    Seerr,
+}
+
+impl JournalKey {
+    fn from_vault_key(key: &VaultKey) -> Self {
+        match key {
+            VaultKey::Jellyfin { server_id, user_id } => Self::Jellyfin {
+                server_id: server_id.clone(),
+                user_id: user_id.clone(),
+            },
+            VaultKey::Seerr => Self::Seerr,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn into_vault_key(self) -> io::Result<VaultKey> {
+        match self {
+            Self::Jellyfin { server_id, user_id } => VaultKey::new(&server_id, &user_id),
+            Self::Seerr => Ok(VaultKey::Seerr),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationJournal {
+    target_local: bool,
+    keys: Vec<JournalKey>,
+}
+
+/// Record non-secret migration intent atomically before touching destination storage so
+/// an interrupted migration (crash, forced exit, or failed rollback) can be cleaned up on next launch.
+pub(crate) fn write_migration_journal(
+    dir: &std::path::Path,
+    target_local: bool,
+    keys: &[VaultKey],
+) -> io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid FinSeerr profile directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = dir.join(MIGRATION_JOURNAL);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to overwrite symlinked migration journal",
+        ));
+    }
+    let journal = MigrationJournal {
+        target_local,
+        keys: keys.iter().map(JournalKey::from_vault_key).collect(),
+    };
+    let bytes = serde_json::to_vec(&journal)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Migration journal exceeds size limit",
+        ));
+    }
+    let tmp = dir.join(format!(
+        ".{MIGRATION_JOURNAL}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_migration_journal(dir: &std::path::Path) -> io::Result<()> {
+    let path = dir.join(MIGRATION_JOURNAL);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn has_migration_journal(dir: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(dir.join(MIGRATION_JOURNAL)).is_ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn reconcile_interrupted_migration(
+    dir: &std::path::Path,
+    active_local: bool,
+    vault: &dyn Vault,
+) -> io::Result<bool> {
+    let path = dir.join(MIGRATION_JOURNAL);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_JOURNAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid credential migration journal",
+        ));
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let journal: MigrationJournal = serde_json::from_str(&raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Corrupt credential migration journal",
+        )
+    })?;
+    let _target_local = journal.target_local;
+    let keys: Vec<VaultKey> = journal
+        .keys
+        .into_iter()
+        .map(JournalKey::into_vault_key)
+        .collect::<io::Result<_>>()?;
+    // Whether preference committed (target_local == active_local) or not (target_local != active_local),
+    // any lingering copies live in the inactive store (!active_local).
+    vault.cleanup_inactive_store(!active_local, &keys)?;
+    remove_migration_journal(dir)?;
+    Ok(true)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -604,7 +770,7 @@ mod macos_adaptive {
             &self,
             to_local: bool,
             keys: &[VaultKey],
-        ) -> io::Result<VaultMigration> {
+        ) -> Result<VaultMigration, super::PrepareMigrationError> {
             if self.is_local() == to_local {
                 return Ok(VaultMigration {
                     to_local,
@@ -638,6 +804,21 @@ mod macos_adaptive {
                 &self.local
             };
             cleanup_migrated_source(src, &migration.copied)
+        }
+
+        fn cleanup_inactive_store(&self, local: bool, keys: &[VaultKey]) -> io::Result<()> {
+            if self.is_local() == local {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Refusing to clear the active credential store",
+                ));
+            }
+            let target: &dyn Vault = if local {
+                &self.local
+            } else {
+                &MacKeychainVault
+            };
+            cleanup_migrated_source(target, keys)
         }
     }
 }

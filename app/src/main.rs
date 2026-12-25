@@ -106,6 +106,17 @@ impl gpui::Global for QuitTarget {}
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 type MacStorageCallback = Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>;
 
+struct ActiveMigration {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum MigrationOutcome {
+    Committed { cleanup_ok: bool },
+    RolledBack { rollback_ok: bool },
+}
+
 #[cfg(test)]
 type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
 
@@ -148,7 +159,7 @@ struct Session {
     quitting_flag: Rc<Cell<bool>>,
     ready_to_quit: bool,
     pending_stops: Vec<watch::Finish>,
-    migration_done: Option<std::sync::mpsc::Receiver<()>>,
+    active_migration: Option<ActiveMigration>,
     #[cfg(test)]
     quit_requests: Rc<Cell<usize>>,
     #[cfg(test)]
@@ -372,11 +383,18 @@ impl Session {
             };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
-            let migration_wait = view.migration_done.take();
+            let migration = view.active_migration.take();
+            if let Some(ref active) = migration {
+                active
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
-                if let Some(rx) = migration_wait {
-                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                // GPUI's final shutdown hook grants ~200 ms; if migration is still blocked
+                // on Keychain past that budget, the on-disk journal recovers on next launch.
+                if let Some(active) = migration {
+                    let _ = active.done.recv_timeout(Duration::from_millis(150));
                 }
                 if let Some(writer) = tickets {
                     let _ = writer.join();
@@ -443,7 +461,7 @@ impl Session {
             quitting_flag,
             ready_to_quit: false,
             pending_stops: vec![],
-            migration_done: None,
+            active_migration: None,
             #[cfg(test)]
             quit_requests: Default::default(),
             #[cfg(test)]
@@ -562,19 +580,80 @@ impl Session {
             .collect();
         keys.push(connect::vault::VaultKey::Seerr);
         let vault = self.auth.store.vault();
+        let profile_dir = self.auth.store.dir().map(std::path::Path::to_path_buf);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (prepared_tx, prepared_rx) =
+            std::sync::mpsc::channel::<Result<(), connect::vault::PrepareMigrationError>>();
+        let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel::<MigrationOutcome>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        self.migration_done = Some(done_rx);
-        self.busy = true;
-        let bg = cx.background_executor().clone();
-        let prepare_vault = vault.clone();
-        let prepare = bg.spawn(async move {
-            prepare_vault.prepare_local_file_migration(next_local, &keys)
+        self.active_migration = Some(ActiveMigration {
+            cancel: cancel.clone(),
+            done: done_rx,
         });
-        cx.spawn_in(window, async move |this, cx| {
+        self.busy = true;
+        let worker_cancel = cancel;
+        // Dedicated worker owns Phase 1 -> commit/rollback -> journal cleanup independently
+        // of the foreground UI continuation; dropping `decision_tx` triggers automatic rollback.
+        std::thread::spawn(move || {
             let _done = done_tx;
-            let prepared = prepare.await;
-            let next_phase = match prepared {
-                Ok(migration) => {
+            if let Some(dir) = profile_dir.as_deref()
+                && let Err(err) = connect::vault::write_migration_journal(dir, next_local, &keys)
+            {
+                let _ = prepared_tx.send(Err(connect::vault::PrepareMigrationError {
+                    cause: err,
+                    rollback_failed: false,
+                }));
+                return;
+            }
+            let migration = match vault.prepare_local_file_migration(next_local, &keys) {
+                Ok(migration) => migration,
+                Err(err) => {
+                    if !err.rollback_failed
+                        && let Some(dir) = profile_dir.as_deref()
+                    {
+                        let _ = connect::vault::remove_migration_journal(dir);
+                    }
+                    let _ = prepared_tx.send(Err(err));
+                    return;
+                }
+            };
+            let should_commit = if worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = prepared_tx.send(Ok(()));
+                false
+            } else if prepared_tx.send(Ok(())).is_err() {
+                false
+            } else {
+                // Once foreground sends `Ok(true)`, preferences are durably flushed on disk,
+                // so we commit; `Ok(false)` or `Err(Disconnected)` rolls back autonomously.
+                matches!(decision_rx.recv(), Ok(true))
+            };
+            let outcome = if should_commit {
+                let cleanup_ok = vault.commit_local_file_migration(&migration).is_ok();
+                if cleanup_ok
+                    && let Some(dir) = profile_dir.as_deref()
+                {
+                    let _ = connect::vault::remove_migration_journal(dir);
+                }
+                MigrationOutcome::Committed { cleanup_ok }
+            } else {
+                let rollback_ok = vault.rollback_local_file_migration(&migration).is_ok();
+                if rollback_ok
+                    && let Some(dir) = profile_dir.as_deref()
+                {
+                    let _ = connect::vault::remove_migration_journal(dir);
+                }
+                MigrationOutcome::RolledBack { rollback_ok }
+            };
+            let _ = outcome_tx.send(outcome);
+        });
+        let bg = cx.background_executor().clone();
+        let prepared_wait = bg.spawn(async move { prepared_rx.recv() });
+        cx.spawn_in(window, async move |this, cx| {
+            let mut decision_tx = Some(decision_tx);
+            let prepared = prepared_wait.await;
+            match prepared {
+                Ok(Ok(())) => {
                     let should_commit = cx
                         .update(|_, cx| {
                             this.update(cx, |v, cx| {
@@ -610,13 +689,40 @@ impl Session {
                         .ok()
                         .and_then(|res| res.ok())
                         .unwrap_or(false);
-                    Some((migration, should_commit))
+                    if let Some(tx) = decision_tx.take() {
+                        let _ = tx.send(should_commit);
+                    }
                 }
-                Err(_) => {
+                Ok(Err(err)) => {
+                    drop(decision_tx.take());
+                    let msg = if err.rollback_failed {
+                        "Couldn’t move saved sign-ins, and rollback of the destination store failed. FinSeerr will retry cleanup on next launch."
+                    } else {
+                        "Couldn’t move saved sign-ins to the new credential store."
+                    };
                     let _ = cx.update(|_, cx| {
                         let _ = this.update(cx, |v, cx| {
+                            drop(lease);
                             v.busy = false;
-                            v.migration_done = None;
+                            v.active_migration = None;
+                            if !v.quitting {
+                                if let Some(select) = &v.mac_storage_select {
+                                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                                }
+                                report_failure(v, msg, cx);
+                            }
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
+                Err(_) => {
+                    drop(decision_tx.take());
+                    let _ = cx.update(|_, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            drop(lease);
+                            v.busy = false;
+                            v.active_migration = None;
                             if !v.quitting {
                                 if let Some(select) = &v.mac_storage_select {
                                     select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
@@ -630,49 +736,42 @@ impl Session {
                             cx.notify();
                         });
                     });
-                    None
+                    return;
                 }
-            };
-            let Some((migration, should_commit)) = next_phase else {
-                drop(lease);
-                drop(_done);
-                return;
-            };
-            let cleanup_result = bg
-                .spawn(async move {
-                    if should_commit {
-                        vault.commit_local_file_migration(&migration)
-                    } else {
-                        vault.rollback_local_file_migration(&migration)
-                    }
-                })
-                .await;
-            drop(_done);
+            }
+            let outcome = bg.spawn(async move { outcome_rx.recv().ok() }).await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
                     drop(lease);
                     v.busy = false;
-                    v.migration_done = None;
-                    if should_commit {
-                        if cleanup_result.is_err() {
+                    v.active_migration = None;
+                    match outcome {
+                        Some(MigrationOutcome::Committed { cleanup_ok: true }) => {
+                            if !v.quitting
+                                && let Some(run) = on_complete
+                            {
+                                run(v, w, cx);
+                            }
+                        }
+                        Some(MigrationOutcome::Committed { cleanup_ok: false }) => {
                             if !v.quitting {
                                 report_failure(
                                     v,
-                                    "Moved saved sign-ins, but couldn’t clear the previous credential store.",
+                                    "Moved saved sign-ins, but couldn’t clear the previous credential store. FinSeerr will retry cleanup on next launch.",
                                     cx,
                                 );
                             }
-                        } else if !v.quitting
-                            && let Some(run) = on_complete
-                        {
-                            run(v, w, cx);
                         }
-                    } else if cleanup_result.is_err() && !v.quitting {
-                        report_failure(
-                            v,
-                            "Couldn’t roll back credential storage after a failed switch.",
-                            cx,
-                        );
+                        Some(MigrationOutcome::RolledBack { rollback_ok: true }) => {}
+                        Some(MigrationOutcome::RolledBack { rollback_ok: false }) | None => {
+                            if !v.quitting {
+                                report_failure(
+                                    v,
+                                    "Couldn’t roll back credential storage after a failed switch. FinSeerr will retry cleanup on next launch.",
+                                    cx,
+                                );
+                            }
+                        }
                     }
                     cx.notify();
                 });
@@ -732,7 +831,12 @@ impl Session {
             return false;
         }
         self.auth.cancel_pending();
-        let migration_wait = self.migration_done.take();
+        let migration = self.active_migration.take();
+        if let Some(ref active) = migration {
+            active
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
@@ -744,7 +848,7 @@ impl Session {
             .filter(|c| !c.client.saved)
             .map(|c| c.client.clone())
             .collect();
-        if migration_wait.is_none()
+        if migration.is_none()
             && tickets.is_none()
             && stops.is_empty()
             && servers.is_empty()
@@ -757,9 +861,14 @@ impl Session {
         self.quitting_flag.set(true);
         self.epoch += 1;
         let cleanup = cx.background_executor().spawn(async move {
-            if let Some(rx) = migration_wait {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
+            let timed_out_migration = if let Some(active) = migration {
+                match active.done.recv_timeout(Duration::from_secs(10)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(active),
+                }
+            } else {
+                None
+            };
             if let Some(writer) = tickets {
                 let _ = writer.join();
             }
@@ -772,10 +881,22 @@ impl Session {
             for client in seerr_clients {
                 client.logout();
             }
+            timed_out_migration
         });
         cx.spawn(async move |this, cx| {
-            cleanup.await;
+            let timed_out_migration = cleanup.await;
             let _ = this.update(cx, |v, cx| {
+                if let Some(still_running) = timed_out_migration {
+                    v.active_migration = Some(still_running);
+                    v.quitting = false;
+                    v.quitting_flag.set(false);
+                    v.ready_to_quit = false;
+                    v.fail(
+                        "Still finishing credential storage cleanup. Wait a moment and try quitting again.",
+                        cx,
+                    );
+                    return;
+                }
                 v.ready_to_quit = true;
                 let owner = cx.weak_entity();
                 cx.defer(move |cx| Self::finish_quit_request(owner, cx));

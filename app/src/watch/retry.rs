@@ -55,6 +55,23 @@ impl Retry {
             t.art.clone(),
         ))
     }
+
+    pub(crate) fn on_jellyfin_account_removed(&mut self, server_id: &str) {
+        let Some(failure) = self.failure.as_mut() else {
+            return;
+        };
+        if failure
+            .conversion
+            .as_ref()
+            .is_some_and(|pending| pending.server.id == server_id)
+        {
+            failure.conversion = None;
+            failure.reason = "The selected server is no longer connected.".into();
+        }
+        if let CrossServerState::Ready { copies, .. } = &mut failure.cross_server {
+            copies.retain(|copy| copy.server.id != server_id);
+        }
+    }
 }
 
 struct PendingConversion {
@@ -1043,6 +1060,18 @@ impl Session {
         else {
             return;
         };
+        if !self
+            .library
+            .servers()
+            .iter()
+            .any(|s| is_same_account(s, &pending.server))
+        {
+            if let Some(failure) = self.watch.retry.failure.as_mut() {
+                failure.reason = format!("{} is no longer connected.", pending.server.name);
+            }
+            cx.notify();
+            return;
+        }
         self.launch_recovered_playback(
             pending.server,
             pending.movie,
@@ -1323,6 +1352,19 @@ impl Session {
                     let Some(result) = result else {
                         return;
                     };
+                    if !v
+                        .library
+                        .servers()
+                        .iter()
+                        .any(|s| is_same_account(s, &live_server))
+                    {
+                        if let Some(failure) = v.watch.retry.failure.as_mut() {
+                            failure.reason =
+                                format!("{} is no longer connected.", live_server.name);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     match result {
                         Ok(jellyfin::StreamOffer::Ready(stream)) => {
                             let target_pos = movie.resume;

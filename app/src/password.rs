@@ -213,7 +213,10 @@ impl SecretBuffer {
         if !inserted.is_empty() {
             if let Some(sel) = new_selected_utf16 {
                 let start = self.0.offset_to_utf16(inserted.start);
-                self.select_utf16((start + sel.start)..(start + sel.end));
+                let inserted_utf16 = self.0.content[inserted.clone()].encode_utf16().count();
+                let sel_start = start + sel.start.min(inserted_utf16);
+                let sel_end = start + sel.end.min(inserted_utf16);
+                self.select_utf16(sel_start..sel_end);
             }
             self.0.marked_range = Some(inserted);
         } else {
@@ -726,5 +729,13 @@ mod tests {
         assert_eq!(ime.range_to_utf16(ime.selected_range()), 3..4);
         assert!(ime.selection_reversed());
         assert!(!ime.0.undo());
+
+        // Relative IME selection endpoints beyond the inserted span clamp within the marked span.
+        let mut clamped = SecretBuffer::new("abc");
+        clamped.replace_and_mark_utf16(Some(1..1), "X", Some(2..2));
+        assert_eq!(clamped.content(), "aXbc");
+        assert_eq!(clamped.marked_range(), Some(&(1..2)));
+        assert_eq!(clamped.selected_range(), &(2..2));
+        assert!(!clamped.selection_reversed());
     }
 }

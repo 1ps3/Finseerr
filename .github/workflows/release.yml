@@ -123,15 +123,27 @@ jobs:
       - name: Build Apple Silicon finseerr binary (before unlocking signing keychain)
         run: |
           set -euo pipefail
+          # Metal embeds its absolute Cargo target directory independently of Rust path remapping.
+          # Build in a neutral temp directory outside $HOME so the binary passes package-macos.sh's privacy check.
+          BUILD_DIR="$(mktemp -d /tmp/finseerr-cargo-build.XXXXXX)"
+          chmod 0700 "$BUILD_DIR"
+          trap 'rm -rf "$BUILD_DIR" || true' EXIT
           CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build" cargo build \
             --manifest-path app/Cargo.toml \
-            --target-dir "$RUNNER_TEMP/cargo-build" \
+            --target-dir "$BUILD_DIR" \
             --target aarch64-apple-darwin \
             --offline \
             --locked \
             --release \
             --bin finseerr
-          test -f "$RUNNER_TEMP/cargo-build/aarch64-apple-darwin/release/finseerr"
+          mkdir -p "$RUNNER_TEMP/prebuilt"
+          cp "$BUILD_DIR/aarch64-apple-darwin/release/finseerr" "$RUNNER_TEMP/prebuilt/finseerr"
+          chmod 0755 "$RUNNER_TEMP/prebuilt/finseerr"
+          test -f "$RUNNER_TEMP/prebuilt/finseerr"
+          if LC_ALL=C grep -aFq "$HOME/" "$RUNNER_TEMP/prebuilt/finseerr"; then
+            echo "::error::Built macOS binary still contains a local home path."
+            exit 1
+          fi
 
       - name: Import Apple Developer ID certificate
         id: cert
@@ -188,7 +200,7 @@ jobs:
           OUT="$RUNNER_TEMP/dist"
           PKG_ARGS=(
             --arch arm64
-            --binary "$RUNNER_TEMP/cargo-build/aarch64-apple-darwin/release/finseerr"
+            --binary "$RUNNER_TEMP/prebuilt/finseerr"
             --require-sdk-26
             --libmpv "$RUNNER_TEMP/mac-runtime/libs/libmpv.2.dylib"
             --libmpv-license "$RUNNER_TEMP/mac-runtime/mpv-notice"

@@ -453,9 +453,8 @@ impl Playback {
         self.awake.set(false);
     }
     pub(crate) fn pause_pending_switch(&mut self) {
-        if self.pending_switch_paused.is_some() || !self.state.tracks.loaded {
-            self.pending_switch_paused = Some(true);
-        }
+        self.pending_switch_paused = Some(true);
+        self.state.paused = true;
     }
     pub fn take_session(&mut self) -> Option<Finish> {
         self.release_display();
@@ -872,8 +871,11 @@ impl Session {
             .update(cx, |nav, cx| nav.set_selected(origin, cx));
     }
 
-    pub(crate) fn pause_for_browsing(&mut self) {
-        let ended_or_countdown = self.watch.episodes.counting_down() || self.watch.state.ended;
+    pub(crate) fn pause_for_browsing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.watch.episodes.counting_down() || self.watch.state.ended {
+            self.stop_playback(w, cx);
+            return;
+        }
         self.watch.release_display();
         self.watch.retry.cancel_pending();
         self.cancel_countdown();
@@ -884,15 +886,7 @@ impl Session {
         watch.pause_pending_switch();
         watch.pause_stats_sampling(logging);
         watch.hide_screening();
-        watch.state.paused = true;
-        if ended_or_countdown {
-            if let Some(mut reports) = watch.reports.take() {
-                reports.send("stop", &watch.state);
-                self.record_current_progress();
-                self.pending_stops.retain(|f| !f.0.is_finished());
-                self.pending_stops.push(Finish(reports.worker));
-            }
-        } else if let Some(reports) = &mut watch.reports {
+        if let Some(reports) = &mut watch.reports {
             reports.send("progress", &watch.state);
             self.record_current_progress();
         }
@@ -1022,6 +1016,9 @@ impl Session {
                             16
                         };
                         if !playing {
+                            if v.watch.monitor_generation == monitor_gen {
+                                v.watch.monitor_running = false;
+                            }
                             if v.watch.state.ended {
                                 if !v.start_countdown(w, cx) {
                                     v.finish_ended_playback(w, cx);
@@ -1156,7 +1153,10 @@ impl Session {
                 paused: next_paused,
                 started: Instant::now(),
             });
-            if self.watch.pending_switch_paused.is_some() || !self.watch.state.tracks.loaded {
+            if self.media.switching_quality
+                || self.watch.pending_switch_paused.is_some()
+                || !self.watch.state.tracks.loaded
+            {
                 self.watch.pending_switch_paused = Some(next_paused);
                 self.watch.state.paused = next_paused;
                 if next_paused {

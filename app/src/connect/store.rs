@@ -325,6 +325,10 @@ impl AuthStore {
         Arc::clone(&self.vault)
     }
 
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     pub(crate) fn vault_supported(&self) -> bool {
         self.vault.supported()
     }

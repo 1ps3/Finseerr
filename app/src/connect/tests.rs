@@ -838,3 +838,88 @@ fn credential_migration_preserves_destination_on_rollback_and_cleans_source_on_c
     assert_eq!(dst.load_token(&k2).unwrap().as_deref(), Some(s2.as_str()));
     assert_eq!(dst.load_token(&VaultKey::Seerr).unwrap(), None);
 }
+
+#[test]
+fn migration_surfaces_phase1_rollback_failure_and_journal_reconciles_inactive_store() {
+    struct DualStoreVault {
+        active_local: std::sync::atomic::AtomicBool,
+        local: MemoryVault,
+        keychain: MemoryVault,
+        fail_cleanup: std::sync::atomic::AtomicBool,
+    }
+
+    impl Vault for DualStoreVault {
+        fn save_token(&self, _: &VaultKey, _: &str, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn load_token(&self, _: &VaultKey) -> std::io::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_token(&self, _: &VaultKey) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Dual"
+        }
+        fn cleanup_inactive_store(&self, local: bool, keys: &[VaultKey]) -> std::io::Result<()> {
+            if self.active_local.load(std::sync::atomic::Ordering::Acquire) == local {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "active store",
+                ));
+            }
+            if self.fail_cleanup.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::other("cleanup failed"));
+            }
+            let target = if local { &self.local } else { &self.keychain };
+            vault::cleanup_migrated_source(target, keys)
+        }
+    }
+
+    // 1. Phase 1 failure where internal rollback also fails must report rollback_failed = true.
+    let src = MemoryVault::new();
+    let dst = MemoryVault::new();
+    let k1 = VaultKey::new("srv1", "u1").unwrap();
+    let s1 = vault::encode_jellyfin_secret("https://a.example", "tok-1").unwrap();
+    let old_dst = vault::encode_jellyfin_secret("https://old.example", "tok-old").unwrap();
+    src.save_token(&k1, "u1", &s1).unwrap();
+    dst.save_token(&k1, "u1", &old_dst).unwrap();
+    dst.set_fail_writes(true);
+    let err = vault::prepare_store_migration(&src, &dst, true, std::slice::from_ref(&k1))
+        .err()
+        .expect("must fail when destination rejects writes");
+    assert!(err.rollback_failed);
+
+    // 2. Interrupted migration journal reconciles inactive store and removes journal only on success.
+    let dir = TempProfile::new();
+    let dir_path = dir.path();
+    let dual = DualStoreVault {
+        active_local: std::sync::atomic::AtomicBool::new(false),
+        local: MemoryVault::new(),
+        keychain: MemoryVault::new(),
+        fail_cleanup: std::sync::atomic::AtomicBool::new(true),
+    };
+    dual.keychain.save_token(&k1, "u1", &s1).unwrap();
+    dual.local.save_token(&k1, "u1", &s1).unwrap();
+    vault::write_migration_journal(&dir_path, true, &[k1.clone(), VaultKey::Seerr]).unwrap();
+    assert!(vault::has_migration_journal(&dir_path));
+
+    // Failing cleanup must keep the journal on disk for retry on next launch.
+    assert!(vault::reconcile_interrupted_migration(&dir_path, false, &dual).is_err());
+    assert!(vault::has_migration_journal(&dir_path));
+    assert_eq!(dual.local.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
+
+    // Succeeding cleanup clears only the inactive store (local) while leaving active (keychain) intact.
+    dual.fail_cleanup
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert!(vault::reconcile_interrupted_migration(&dir_path, false, &dual).unwrap());
+    assert!(!vault::has_migration_journal(&dir_path));
+    assert_eq!(dual.local.load_token(&k1).unwrap(), None);
+    assert_eq!(
+        dual.keychain.load_token(&k1).unwrap().as_deref(),
+        Some(s1.as_str())
+    );
+}

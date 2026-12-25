@@ -368,10 +368,9 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
 
 impl Session {
     pub(super) fn begin_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.auth.store.set_mac_local_file(
-            self.preferences.snapshot().mac_token_storage
-                == crate::preferences::MacTokenStorage::LocalFile,
-        );
+        let active_local = self.preferences.snapshot().mac_token_storage
+            == crate::preferences::MacTokenStorage::LocalFile;
+        self.auth.store.set_mac_local_file(active_local);
         let supported = self.auth.store.vault_supported();
         self.form.set_stay_signed_in_enabled(supported, cx);
         self.catalog
@@ -381,6 +380,43 @@ impl Session {
             self.error = Some(error);
         }
         self.sync_jellyfin_settings(window, cx);
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = self.auth.store.dir().map(std::path::Path::to_path_buf)
+            && vault::has_migration_journal(&dir)
+            && let Some(lease) = self.auth.begin_mutation()
+        {
+            let vault = self.auth.store.vault();
+            self.busy = true;
+            let bg = cx.background_executor().clone();
+            let job = bg.spawn(async move {
+                vault::reconcile_interrupted_migration(&dir, active_local, vault.as_ref())
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let res = job.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        drop(lease);
+                        v.busy = false;
+                        if res.is_err() && !v.quitting {
+                            v.fail(
+                                "Couldn’t finish cleaning up a previous credential storage switch.",
+                                cx,
+                            );
+                        }
+                        if !v.quitting {
+                            v.finish_startup_auth(window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        self.finish_startup_auth(window, cx);
+    }
+
+    fn finish_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth.store.has_saved_accounts() {
             self.restore_saved_accounts(None, false, window, cx);
         } else if let Some(first) = self
@@ -634,9 +670,17 @@ impl Session {
             return;
         }
         if stay_signed_in {
+            let epoch = self.epoch;
+            let catalog_gen = self.jellyfin_settings_generation();
             let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
             let slot_for_modal = std::sync::Arc::clone(&slot);
             if self.prompt_mac_token_storage(window, cx, move |v, w, cx| {
+                if v.quitting
+                    || v.epoch != epoch
+                    || (from_settings && v.jellyfin_settings_generation() != catalog_gen)
+                {
+                    return;
+                }
                 if let Some(work) = slot_for_modal
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

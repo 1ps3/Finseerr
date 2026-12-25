@@ -554,11 +554,12 @@ impl Session {
             engine.speed(speed);
         }
         if self.watch.screening.preview_engine().is_none() {
-            self.watch.pending_switch_speed = if !self.watch.state.tracks.loaded {
-                Some(speed)
-            } else {
-                None
-            };
+            self.watch.pending_switch_speed =
+                if self.media.switching_quality || !self.watch.state.tracks.loaded {
+                    Some(speed)
+                } else {
+                    None
+                };
         }
         Arc::make_mut(self.watch.active_tracks_mut()).speed = speed;
         self.watch.show();

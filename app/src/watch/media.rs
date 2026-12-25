@@ -514,6 +514,19 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let rollback_tier = self.media.quality_tier;
+        self.switch_quality_at_with_rollback(tier, rollback_tier, source_id, position, w, cx);
+    }
+
+    fn switch_quality_at_with_rollback(
+        &mut self,
+        tier: QualityTier,
+        rollback_tier: QualityTier,
+        source_id: Option<String>,
+        position: f64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.media.switching_quality
             || self.watch.screening.pre_show()
             || self.watch.retry.is_active()
@@ -546,7 +559,7 @@ impl Session {
         } else {
             0.
         };
-        let previous_tier = self.media.quality_tier;
+        let previous_tier = rollback_tier;
         self.media.quality_tier = tier;
         self.media.switching_quality = true;
         self.media.switch_generation = self.media.switch_generation.wrapping_add(1);
@@ -592,7 +605,14 @@ impl Session {
                     match negotiated {
                         Ok((server, movie, source, stream)) => {
                             if let Some(newer_target) = v.watch.pending_transcode_seek.take() {
-                                v.switch_quality_at(tier, Some(source.id), newer_target, w, cx);
+                                v.switch_quality_at_with_rollback(
+                                    tier,
+                                    previous_tier,
+                                    Some(source.id),
+                                    newer_target,
+                                    w,
+                                    cx,
+                                );
                                 return;
                             }
                             v.launch_feature_with_options(

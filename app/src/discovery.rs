@@ -93,7 +93,7 @@ impl Discovery {
         });
         cx.subscribe_in(&nav, window, |v, _, e: &SegmentedChanged, w, cx| {
             if v.page == PageId::Player && e.id.as_ref() != "player" {
-                v.pause_for_browsing();
+                v.pause_for_browsing(w, cx);
             }
             match (v.page, e.id.as_ref()) {
                 (

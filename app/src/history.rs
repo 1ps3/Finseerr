@@ -293,7 +293,7 @@ impl Session {
             if crate::platform::fullscreen(w) {
                 crate::platform::toggle_fullscreen(w);
             }
-            self.pause_for_browsing();
+            self.pause_for_browsing(w, cx);
         }
         if self.page == PageId::Discovery {
             self.discovery.offset = self.discovery.scroll.offset();
