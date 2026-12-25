@@ -204,6 +204,9 @@ impl Session {
         )
     }
     pub(super) fn start_countdown(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.watch.episodes.counting_down() {
+            return true;
+        }
         let secs = self.preferences.snapshot().next_episode_seconds;
         if secs == 0
             || self.watch.episodes.next.is_none()
@@ -213,6 +216,7 @@ impl Session {
         {
             return false;
         }
+        self.media.cancel_quality_switch();
         let end = Instant::now() + Duration::from_secs(secs.into());
         self.watch.episodes.deadline = Some(end);
         let generation = self.watch.screening_id;
@@ -407,5 +411,59 @@ mod chapter_fallback_tests {
         assert_eq!(segs.len(), 2);
         assert!(!segs[0].credits && segs[0].start == 95. && segs[0].end == 170.);
         assert!(segs[1].credits && segs[1].start == 2450. && segs[1].end == 2580.);
+    }
+
+    #[gpui::test]
+    fn compact_countdown_is_idempotent_and_render_does_not_restart_monitor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = crate::tests::setup(cx);
+        let next_episode = Movie::parse(
+            &serde_json::json!({
+                "Id": "ep-2",
+                "Type": "Episode",
+                "Name": "Episode 2",
+                "SeriesId": "series-1",
+                "ParentIndexNumber": 1,
+                "IndexNumber": 2,
+            }),
+            "test",
+        )
+        .unwrap();
+
+        let first_deadline = cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Library, cx);
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(v.showing_player());
+                v.watch.state.ended = true;
+                v.watch.monitor_running = false;
+                v.watch.episodes.next = Some(next_episode);
+                v.media.switching_quality = true;
+                let prev_switch_gen = v.media.switch_generation;
+
+                assert!(v.start_countdown(w, cx));
+                let deadline = v.watch.episodes.deadline.expect("countdown started");
+                // Countdown entry must cancel any in-flight quality switch.
+                assert!(!v.media.switching_quality);
+                assert_ne!(v.media.switch_generation, prev_switch_gen);
+                // Ended / counting-down playback must NOT request a Compact monitor restart.
+                assert!(!v.watch.needs_monitor());
+
+                // Second call to start_countdown must be idempotent and keep the original deadline.
+                assert!(v.start_countdown(w, cx));
+                assert_eq!(v.watch.episodes.deadline, Some(deadline));
+                deadline
+            })
+        });
+
+        // Rendering in Compact mode must not restart the monitor or reset the deadline.
+        cx.update(|w, app| w.draw(app).clear(app));
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(v.watch.episodes.deadline, Some(first_deadline));
+            assert!(!v.watch.monitor_running);
+            assert!(!v.watch.needs_monitor());
+        });
     }
 }

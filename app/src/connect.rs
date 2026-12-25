@@ -192,6 +192,7 @@ pub(crate) struct AuthState {
     pub(crate) store: store::AuthStore,
     pub(crate) restoring: bool,
     pub(crate) restore_generation: u64,
+    pub(crate) startup_warning: Option<String>,
     // Unlike page busy state, a vault mutation lasts through metadata commit
     // or rollback, even if the user has already navigated to another page.
     mutation: std::sync::Weak<()>,
@@ -223,6 +224,7 @@ impl AuthState {
             store: store::AuthStore::open_default(),
             restoring: false,
             restore_generation: 0,
+            startup_warning: None,
             mutation: Default::default(),
             saved_select,
             remembered_select,
@@ -398,9 +400,9 @@ impl Session {
                         drop(lease);
                         v.busy = false;
                         if res.is_err() && !v.quitting {
-                            v.fail(
-                                "Couldn’t finish cleaning up a previous credential storage switch.",
-                                cx,
+                            v.auth.startup_warning = Some(
+                                "Couldn’t finish cleaning up a previous credential storage switch."
+                                    .into(),
                             );
                         }
                         if !v.quitting {
@@ -419,15 +421,20 @@ impl Session {
     fn finish_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth.store.has_saved_accounts() {
             self.restore_saved_accounts(None, false, window, cx);
-        } else if let Some(first) = self
-            .auth
-            .store
-            .remembered_addresses()
-            .first()
-            .map(|entry| entry.address.clone())
-            && self.form.prefill_address(&first, cx)
-        {
-            window.focus(&self.form.username.focus_handle(cx), cx);
+        } else {
+            if let Some(msg) = self.auth.startup_warning.take() {
+                self.fail(msg, cx);
+            }
+            if let Some(first) = self
+                .auth
+                .store
+                .remembered_addresses()
+                .first()
+                .map(|entry| entry.address.clone())
+                && self.form.prefill_address(&first, cx)
+            {
+                window.focus(&self.form.username.focus_handle(cx), cx);
+            }
         }
     }
 
@@ -980,7 +987,15 @@ impl Session {
                     if !batch.revoked.is_empty() {
                         view.auth.store.prune_revoked(&batch.revoked);
                     }
-                    let notice = format_restore_notice(&batch);
+                    let notice = match (
+                        view.auth.startup_warning.take(),
+                        format_restore_notice(&batch),
+                    ) {
+                        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
                     let mut restored = Vec::new();
                     for mut server in batch.connected {
                         if view.library.servers().iter().any(|s| s.id == server.id) {

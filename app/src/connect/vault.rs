@@ -48,6 +48,85 @@ impl VaultKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MigrationDecision {
+    Pending,
+    Commit,
+    Cancel,
+}
+
+/// Mutual-exclusion handshake between the background migration worker and
+/// foreground preference persistence / quit cancellation. Once `Commit` is
+/// authorized (after durable preference flush), cancellation cannot overturn it;
+/// once `Cancel` wins (e.g. quit), commit authorization cannot run even if
+/// `quitting` is later reset after a timeout.
+#[derive(Clone)]
+pub(crate) struct MigrationGate {
+    state: Arc<(std::sync::Mutex<MigrationDecision>, std::sync::Condvar)>,
+}
+
+impl MigrationGate {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new((
+                std::sync::Mutex::new(MigrationDecision::Pending),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    /// Cancel before commit is authorized, waking a waiting worker immediately.
+    /// Returns `false` if commit was already authorized.
+    pub(crate) fn request_cancel(&self) -> bool {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            MigrationDecision::Pending => {
+                *guard = MigrationDecision::Cancel;
+                self.state.1.notify_all();
+                true
+            }
+            MigrationDecision::Cancel => true,
+            MigrationDecision::Commit => false,
+        }
+    }
+
+    /// Atomically authorize commit only if still `Pending`, holding mutual
+    /// exclusion against `request_cancel` while `authorize` runs.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn authorize_commit<F>(&self, authorize: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != MigrationDecision::Pending {
+            return false;
+        }
+        let ok = authorize();
+        *guard = if ok {
+            MigrationDecision::Commit
+        } else {
+            MigrationDecision::Cancel
+        };
+        self.state.1.notify_all();
+        ok
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.state.0.lock().unwrap_or_else(|e| e.into_inner()) == MigrationDecision::Cancel
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn wait_decision(&self) -> MigrationDecision {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard == MigrationDecision::Pending {
+            guard = self.state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PrepareMigrationError {
     #[allow(dead_code)]
@@ -107,7 +186,6 @@ pub(crate) trait Vault: Send + Sync {
     }
 
     /// Delete keys from the inactive macOS store during interrupted-migration recovery.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     fn cleanup_inactive_store(&self, _local: bool, _keys: &[VaultKey]) -> io::Result<()> {
         Ok(())
     }
@@ -208,7 +286,6 @@ impl JournalKey {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn into_vault_key(self) -> io::Result<VaultKey> {
         match self {
             Self::Jellyfin { server_id, user_id } => VaultKey::new(&server_id, &user_id),
@@ -300,12 +377,10 @@ pub(crate) fn remove_migration_journal(dir: &std::path::Path) -> io::Result<()> 
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn has_migration_journal(dir: &std::path::Path) -> bool {
     std::fs::symlink_metadata(dir.join(MIGRATION_JOURNAL)).is_ok()
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn reconcile_interrupted_migration(
     dir: &std::path::Path,
     active_local: bool,

@@ -365,6 +365,14 @@ impl Playback {
     pub(crate) fn is_active(&self) -> bool {
         self.engine.is_some()
     }
+    pub(crate) fn needs_monitor(&self) -> bool {
+        self.engine.is_some()
+            && !self.monitor_running
+            && !self.state.ended
+            && self.state.error.is_none()
+            && !self.episodes.counting_down()
+            && !self.retry.is_active()
+    }
     pub(crate) fn is_playing_account(&self, server_id: &str) -> bool {
         self.identity
             .as_ref()
@@ -859,7 +867,7 @@ impl Session {
         self.go(PageId::Player, cx);
         self.watch.show();
         w.focus(&self.watch.area, cx);
-        if self.watch.engine.is_some() {
+        if self.watch.needs_monitor() {
             self.monitor_player(w, cx);
         }
     }

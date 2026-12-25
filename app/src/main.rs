@@ -107,8 +107,27 @@ impl gpui::Global for QuitTarget {}
 type MacStorageCallback = Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>;
 
 struct ActiveMigration {
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    gate: connect::vault::MigrationGate,
     done: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum PrepareStatus {
+    Ready,
+    Cancelled,
+    PendingCleanupFailed,
+    Failed(connect::vault::PrepareMigrationError),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct CancelOnDrop(Option<connect::vault::MigrationGate>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.request_cancel();
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -385,9 +404,7 @@ impl Session {
             let tickets = view.tickets.finish_writes();
             let migration = view.active_migration.take();
             if let Some(ref active) = migration {
-                active
-                    .cancel
-                    .store(true, std::sync::atomic::Ordering::Release);
+                active.gate.request_cancel();
             }
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
@@ -581,30 +598,45 @@ impl Session {
         keys.push(connect::vault::VaultKey::Seerr);
         let vault = self.auth.store.vault();
         let profile_dir = self.auth.store.dir().map(std::path::Path::to_path_buf);
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (prepared_tx, prepared_rx) =
-            std::sync::mpsc::channel::<Result<(), connect::vault::PrepareMigrationError>>();
-        let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+        let gate = connect::vault::MigrationGate::new();
+        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel::<PrepareStatus>();
         let (outcome_tx, outcome_rx) = std::sync::mpsc::channel::<MigrationOutcome>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         self.active_migration = Some(ActiveMigration {
-            cancel: cancel.clone(),
+            gate: gate.clone(),
             done: done_rx,
         });
         self.busy = true;
-        let worker_cancel = cancel;
-        // Dedicated worker owns Phase 1 -> commit/rollback -> journal cleanup independently
-        // of the foreground UI continuation; dropping `decision_tx` triggers automatic rollback.
+        let worker_gate = gate.clone();
+        // Dedicated worker owns prior-journal reconciliation -> journal write -> Phase 1 ->
+        // commit/rollback -> journal cleanup independently of the foreground UI continuation.
         std::thread::spawn(move || {
             let _done = done_tx;
-            if let Some(dir) = profile_dir.as_deref()
-                && let Err(err) = connect::vault::write_migration_journal(dir, next_local, &keys)
-            {
-                let _ = prepared_tx.send(Err(connect::vault::PrepareMigrationError {
-                    cause: err,
-                    rollback_failed: false,
-                }));
-                return;
+            if let Some(dir) = profile_dir.as_deref() {
+                if connect::vault::has_migration_journal(dir)
+                    && connect::vault::reconcile_interrupted_migration(
+                        dir,
+                        current_local,
+                        vault.as_ref(),
+                    )
+                    .is_err()
+                {
+                    let _ = prepared_tx.send(PrepareStatus::PendingCleanupFailed);
+                    return;
+                }
+                if worker_gate.is_cancelled() {
+                    let _ = prepared_tx.send(PrepareStatus::Cancelled);
+                    return;
+                }
+                if let Err(err) = connect::vault::write_migration_journal(dir, next_local, &keys) {
+                    let _ = prepared_tx.send(PrepareStatus::Failed(
+                        connect::vault::PrepareMigrationError {
+                            cause: err,
+                            rollback_failed: false,
+                        },
+                    ));
+                    return;
+                }
             }
             let migration = match vault.prepare_local_file_migration(next_local, &keys) {
                 Ok(migration) => migration,
@@ -614,21 +646,21 @@ impl Session {
                     {
                         let _ = connect::vault::remove_migration_journal(dir);
                     }
-                    let _ = prepared_tx.send(Err(err));
+                    let _ = prepared_tx.send(PrepareStatus::Failed(err));
                     return;
                 }
             };
-            let should_commit = if worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = prepared_tx.send(Ok(()));
-                false
-            } else if prepared_tx.send(Ok(())).is_err() {
-                false
+            let decision = if worker_gate.is_cancelled() {
+                let _ = prepared_tx.send(PrepareStatus::Cancelled);
+                connect::vault::MigrationDecision::Cancel
+            } else if prepared_tx.send(PrepareStatus::Ready).is_err() {
+                worker_gate.request_cancel();
+                connect::vault::MigrationDecision::Cancel
             } else {
-                // Once foreground sends `Ok(true)`, preferences are durably flushed on disk,
-                // so we commit; `Ok(false)` or `Err(Disconnected)` rolls back autonomously.
-                matches!(decision_rx.recv(), Ok(true))
+                // Blocks until foreground commits or quit/drop cancels via `MigrationGate`.
+                worker_gate.wait_decision()
             };
-            let outcome = if should_commit {
+            let outcome = if decision == connect::vault::MigrationDecision::Commit {
                 let cleanup_ok = vault.commit_local_file_migration(&migration).is_ok();
                 if cleanup_ok
                     && let Some(dir) = profile_dir.as_deref()
@@ -650,51 +682,86 @@ impl Session {
         let bg = cx.background_executor().clone();
         let prepared_wait = bg.spawn(async move { prepared_rx.recv() });
         cx.spawn_in(window, async move |this, cx| {
-            let mut decision_tx = Some(decision_tx);
+            let mut cancel_guard = CancelOnDrop(Some(gate.clone()));
             let prepared = prepared_wait.await;
+            let mut revert_select = false;
             match prepared {
-                Ok(Ok(())) => {
-                    let should_commit = cx
+                Ok(PrepareStatus::Ready) => {
+                    let authorized = cx
                         .update(|_, cx| {
                             this.update(cx, |v, cx| {
-                                if v.quitting {
-                                    return false;
-                                }
-                                let mut choices = v.preferences.snapshot();
-                                choices.mac_token_storage = mode;
-                                let saved = v
-                                    .preferences
-                                    .save(choices)
-                                    .and_then(|_| v.preferences.flush());
-                                if saved.is_err() {
-                                    let mut revert = v.preferences.snapshot();
-                                    revert.mac_token_storage = current;
-                                    let _ = v.preferences.save(revert);
-                                    if let Some(select) = &v.mac_storage_select {
-                                        select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                                gate.authorize_commit(|| {
+                                    if v.quitting {
+                                        return false;
                                     }
-                                    report_failure(
-                                        v,
-                                        "Couldn’t save your credential storage preference.",
-                                        cx,
-                                    );
-                                    return false;
-                                }
-                                if let Some(select) = &v.mac_storage_select {
-                                    select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
-                                }
-                                true
+                                    let mut choices = v.preferences.snapshot();
+                                    choices.mac_token_storage = mode;
+                                    let saved = v
+                                        .preferences
+                                        .save(choices)
+                                        .and_then(|_| v.preferences.flush());
+                                    if saved.is_err() {
+                                        let mut revert = v.preferences.snapshot();
+                                        revert.mac_token_storage = current;
+                                        let _ = v.preferences.save(revert);
+                                        if let Some(select) = &v.mac_storage_select {
+                                            select.update(cx, |s, cx| {
+                                                s.set_by_value(current.id(), cx)
+                                            });
+                                        }
+                                        report_failure(
+                                            v,
+                                            "Couldn’t save your credential storage preference.",
+                                            cx,
+                                        );
+                                        return false;
+                                    }
+                                    if let Some(select) = &v.mac_storage_select {
+                                        select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
+                                    }
+                                    true
+                                })
                             })
                         })
                         .ok()
                         .and_then(|res| res.ok())
                         .unwrap_or(false);
-                    if let Some(tx) = decision_tx.take() {
-                        let _ = tx.send(should_commit);
+                    if authorized {
+                        cancel_guard.0 = None;
+                    } else {
+                        gate.request_cancel();
+                        cancel_guard.0 = None;
+                        revert_select = true;
                     }
                 }
-                Ok(Err(err)) => {
-                    drop(decision_tx.take());
+                Ok(PrepareStatus::Cancelled) => {
+                    cancel_guard.0 = None;
+                    revert_select = true;
+                }
+                Ok(PrepareStatus::PendingCleanupFailed) => {
+                    cancel_guard.0 = None;
+                    let _ = cx.update(|_, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            drop(lease);
+                            v.busy = false;
+                            v.active_migration = None;
+                            if !v.quitting {
+                                if let Some(select) = &v.mac_storage_select {
+                                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                                }
+                                report_failure(
+                                    v,
+                                    "Couldn’t finish cleaning up a previous credential storage switch. Unlock your credential store and try again.",
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
+                Ok(PrepareStatus::Failed(err)) => {
+                    cancel_guard.0 = None;
                     let msg = if err.rollback_failed {
                         "Couldn’t move saved sign-ins, and rollback of the destination store failed. FinSeerr will retry cleanup on next launch."
                     } else {
@@ -717,7 +784,7 @@ impl Session {
                     return;
                 }
                 Err(_) => {
-                    drop(decision_tx.take());
+                    cancel_guard.0 = None;
                     let _ = cx.update(|_, cx| {
                         let _ = this.update(cx, |v, cx| {
                             drop(lease);
@@ -745,6 +812,11 @@ impl Session {
                     drop(lease);
                     v.busy = false;
                     v.active_migration = None;
+                    if revert_select && !v.quitting
+                        && let Some(select) = &v.mac_storage_select
+                    {
+                        select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                    }
                     match outcome {
                         Some(MigrationOutcome::Committed { cleanup_ok: true }) => {
                             if !v.quitting
@@ -830,13 +902,49 @@ impl Session {
         if self.quitting {
             return false;
         }
-        self.auth.cancel_pending();
-        let migration = self.active_migration.take();
-        if let Some(ref active) = migration {
-            active
-                .cancel
-                .store(true, std::sync::atomic::Ordering::Release);
+        // Complete any active credential migration wait BEFORE irreversible quit cleanup
+        // (stopping playback / logging out sessions) so a timeout never destroys live sessions.
+        if let Some(active) = self.active_migration.take() {
+            active.gate.request_cancel();
+            self.quitting = true;
+            self.quitting_flag.set(true);
+            let wait = cx.background_executor().spawn(async move {
+                match active.done.recv_timeout(Duration::from_secs(10)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(active),
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let timed_out = wait.await;
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(still_running) = timed_out {
+                        v.active_migration = Some(still_running);
+                        v.quitting = false;
+                        v.quitting_flag.set(false);
+                        v.ready_to_quit = false;
+                        v.fail(
+                            "Still finishing credential storage cleanup. Wait a moment and try quitting again.",
+                            cx,
+                        );
+                        return;
+                    }
+                    v.quitting = false;
+                    v.quitting_flag.set(false);
+                    if v.begin_quit_cleanup(cx) {
+                        let owner = cx.weak_entity();
+                        cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return false;
         }
+        self.begin_quit_cleanup(cx)
+    }
+
+    fn begin_quit_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
+        self.auth.cancel_pending();
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
@@ -848,12 +956,7 @@ impl Session {
             .filter(|c| !c.client.saved)
             .map(|c| c.client.clone())
             .collect();
-        if migration.is_none()
-            && tickets.is_none()
-            && stops.is_empty()
-            && servers.is_empty()
-            && seerr_clients.is_empty()
-        {
+        if tickets.is_none() && stops.is_empty() && servers.is_empty() && seerr_clients.is_empty() {
             self.ready_to_quit = true;
             return true;
         }
@@ -861,14 +964,6 @@ impl Session {
         self.quitting_flag.set(true);
         self.epoch += 1;
         let cleanup = cx.background_executor().spawn(async move {
-            let timed_out_migration = if let Some(active) = migration {
-                match active.done.recv_timeout(Duration::from_secs(10)) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(active),
-                }
-            } else {
-                None
-            };
             if let Some(writer) = tickets {
                 let _ = writer.join();
             }
@@ -881,22 +976,10 @@ impl Session {
             for client in seerr_clients {
                 client.logout();
             }
-            timed_out_migration
         });
         cx.spawn(async move |this, cx| {
-            let timed_out_migration = cleanup.await;
+            cleanup.await;
             let _ = this.update(cx, |v, cx| {
-                if let Some(still_running) = timed_out_migration {
-                    v.active_migration = Some(still_running);
-                    v.quitting = false;
-                    v.quitting_flag.set(false);
-                    v.ready_to_quit = false;
-                    v.fail(
-                        "Still finishing credential storage cleanup. Wait a moment and try quitting again.",
-                        cx,
-                    );
-                    return;
-                }
                 v.ready_to_quit = true;
                 let owner = cx.weak_entity();
                 cx.defer(move |cx| Self::finish_quit_request(owner, cx));
@@ -1049,7 +1132,7 @@ impl Render for Session {
             if self.reel.active() {
                 self.reel.clear(cx);
             }
-            if self.watch.engine.is_some() && !self.watch.monitor_running {
+            if self.watch.needs_monitor() {
                 self.monitor_player(window, cx);
             }
         }

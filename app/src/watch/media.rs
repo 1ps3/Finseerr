@@ -595,7 +595,15 @@ impl Session {
                         return;
                     }
                     v.media.switching_quality = false;
-                    if v.epoch != epoch || !v.showing_player() {
+                    if v.epoch != epoch
+                        || !v.showing_player()
+                        || v.watch.screening.pre_show()
+                        || v.watch.retry.is_active()
+                        || v.watch.episodes.counting_down()
+                        || v.watch.state.ended
+                        || v.watch.engine.is_none()
+                    {
+                        v.watch.pending_transcode_seek = None;
                         v.media.quality_tier = previous_tier;
                         v.media
                             .quality

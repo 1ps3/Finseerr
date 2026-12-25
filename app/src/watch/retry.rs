@@ -141,6 +141,9 @@ impl FailureState {
         self.servers_token = self.servers_token.wrapping_add(1);
         self.retrying = false;
         self.retry_status = None;
+        if matches!(self.cross_server, CrossServerState::Searching) {
+            self.cross_server = CrossServerState::Idle;
+        }
     }
 
     fn heading(&self) -> &'static str {
@@ -778,6 +781,7 @@ impl Session {
         if self.quitting {
             return;
         }
+        self.media.cancel_quality_switch();
         let clean = sanitize_reason(&reason);
         let kind = classify_failure(&clean);
         let in_pre_show = self.watch.screening.pre_show();
@@ -2670,5 +2674,20 @@ mod tests {
         });
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_cross_server_search_resets_to_idle_and_preserves_ready_copies() {
+        let mut failure = FailureState::new(FailureKind::Connection, "offline".into(), 120.);
+        failure.cross_server = CrossServerState::Searching;
+        failure.cancel_in_flight();
+        assert!(matches!(failure.cross_server, CrossServerState::Idle));
+
+        failure.cross_server = CrossServerState::Ready {
+            copies: Vec::new(),
+            errors: vec!["Server B offline".into()],
+        };
+        failure.cancel_in_flight();
+        assert!(matches!(failure.cross_server, CrossServerState::Ready { .. }));
     }
 }

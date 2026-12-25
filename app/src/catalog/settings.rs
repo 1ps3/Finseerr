@@ -1005,9 +1005,16 @@ impl Session {
     }
 
     fn forget_unavailable_seerr(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.catalog.saving || self.catalog.unavailable.is_empty() {
+        if self.busy
+            || self.catalog.saving
+            || self.auth.has_mutation()
+            || self.catalog.unavailable.is_empty()
+        {
             return;
         }
+        let Some(lease) = self.auth.begin_mutation() else {
+            return;
+        };
         self.catalog.saving = true;
         let vault = self.auth.store.vault();
         let unavailable = self.catalog.unavailable.clone();
@@ -1017,6 +1024,7 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
+                let _lease = lease;
                 v.catalog.saving = false;
                 if result.is_ok() {
                     v.catalog.unavailable.clear();

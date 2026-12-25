@@ -923,3 +923,88 @@ fn migration_surfaces_phase1_rollback_failure_and_journal_reconciles_inactive_st
         Some(s1.as_str())
     );
 }
+
+#[test]
+fn migration_gate_blocks_late_commit_after_timeout_and_preserves_authorized_commit() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // 1. Delayed Phase 1 completing after a quit timeout cannot commit the new preference.
+    let src = Arc::new(MemoryVault::new());
+    let dst = Arc::new(MemoryVault::new());
+    let key = VaultKey::new("srv1", "u1").unwrap();
+    let secret = vault::encode_jellyfin_secret("https://a.example", "tok-1").unwrap();
+    src.save_token(&key, "u1", &secret).unwrap();
+
+    let gate = vault::MigrationGate::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (unblock_tx, unblock_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let worker_src = src.clone();
+    let worker_dst = dst.clone();
+    let worker_gate = gate.clone();
+    let worker_key = key.clone();
+    let handle = std::thread::spawn(move || {
+        let _done = done_tx;
+        let _ = entered_tx.send(());
+        let _ = unblock_rx.recv();
+        let migration = vault::prepare_store_migration(
+            worker_src.as_ref(),
+            worker_dst.as_ref(),
+            true,
+            std::slice::from_ref(&worker_key),
+        )
+        .unwrap();
+        let decision = if worker_gate.is_cancelled() {
+            vault::MigrationDecision::Cancel
+        } else {
+            worker_gate.wait_decision()
+        };
+        if decision == vault::MigrationDecision::Commit {
+            vault::cleanup_migrated_source(worker_src.as_ref(), &migration.copied).unwrap();
+        } else {
+            vault::rollback_store_migration(worker_dst.as_ref(), &migration.previous_dst).unwrap();
+        }
+    });
+
+    entered_rx.recv().unwrap();
+    // Quit cancels while Phase 1 is blocked; waiting times out deterministically.
+    assert!(gate.request_cancel());
+    assert!(matches!(
+        done_rx.recv_timeout(Duration::from_millis(20)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    // Even after timeout resets foreground `quitting = false`, commit authorization MUST fail.
+    let mut pref_flushed = false;
+    assert!(!gate.authorize_commit(|| {
+        pref_flushed = true;
+        true
+    }));
+    assert!(!pref_flushed);
+
+    // Unblock Phase 1; worker observes cancellation and rolls back destination autonomously.
+    unblock_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert_eq!(src.load_token(&key).unwrap().as_deref(), Some(secret.as_str()));
+    assert_eq!(dst.load_token(&key).unwrap(), None);
+
+    // 2. Cancellation wakes a worker already blocked in `wait_decision()` without foreground help.
+    let wait_gate = vault::MigrationGate::new();
+    let worker_wait_gate = wait_gate.clone();
+    let (decision_tx, decision_rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = decision_tx.send(worker_wait_gate.wait_decision());
+    });
+    assert!(wait_gate.request_cancel());
+    assert_eq!(
+        decision_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        vault::MigrationDecision::Cancel
+    );
+    waiter.join().unwrap();
+
+    // 3. Once commit is authorized, subsequent quit cancellation preserves the commit.
+    let commit_gate = vault::MigrationGate::new();
+    assert!(commit_gate.authorize_commit(|| true));
+    assert!(!commit_gate.request_cancel());
+    assert_eq!(commit_gate.wait_decision(), vault::MigrationDecision::Commit);
+}
