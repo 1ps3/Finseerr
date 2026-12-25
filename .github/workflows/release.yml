@@ -398,20 +398,27 @@ jobs:
       - name: Sign and verify both updater manifests
         env:
           HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ -z "${MACOS_NOTARY_TEAM_ID:-}" ]]; then
+            echo "::error::MACOS_NOTARY_TEAM_ID secret is required to verify macOS release signatures."
+            exit 1
+          fi
           assets="$RUNNER_TEMP/release-assets"
           # PowerShell writes CRLF. Normalize checksum text only, never the packages.
           (cd "$assets" && tr -d '\r' < SHA256SUMS-windows-x86_64.txt | shasum -a 256 -c -)
           (cd "$assets" && shasum -a 256 -c SHA256SUMS-macos-aarch64.txt)
-          # Refuse to sign and publish an ad-hoc or un-notarized macOS DMG.
+          # Refuse to sign and publish an ad-hoc, un-notarized, or wrong-team macOS DMG.
           mnt="$RUNNER_TEMP/verify-dmg-mnt"
           mkdir -p "$mnt"
           hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$mnt" "$assets/FinSeerr-macos-aarch64.dmg"
           trap 'hdiutil detach -quiet -force "$mnt" || true' EXIT
           /usr/bin/codesign --verify --deep --strict "$mnt/FinSeerr.app"
           sig_info="$(/usr/bin/codesign --display --verbose=4 "$mnt/FinSeerr.app" 2>&1)"
+          grep -Fq "Identifier=com.1ps3.finseerr" <<<"$sig_info"
           grep -Fq "Authority=Developer ID Application:" <<<"$sig_info"
+          grep -Fq "TeamIdentifier=$MACOS_NOTARY_TEAM_ID" <<<"$sig_info"
           grep -Eq "flags=.*runtime" <<<"$sig_info"
           xcrun stapler validate "$assets/FinSeerr-macos-aarch64.dmg"
           hdiutil detach -quiet -force "$mnt"

@@ -7,7 +7,7 @@ use std::{io, sync::Mutex};
 
 static VAULT_LOCK: Mutex<()> = Mutex::new(());
 
-fn is_safe_auto_restore(address: &str) -> bool {
+pub(crate) fn is_safe_auto_restore(address: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(address) else {
         return false;
     };

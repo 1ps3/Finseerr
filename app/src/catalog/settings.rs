@@ -1227,6 +1227,17 @@ impl Session {
             return;
         }
         let stay = form.stay.read(cx).value();
+        if stay {
+            let normalized = crate::jellyfin::normalize_address(&address)
+                .unwrap_or_else(|_| address.clone());
+            if !saved::is_safe_auto_restore(&normalized) {
+                self.settings_notice(
+                    "Stay signed in for Seerr requires HTTPS (or localhost). Turn off Stay signed in to connect for this session only.",
+                    cx,
+                );
+                return;
+            }
+        }
         let generation = form.generation;
         if stay {
             let pending = std::rc::Rc::new(std::cell::RefCell::new(Some((

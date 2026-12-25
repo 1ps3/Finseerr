@@ -891,7 +891,7 @@ impl Session {
                 true
             };
             let mut mutation = None;
-            if !batch.revoked.is_empty() {
+            if !batch.revoked.is_empty() || !batch.upgrade_tokens.is_empty() {
                 mutation = this
                     .update(cx, |view, cx| {
                         if !current(view, cx) {
@@ -906,7 +906,12 @@ impl Session {
                 }
                 batch = bg
                     .spawn(async move {
-                        store::clear_rejected(&mut batch, &accounts, vault.as_ref());
+                        if !batch.revoked.is_empty() {
+                            store::clear_rejected(&mut batch, &accounts, vault.as_ref());
+                        }
+                        if !batch.upgrade_tokens.is_empty() {
+                            store::upgrade_legacy_tokens(&mut batch, vault.as_ref());
+                        }
                         batch
                     })
                     .await;

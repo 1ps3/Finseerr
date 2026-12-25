@@ -589,6 +589,8 @@ impl Library {
         self.source_previous_selected = None;
         self.lookup = Default::default();
         self.feed.reset(self.accounts.len(), None, 0);
+        self.initial_offset = 0;
+        self.initial_pending = !self.accounts.is_empty();
         self.generation += 1;
         self.batch_seq += 1;
         self.speed_generation += 1;

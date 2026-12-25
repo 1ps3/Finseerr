@@ -721,3 +721,85 @@ fn jellyfin_vault_origin_binding_rejects_tampered_address_without_network() {
     assert_eq!(vault.len(), 1);
     drop(dir);
 }
+
+#[test]
+fn legacy_raw_jellyfin_token_upgrades_to_origin_bound_on_restore() {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (address, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"me","Name":"Alex"}, "ServerId":"main", "AccessToken":"tok-legacy"}),
+        ),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        (200, json!({"Id":"main","ServerName":"Home"})),
+        (200, json!({"Id":"me","Name":"Alex","ServerId":"main"})),
+    ]);
+    let server = Server::login(&address, "Alex", "pw").unwrap();
+    let key = VaultKey::new("main", "me").unwrap();
+    // Seed legacy raw token format directly.
+    vault.save_token(&key, "Alex", server.token()).unwrap();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    store.commit_saved_connection(&server).unwrap();
+
+    let mut batch = restore_accounts(store.saved_accounts().to_vec(), vault.clone());
+    assert_eq!(batch.connected.len(), 1);
+    assert_eq!(batch.upgrade_tokens.len(), 1);
+    // Background restore stays read-only until foreground accepts and upgrades.
+    assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-legacy"));
+
+    store::upgrade_legacy_tokens(&mut batch, vault.as_ref());
+    let upgraded = vault::decode_jellyfin_secret(&vault.get_raw(&key).unwrap()).unwrap();
+    assert_eq!(upgraded, (Some(address), "tok-legacy".to_owned()));
+    worker.join().unwrap();
+}
+
+#[test]
+fn credential_migration_preserves_destination_on_rollback_and_cleans_source_on_commit() {
+    let src = MemoryVault::new();
+    let dst = MemoryVault::new();
+    let k1 = VaultKey::new("srv1", "u1").unwrap();
+    let k2 = VaultKey::new("srv2", "u2").unwrap();
+    let s1 = vault::encode_jellyfin_secret("https://a.example", "tok-1").unwrap();
+    let s2 = vault::encode_jellyfin_secret("https://b.example", "tok-2").unwrap();
+    let pre_existing_dst = vault::encode_jellyfin_secret("https://old.example", "tok-old").unwrap();
+
+    src.save_token(&k1, "u1", &s1).unwrap();
+    src.save_token(&k2, "u2", &s2).unwrap();
+    dst.save_token(&k1, "u1", &pre_existing_dst).unwrap();
+
+    // Failed write mid-migration must leave src untouched and restore pre-existing dst value.
+    dst.set_fail_writes(true);
+    assert!(
+        vault::prepare_store_migration(&src, &dst, true, &[k1.clone(), k2.clone()]).is_err()
+    );
+    assert_eq!(src.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
+    assert_eq!(
+        dst.load_token(&k1).unwrap().as_deref(),
+        Some(pre_existing_dst.as_str())
+    );
+    assert_eq!(dst.load_token(&k2).unwrap(), None);
+
+    // Rollback after Phase 1 (e.g., failed preference flush) restores pre-existing dst and removes new keys.
+    dst.set_fail_writes(false);
+    let prepared =
+        vault::prepare_store_migration(&src, &dst, true, &[k1.clone(), k2.clone()]).unwrap();
+    assert_eq!(dst.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
+    assert_eq!(dst.load_token(&k2).unwrap().as_deref(), Some(s2.as_str()));
+    // Source still intact before commit!
+    assert_eq!(src.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
+    vault::rollback_store_migration(&dst, &prepared.previous_dst).unwrap();
+    assert_eq!(
+        dst.load_token(&k1).unwrap().as_deref(),
+        Some(pre_existing_dst.as_str())
+    );
+    assert_eq!(dst.load_token(&k2).unwrap(), None);
+
+    // Successful prepare + commit copies all keys and removes them from source.
+    let prepared =
+        vault::prepare_store_migration(&src, &dst, true, &[k1.clone(), k2.clone()]).unwrap();
+    vault::cleanup_migrated_source(&src, &prepared.copied).unwrap();
+    assert_eq!(src.len(), 0);
+    assert_eq!(dst.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
+    assert_eq!(dst.load_token(&k2).unwrap().as_deref(), Some(s2.as_str()));
+}

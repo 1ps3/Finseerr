@@ -538,33 +538,81 @@ impl Session {
         keys.push(connect::vault::VaultKey::Seerr);
         let vault = self.auth.store.vault();
         self.busy = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { vault.migrate_local_file(next_local, &keys) });
+        let bg = cx.background_executor().clone();
+        let prepare_vault = vault.clone();
+        let prepare = bg.spawn(async move {
+            prepare_vault.prepare_local_file_migration(next_local, &keys)
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |v, cx| {
-                let _lease = lease;
-                v.busy = false;
-                if v.quitting {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        v.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
+            let prepared = prepare.await;
+            let next_phase = this
+                .update(cx, |v, cx| match prepared {
+                    Ok(migration) => {
+                        if v.quitting {
+                            return Some((migration, false));
+                        }
+                        let mut choices = v.preferences.snapshot();
+                        choices.mac_token_storage = mode;
+                        let saved = v
+                            .preferences
+                            .save(choices)
+                            .and_then(|_| v.preferences.flush());
+                        if saved.is_err() {
+                            let mut revert = v.preferences.snapshot();
+                            revert.mac_token_storage = current;
+                            let _ = v.preferences.save(revert);
+                            if let Some(select) = &v.mac_storage_select {
+                                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                            }
+                            v.fail(
+                                "Couldn’t save your credential storage preference.",
+                                cx,
+                            );
+                            return Some((migration, false));
+                        }
                         if let Some(select) = &v.mac_storage_select {
                             select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
                         }
+                        Some((migration, true))
                     }
                     Err(_) => {
-                        if let Some(select) = &v.mac_storage_select {
-                            select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                        v.busy = false;
+                        if !v.quitting {
+                            if let Some(select) = &v.mac_storage_select {
+                                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                            }
+                            v.fail(
+                                "Couldn’t move saved sign-ins to the new credential store.",
+                                cx,
+                            );
                         }
-                        v.fail(
-                            "Couldn’t move saved sign-ins to the new credential store.",
-                            cx,
-                        );
+                        cx.notify();
+                        None
                     }
+                })
+                .ok()
+                .flatten();
+            let Some((migration, should_commit)) = next_phase else {
+                drop(lease);
+                return;
+            };
+            let cleanup_result = bg
+                .spawn(async move {
+                    if should_commit {
+                        vault.commit_local_file_migration(&migration)
+                    } else {
+                        vault.rollback_local_file_migration(&migration)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let _lease = lease;
+                v.busy = false;
+                if should_commit && cleanup_result.is_err() && !v.quitting {
+                    v.fail(
+                        "Moved saved sign-ins, but couldn’t clear the previous credential store.",
+                        cx,
+                    );
                 }
                 cx.notify();
             });

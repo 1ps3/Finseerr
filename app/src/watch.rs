@@ -662,8 +662,12 @@ impl Session {
         let from_series = self.displayed_page() == PageId::Series
             || ((recovering || seamless_switch) && self.came_from_series());
         let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
-        let preserved_speed = seamless_switch.then(|| self.media.current_speed(cx));
+        let preserved_speed = seamless_switch.then(|| self.watch.active_tracks().speed);
         let preserved_audio_delay = seamless_switch.then(|| self.media.audio_delay_seconds());
+        let queued_seek = seamless_switch
+            .then(|| self.watch.pending_transcode_seek.take())
+            .flatten();
+        let was_paused = seamless_switch && self.watch.state.paused;
         self.library.choice = None;
         self.library.quality_prompt = None;
         self.library.quality_override = None;
@@ -682,6 +686,7 @@ impl Session {
         if let Some(id) = preserved_screening_id {
             self.watch.screening_id = id;
         }
+        self.watch.pending_transcode_seek = queued_seek;
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
@@ -743,13 +748,20 @@ impl Session {
         } else {
             Player::open(stream.url.clone(), stream.authorization.clone(), resume)
         };
-        // Playback preparation may finish after the viewer chose Minimise.
-        if hik_gpui::backend::system::resident(cx) && !self.preferences.snapshot().play_hidden {
+        // Playback preparation may finish after the viewer chose Minimise,
+        // or a seamless switch may complete while paused / after sleep timer fired.
+        if was_paused
+            || (hik_gpui::backend::system::resident(cx) && !self.preferences.snapshot().play_hidden)
+        {
             engine.pause();
-            watch.hide_screening();
+            if !was_paused {
+                watch.hide_screening();
+            }
         }
         engine.volume(watch.volume.read(cx).value());
         if let Some(speed) = preserved_speed
+            && speed.is_finite()
+            && (0.25..=3.0).contains(&speed)
             && (speed - 1.0).abs() > 0.005
         {
             engine.speed(speed);
@@ -779,6 +791,7 @@ impl Session {
         watch.volume_hovered = false;
         watch.state = Snapshot {
             buffering: true,
+            paused: was_paused,
             position: resume,
             ..Default::default()
         };

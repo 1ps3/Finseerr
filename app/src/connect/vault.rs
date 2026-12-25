@@ -48,6 +48,14 @@ impl VaultKey {
     }
 }
 
+pub(crate) struct VaultMigration {
+    pub(crate) to_local: bool,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) copied: Vec<VaultKey>,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) previous_dst: Vec<(VaultKey, Option<String>)>,
+}
+
 pub(crate) trait Vault: Send + Sync {
     /// Persist session data only, never a password.
     fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()>;
@@ -67,10 +75,117 @@ pub(crate) trait Vault: Send + Sync {
     /// Switch between OS Keychain and profile-local file storage on macOS.
     fn set_local_file(&self, _local: bool) {}
 
-    /// Move stored credentials between macOS Keychain and the local app file.
-    fn migrate_local_file(&self, to_local: bool, _keys: &[VaultKey]) -> io::Result<()> {
-        self.set_local_file(to_local);
+    /// Phase 1: Copy and verify credentials into the destination store without deleting source.
+    fn prepare_local_file_migration(
+        &self,
+        to_local: bool,
+        _keys: &[VaultKey],
+    ) -> io::Result<VaultMigration> {
+        Ok(VaultMigration {
+            to_local,
+            copied: Vec::new(),
+            previous_dst: Vec::new(),
+        })
+    }
+
+    /// Rollback Phase 1 if preference persistence fails before committing.
+    fn rollback_local_file_migration(&self, _migration: &VaultMigration) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Phase 2 (after preference is durably flushed): switch active store and clean up source.
+    fn commit_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {
+        self.set_local_file(migration.to_local);
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn prepare_store_migration(
+    src: &dyn Vault,
+    dst: &dyn Vault,
+    to_local: bool,
+    keys: &[VaultKey],
+) -> io::Result<VaultMigration> {
+    let mut copied = Vec::new();
+    let mut previous_dst: Vec<(VaultKey, Option<String>)> = Vec::new();
+    for key in keys {
+        let value = match src.load_token(key) {
+            Ok(Some(value)) => value,
+            Ok(None) => continue,
+            Err(err) => {
+                let _ = rollback_store_migration(dst, &previous_dst);
+                return Err(err);
+            }
+        };
+        let prev = match dst.load_token(key) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+            Err(err) => {
+                let _ = rollback_store_migration(dst, &previous_dst);
+                return Err(err);
+            }
+        };
+        previous_dst.push((key.clone(), prev));
+        if let Err(err) = dst.save_token(key, &key.account_id(), &value) {
+            let _ = rollback_store_migration(dst, &previous_dst);
+            return Err(err);
+        }
+        match dst.load_token(key) {
+            Ok(Some(verified)) if verified == value => copied.push(key.clone()),
+            Ok(_) => {
+                let _ = rollback_store_migration(dst, &previous_dst);
+                return Err(io::Error::other("Migrated credential verification failed"));
+            }
+            Err(err) => {
+                let _ = rollback_store_migration(dst, &previous_dst);
+                return Err(err);
+            }
+        }
+    }
+    Ok(VaultMigration {
+        to_local,
+        copied,
+        previous_dst,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn rollback_store_migration(
+    dst: &dyn Vault,
+    previous_dst: &[(VaultKey, Option<String>)],
+) -> io::Result<()> {
+    let mut first_err: Option<io::Error> = None;
+    for (key, previous) in previous_dst.iter().rev() {
+        let res = match previous {
+            Some(old) => dst.save_token(key, &key.account_id(), old),
+            None => dst.delete_token(key),
+        };
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn cleanup_migrated_source(src: &dyn Vault, copied: &[VaultKey]) -> io::Result<()> {
+    let mut first_err: Option<io::Error> = None;
+    for key in copied {
+        if let Err(err) = src.delete_token(key)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -211,7 +326,7 @@ pub(crate) mod local_file_vault {
             }
         }
 
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        #[cfg(all(target_os = "macos", not(test)))]
         pub(crate) fn file_exists(&self) -> bool {
             self.dir
                 .as_deref()
@@ -380,7 +495,10 @@ pub(crate) mod local_file_vault {
 
 #[cfg(all(not(test), target_os = "macos"))]
 mod macos_adaptive {
-    use super::{Vault, VaultKey, local_file_vault::LocalFileVault, macos_vault::MacKeychainVault};
+    use super::{
+        Vault, VaultKey, VaultMigration, cleanup_migrated_source, local_file_vault::LocalFileVault,
+        macos_vault::MacKeychainVault, prepare_store_migration, rollback_store_migration,
+    };
     use std::{
         io,
         path::PathBuf,
@@ -455,40 +573,44 @@ mod macos_adaptive {
             self.use_local_file.store(local, Ordering::Release);
         }
 
-        fn migrate_local_file(&self, to_local: bool, keys: &[VaultKey]) -> io::Result<()> {
+        fn prepare_local_file_migration(
+            &self,
+            to_local: bool,
+            keys: &[VaultKey],
+        ) -> io::Result<VaultMigration> {
             if self.is_local() == to_local {
-                return Ok(());
+                return Ok(VaultMigration {
+                    to_local,
+                    copied: Vec::new(),
+                    previous_dst: Vec::new(),
+                });
             }
             let (src, dst): (&dyn Vault, &dyn Vault) = if to_local {
                 (&MacKeychainVault, &self.local)
             } else {
                 (&self.local, &MacKeychainVault)
             };
-            let mut copied = Vec::new();
-            for key in keys {
-                let value = match src.load_token(key) {
-                    Ok(Some(value)) => value,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        for migrated in &copied {
-                            let _ = dst.delete_token(migrated);
-                        }
-                        return Err(err);
-                    }
-                };
-                if let Err(err) = dst.save_token(key, &key.account_id(), &value) {
-                    for migrated in &copied {
-                        let _ = dst.delete_token(migrated);
-                    }
-                    return Err(err);
-                }
-                copied.push(key.clone());
-            }
-            self.use_local_file.store(to_local, Ordering::Release);
-            for migrated in &copied {
-                let _ = src.delete_token(migrated);
-            }
-            Ok(())
+            prepare_store_migration(src, dst, to_local, keys)
+        }
+
+        fn rollback_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {
+            let dst: &dyn Vault = if migration.to_local {
+                &self.local
+            } else {
+                &MacKeychainVault
+            };
+            rollback_store_migration(dst, &migration.previous_dst)
+        }
+
+        fn commit_local_file_migration(&self, migration: &VaultMigration) -> io::Result<()> {
+            self.use_local_file
+                .store(migration.to_local, Ordering::Release);
+            let src: &dyn Vault = if migration.to_local {
+                &MacKeychainVault
+            } else {
+                &self.local
+            };
+            cleanup_migrated_source(src, &migration.copied)
         }
     }
 }

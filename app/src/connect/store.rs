@@ -577,6 +577,7 @@ pub(crate) struct RestoreBatch {
     pub(crate) revoked: Vec<String>,
     pub(crate) expired_labels: Vec<String>,
     pub(crate) unavailable: Vec<(String, String)>,
+    pub(crate) upgrade_tokens: Vec<(VaultKey, String, String)>,
 }
 
 /// A cancelled restore only read the vault. Remove rejected entries once
@@ -604,11 +605,19 @@ pub(super) fn clear_rejected(
     });
 }
 
+/// Upgrade legacy unbound raw Jellyfin tokens to origin-bound vault entries once
+/// the foreground session accepts the verified restore under its write lease.
+pub(super) fn upgrade_legacy_tokens(batch: &mut RestoreBatch, vault: &dyn Vault) {
+    for (key, label, encoded) in batch.upgrade_tokens.drain(..) {
+        let _ = vault.save_token(&key, &label, &encoded);
+    }
+}
+
 /// Blocking startup/reconnect worker: loads session tokens from the OS vault and
 /// verifies server identity + token validity before admitting any session.
 pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault>) -> RestoreBatch {
     enum Outcome {
-        Connected(Box<Server>),
+        Connected(Box<Server>, Option<(VaultKey, String, String)>),
         Revoked(String, String),
         Unavailable(String, String),
     }
@@ -644,7 +653,7 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                         Ok(parsed) => parsed,
                         Err(_) => return Outcome::Revoked(account_id, label),
                     };
-                    if let Some(bound) = bound_address
+                    if let Some(bound) = bound_address.as_deref()
                         && bound != account.address
                     {
                         return Outcome::Unavailable(
@@ -660,7 +669,16 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                         &account.device_id,
                         &token,
                     ) {
-                        Ok(server) => Outcome::Connected(Box::new(server)),
+                        Ok(server) => {
+                            let upgrade = if bound_address.is_none() {
+                                vault::encode_jellyfin_secret(&server.address(), &token)
+                                    .ok()
+                                    .map(|encoded| (key, label, encoded))
+                            } else {
+                                None
+                            };
+                            Outcome::Connected(Box::new(server), upgrade)
+                        }
                         Err(RestoreError::Rejected(_)) => Outcome::Revoked(account_id, label),
                         Err(RestoreError::Unavailable(message)) => {
                             Outcome::Unavailable(label, message)
@@ -680,10 +698,16 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
         revoked: Vec::new(),
         expired_labels: Vec::new(),
         unavailable: Vec::new(),
+        upgrade_tokens: Vec::new(),
     };
     for outcome in outcomes {
         match outcome {
-            Outcome::Connected(server) => batch.connected.push(*server),
+            Outcome::Connected(server, upgrade) => {
+                batch.connected.push(*server);
+                if let Some(item) = upgrade {
+                    batch.upgrade_tokens.push(item);
+                }
+            }
             Outcome::Revoked(account_id, label) => {
                 batch.revoked.push(account_id);
                 batch.expired_labels.push(label);

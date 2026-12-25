@@ -419,15 +419,24 @@ mod containment {
     }
 
     pub(super) struct Guard {
-        job: Option<OwnedHandle>,
+        job: OwnedHandle,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: `job` is exclusively owned by this Guard and contains only this child tree.
+            unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1);
+            }
+        }
     }
 
     impl Guard {
-        pub(super) fn prepare(cmd: &mut Command) -> Self {
+        pub(super) fn prepare(cmd: &mut Command) -> Option<Self> {
             // SAFETY: null parameters create an unnamed, non-inheritable Job Object.
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
             if handle.is_null() {
-                return Self { job: None };
+                return None;
             }
             // SAFETY: handle is freshly created and exclusively owned here.
             let job = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -443,19 +452,16 @@ mod containment {
                 )
             } == 0
             {
-                return Self { job: None };
+                return None;
             }
             cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-            Self { job: Some(job) }
+            Some(Self { job })
         }
 
         pub(super) fn attach(&mut self, child: &mut Child) -> bool {
-            let Some(job) = &self.job else {
-                return true;
-            };
             // SAFETY: child was spawned with CREATE_SUSPENDED and both handles are live.
             let assigned = unsafe {
-                AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
+                AssignProcessToJobObject(self.job.as_raw_handle(), child.as_raw_handle()) != 0
             };
             if !assigned {
                 let _ = child.kill();
@@ -470,12 +476,10 @@ mod containment {
             true
         }
 
-        pub(super) fn terminate(&self, child: &mut Child) {
-            if let Some(job) = &self.job {
-                // SAFETY: job is owned by this Guard and contains only this child tree.
-                unsafe {
-                    TerminateJobObject(job.as_raw_handle(), 1);
-                }
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            // SAFETY: job is owned by this Guard and contains only this child tree.
+            unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1);
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -494,23 +498,36 @@ mod containment {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
-    pub(super) struct Guard;
+    pub(super) struct Guard {
+        pgid: Option<i32>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            const SIGKILL: i32 = 9;
+            if let Some(pgid) = self.pgid.take() {
+                // SAFETY: child leads its own process group created via process_group(0).
+                unsafe {
+                    kill(-pgid, SIGKILL);
+                }
+            }
+        }
+    }
 
     impl Guard {
-        pub(super) fn prepare(cmd: &mut Command) -> Self {
+        pub(super) fn prepare(cmd: &mut Command) -> Option<Self> {
             cmd.process_group(0);
-            Self
+            Some(Self { pgid: None })
         }
 
-        pub(super) fn attach(&mut self, _child: &mut Child) -> bool {
-            true
+        pub(super) fn attach(&mut self, child: &mut Child) -> bool {
+            self.pgid = i32::try_from(child.id()).ok().filter(|&pgid| pgid > 0);
+            self.pgid.is_some()
         }
 
-        pub(super) fn terminate(&self, child: &mut Child) {
+        pub(super) fn terminate(&mut self, child: &mut Child) {
             const SIGKILL: i32 = 9;
-            if let Ok(pgid) = i32::try_from(child.id())
-                && pgid > 0
-            {
+            if let Some(pgid) = self.pgid.take().or_else(|| i32::try_from(child.id()).ok().filter(|&p| p > 0)) {
                 // SAFETY: child leads its own process group created via process_group(0).
                 unsafe {
                     kill(-pgid, SIGKILL);
@@ -526,14 +543,17 @@ mod containment {
 mod containment {
     use std::process::{Child, Command};
     pub(super) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {}
+    }
     impl Guard {
-        pub(super) fn prepare(_cmd: &mut Command) -> Self {
-            Self
+        pub(super) fn prepare(_cmd: &mut Command) -> Option<Self> {
+            Some(Self)
         }
         pub(super) fn attach(&mut self, _child: &mut Child) -> bool {
             true
         }
-        pub(super) fn terminate(&self, child: &mut Child) {
+        pub(super) fn terminate(&mut self, child: &mut Child) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -572,7 +592,10 @@ fn run(
         return None;
     }
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut guard = containment::Guard::prepare(&mut cmd);
+    let Some(mut guard) = containment::Guard::prepare(&mut cmd) else {
+        diagnostics.record(Failure::Helper);
+        return None;
+    };
     let mut child = cmd
         .spawn()
         .inspect_err(|_| diagnostics.record(Failure::Helper))
@@ -584,36 +607,32 @@ fn run(
     let pipe = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (signal, errors) = mpsc::sync_channel(1);
-    let mut drain = Some(
-        thread::Builder::new()
-            .name("trailer-status".into())
-            .spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = stderr.take(32 * 1024).read_to_end(&mut bytes);
-                let _ = signal.send(category(&bytes));
-            }),
-    );
+    let drain = thread::Builder::new()
+        .name("trailer-status".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.take(32 * 1024).read_to_end(&mut bytes);
+            let _ = signal.send(category(&bytes));
+        });
     let (tx, rx) = mpsc::sync_channel(1);
-    let mut reader = Some(
-        thread::Builder::new()
-            .name("trailer-metadata".into())
-            .spawn(move || {
-                const LIMIT: u64 = 6 << 20;
-                let mut bytes = Vec::new();
-                if let Ok(n) = pipe.take(LIMIT + 1).read_to_end(&mut bytes)
-                    && n <= LIMIT as usize
-                {
-                    let _ = tx.send(bytes);
-                }
-            }),
-    );
+    let reader = thread::Builder::new()
+        .name("trailer-metadata".into())
+        .spawn(move || {
+            const LIMIT: u64 = 6 << 20;
+            let mut bytes = Vec::new();
+            if let Ok(n) = pipe.take(LIMIT + 1).read_to_end(&mut bytes)
+                && n <= LIMIT as usize
+            {
+                let _ = tx.send(bytes);
+            }
+        });
     let mut timed_out = false;
     let success = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None)
-                if reader.as_ref().is_some_and(Result::is_ok)
-                    && drain.as_ref().is_some_and(Result::is_ok)
+                if reader.is_ok()
+                    && drain.is_ok()
                     && !screening.stopped()
                     && Instant::now() < deadline =>
             {
@@ -621,12 +640,6 @@ fn run(
             }
             _ => {
                 guard.terminate(&mut child);
-                if let Some(Ok(handle)) = drain.take() {
-                    let _ = handle.join();
-                }
-                if let Some(Ok(handle)) = reader.take() {
-                    let _ = handle.join();
-                }
                 if screening.cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -635,14 +648,9 @@ fn run(
             }
         }
     };
-    // Ensure any surviving grandchild processes (e.g. deno) are terminated before returning.
+    // Always terminate any surviving descendant processes (e.g. deno) so pipe
+    // writers close promptly and bounded channel reads never hang the caller.
     drop(guard);
-    if let Some(Ok(handle)) = drain.take() {
-        let _ = handle.join();
-    }
-    if let Some(Ok(handle)) = reader.take() {
-        let _ = handle.join();
-    }
     let failure = errors
         .recv_timeout(Duration::from_millis(300))
         .unwrap_or(Failure::Helper);

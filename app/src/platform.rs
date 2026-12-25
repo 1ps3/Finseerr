@@ -139,7 +139,7 @@ pub fn hide(window: &mut Window, cx: &mut App) -> io::Result<()> {
     }
     let close = Lifecycle::should_close(window, cx);
     let _ = system::set_close_to_tray(false, cx);
-    if close || !system::resident(cx) || window.is_visible() {
+    if close || !system::resident(cx) {
         let _ = system::set_resident(false, crate::TITLE, window, cx);
         return Err(io::Error::other("The system status item is unavailable."));
     }

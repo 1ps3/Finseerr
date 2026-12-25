@@ -31,11 +31,259 @@ impl Geometry {
     }
 }
 
+/// Zero-history single-line secret buffer. Unlike `TextBuffer`, it never
+/// allocates plaintext undo/redo snapshots and volatile-zeroizes memory on clear/drop.
+struct SecretBuffer {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    marked_range: Option<Range<usize>>,
+}
+
+impl Drop for SecretBuffer {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl SecretBuffer {
+    fn new(value: &str) -> Self {
+        let mut clean = Self::single_line(value);
+        let len = clean.len();
+        if clean.is_empty() {
+            clean = String::new();
+        }
+        Self {
+            content: clean,
+            selected_range: len..len,
+            selection_reversed: false,
+            marked_range: None,
+        }
+    }
+
+    fn single_line(text: &str) -> String {
+        if text.contains(['\r', '\n']) {
+            text.replace(['\r', '\n'], " ")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn wipe(&mut self) {
+        // SAFETY: zero bytes are valid UTF-8 and we immediately clear the string.
+        unsafe {
+            crate::connect::vault::zeroize_bytes(self.content.as_bytes_mut());
+        }
+        self.content.clear();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+    }
+
+    fn clamp_boundary(&self, offset: usize) -> usize {
+        let mut clamped = offset.min(self.content.len());
+        while clamped > 0 && !self.content.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        clamped
+    }
+
+    fn prev_char_boundary(&self, offset: usize) -> usize {
+        let offset = self.clamp_boundary(offset);
+        self.content[..offset]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    fn next_char_boundary(&self, offset: usize) -> usize {
+        let offset = self.clamp_boundary(offset);
+        self.content[offset..]
+            .chars()
+            .next()
+            .map_or(self.content.len(), |ch| offset + ch.len_utf8())
+    }
+
+    fn cursor_offset(&self) -> usize {
+        if self.selection_reversed {
+            self.selected_range.start
+        } else {
+            self.selected_range.end
+        }
+    }
+
+    fn move_to(&mut self, offset: usize) {
+        let clamped = self.clamp_boundary(offset);
+        self.selected_range = clamped..clamped;
+        self.selection_reversed = false;
+    }
+
+    fn select_to(&mut self, offset: usize) {
+        let offset = self.clamp_boundary(offset);
+        if self.selection_reversed {
+            self.selected_range.start = offset;
+        } else {
+            self.selected_range.end = offset;
+        }
+        if self.selected_range.end < self.selected_range.start {
+            self.selection_reversed = !self.selection_reversed;
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        } else if self.selected_range.is_empty() {
+            self.selection_reversed = false;
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+    }
+
+    fn left(&mut self) {
+        if self.selected_range.is_empty() {
+            let prev = self.prev_char_boundary(self.cursor_offset());
+            self.move_to(prev);
+        } else {
+            self.move_to(self.selected_range.start);
+        }
+    }
+
+    fn right(&mut self) {
+        if self.selected_range.is_empty() {
+            let next = self.next_char_boundary(self.selected_range.end);
+            self.move_to(next);
+        } else {
+            self.move_to(self.selected_range.end);
+        }
+    }
+
+    fn select_left(&mut self) {
+        let prev = self.prev_char_boundary(self.cursor_offset());
+        self.select_to(prev);
+    }
+
+    fn select_right(&mut self) {
+        let next = self.next_char_boundary(self.cursor_offset());
+        self.select_to(next);
+    }
+
+    fn backspace(&mut self) {
+        let range = if self.selected_range.is_empty() {
+            let caret = self.cursor_offset();
+            self.prev_char_boundary(caret)..caret
+        } else {
+            self.selected_range.clone()
+        };
+        if !range.is_empty() {
+            self.replace_utf8_range(Some(range), "");
+        }
+    }
+
+    fn delete(&mut self) {
+        let range = if self.selected_range.is_empty() {
+            let caret = self.cursor_offset();
+            caret..self.next_char_boundary(caret)
+        } else {
+            self.selected_range.clone()
+        };
+        if !range.is_empty() {
+            self.replace_utf8_range(Some(range), "");
+        }
+    }
+
+    fn replace_utf8_range(&mut self, range: Option<Range<usize>>, new_text: &str) {
+        let raw = range
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
+        let start = self.clamp_boundary(raw.start);
+        let end = self.clamp_boundary(raw.end).max(start);
+        let mut clean = Self::single_line(new_text);
+        let inserted_len = clean.len();
+        let mut next = String::with_capacity(self.content.len() - (end - start) + inserted_len);
+        next.push_str(&self.content[..start]);
+        next.push_str(&clean);
+        next.push_str(&self.content[end..]);
+        // Wipe temporary & previous plaintext buffers immediately.
+        unsafe {
+            crate::connect::vault::zeroize_bytes(clean.as_bytes_mut());
+            crate::connect::vault::zeroize_bytes(self.content.as_bytes_mut());
+        }
+        self.content = next;
+        let caret = start + inserted_len;
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+    }
+
+    fn replace_and_mark_utf16(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf16: Option<Range<usize>>,
+    ) {
+        let range = range_utf16.map(|r| self.range_from_utf16(&r));
+        let start = range
+            .as_ref()
+            .or(self.marked_range.as_ref())
+            .map_or(self.selected_range.start, |r| self.clamp_boundary(r.start));
+        let mut clean = Self::single_line(new_text);
+        let inserted_len = clean.len();
+        self.replace_utf8_range(range, &clean);
+        let marked = start..(start + inserted_len);
+        if inserted_len > 0 {
+            self.marked_range = Some(marked.clone());
+        }
+        if let Some(sel) = new_selected_utf16 {
+            let local = Self::utf16_range_in(&clean, &sel);
+            let s = (start + local.start).min(self.content.len());
+            let e = (start + local.end).min(self.content.len());
+            self.selected_range = s..e;
+            self.selection_reversed = false;
+        }
+        // SAFETY: zero bytes are valid UTF-8 and `clean` is dropped immediately.
+        unsafe {
+            crate::connect::vault::zeroize_bytes(clean.as_bytes_mut());
+        }
+    }
+
+    fn utf16_range_in(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
+        let mut utf16 = 0usize;
+        let mut start = text.len();
+        let mut end = text.len();
+        for (idx, ch) in text.char_indices() {
+            if utf16 >= range_utf16.start && start == text.len() {
+                start = idx;
+            }
+            if utf16 >= range_utf16.end && end == text.len() {
+                end = idx;
+                break;
+            }
+            utf16 += ch.len_utf16();
+        }
+        if range_utf16.start == 0 {
+            start = 0;
+        }
+        start..end.max(start)
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let clamped = self.clamp_boundary(offset);
+        self.content[..clamped].encode_utf16().count()
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        Self::utf16_range_in(&self.content, range)
+    }
+}
+
 pub(crate) struct PasswordField {
     id: &'static str,
     focus: FocusHandle,
     pub(crate) eye: FocusHandle,
-    buffer: TextBuffer,
+    buffer: SecretBuffer,
     revealed: bool,
     geometry: Geometry,
     observing: bool,
@@ -53,7 +301,7 @@ impl PasswordField {
             id,
             focus: cx.focus_handle().tab_stop(true),
             eye: cx.focus_handle().tab_stop(true),
-            buffer: TextBuffer::new(""),
+            buffer: SecretBuffer::new(""),
             revealed: false,
             geometry: Default::default(),
             observing: false,
@@ -63,35 +311,15 @@ impl PasswordField {
         &self.buffer.content
     }
     pub fn set_text(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.wipe_buffer();
-        self.buffer = TextBuffer::new(value);
+        self.buffer.wipe();
+        self.buffer = SecretBuffer::new(value);
         self.revealed = false;
         self.geometry = Geometry::default();
         cx.notify();
     }
-    fn wipe_buffer(&mut self) {
-        // SAFETY: zero bytes are valid UTF-8 and we immediately clear the string.
-        unsafe {
-            crate::connect::vault::zeroize_bytes(self.buffer.content.as_bytes_mut());
-        }
-        self.buffer.content.clear();
-    }
-    fn clear_history(&mut self) {
-        let selection = self.buffer.selected_range.clone();
-        let reversed = self.buffer.selection_reversed;
-        let marked = self.buffer.marked_range.clone();
-        let content = std::mem::take(&mut self.buffer.content);
-        let mut fresh = TextBuffer::new(content);
-        fresh.selected_range = selection;
-        fresh.selection_reversed = reversed;
-        fresh.marked_range = marked;
-        self.buffer = fresh;
-    }
     fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.text().is_empty() && self.buffer.marked_range.is_none() {
             self.set_text("", cx);
-        } else {
-            self.clear_history();
         }
         w.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -186,12 +414,6 @@ impl PasswordField {
             w,
             cx,
         );
-    }
-}
-
-impl Drop for PasswordField {
-    fn drop(&mut self) {
-        self.wipe_buffer();
     }
 }
 
@@ -382,17 +604,17 @@ impl Render for PasswordField {
                     cx.notify();
                 }
             }))
-            .on_action(edit!(Backspace, TextBuffer::backspace))
-            .on_action(edit!(Delete, TextBuffer::delete))
-            .on_action(edit!(Left, TextBuffer::left))
-            .on_action(edit!(Right, TextBuffer::right))
-            .on_action(edit!(SelectLeft, TextBuffer::select_left))
-            .on_action(edit!(SelectRight, TextBuffer::select_right))
-            .on_action(edit!(SelectAll, TextBuffer::select_all))
-            .on_action(edit!(Home, |b: &mut TextBuffer| b.move_to(0)))
-            .on_action(edit!(End, |b: &mut TextBuffer| b.move_to(b.content.len())))
-            .on_action(edit!(SelectHome, |b: &mut TextBuffer| b.select_to(0)))
-            .on_action(edit!(SelectEnd, |b: &mut TextBuffer| b.select_to(b.content.len())))
+            .on_action(edit!(Backspace, SecretBuffer::backspace))
+            .on_action(edit!(Delete, SecretBuffer::delete))
+            .on_action(edit!(Left, SecretBuffer::left))
+            .on_action(edit!(Right, SecretBuffer::right))
+            .on_action(edit!(SelectLeft, SecretBuffer::select_left))
+            .on_action(edit!(SelectRight, SecretBuffer::select_right))
+            .on_action(edit!(SelectAll, SecretBuffer::select_all))
+            .on_action(edit!(Home, |b: &mut SecretBuffer| b.move_to(0)))
+            .on_action(edit!(End, |b: &mut SecretBuffer| b.move_to(b.content.len())))
+            .on_action(edit!(SelectHome, |b: &mut SecretBuffer| b.select_to(0)))
+            .on_action(edit!(SelectEnd, |b: &mut SecretBuffer| b.select_to(b.content.len())))
             .on_action(|_: &keys::Undo, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Redo, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Copy, _, cx| cx.stop_propagation())
@@ -491,15 +713,23 @@ mod tests {
             "ctrl-a ctrl-v"
         });
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-z cmd-shift-z"
+            "cmd-z"
         } else {
-            "ctrl-z ctrl-y"
+            "ctrl-z"
+        });
+        cx.update(|_, app| {
+            assert_eq!(field.read(app).text(), "safe");
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
         });
         cx.update(|_, app| {
             field.update(app, |f, cx| {
                 assert_eq!(f.text(), "safe");
                 f.set_text("", cx);
-                assert!(!f.revealed && !f.buffer.undo());
+                assert!(!f.revealed && f.text().is_empty());
             })
         });
     }

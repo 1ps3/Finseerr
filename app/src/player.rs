@@ -264,6 +264,71 @@ struct Event {
 }
 #[repr(C)]
 struct Param(i32, Ptr);
+const MPV_FORMAT_STRING: i32 = 1;
+const MPV_FORMAT_NODE: i32 = 6;
+const MPV_FORMAT_NODE_ARRAY: i32 = 7;
+
+#[repr(C)]
+union MpvNodeValue {
+    string: *mut c_char,
+    list: *mut MpvNodeList,
+    _int64: i64,
+}
+
+#[repr(C)]
+struct MpvNode {
+    u: MpvNodeValue,
+    format: i32,
+}
+
+#[repr(C)]
+struct MpvNodeList {
+    num: i32,
+    values: *mut MpvNode,
+    keys: *mut *mut c_char,
+}
+
+fn set_string_list_option(api: &Api, handle: Ptr, name: &CStr, values: &[String]) -> bool {
+    let Ok(owned) = values
+        .iter()
+        .map(|value| CString::new(value.as_str()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let mut nodes: Vec<MpvNode> = owned
+        .iter()
+        .map(|value| MpvNode {
+            u: MpvNodeValue {
+                string: value.as_ptr().cast_mut(),
+            },
+            format: MPV_FORMAT_STRING,
+        })
+        .collect();
+    let Ok(num) = i32::try_from(nodes.len()) else {
+        return false;
+    };
+    let mut list = MpvNodeList {
+        num,
+        values: nodes.as_mut_ptr(),
+        keys: null_mut(),
+    };
+    let mut root = MpvNode {
+        u: MpvNodeValue {
+            list: ptr::from_mut(&mut list),
+        },
+        format: MPV_FORMAT_NODE_ARRAY,
+    };
+    // SAFETY: `owned`, `nodes`, `list`, and `root` remain alive for the entire synchronous call.
+    unsafe {
+        (api.set_option)(
+            handle,
+            name.as_ptr(),
+            MPV_FORMAT_NODE,
+            ptr::from_mut(&mut root).cast(),
+        ) >= 0
+    }
+}
 #[repr(C)]
 struct StreamInfo {
     cookie: Ptr,
@@ -327,6 +392,7 @@ mpv_api! {
     create: () -> Ptr,
     initialize: (Ptr) -> i32,
     terminate_destroy: (Ptr),
+    set_option: (Ptr,Text,i32,Ptr) -> i32,
     set_option_string: (Ptr,Text,Text) -> i32,
     get_property: (Ptr,Text,i32,Ptr) -> i32,
     observe_property: (Ptr,u64,Text,i32) -> i32,
@@ -702,7 +768,6 @@ fn play(
         (c"sub-auto", c"no"),
         (c"audio-file-auto", c"no"),
         (c"ordered-chapters", c"no"),
-        (c"autoload-files", c"no"),
         (c"cover-art-auto", c"no"),
         (c"load-unsafe-playlists", c"no"),
         (c"cookies", c"no"),
@@ -765,11 +830,11 @@ fn play(
                 if url.starts_with("https://") {
                     option(
                         c"stream-lavf-o",
-                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=https\\,tls\\,tcp\\,crypto",
+                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
                     )?;
                     option(
                         c"demuxer-lavf-o",
-                        "protocol_whitelist=https\\,tls\\,tcp\\,crypto",
+                        "protocol_whitelist=\"https,tls,tcp,crypto\"",
                     )?;
                 } else {
                     option(
@@ -777,12 +842,23 @@ fn play(
                         "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
                     )?;
                 }
+                let mut header_fields = Vec::new();
                 for (name, value) in headers {
+                    if name.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                        || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    {
+                        return Err(INIT);
+                    }
                     if name.eq_ignore_ascii_case("user-agent") {
                         option(c"user-agent", &value)?;
                     } else {
-                        option(c"http-header-fields-append", &format!("{name}: {value}"))?;
+                        header_fields.push(format!("{name}: {value}"));
                     }
+                }
+                if !header_fields.is_empty()
+                    && !set_string_list_option(api, handle, c"http-header-fields", &header_fields)
+                {
+                    return Err(INIT);
                 }
                 (url, audio)
             }
@@ -790,7 +866,9 @@ fn play(
         };
         target = CString::new(video).map_err(|_| INIT)?;
         if let Some(audio) = audio {
-            option(c"audio-files-append", &audio)?;
+            if !set_string_list_option(api, handle, c"audio-files", &[audio]) {
+                return Err(INIT);
+            }
             split_audio = true;
         }
     } else {
@@ -1597,6 +1675,44 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::FrameStep(false))));
         drop(player);
         assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_https_and_list_options_accepted_by_libmpv() {
+        let api = Api::load().unwrap();
+        let handle = unsafe { (api.create)() };
+        assert!(!handle.is_null());
+        let _core = Core { api, handle };
+        let set_str = |k: &CStr, v: &CStr| unsafe {
+            (api.set_option_string)(handle, k.as_ptr(), v.as_ptr())
+        };
+        assert!(
+            set_str(
+                c"stream-lavf-o",
+                c"reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
+            ) >= 0
+        );
+        assert!(set_str(c"demuxer-lavf-o", c"protocol_whitelist=\"https,tls,tcp,crypto\"") >= 0);
+        assert!(set_string_list_option(
+            api,
+            handle,
+            c"http-header-fields",
+            &[
+                "Referer: https://example.com/a,b".into(),
+                "Accept-Language: en-US,en;q=0.9".into(),
+            ],
+        ));
+        assert!(set_string_list_option(
+            api,
+            handle,
+            c"audio-files",
+            &[if cfg!(windows) {
+                "clip;audio.wav".into()
+            } else {
+                "clip:audio.wav".into()
+            }],
+        ));
     }
 
     #[test]

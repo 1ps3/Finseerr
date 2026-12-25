@@ -515,12 +515,14 @@ mod tests {
             101,
             false,
             "Title 101".into(),
-        ));
+        ))
+        .unwrap();
         wl.toggle(crate::watchlist::WatchlistEntry::from_tmdb(
             303,
             false,
             "Title 303".into(),
-        ));
+        ))
+        .unwrap();
         let rows = [shelf];
         let filters = Filters::default();
         assert_eq!(

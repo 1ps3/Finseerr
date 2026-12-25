@@ -22,10 +22,34 @@ fn reject_reparse(path: &Path) -> io::Result<()> {
     }
 }
 
+fn ensure_dir(path: &Path) -> io::Result<()> {
+    reject_reparse(path)?;
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing non-directory or reparse point in runtime directory",
+        ));
+    }
+    Ok(())
+}
+
 fn matches(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     reject_reparse(path)?;
     let mut f = fs::File::open(path)?;
-    if f.metadata()?.len() != bytes.len() as u64 {
+    let meta = f.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing reparse point in runtime file",
+        ));
+    }
+    if meta.len() != bytes.len() as u64 {
         return Ok(false);
     }
     let mut buf = vec![0; 128 * 1024];
@@ -47,25 +71,36 @@ fn unpack(name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
             "LOCALAPPDATA must be an absolute path",
         ));
     }
+    reject_reparse(&root)?;
     let product_dir = root.join(crate::ID.product);
     let runtime_root = product_dir.join("runtime");
     let dir = runtime_root.join("0.42-2026.12.12-2.9.9");
-    fs::create_dir_all(&dir)?;
-    reject_reparse(&product_dir)?;
-    reject_reparse(&runtime_root)?;
-    reject_reparse(&dir)?;
+    ensure_dir(&product_dir)?;
+    ensure_dir(&runtime_root)?;
+    ensure_dir(&dir)?;
     let path = dir.join(name);
     if !matches(&path, bytes).unwrap_or(false) {
+        reject_reparse(&path)?;
         let tmp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
         let write_result = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
             .and_then(|mut file| {
+                if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Refusing reparse point temp file",
+                    ));
+                }
                 file.write_all(bytes)?;
                 file.sync_all()
             })
-            .and_then(|_| fs::rename(&tmp, &path));
+            .and_then(|_| {
+                reject_reparse(&dir)?;
+                reject_reparse(&path)?;
+                fs::rename(&tmp, &path)
+            });
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp);
             if !matches(&path, bytes).unwrap_or(false) {

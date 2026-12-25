@@ -441,6 +441,10 @@ impl Session {
         let Some(scene) = self.details.pages.last() else {
             return self.back_to_library(w, cx);
         };
+        if scene.view.is_none() {
+            self.reload_detail(w, cx);
+            return;
+        }
         // A successful movie request can replace its trigger with a status pill.
         let focus = scene.focus.clone().filter(|handle| {
             handle != &self.details.primary

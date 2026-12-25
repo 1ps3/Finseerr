@@ -359,15 +359,6 @@ impl MediaControls {
         self.switching_quality = false;
     }
 
-    pub(super) fn current_speed(&self, cx: &App) -> f64 {
-        let percent = self.speed.read(cx).value();
-        if (25.0..=400.0).contains(&percent) {
-            percent / 100.0
-        } else {
-            1.0
-        }
-    }
-
     pub(super) fn audio_delay_seconds(&self) -> f64 {
         self.audio_delay_seconds
     }
