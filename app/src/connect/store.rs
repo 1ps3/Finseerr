@@ -578,6 +578,7 @@ pub(crate) struct RestoreBatch {
     pub(crate) expired_labels: Vec<String>,
     pub(crate) unavailable: Vec<(String, String)>,
     pub(crate) upgrade_tokens: Vec<(VaultKey, String, String)>,
+    pub(crate) upgrade_failed: Vec<String>,
 }
 
 /// A cancelled restore only read the vault. Remove rejected entries once
@@ -609,7 +610,9 @@ pub(super) fn clear_rejected(
 /// the foreground session accepts the verified restore under its write lease.
 pub(super) fn upgrade_legacy_tokens(batch: &mut RestoreBatch, vault: &dyn Vault) {
     for (key, label, encoded) in batch.upgrade_tokens.drain(..) {
-        let _ = vault.save_token(&key, &label, &encoded);
+        if vault.save_token(&key, &label, &encoded).is_err() {
+            batch.upgrade_failed.push(label);
+        }
     }
 }
 
@@ -699,6 +702,7 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
         expired_labels: Vec::new(),
         unavailable: Vec::new(),
         upgrade_tokens: Vec::new(),
+        upgrade_failed: Vec::new(),
     };
     for outcome in outcomes {
         match outcome {

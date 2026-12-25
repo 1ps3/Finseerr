@@ -103,6 +103,9 @@ enum PageId {
 struct QuitTarget(gpui::WeakEntity<Session>);
 impl gpui::Global for QuitTarget {}
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+type MacStorageCallback = Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>;
+
 #[cfg(test)]
 type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
 
@@ -145,6 +148,7 @@ struct Session {
     quitting_flag: Rc<Cell<bool>>,
     ready_to_quit: bool,
     pending_stops: Vec<watch::Finish>,
+    migration_done: Option<std::sync::mpsc::Receiver<()>>,
     #[cfg(test)]
     quit_requests: Rc<Cell<usize>>,
     #[cfg(test)]
@@ -348,6 +352,8 @@ impl Session {
         )
         .expect("Install the main window close policy");
         cx.on_app_quit(|view, cx| {
+            view.quitting = true;
+            view.quitting_flag.set(true);
             view.auth.cancel_pending();
             let servers = if view.ready_to_quit {
                 vec![]
@@ -366,8 +372,12 @@ impl Session {
             };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
+            let migration_wait = view.migration_done.take();
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
+                if let Some(rx) = migration_wait {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
                 if let Some(writer) = tickets {
                     let _ = writer.join();
                 }
@@ -433,6 +443,7 @@ impl Session {
             quitting_flag,
             ready_to_quit: false,
             pending_stops: vec![],
+            migration_done: None,
             #[cfg(test)]
             quit_requests: Default::default(),
             #[cfg(test)]
@@ -467,33 +478,22 @@ impl Session {
             .update(cx, |select, cx| select.set_by_value(action.id(), cx));
     }
 
-    #[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))]
-    pub(crate) fn choose_mac_token_storage(
-        &mut self,
-        mode: preferences::MacTokenStorage,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy
-            || self.quitting
-            || self.auth.restoring
-            || self.auth.has_mutation()
-            || self.catalog.is_busy()
-        {
-            return;
-        }
-        self.auth
-            .store
-            .set_mac_local_file(mode == preferences::MacTokenStorage::LocalFile);
-        self.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
-        if let Some(select) = &self.mac_storage_select {
-            select.update(cx, |select, cx| select.set_by_value(mode.id(), cx));
-        }
-    }
-
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn switch_mac_token_storage(
         &mut self,
         mode: preferences::MacTokenStorage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_mac_token_storage_then(mode, window, None, cx);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn switch_mac_token_storage_then(
+        &mut self,
+        mode: preferences::MacTokenStorage,
+        window: &mut Window,
+        on_complete: Option<MacStorageCallback>,
         cx: &mut Context<Self>,
     ) {
         let current = self.preferences.snapshot().mac_token_storage;
@@ -511,15 +511,40 @@ impl Session {
             }
             return;
         }
+        let report_failure = |v: &mut Session, msg: &'static str, cx: &mut Context<Session>| {
+            if v.catalog.has_panel() {
+                v.settings_notice(msg, cx);
+            }
+            v.fail(msg, cx);
+        };
         let current_local = current == preferences::MacTokenStorage::LocalFile;
         let next_local = mode == preferences::MacTokenStorage::LocalFile;
         if current_local == next_local {
+            let mut choices = self.preferences.snapshot();
+            choices.mac_token_storage = mode;
+            if self
+                .preferences
+                .save(choices)
+                .and_then(|_| self.preferences.flush())
+                .is_err()
+            {
+                let mut revert = self.preferences.snapshot();
+                revert.mac_token_storage = current;
+                let _ = self.preferences.save(revert);
+                if let Some(select) = &self.mac_storage_select {
+                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                }
+                report_failure(self, "Couldn’t save your credential storage preference.", cx);
+                return;
+            }
             self.auth.store.set_mac_local_file(next_local);
-            self.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
             if let Some(select) = &self.mac_storage_select {
                 select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
             }
             cx.notify();
+            if let Some(run) = on_complete {
+                run(self, window, cx);
+            }
             return;
         }
         let Some(lease) = self.auth.begin_mutation() else {
@@ -537,63 +562,80 @@ impl Session {
             .collect();
         keys.push(connect::vault::VaultKey::Seerr);
         let vault = self.auth.store.vault();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        self.migration_done = Some(done_rx);
         self.busy = true;
         let bg = cx.background_executor().clone();
         let prepare_vault = vault.clone();
         let prepare = bg.spawn(async move {
             prepare_vault.prepare_local_file_migration(next_local, &keys)
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let _done = done_tx;
             let prepared = prepare.await;
-            let next_phase = this
-                .update(cx, |v, cx| match prepared {
-                    Ok(migration) => {
-                        if v.quitting {
-                            return Some((migration, false));
-                        }
-                        let mut choices = v.preferences.snapshot();
-                        choices.mac_token_storage = mode;
-                        let saved = v
-                            .preferences
-                            .save(choices)
-                            .and_then(|_| v.preferences.flush());
-                        if saved.is_err() {
-                            let mut revert = v.preferences.snapshot();
-                            revert.mac_token_storage = current;
-                            let _ = v.preferences.save(revert);
-                            if let Some(select) = &v.mac_storage_select {
-                                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+            let next_phase = match prepared {
+                Ok(migration) => {
+                    let should_commit = cx
+                        .update(|_, cx| {
+                            this.update(cx, |v, cx| {
+                                if v.quitting {
+                                    return false;
+                                }
+                                let mut choices = v.preferences.snapshot();
+                                choices.mac_token_storage = mode;
+                                let saved = v
+                                    .preferences
+                                    .save(choices)
+                                    .and_then(|_| v.preferences.flush());
+                                if saved.is_err() {
+                                    let mut revert = v.preferences.snapshot();
+                                    revert.mac_token_storage = current;
+                                    let _ = v.preferences.save(revert);
+                                    if let Some(select) = &v.mac_storage_select {
+                                        select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                                    }
+                                    report_failure(
+                                        v,
+                                        "Couldn’t save your credential storage preference.",
+                                        cx,
+                                    );
+                                    return false;
+                                }
+                                if let Some(select) = &v.mac_storage_select {
+                                    select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
+                                }
+                                true
+                            })
+                        })
+                        .ok()
+                        .and_then(|res| res.ok())
+                        .unwrap_or(false);
+                    Some((migration, should_commit))
+                }
+                Err(_) => {
+                    let _ = cx.update(|_, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            v.busy = false;
+                            v.migration_done = None;
+                            if !v.quitting {
+                                if let Some(select) = &v.mac_storage_select {
+                                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                                }
+                                report_failure(
+                                    v,
+                                    "Couldn’t move saved sign-ins to the new credential store.",
+                                    cx,
+                                );
                             }
-                            v.fail(
-                                "Couldn’t save your credential storage preference.",
-                                cx,
-                            );
-                            return Some((migration, false));
-                        }
-                        if let Some(select) = &v.mac_storage_select {
-                            select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
-                        }
-                        Some((migration, true))
-                    }
-                    Err(_) => {
-                        v.busy = false;
-                        if !v.quitting {
-                            if let Some(select) = &v.mac_storage_select {
-                                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-                            }
-                            v.fail(
-                                "Couldn’t move saved sign-ins to the new credential store.",
-                                cx,
-                            );
-                        }
-                        cx.notify();
-                        None
-                    }
-                })
-                .ok()
-                .flatten();
+                            cx.notify();
+                        });
+                    });
+                    None
+                }
+            };
             let Some((migration, should_commit)) = next_phase else {
                 drop(lease);
+                drop(_done);
                 return;
             };
             let cleanup_result = bg
@@ -605,16 +647,35 @@ impl Session {
                     }
                 })
                 .await;
-            let _ = this.update(cx, |v, cx| {
-                let _lease = lease;
-                v.busy = false;
-                if should_commit && cleanup_result.is_err() && !v.quitting {
-                    v.fail(
-                        "Moved saved sign-ins, but couldn’t clear the previous credential store.",
-                        cx,
-                    );
-                }
-                cx.notify();
+            drop(_done);
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    drop(lease);
+                    v.busy = false;
+                    v.migration_done = None;
+                    if should_commit {
+                        if cleanup_result.is_err() {
+                            if !v.quitting {
+                                report_failure(
+                                    v,
+                                    "Moved saved sign-ins, but couldn’t clear the previous credential store.",
+                                    cx,
+                                );
+                            }
+                        } else if !v.quitting
+                            && let Some(run) = on_complete
+                        {
+                            run(v, w, cx);
+                        }
+                    } else if cleanup_result.is_err() && !v.quitting {
+                        report_failure(
+                            v,
+                            "Couldn’t roll back credential storage after a failed switch.",
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -648,6 +709,7 @@ impl Session {
         {
             // An explicit pause cannot restart a movie that was already paused.
             player.pause();
+            self.watch.pause_pending_switch();
             self.watch.hide_screening();
         }
         true
@@ -670,6 +732,7 @@ impl Session {
             return false;
         }
         self.auth.cancel_pending();
+        let migration_wait = self.migration_done.take();
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
@@ -681,7 +744,12 @@ impl Session {
             .filter(|c| !c.client.saved)
             .map(|c| c.client.clone())
             .collect();
-        if tickets.is_none() && stops.is_empty() && servers.is_empty() && seerr_clients.is_empty() {
+        if migration_wait.is_none()
+            && tickets.is_none()
+            && stops.is_empty()
+            && servers.is_empty()
+            && seerr_clients.is_empty()
+        {
             self.ready_to_quit = true;
             return true;
         }
@@ -689,6 +757,9 @@ impl Session {
         self.quitting_flag.set(true);
         self.epoch += 1;
         let cleanup = cx.background_executor().spawn(async move {
+            if let Some(rx) = migration_wait {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
             if let Some(writer) = tickets {
                 let _ = writer.join();
             }
@@ -794,6 +865,20 @@ impl Session {
                         })),
                 )
         })
+    }
+
+    pub(crate) fn finish_ended_playback(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == PageId::Player {
+            self.back_to_library(window, cx);
+        } else {
+            self.cancel_countdown();
+            self.stop_playback(window, cx);
+            cx.notify();
+        }
     }
 
     fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {

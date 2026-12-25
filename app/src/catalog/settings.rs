@@ -1172,6 +1172,20 @@ impl Session {
         }
     }
 
+    fn refresh_after_seerr_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.read(cx).is_open() {
+            return;
+        }
+        self.catalog.changed = false;
+        self.discovery.invalidate(cx);
+        match self.page {
+            PageId::Details => self.reload_detail(w, cx),
+            PageId::Discovery => self.return_discovery(w, cx),
+            PageId::Requests => self.refresh_requests(w, cx),
+            _ => {}
+        }
+    }
+
     fn remove_seerr(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let removed = self.catalog.connections.remove(i);
         self.refresh_alerts(cx);
@@ -1193,6 +1207,8 @@ impl Session {
         if self.catalog.panel == Some(SEERR) {
             self.settings_notice("", cx);
             w.focus(&self.catalog.address.focus_handle(cx), cx);
+        } else {
+            self.refresh_after_seerr_change(w, cx);
         }
     }
 
@@ -1441,6 +1457,10 @@ impl Session {
         if active_series_removed {
             self.tv.clear(cx);
         }
+        let active_playback_removed = self.watch.is_playing_account(&removed.id);
+        if active_playback_removed || self.library.servers().is_empty() {
+            self.stop_playback(w, cx);
+        }
         if !self.auth.is_session_saved(&removed) {
             cx.background_executor()
                 .spawn(async move { removed.logout() })
@@ -1456,7 +1476,12 @@ impl Session {
             self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
             self.go(PageId::Connect, cx);
         } else {
-            if (self.page == PageId::Details && active_detail_removed)
+            if self.page == PageId::Player && active_playback_removed {
+                self.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("library", cx));
+                self.go(PageId::Library, cx);
+            } else if (self.page == PageId::Details && active_detail_removed)
                 || (self.page == PageId::Series && active_series_removed)
             {
                 self.go(PageId::Library, cx);
@@ -1590,6 +1615,7 @@ impl Session {
 
         self.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
         if self.catalog.panel != Some(SEERR) {
+            self.refresh_after_seerr_change(w, cx);
             cx.notify();
             return;
         }

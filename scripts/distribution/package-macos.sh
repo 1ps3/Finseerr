@@ -627,17 +627,17 @@ sign_macho "$APP_STAGE"
 echo "Verifying FinSeerr.app code signature..."
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_STAGE"
 APP_SIG_INFO="$(/usr/bin/codesign --display --verbose=4 "$APP_STAGE" 2>&1)"
-grep -Fq "Identifier=$BUNDLE_ID" <<<"$APP_SIG_INFO" || die "Unexpected bundle signature identifier."
+grep -Fxq "Identifier=$BUNDLE_ID" <<<"$APP_SIG_INFO" || die "Unexpected bundle signature identifier."
 if [[ "$AD_HOC" -eq 1 ]]; then
-    grep -Fq "Signature=adhoc" <<<"$APP_SIG_INFO" || die "Expected ad-hoc signature."
+    grep -Fxq "Signature=adhoc" <<<"$APP_SIG_INFO" || die "Expected ad-hoc signature."
 else
-    grep -Fq "Authority=" <<<"$APP_SIG_INFO" || die "Expected certificate Authority on FinSeerr.app."
+    grep -Eq "^Authority=" <<<"$APP_SIG_INFO" || die "Expected certificate Authority on FinSeerr.app."
     if [[ -n "$NOTARIZE_PROFILE" ]]; then
-        grep -Fq "Authority=Developer ID Application:" <<<"$APP_SIG_INFO" || die "Notarization requires a Developer ID Application signing identity."
+        grep -Eq "^Authority=Developer ID Application: " <<<"$APP_SIG_INFO" || die "Notarization requires a Developer ID Application signing identity."
     fi
     grep -Eq "flags=.*runtime" <<<"$APP_SIG_INFO" || die "Hardened Runtime flag missing on FinSeerr.app."
     if [[ "$NO_TIMESTAMP" -eq 0 ]]; then
-        grep -Fq "Timestamp=" <<<"$APP_SIG_INFO" || die "Secure timestamp missing on FinSeerr.app."
+        grep -Eq "^Timestamp=" <<<"$APP_SIG_INFO" || die "Secure timestamp missing on FinSeerr.app."
     fi
 fi
 

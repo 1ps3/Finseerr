@@ -741,6 +741,7 @@ impl Playback {
     }
     pub(super) fn resume_feature(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
+        s.sleep_paused = false;
         if s.break_resume.is_some() {
             return;
         }
@@ -782,6 +783,9 @@ impl Playback {
         if s.awarded.is_some_and(|t| t.elapsed().as_secs() > 4) {
             s.awarded = None;
             cx.notify();
+        }
+        if s.sleep_paused {
+            return;
         }
         if let Some(resume) = &s.break_resume {
             if !hik_gpui::backend::system::resident(cx) {
@@ -2152,6 +2156,31 @@ mod tests {
                 v.watch.finish_break_resume(cx);
                 assert_eq!(v.watch.screening.section_start, 4500.);
                 assert_eq!(v.watch.screening.audience_cue, SectionAudience::Pending);
+
+                // Sleep timer pause blocks automatic intermission resume and curtain finish until explicit user resume.
+                v.watch.screening.options.minutes = 5;
+                v.watch.screening.break_start = Some(Instant::now() - Duration::from_secs(600));
+                v.watch.screening.break_resume = None;
+                v.watch.pause_for_sleep();
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.break_start.is_some());
+                assert!(v.watch.screening.break_resume.is_none());
+                assert!(v.watch.screening.hidden);
+                assert!(v.watch.screening.sleep_paused);
+
+                v.watch.screening.break_start = None;
+                v.watch.screening.break_resume = Some(BreakResume {
+                    started: Instant::now() - Duration::from_secs(30),
+                    elapsed_secs: 300.,
+                    curtains: false,
+                });
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.break_resume.is_some());
+                assert!(v.watch.screening.hidden);
+
+                // Explicit user resume clears sleep_paused.
+                v.watch.resume_feature(cx);
+                assert!(!v.watch.screening.sleep_paused);
             });
         });
     }

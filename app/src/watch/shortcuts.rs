@@ -553,6 +553,13 @@ impl Session {
         if let Some(engine) = self.watch.active_engine() {
             engine.speed(speed);
         }
+        if self.watch.screening.preview_engine().is_none() {
+            self.watch.pending_switch_speed = if !self.watch.state.tracks.loaded {
+                Some(speed)
+            } else {
+                None
+            };
+        }
         Arc::make_mut(self.watch.active_tracks_mut()).speed = speed;
         self.watch.show();
         cx.notify();

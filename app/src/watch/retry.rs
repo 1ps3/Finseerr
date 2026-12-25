@@ -769,7 +769,7 @@ impl Session {
         let live_duration = self.watch.state.duration;
 
         if !self.watch.retry.has_valid_target() {
-            self.back_to_library(w, cx);
+            self.finish_ended_playback(w, cx);
             self.fail(clean, cx);
             return;
         }
@@ -854,7 +854,7 @@ impl Session {
 
     fn cancel_playback_recovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.watch.retry.clear();
-        self.back_to_library(w, cx);
+        self.finish_ended_playback(w, cx);
     }
 
     fn retry_playback(

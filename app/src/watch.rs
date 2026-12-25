@@ -344,6 +344,8 @@ pub struct Playback {
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
     pending_transcode_seek: Option<f64>,
+    pub(super) pending_switch_speed: Option<f64>,
+    pending_switch_paused: Option<bool>,
     pub(crate) monitor_running: bool,
     monitor_generation: u64,
 }
@@ -362,6 +364,15 @@ impl Playback {
     }
     pub(crate) fn is_active(&self) -> bool {
         self.engine.is_some()
+    }
+    pub(crate) fn is_playing_account(&self, server_id: &str) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|(srv, _)| srv == server_id)
+            || self
+                .retry
+                .active_target()
+                .is_some_and(|(srv, _, _, _)| srv.id == server_id)
     }
     pub(crate) fn has_lit_frame(&self) -> bool {
         self.glow != Glow::Off
@@ -429,6 +440,8 @@ impl Playback {
             seek_hud: None,
             toggle_pulse: None,
             pending_transcode_seek: None,
+            pending_switch_speed: None,
+            pending_switch_paused: None,
             monitor_running: false,
             monitor_generation: 0,
         }
@@ -438,6 +451,11 @@ impl Playback {
     }
     pub(crate) fn release_display(&mut self) {
         self.awake.set(false);
+    }
+    pub(crate) fn pause_pending_switch(&mut self) {
+        if self.pending_switch_paused.is_some() || !self.state.tracks.loaded {
+            self.pending_switch_paused = Some(true);
+        }
     }
     pub fn take_session(&mut self) -> Option<Finish> {
         self.release_display();
@@ -454,6 +472,8 @@ impl Playback {
         self.seek_hud = None;
         self.toggle_pulse = None;
         self.pending_transcode_seek = None;
+        self.pending_switch_speed = None;
+        self.pending_switch_paused = None;
         self.monitor_generation = self.monitor_generation.wrapping_add(1);
         self.monitor_running = false;
         self.engine.take();
@@ -470,6 +490,20 @@ impl Playback {
             return false;
         };
         let mut state = engine.poll();
+        if let Some(target_speed) = self.pending_switch_speed {
+            if state.tracks.loaded && (state.tracks.speed - target_speed).abs() < 0.01 {
+                self.pending_switch_speed = None;
+            } else if !state.tracks.loaded && (state.tracks.speed - target_speed).abs() > 0.001 {
+                Arc::make_mut(&mut state.tracks).speed = target_speed;
+            }
+        }
+        if let Some(target_paused) = self.pending_switch_paused {
+            if (state.tracks.loaded || self.image.is_some()) && state.paused == target_paused {
+                self.pending_switch_paused = None;
+            } else if !state.tracks.loaded && self.image.is_none() {
+                state.paused = target_paused;
+            }
+        }
         self.stats
             .observe_source(self.stream.as_ref(), &self.metadata);
         let stats_changed = self.stats.update_telemetry(state.stats);
@@ -662,12 +696,22 @@ impl Session {
         let from_series = self.displayed_page() == PageId::Series
             || ((recovering || seamless_switch) && self.came_from_series());
         let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
-        let preserved_speed = seamless_switch.then(|| self.watch.active_tracks().speed);
+        let preserved_speed = seamless_switch
+            .then(|| {
+                self.watch
+                    .pending_switch_speed
+                    .unwrap_or_else(|| self.watch.active_tracks().speed)
+            })
+            .filter(|speed| speed.is_finite() && (0.25..=3.0).contains(speed));
         let preserved_audio_delay = seamless_switch.then(|| self.media.audio_delay_seconds());
         let queued_seek = seamless_switch
             .then(|| self.watch.pending_transcode_seek.take())
             .flatten();
-        let was_paused = seamless_switch && self.watch.state.paused;
+        let was_paused = seamless_switch
+            && self
+                .watch
+                .pending_switch_paused
+                .unwrap_or(self.watch.state.paused);
         self.library.choice = None;
         self.library.quality_prompt = None;
         self.library.quality_override = None;
@@ -687,6 +731,8 @@ impl Session {
             self.watch.screening_id = id;
         }
         self.watch.pending_transcode_seek = queued_seek;
+        self.watch.pending_switch_speed = preserved_speed;
+        self.watch.pending_switch_paused = seamless_switch.then_some(was_paused);
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
@@ -793,6 +839,10 @@ impl Session {
             buffering: true,
             paused: was_paused,
             position: resume,
+            tracks: Arc::new(player::Tracks {
+                speed: preserved_speed.unwrap_or(1.0),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         watch.last_seek = None;
@@ -831,6 +881,7 @@ impl Session {
         let watch = &mut self.watch;
         let Some(engine) = &watch.engine else { return };
         engine.pause();
+        watch.pause_pending_switch();
         watch.pause_stats_sampling(logging);
         watch.hide_screening();
         watch.state.paused = true;
@@ -973,7 +1024,7 @@ impl Session {
                         if !playing {
                             if v.watch.state.ended {
                                 if !v.start_countdown(w, cx) {
-                                    v.back_to_library(w, cx);
+                                    v.finish_ended_playback(w, cx);
                                 }
                             } else if let Some(reason) = v.watch.state.error.clone() {
                                 v.handle_playback_failure(reason, w, cx);
@@ -1097,11 +1148,25 @@ impl Session {
         }
         self.watch.show();
         if let Some(engine) = &self.watch.engine {
+            let next_paused = !self
+                .watch
+                .pending_switch_paused
+                .unwrap_or(self.watch.state.paused);
             self.watch.toggle_pulse = Some(TogglePulse {
-                paused: !self.watch.state.paused,
+                paused: next_paused,
                 started: Instant::now(),
             });
-            engine.toggle();
+            if self.watch.pending_switch_paused.is_some() || !self.watch.state.tracks.loaded {
+                self.watch.pending_switch_paused = Some(next_paused);
+                self.watch.state.paused = next_paused;
+                if next_paused {
+                    engine.pause();
+                } else {
+                    engine.resume();
+                }
+            } else {
+                engine.toggle();
+            }
         }
         cx.notify();
     }
@@ -1956,5 +2021,32 @@ mod cursor_tests {
                 .progress(t0 + TOGGLE_PULSE_TTL + Duration::from_millis(1))
                 .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn compact_playback_completion_clears_playback_and_preserves_browsing_page(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(Session::new);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Library, cx);
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(v.showing_player());
+                assert!(v.page == PageId::Library);
+                v.watch.image = Some(sample_frame());
+                v.watch.identity = Some(("srv1".into(), "mov1".into()));
+                v.watch.episodes.deadline = Some(Instant::now() + Duration::from_secs(10));
+                assert!(v.watch.is_playing_account("srv1"));
+
+                v.finish_ended_playback(w, cx);
+
+                assert!(v.page == PageId::Library);
+                assert!(v.watch.image.is_none());
+                assert!(v.watch.identity.is_none());
+                assert!(!v.watch.episodes.counting_down());
+                assert!(!v.watch.is_playing_account("srv1"));
+            });
+        });
     }
 }

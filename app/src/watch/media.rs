@@ -591,6 +591,10 @@ impl Session {
                     }
                     match negotiated {
                         Ok((server, movie, source, stream)) => {
+                            if let Some(newer_target) = v.watch.pending_transcode_seek.take() {
+                                v.switch_quality_at(tier, Some(source.id), newer_target, w, cx);
+                                return;
+                            }
                             v.launch_feature_with_options(
                                 stream,
                                 (server, movie, source),
@@ -602,6 +606,7 @@ impl Session {
                             );
                         }
                         Err(err) => {
+                            v.watch.pending_transcode_seek = None;
                             v.media.quality_tier = previous_tier;
                             v.media
                                 .quality

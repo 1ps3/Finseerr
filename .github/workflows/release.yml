@@ -416,9 +416,9 @@ jobs:
           trap 'hdiutil detach -quiet -force "$mnt" || true' EXIT
           /usr/bin/codesign --verify --deep --strict "$mnt/FinSeerr.app"
           sig_info="$(/usr/bin/codesign --display --verbose=4 "$mnt/FinSeerr.app" 2>&1)"
-          grep -Fq "Identifier=com.1ps3.finseerr" <<<"$sig_info"
-          grep -Fq "Authority=Developer ID Application:" <<<"$sig_info"
-          grep -Fq "TeamIdentifier=$MACOS_NOTARY_TEAM_ID" <<<"$sig_info"
+          grep -Fxq "Identifier=com.1ps3.finseerr" <<<"$sig_info"
+          grep -Eq "^Authority=Developer ID Application: " <<<"$sig_info"
+          grep -Fxq "TeamIdentifier=$MACOS_NOTARY_TEAM_ID" <<<"$sig_info"
           grep -Eq "flags=.*runtime" <<<"$sig_info"
           xcrun stapler validate "$assets/FinSeerr-macos-aarch64.dmg"
           hdiutil detach -quiet -force "$mnt"

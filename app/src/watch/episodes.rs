@@ -6,7 +6,7 @@ pub(super) struct Episodes {
     pub(super) from_series: bool,
     next: Option<Movie>,
     segments: Vec<jellyfin::Segment>,
-    deadline: Option<Instant>,
+    pub(super) deadline: Option<Instant>,
 }
 
 impl Episodes {
@@ -115,7 +115,7 @@ fn seconds_left(deadline: Instant, now: Instant) -> u64 {
     deadline.saturating_duration_since(now).as_secs_f64().ceil() as u64
 }
 impl Session {
-    pub(super) fn cancel_countdown(&mut self) {
+    pub(crate) fn cancel_countdown(&mut self) {
         if self.watch.episodes.deadline.take().is_some() {
             self.watch.episodes.next = None;
         }
@@ -223,14 +223,18 @@ impl Session {
                 let run = cx.update(|w, cx| {
                     weak.update(cx, |v, cx| {
                         if generation != v.watch.screening_id
-                            || v.page != PageId::Player
+                            || !v.showing_player()
                             || v.watch.episodes.deadline != Some(end)
                         {
+                            if generation == v.watch.screening_id
+                                && v.watch.episodes.deadline == Some(end)
+                            {
+                                v.finish_ended_playback(w, cx);
+                            }
                             return false;
                         }
                         if !w.is_visible() || v.shell.overlays().has_modal(cx) {
-                            v.cancel_countdown();
-                            v.back_to_library(w, cx);
+                            v.finish_ended_playback(w, cx);
                             return false;
                         }
                         if Instant::now() >= end {
@@ -332,7 +336,7 @@ impl Session {
                         .gap(px(10.))
                         .child(
                             HikButton::new("cancel-next", "Cancel")
-                                .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
+                                .on_click(cx.listener(|v, _, w, cx| v.finish_ended_playback(w, cx))),
                         )
                         .child(
                             HikButton::new("play-next", "Play now")

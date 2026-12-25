@@ -330,7 +330,7 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
         .map(|(label, _)| label.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    match (
+    let base = match (
         batch.expired_labels.is_empty(),
         batch.unavailable.is_empty(),
     ) {
@@ -351,6 +351,18 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
         (false, false) => Some(format!(
             "Saved sign-in expired for {expired}. Couldn’t reconnect {unavailable}."
         )),
+    };
+    let upgrade = (!batch.upgrade_failed.is_empty()).then(|| {
+        let failed = batch.upgrade_failed.join(", ");
+        format!(
+            "Couldn’t lock the saved sign-in ({failed}) to its server in your credential store. Sign in again to update it."
+        )
+    });
+    match (base, upgrade) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -475,11 +487,8 @@ impl Session {
                 let cb_keychain = std::rc::Rc::clone(&callback);
                 let choose = |mode: MacTokenStorage, cb: OnChosen| {
                     cx.listener(move |v, _, w, cx| {
-                        v.choose_mac_token_storage(mode, cx);
                         v.shell.overlays().dismiss(w, cx);
-                        if let Some(run) = cb.borrow_mut().take() {
-                            run(v, w, cx);
-                        }
+                        v.switch_mac_token_storage_then(mode, w, cb.borrow_mut().take(), cx);
                     })
                 };
                 let option_bg = if t.id.is_glass() {

@@ -111,35 +111,62 @@ pub(crate) fn prepare_store_migration(
     let mut previous_dst: Vec<(VaultKey, Option<String>)> = Vec::new();
     for key in keys {
         let value = match src.load_token(key) {
-            Ok(Some(value)) => value,
-            Ok(None) => continue,
+            Ok(value) => value,
             Err(err) => {
                 let _ = rollback_store_migration(dst, &previous_dst);
                 return Err(err);
             }
         };
-        let prev = match dst.load_token(key) {
-            Ok(existing) => existing,
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+        let (dst_had_entry, prev) = match dst.load_token(key) {
+            Ok(Some(existing)) => (true, Some(existing)),
+            Ok(None) => (false, None),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => (true, None),
             Err(err) => {
                 let _ = rollback_store_migration(dst, &previous_dst);
                 return Err(err);
             }
         };
-        previous_dst.push((key.clone(), prev));
-        if let Err(err) = dst.save_token(key, &key.account_id(), &value) {
-            let _ = rollback_store_migration(dst, &previous_dst);
-            return Err(err);
-        }
-        match dst.load_token(key) {
-            Ok(Some(verified)) if verified == value => copied.push(key.clone()),
-            Ok(_) => {
-                let _ = rollback_store_migration(dst, &previous_dst);
-                return Err(io::Error::other("Migrated credential verification failed"));
+        match value {
+            Some(value) => {
+                previous_dst.push((key.clone(), prev));
+                if let Err(err) = dst.save_token(key, &key.account_id(), &value) {
+                    let _ = rollback_store_migration(dst, &previous_dst);
+                    return Err(err);
+                }
+                match dst.load_token(key) {
+                    Ok(Some(verified)) if verified == value => copied.push(key.clone()),
+                    Ok(_) => {
+                        let _ = rollback_store_migration(dst, &previous_dst);
+                        return Err(io::Error::other("Migrated credential verification failed"));
+                    }
+                    Err(err) => {
+                        let _ = rollback_store_migration(dst, &previous_dst);
+                        return Err(err);
+                    }
+                }
             }
-            Err(err) => {
-                let _ = rollback_store_migration(dst, &previous_dst);
-                return Err(err);
+            None => {
+                if !dst_had_entry {
+                    continue;
+                }
+                previous_dst.push((key.clone(), prev));
+                if let Err(err) = dst.delete_token(key) {
+                    let _ = rollback_store_migration(dst, &previous_dst);
+                    return Err(err);
+                }
+                match dst.load_token(key) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        let _ = rollback_store_migration(dst, &previous_dst);
+                        return Err(io::Error::other(
+                            "Stale destination credential removal verification failed",
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = rollback_store_migration(dst, &previous_dst);
+                        return Err(err);
+                    }
+                }
             }
         }
     }

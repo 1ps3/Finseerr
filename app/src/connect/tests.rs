@@ -749,8 +749,30 @@ fn legacy_raw_jellyfin_token_upgrades_to_origin_bound_on_restore() {
     assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-legacy"));
 
     store::upgrade_legacy_tokens(&mut batch, vault.as_ref());
+    assert!(batch.upgrade_failed.is_empty());
     let upgraded = vault::decode_jellyfin_secret(&vault.get_raw(&key).unwrap()).unwrap();
-    assert_eq!(upgraded, (Some(address), "tok-legacy".to_owned()));
+    assert_eq!(upgraded, (Some(address.clone()), "tok-legacy".to_owned()));
+
+    // Write failures during legacy token upgrade must be recorded and surfaced to the user.
+    let fail_vault = Arc::new(MemoryVault::new());
+    fail_vault.save_token(&key, "Alex", "tok-legacy").unwrap();
+    fail_vault.set_fail_writes(true);
+    let mut failed_batch = store::RestoreBatch {
+        connected: Vec::new(),
+        revoked: Vec::new(),
+        expired_labels: Vec::new(),
+        unavailable: Vec::new(),
+        upgrade_tokens: vec![(
+            key.clone(),
+            "Alex @ Home".into(),
+            vault::encode_jellyfin_secret(&address, "tok-legacy").unwrap(),
+        )],
+        upgrade_failed: Vec::new(),
+    };
+    store::upgrade_legacy_tokens(&mut failed_batch, fail_vault.as_ref());
+    assert_eq!(failed_batch.upgrade_failed, vec!["Alex @ Home"]);
+    let notice = super::format_restore_notice(&failed_batch).unwrap();
+    assert!(notice.contains("Alex @ Home"));
     worker.join().unwrap();
 }
 
@@ -763,29 +785,37 @@ fn credential_migration_preserves_destination_on_rollback_and_cleans_source_on_c
     let s1 = vault::encode_jellyfin_secret("https://a.example", "tok-1").unwrap();
     let s2 = vault::encode_jellyfin_secret("https://b.example", "tok-2").unwrap();
     let pre_existing_dst = vault::encode_jellyfin_secret("https://old.example", "tok-old").unwrap();
+    let stale_seerr = r#"[{"address":"https://stale.example","user_id":1,"username":"old","sid":"sid-stale"}]"#;
 
     src.save_token(&k1, "u1", &s1).unwrap();
     src.save_token(&k2, "u2", &s2).unwrap();
     dst.save_token(&k1, "u1", &pre_existing_dst).unwrap();
+    dst.save_token(&VaultKey::Seerr, "Seerr", stale_seerr)
+        .unwrap();
+
+    let keys = [k1.clone(), k2.clone(), VaultKey::Seerr];
 
     // Failed write mid-migration must leave src untouched and restore pre-existing dst value.
     dst.set_fail_writes(true);
-    assert!(
-        vault::prepare_store_migration(&src, &dst, true, &[k1.clone(), k2.clone()]).is_err()
-    );
+    assert!(vault::prepare_store_migration(&src, &dst, true, &keys).is_err());
     assert_eq!(src.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
     assert_eq!(
         dst.load_token(&k1).unwrap().as_deref(),
         Some(pre_existing_dst.as_str())
     );
     assert_eq!(dst.load_token(&k2).unwrap(), None);
+    assert_eq!(
+        dst.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(stale_seerr)
+    );
 
-    // Rollback after Phase 1 (e.g., failed preference flush) restores pre-existing dst and removes new keys.
+    // Rollback after Phase 1 (e.g., failed preference flush) restores pre-existing dst,
+    // including stale entries that were removed because src had no value for them.
     dst.set_fail_writes(false);
-    let prepared =
-        vault::prepare_store_migration(&src, &dst, true, &[k1.clone(), k2.clone()]).unwrap();
+    let prepared = vault::prepare_store_migration(&src, &dst, true, &keys).unwrap();
     assert_eq!(dst.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
     assert_eq!(dst.load_token(&k2).unwrap().as_deref(), Some(s2.as_str()));
+    assert_eq!(dst.load_token(&VaultKey::Seerr).unwrap(), None);
     // Source still intact before commit!
     assert_eq!(src.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
     vault::rollback_store_migration(&dst, &prepared.previous_dst).unwrap();
@@ -794,12 +824,17 @@ fn credential_migration_preserves_destination_on_rollback_and_cleans_source_on_c
         Some(pre_existing_dst.as_str())
     );
     assert_eq!(dst.load_token(&k2).unwrap(), None);
+    assert_eq!(
+        dst.load_token(&VaultKey::Seerr).unwrap().as_deref(),
+        Some(stale_seerr)
+    );
 
-    // Successful prepare + commit copies all keys and removes them from source.
-    let prepared =
-        vault::prepare_store_migration(&src, &dst, true, &[k1.clone(), k2.clone()]).unwrap();
+    // Successful prepare + commit copies all keys, removes stale absent keys from dst,
+    // and removes migrated keys from source.
+    let prepared = vault::prepare_store_migration(&src, &dst, true, &keys).unwrap();
     vault::cleanup_migrated_source(&src, &prepared.copied).unwrap();
     assert_eq!(src.len(), 0);
     assert_eq!(dst.load_token(&k1).unwrap().as_deref(), Some(s1.as_str()));
     assert_eq!(dst.load_token(&k2).unwrap().as_deref(), Some(s2.as_str()));
+    assert_eq!(dst.load_token(&VaultKey::Seerr).unwrap(), None);
 }

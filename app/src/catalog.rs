@@ -262,6 +262,9 @@ impl Catalog {
     pub(crate) fn is_busy(&self) -> bool {
         self.saving || self.restoring
     }
+    pub(crate) fn has_panel(&self) -> bool {
+        self.panel.is_some()
+    }
     pub fn current(&self) -> Option<&Connection> {
         self.connections.get(self.active)
     }

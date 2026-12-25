@@ -681,9 +681,9 @@ pub fn configure(
                     cx,
                 )
             });
-            cx.subscribe(&storage, |v, _, e: &SelectChanged, cx| {
+            cx.subscribe_in(&storage, window, |v, _, e: &SelectChanged, w, cx| {
                 if let Some(mode) = MacTokenStorage::parse(&e.0.value) {
-                    v.switch_mac_token_storage(mode, cx);
+                    v.switch_mac_token_storage(mode, w, cx);
                 }
             })
             .detach();
