@@ -7,7 +7,7 @@ const DISCOVERY_MOVIES_LIMIT: usize = 20;
 const DISCOVERY_MOVIES_FETCH: usize = 24;
 type ProviderMap = std::collections::HashMap<(u64, bool), String>;
 #[derive(Default)]
-pub(crate) struct DiscoveryIndex(std::sync::OnceLock<Result<ProviderMap, String>>);
+pub(crate) struct DiscoveryIndex(std::sync::Mutex<Option<ProviderMap>>);
 
 impl Server {
     fn discovery_items(&self, params: &[(&str, &str)]) -> Result<Value, String> {
@@ -78,13 +78,23 @@ impl Server {
         }
         Err("Jellyfin could not verify the full list of library IDs.".into())
     }
+    fn ensure_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
+        {
+            let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let fetched = self.discovery_ids()?;
+        let mut guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(fetched);
+        }
+        Ok(())
+    }
+
     pub fn warm_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
-        index
-            .0
-            .get_or_init(|| self.discovery_ids())
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+        self.ensure_discovery_index(index)
     }
 
     pub fn discovery_matches_if_ready(
@@ -92,10 +102,10 @@ impl Server {
         index: &DiscoveryIndex,
         ids: &[(u64, bool)],
     ) -> Option<Result<Vec<Movie>, String>> {
-        let cached = index.0.get()?;
-        Some(match cached {
-            Ok(map) => ids
-                .iter()
+        let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.as_ref()?;
+        Some(
+            ids.iter()
                 .filter_map(|&(tmdb, tv)| {
                     let id = map.get(&(tmdb, tv))?;
                     Some(Movie::parse(
@@ -104,8 +114,7 @@ impl Server {
                     ))
                 })
                 .collect(),
-            Err(err) => Err(err.clone()),
-        })
+        )
     }
 
     pub fn discovery_matches(
@@ -113,15 +122,18 @@ impl Server {
         index: &DiscoveryIndex,
         ids: &[(u64, bool)],
     ) -> Result<Vec<Movie>, String> {
-        let map = index
-            .0
-            .get_or_init(|| self.discovery_ids())
-            .as_ref()
-            .map_err(Clone::clone)?;
-        ids.iter().filter_map(|&(tmdb,tv)| {
-            let id=map.get(&(tmdb,tv))?;
-            Some(Movie::parse(&json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),&self.id))
-        }).collect()
+        self.ensure_discovery_index(index)?;
+        let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.as_ref().ok_or_else(|| INVALID.to_owned())?;
+        ids.iter()
+            .filter_map(|&(tmdb, tv)| {
+                let id = map.get(&(tmdb, tv))?;
+                Some(Movie::parse(
+                    &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
+                    &self.id,
+                ))
+            })
+            .collect()
     }
 
     pub fn last_watched_movie(&self) -> Result<Option<Movie>, String> {

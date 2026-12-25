@@ -566,6 +566,10 @@ impl Session {
             scene.selected_season.as_deref(),
         ) {
             let code = model::episode_code(Some(cta.season), cta.episode);
+            let mask_cta = !self.preferences.snapshot().disable_episode_spoilers
+                && !cta.episode.played
+                && cta.episode.resume <= 0.0
+                && !scene.revealed.contains(&cta.episode.id);
             let ep_title = model::episode_title(cta.episode).to_owned();
             let resuming = cta.episode.resume > 0.0;
             let btn_label = if resuming {
@@ -578,6 +582,8 @@ impl Session {
                     "Resume {code} {ep_title} at {}",
                     watch::time(cta.episode.resume)
                 )
+            } else if mask_cta {
+                format!("Play {code}")
             } else {
                 format!("Play {code} {ep_title}")
             };
@@ -600,7 +606,7 @@ impl Session {
                     HikStatusPill::new("series-resume-pill", status).tone(StatusTone::Accent),
                 );
             }
-            if !compact {
+            if !compact && !mask_cta {
                 action_row = action_row.child(
                     div()
                         .min_w_0()
@@ -892,6 +898,8 @@ impl Session {
         let info_id = format!("ep-info-{generation}-{}", ep.id);
         let play_aria = if ep.resume > 0.0 {
             format!("Resume {code} {title} at {}", watch::time(ep.resume))
+        } else if hidden {
+            format!("Play {code}")
         } else {
             format!("Play {code} {title}")
         };

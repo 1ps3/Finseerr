@@ -298,8 +298,22 @@ macro_rules! mpv_api {
                 #[cfg(all(windows,portable))]
                 let _ = file;
                 // SAFETY: load the app-local libmpv distribution using its C ABI.
+                // On Windows, restrict dependency resolution to System32 so portable
+                // launches from Downloads cannot be hijacked by side-by-side DLLs.
                 unsafe {
-                    let library = libloading::Library::new(path).map_err(|_| "The native player could not load. Check the FinSeerr package.")?;
+                    #[cfg(windows)]
+                    let library = {
+                        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+                        libloading::os::windows::Library::load_with_flags(
+                            &path,
+                            LOAD_LIBRARY_SEARCH_SYSTEM32,
+                        )
+                        .map(libloading::Library::from)
+                        .map_err(|_| "The native player could not load. Check the FinSeerr package.")?
+                    };
+                    #[cfg(not(windows))]
+                    let library = libloading::Library::new(path)
+                        .map_err(|_| "The native player could not load. Check the FinSeerr package.")?;
                     Ok(Self {
                         $($name: *library.get(concat!("mpv_", stringify!($name)).as_bytes()).map_err(|_| "This copy of libmpv is incompatible.")?,)*
                         _library: library,
@@ -492,6 +506,12 @@ pub(crate) fn play_intro(cue: &CStr, stopped: &AtomicBool) -> Result<()> {
         (c"vid", c"no"),
         (c"sub-auto", c"no"),
         (c"audio-file-auto", c"no"),
+        (c"ordered-chapters", c"no"),
+        (c"autoload-files", c"no"),
+        (c"cover-art-auto", c"no"),
+        (c"access-references", c"no"),
+        (c"load-unsafe-playlists", c"no"),
+        (c"cookies", c"no"),
         #[cfg(test)]
         (c"ao", c"null"),
     ] {
@@ -681,6 +701,12 @@ fn play(
         (c"ytdl", c"no"),
         (c"sub-auto", c"no"),
         (c"audio-file-auto", c"no"),
+        (c"ordered-chapters", c"no"),
+        (c"autoload-files", c"no"),
+        (c"cover-art-auto", c"no"),
+        (c"load-unsafe-playlists", c"no"),
+        (c"cookies", c"no"),
+        (c"tls-verify", c"yes"),
         (c"vo", c"libmpv"),
         (c"hwdec", c"auto-safe"),
         (c"cache", c"yes"),
@@ -692,6 +718,14 @@ fn play(
             return Err(INIT);
         }
     }
+    #[cfg(target_os = "macos")]
+    if std::path::Path::new("/etc/ssl/cert.pem").is_file()
+        && unsafe {
+            (api.set_option_string)(handle, c"tls-ca-file".as_ptr(), c"/etc/ssl/cert.pem".as_ptr())
+        } < 0
+    {
+        return Err(INIT);
+    }
     if !disable_builtin_scripts(api, handle) {
         return Err(INIT);
     }
@@ -701,20 +735,21 @@ fn play(
     {
         return Err(INIT);
     }
+    let option = |name: &CStr, value: &str| -> Result<()> {
+        let value = CString::new(value).map_err(|_| INIT)?;
+        if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
+            return Err(INIT);
+        }
+        Ok(())
+    };
     if let Some(media) = trailer {
         use crate::trailers::Media as Preview;
-        let option = |name: &CStr, value: &str| -> Result<()> {
-            let value = CString::new(value).map_err(|_| INIT)?;
-            if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
-                return Err(INIT);
-            }
-            Ok(())
-        };
         let (video, audio) = match media {
             Preview::Files { video, audio } => {
                 if !video.is_file() || audio.as_ref().is_some_and(|a| !a.is_file()) {
                     return Err("The cached trailer is incomplete.");
                 }
+                option(c"access-references", "no")?;
                 trailer_local = true;
                 (
                     video.to_string_lossy().into_owned(),
@@ -727,20 +762,27 @@ fn play(
                 headers,
             } => {
                 option(c"network-timeout", "20")?;
-                option(
-                    c"stream-lavf-o",
-                    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
-                )?;
-                let mut fields = Vec::new();
+                if url.starts_with("https://") {
+                    option(
+                        c"stream-lavf-o",
+                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=https\\,tls\\,tcp\\,crypto",
+                    )?;
+                    option(
+                        c"demuxer-lavf-o",
+                        "protocol_whitelist=https\\,tls\\,tcp\\,crypto",
+                    )?;
+                } else {
+                    option(
+                        c"stream-lavf-o",
+                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
+                    )?;
+                }
                 for (name, value) in headers {
                     if name.eq_ignore_ascii_case("user-agent") {
                         option(c"user-agent", &value)?;
                     } else {
-                        fields.push(format!("{name}: {}", value.replace(',', r"\,")));
+                        option(c"http-header-fields-append", &format!("{name}: {value}"))?;
                     }
-                }
-                if !fields.is_empty() {
-                    option(c"http-header-fields", &fields.join(","))?;
                 }
                 (url, audio)
             }
@@ -748,15 +790,13 @@ fn play(
         };
         target = CString::new(video).map_err(|_| INIT)?;
         if let Some(audio) = audio {
-            // audio-files is a platform-delimited path list, even for URLs.
-            let audio = if cfg!(windows) {
-                audio.replace(';', r"\;")
-            } else {
-                audio.replace(':', r"\:")
-            };
-            option(c"audio-files", &audio)?;
+            option(c"audio-files-append", &audio)?;
             split_audio = true;
         }
+    } else {
+        // Private Jellyfin streams (finseerr://video) must never follow external
+        // playlist or container references out of the redirect-disabled Rust client.
+        option(c"access-references", "no")?;
     }
     let mut params = [
         Param(1, c"sw".as_ptr().cast_mut().cast()),
@@ -791,6 +831,20 @@ fn play(
     };
     thread::scope(|scope| {
         let thread = scope.spawn(|| renderer.run(surface, state));
+        struct StopGuard<'a> {
+            surface: &'a Surface,
+            thread: thread::Thread,
+        }
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                self.surface.stop.store(true, Ordering::Release);
+                self.thread.unpark();
+            }
+        }
+        let guard = StopGuard {
+            surface,
+            thread: thread.thread().clone(),
+        };
         let result = control(
             &core,
             commands,
@@ -804,8 +858,7 @@ fn play(
             surface,
             &thread,
         );
-        surface.stop.store(true, Ordering::Release);
-        thread.thread().unpark();
+        drop(guard);
         thread.join().map_err(|_| "The video renderer stopped.")??;
         result
     })
@@ -1112,6 +1165,8 @@ impl Source {
             // The blocking client applies this separately to each blocked read.
             .timeout(Duration::from_secs(20))
             .redirect(redirect::Policy::none())
+            .no_gzip()
+            .no_deflate()
             .build()
             .map_err(|_| "Cannot start the video connection.")?;
         Ok(Self {
@@ -1140,6 +1195,13 @@ impl Source {
             .header(header::RANGE, format!("bytes={offset}-"))
             .send()
             .ok()?;
+        if let Some(encoding) = response.headers().get(header::CONTENT_ENCODING)
+            && !encoding
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+        {
+            return None;
+        }
         match response.status().as_u16() {
             200 if offset == 0 => {
                 let length = response.content_length();
@@ -1225,12 +1287,15 @@ unsafe extern "C" fn read_stream(data: Ptr, buffer: *mut u8, size: u64) -> i64 {
     let Ok(mut cursor) = stream.cursor.lock() else {
         return -1;
     };
-    if size == 0 || stream.length == Some(cursor.position) {
+    if size == 0 || stream.length.is_some_and(|total| cursor.position >= total) {
         return 0;
     }
     // mpv supplies writable, potentially uninitialized storage. Read::read
     // requires an initialized slice, even for short reads.
-    let len = size.min(128 * 1024) as usize;
+    let remaining = stream
+        .length
+        .map_or(size, |total| total.saturating_sub(cursor.position));
+    let len = size.min(remaining).min(128 * 1024) as usize;
     let bytes = unsafe {
         ptr::write_bytes(buffer, 0, len);
         std::slice::from_raw_parts_mut(buffer, len)

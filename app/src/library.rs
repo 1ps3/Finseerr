@@ -1,7 +1,9 @@
 use super::*;
 use crate::artwork::Artwork as Poster;
+#[cfg(test)]
+use feed::BatchOutcome;
 use feed::{
-    BatchOutcome, FeedState, LibraryKind, MAX_CONSECUTIVE_EMPTY_BATCHES, MovieCopy, title_key,
+    FeedState, LibraryKind, MAX_CONSECUTIVE_EMPTY_BATCHES, MovieCopy, PageOutcome, title_key,
 };
 use gpui::{Pixels, Point, ScrollHandle, canvas};
 use hik_gpui::foundation::{
@@ -569,9 +571,42 @@ impl Library {
         true
     }
 
-    pub(crate) fn remove_account(&mut self, account_id: &str) -> Option<Server> {
+    pub(crate) fn remove_account(
+        &mut self,
+        account_id: &str,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> Option<(usize, Server)> {
         let pos = self.accounts.iter().position(|s| s.id == account_id)?;
-        Some(self.accounts.remove(pos))
+        let removed = self.accounts.remove(pos);
+        self.titles.clear();
+        self.continuing.clear();
+        self.series_names.clear();
+        self.account_filter = None;
+        self.selected = 0;
+        self.choice = None;
+        self.quality_prompt = None;
+        self.source_previous_selected = None;
+        self.lookup = Default::default();
+        self.feed.reset(self.accounts.len(), None, 0);
+        self.generation += 1;
+        self.batch_seq += 1;
+        self.speed_generation += 1;
+        self.loading_more_epoch = None;
+        self.more_interrupted = false;
+        self.poster_workers = 0;
+        self.poster_queue.clear();
+        self.poster_in_flight.clear();
+        self.rail_backdrop_workers = 0;
+        self.rail_backdrop_queue.clear();
+        self.rail_backdrop_in_flight.clear();
+        self.card_focus.clear();
+        self.continue_focus.clear();
+        let evicted = self.posters.clear();
+        drop_posters(evicted, Some(w), cx);
+        let evicted_rail = self.rail_backdrops.clear();
+        drop_posters(evicted_rail, Some(w), cx);
+        Some((pos, removed))
     }
 
     fn active(&self) -> Option<&Title> {
@@ -1038,9 +1073,9 @@ impl Session {
                             let query = query.as_str();
                             Some(scope.spawn(move || {
                                 let titles_res =
-                                    server.library_titles(start_offset, query, kind_str);
+                                    server.library_titles_page(start_offset, query, kind_str);
                                 match titles_res {
-                                    Ok(list) => {
+                                    Ok((list, raw_len)) => {
                                         let in_progress = if fetch_resumes {
                                             server
                                                 .resume_movies()
@@ -1060,15 +1095,15 @@ impl Session {
                                             Vec::new()
                                         };
                                         (
-                                            BatchOutcome {
+                                            PageOutcome {
                                                 server: i,
-                                                result: Ok(list),
+                                                result: Ok((list, raw_len)),
                                             },
                                             in_progress,
                                         )
                                     }
                                     Err(err) => (
-                                        BatchOutcome {
+                                        PageOutcome {
                                             server: i,
                                             result: Err(format!("{} · {err}", server.name)),
                                         },
@@ -1094,7 +1129,7 @@ impl Session {
                 }
                 view.library.initial_pending = false;
                 view.library.batch_seq += 1;
-                let summary = view.library.feed.apply_batch(
+                let summary = view.library.feed.apply_batch_pages(
                     outcomes,
                     &mut view.library.titles,
                     |copies| Title { copies },
@@ -1174,6 +1209,15 @@ impl Session {
             }
             return;
         }
+        if self.library.kind == LibraryKind::Watchlist
+            && self.library.feed.watchlist != self.watchlist
+        {
+            self.library.feed.watchlist = self.watchlist.clone();
+            if !self.busy && !self.library.is_empty() {
+                self.load(0, w, cx);
+                return;
+            }
+        }
         if self.library.lookup.interrupted(self.epoch) {
             let text = self.library.search.read(cx).text().to_owned();
             self.search_library(&text, true, w, cx);
@@ -1242,7 +1286,7 @@ impl Session {
                     view.library.loading_more_epoch = None;
                     view.library.batch_seq += 1;
                     let was_empty = view.library.feed.grid.is_empty();
-                    let summary = view.library.feed.apply_batch(
+                    let summary = view.library.feed.apply_batch_pages(
                         outcomes,
                         &mut view.library.titles,
                         |copies| Title { copies },
@@ -2987,9 +3031,13 @@ impl Session {
                                     stream,
                                     ..
                                 }) = v.library.quality_prompt.take()
-                                    && let Some(info) = v.library.source(copy, version)
+                                    && let Some((server, mut movie, source)) =
+                                        v.library.source(copy, version)
                                 {
-                                    v.begin_playback(*stream, info, cinema, w, cx);
+                                    if v.library.restart_from_beginning {
+                                        movie.resume = 0.;
+                                    }
+                                    v.begin_playback(*stream, (server, movie, source), cinema, w, cx);
                                 }
                             })),
                         );

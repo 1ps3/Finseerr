@@ -275,6 +275,7 @@ impl Session {
                     | PageId::Discovery
                     | PageId::Requests
                     | PageId::Details
+                    | PageId::Series
                     | PageId::Tickets
             )
     }

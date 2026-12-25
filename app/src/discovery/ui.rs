@@ -499,15 +499,15 @@ impl Session {
                 t,
             ));
         }
-        if let Some(note) = &row.note {
-            return div()
-                .w_full()
-                .px(px(inset))
-                .text_color(t.text_secondary)
-                .text_size(px(13.))
-                .child(note.clone());
-        }
         if count == 0 {
+            if let Some(note) = &row.note {
+                return div()
+                    .w_full()
+                    .px(px(inset))
+                    .text_color(t.text_secondary)
+                    .text_size(px(13.))
+                    .child(note.clone());
+            }
             return div()
                 .w_full()
                 .px(px(inset))
@@ -575,6 +575,22 @@ impl Session {
                         )),
                 );
             }
+        }
+        if let Some(note) = &row.note {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(inset))
+                        .text_color(t.text_secondary)
+                        .text_size(px(13.))
+                        .child(note.clone()),
+                )
+                .child(track);
         }
         track
     }

@@ -59,6 +59,7 @@ pub struct Discovery {
     requested: HashSet<Art>,
     pending: VecDeque<Art>,
     workers: usize,
+    art_generation: u64,
 }
 impl Discovery {
     pub fn new(
@@ -186,8 +187,13 @@ impl Discovery {
             if v.page == PageId::Discovery
                 && let Ok(idx) = e.0.value.parse::<usize>()
                 && idx < v.catalog.connections.len()
+                && idx != v.catalog.active
             {
                 v.catalog.active = idx;
+                v.details.forget_catalog_history(cx);
+                v.requests.invalidate(cx);
+                v.refresh_alerts(cx);
+                v.sync_seerr_accounts(w, cx);
                 v.fetch_discovery(1, false, w, cx);
             }
         })
@@ -254,6 +260,7 @@ impl Discovery {
             requested: HashSet::new(),
             pending: VecDeque::new(),
             workers: 0,
+            art_generation: 0,
         }
     }
     pub(super) fn dismiss_filters(&mut self) {
@@ -310,6 +317,7 @@ impl Discovery {
         self.pending.clear();
         self.requested.clear();
         self.workers = 0;
+        self.art_generation = self.art_generation.wrapping_add(1);
     }
     fn entry(&self, (row, i): Position) -> Option<&Entry> {
         self.rows.get(row)?.entries.get(i)
@@ -800,6 +808,7 @@ impl Session {
             }
         }
         let epoch = self.epoch;
+        let art_gen = self.discovery.art_generation;
         let servers = Arc::new(self.library.servers());
         let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
             return;
@@ -814,12 +823,12 @@ impl Session {
                 loop {
                     let Some(art) = this
                         .update(cx, |v, _| {
-                            if v.epoch != epoch {
+                            if v.epoch != epoch || v.discovery.art_generation != art_gen {
                                 return None;
                             }
                             let art = v.discovery.pending.pop_front();
                             if art.is_none() {
-                                v.discovery.workers -= 1;
+                                v.discovery.workers = v.discovery.workers.saturating_sub(1);
                             }
                             art
                         })
@@ -837,7 +846,7 @@ impl Session {
                         .await
                     {
                         let _ = this.update(cx, |v, cx| {
-                            if v.epoch == epoch {
+                            if v.epoch == epoch && v.discovery.art_generation == art_gen {
                                 v.discovery.images.insert(art, image);
                                 cx.notify();
                             }

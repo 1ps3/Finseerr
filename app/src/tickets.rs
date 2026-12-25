@@ -308,7 +308,7 @@ pub(crate) struct RipPreview {
 }
 
 impl Screening {
-    fn advance(&mut self, at: Instant, position: f64, duration: f64, paused: bool) -> bool {
+    fn advance(&mut self, at: Instant, position: f64, duration: f64, paused: bool, speed: f64) -> bool {
         if self.progress.awarded {
             return false;
         }
@@ -323,16 +323,27 @@ impl Screening {
             return false;
         }
         let end = (position * 1000.).round() as u64;
-        let Some((last, start)) = self.previous.replace((at, end)) else {
+        let Some((last, start)) = self.previous else {
+            self.previous = Some((at, end));
             return false;
         };
+        if end == start {
+            if at < last || at.saturating_duration_since(last) > Duration::from_secs(3) {
+                self.previous = Some((at, end));
+            }
+            return false;
+        }
+        self.previous = Some((at, end));
         let elapsed = at.saturating_duration_since(last);
+        let rate = if speed.is_finite() {
+            speed.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let max_delta = ((elapsed.as_millis() as f64) * rate).ceil() as u64 + 250;
         // A seek, a sleeping machine or a discontinuity in decoding starts a
-        // new span. Allow for mpv delivering timestamps in bursts.
-        if end <= start
-            || elapsed > Duration::from_secs(3)
-            || end - start > elapsed.as_millis() as u64 + 250
-        {
+        // new span. Allow for mpv delivering timestamps in bursts and playback speed.
+        if end < start || elapsed > Duration::from_secs(3) || end - start > max_delta {
             return false;
         }
         self.dirty = true;
@@ -365,6 +376,7 @@ pub(super) struct PlateKey {
     pub(super) serial: usize,
     pub(super) torn: bool,
     pub(super) stamps_mask: u8,
+    pub(super) has_file: bool,
 }
 
 #[derive(Default)]
@@ -687,14 +699,27 @@ impl Book {
             s.art_revision = s.art_revision.wrapping_add(1);
         }
     }
-    pub(crate) fn sample(&mut self, position: f64, duration: f64, paused: bool) -> bool {
-        self.sample_at(Instant::now(), position, duration, paused)
+    pub(crate) fn sample(
+        &mut self,
+        position: f64,
+        duration: f64,
+        paused: bool,
+        speed: f64,
+    ) -> bool {
+        self.sample_at(Instant::now(), position, duration, paused, speed)
     }
-    fn sample_at(&mut self, now: Instant, position: f64, duration: f64, paused: bool) -> bool {
+    fn sample_at(
+        &mut self,
+        now: Instant,
+        position: f64,
+        duration: f64,
+        paused: bool,
+        speed: f64,
+    ) -> bool {
         let Some(s) = self.active.as_mut() else {
             return false;
         };
-        let awarded = s.advance(now, position, duration, paused);
+        let awarded = s.advance(now, position, duration, paused, speed);
         let mut artwork = None;
         if awarded {
             let (date, time) = local_stamp();

@@ -45,16 +45,16 @@ pub(super) fn fetch_batch(
     requests: Vec<(usize, usize)>,
     query: &str,
     kind: &str,
-) -> Vec<BatchOutcome> {
+) -> Vec<PageOutcome> {
     if requests.len() <= 1 {
         return requests
             .into_iter()
             .filter_map(|(i, offset)| {
                 let server = servers.get(i)?;
                 let result = server
-                    .library_titles(offset, query, kind)
+                    .library_titles_page(offset, query, kind)
                     .map_err(|err| format!("{} · {err}", server.name));
-                Some(BatchOutcome { server: i, result })
+                Some(PageOutcome { server: i, result })
             })
             .collect();
     }
@@ -65,9 +65,9 @@ pub(super) fn fetch_batch(
                 let server = servers.get(i)?;
                 Some(scope.spawn(move || {
                     let result = server
-                        .library_titles(offset, query, kind)
+                        .library_titles_page(offset, query, kind)
                         .map_err(|err| format!("{} · {err}", server.name));
-                    BatchOutcome { server: i, result }
+                    PageOutcome { server: i, result }
                 }))
             })
             .collect();
@@ -76,9 +76,9 @@ pub(super) fn fetch_batch(
 }
 
 impl Results {
-    fn append(&mut self, batch: Vec<BatchOutcome>) -> Vec<String> {
+    fn append(&mut self, batch: Vec<PageOutcome>) -> Vec<String> {
         self.feed
-            .apply_batch(
+            .apply_batch_pages(
                 batch,
                 &mut self.titles,
                 |copies| Title { copies },
@@ -126,7 +126,11 @@ impl Library {
             |copies| Title { copies },
             |title| &mut title.copies,
         );
-        let evicted = self.posters.reindex(|i| page.poster_index(&self.titles[i]));
+        let mut evicted = self.posters.reindex(|i| page.poster_index(&self.titles[i]));
+        evicted.extend(
+            self.rail_backdrops
+                .reindex(|i| page.poster_index(&self.titles[i])),
+        );
         if self.query.is_empty() && !query.is_empty() {
             self.lookup.original = Some(Results {
                 feed: std::mem::take(&mut self.feed),
@@ -148,6 +152,9 @@ impl Library {
         self.poster_workers = 0;
         self.poster_queue.clear();
         self.poster_in_flight.clear();
+        self.rail_backdrop_workers = 0;
+        self.rail_backdrop_queue.clear();
+        self.rail_backdrop_in_flight.clear();
         self.card_focus.clear();
         self.continue_focus.clear();
         self.last_probe.set(None);
@@ -192,6 +199,7 @@ impl Session {
         page.feed.reset(servers.len(), library.account_filter, 0);
         page.feed.filters = library.feed.filters.clone();
         page.feed.kind = kind;
+        page.feed.watchlist = self.watchlist.clone();
         let epoch = self.epoch;
         let executor = cx.background_executor().clone();
         let task = cx.spawn_in(w, async move |this, cx| {
@@ -317,10 +325,11 @@ mod tests {
         .unwrap()
     }
 
-    fn batch(movies: Vec<Movie>) -> Vec<BatchOutcome> {
-        vec![BatchOutcome {
+    fn batch(movies: Vec<Movie>) -> Vec<PageOutcome> {
+        let raw_len = movies.len();
+        vec![PageOutcome {
             server: 0,
-            result: Ok(movies),
+            result: Ok((movies, raw_len)),
         }]
     }
 

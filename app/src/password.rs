@@ -63,14 +63,35 @@ impl PasswordField {
         &self.buffer.content
     }
     pub fn set_text(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.wipe_buffer();
         self.buffer = TextBuffer::new(value);
         self.revealed = false;
         self.geometry = Geometry::default();
         cx.notify();
     }
+    fn wipe_buffer(&mut self) {
+        // SAFETY: zero bytes are valid UTF-8 and we immediately clear the string.
+        unsafe {
+            crate::connect::vault::zeroize_bytes(self.buffer.content.as_bytes_mut());
+        }
+        self.buffer.content.clear();
+    }
+    fn clear_history(&mut self) {
+        let selection = self.buffer.selected_range.clone();
+        let reversed = self.buffer.selection_reversed;
+        let marked = self.buffer.marked_range.clone();
+        let content = std::mem::take(&mut self.buffer.content);
+        let mut fresh = TextBuffer::new(content);
+        fresh.selected_range = selection;
+        fresh.selection_reversed = reversed;
+        fresh.marked_range = marked;
+        self.buffer = fresh;
+    }
     fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.text().is_empty() && self.buffer.marked_range.is_none() {
             self.set_text("", cx);
+        } else {
+            self.clear_history();
         }
         w.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -165,6 +186,12 @@ impl PasswordField {
             w,
             cx,
         );
+    }
+}
+
+impl Drop for PasswordField {
+    fn drop(&mut self) {
+        self.wipe_buffer();
     }
 }
 
@@ -366,8 +393,8 @@ impl Render for PasswordField {
             .on_action(edit!(End, |b: &mut TextBuffer| b.move_to(b.content.len())))
             .on_action(edit!(SelectHome, |b: &mut TextBuffer| b.select_to(0)))
             .on_action(edit!(SelectEnd, |b: &mut TextBuffer| b.select_to(b.content.len())))
-            .on_action(edit!(Undo, TextBuffer::undo))
-            .on_action(edit!(Redo, TextBuffer::redo))
+            .on_action(|_: &keys::Undo, _, cx| cx.stop_propagation())
+            .on_action(|_: &keys::Redo, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Copy, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Cut, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|s, _: &keys::Paste, w, cx| {
@@ -462,6 +489,11 @@ mod tests {
             "cmd-a cmd-v"
         } else {
             "ctrl-a ctrl-v"
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z cmd-shift-z"
+        } else {
+            "ctrl-z ctrl-y"
         });
         cx.update(|_, app| {
             field.update(app, |f, cx| {

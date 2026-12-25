@@ -525,15 +525,13 @@ fn build_label(
         }
         parts.push(title.to_owned());
     } else if !display_title.is_empty() {
-        for segment in display_title.split(" - ") {
+        let mut seen = std::collections::HashSet::new();
+        for segment in display_title.split(" - ").take(64) {
             let segment = segment.trim();
             if segment.is_empty() || is_display_noise(segment) {
                 continue;
             }
-            if !parts
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(segment))
-            {
+            if seen.insert(segment.to_ascii_lowercase()) {
                 parts.push(segment.to_owned());
             }
         }

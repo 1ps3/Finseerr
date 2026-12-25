@@ -113,6 +113,7 @@ pub struct Catalog {
     pending: Option<Request>,
     from_series: bool,
     dialog: std::rc::Weak<ReviewDialog>,
+    dialog_instance: Option<u64>,
     seasons: Option<SeasonPicker>,
     profiles: ProfileControls,
     sent: HashMap<(usize, bool, u64), Vec<u32>>,
@@ -184,6 +185,7 @@ impl Catalog {
             pending: None,
             from_series: false,
             dialog: Default::default(),
+            dialog_instance: None,
             seasons: None,
             profiles: ProfileControls::new(shell, cx),
             sent: HashMap::new(),
@@ -257,6 +259,9 @@ impl Catalog {
         self.password.update(cx, |s, cx| s.set_text("", cx));
         self.jellyfin.erase_password(cx);
     }
+    pub(crate) fn is_busy(&self) -> bool {
+        self.saving || self.restoring
+    }
     pub fn current(&self) -> Option<&Connection> {
         self.connections.get(self.active)
     }
@@ -290,6 +295,7 @@ impl Catalog {
         self.pending = None;
         self.from_series = false;
         self.dialog = Default::default();
+        self.dialog_instance = None;
         self.seasons = None;
         self.profiles.reset();
     }
@@ -319,10 +325,12 @@ impl Session {
         }
         let selected = selected.to_string();
         self.catalog.destination.update(cx, |s, cx| {
+            s.set_disabled(false, w, cx);
             s.replace_items(items, w, cx)
                 .expect("Unique request accounts");
             s.set_by_value(&selected, cx);
         });
+        self.catalog.profiles.set_busy(false, w, cx);
         self.catalog.pending = Some(r);
         self.catalog.from_series = self.page == PageId::Series;
         if self.catalog.from_series {
@@ -353,6 +361,7 @@ impl Session {
             self.catalog.clear_review();
             return;
         }
+        self.catalog.dialog_instance = self.shell.overlays().instance(cx);
         // The parent stays mounted. Invalidate stale work without resetting its scroll.
         self.epoch += 1;
         self.page = PageId::Request;
@@ -375,11 +384,18 @@ impl Session {
     }
 
     pub(crate) fn finish_request_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.catalog.dialog_instance.take() {
+            self.shell.overlays().dismiss_instance(id, w, cx);
+        }
         if self.catalog.dialog.strong_count() > 0
             && self.shell.overlays().is_open(cx.entity_id(), cx)
         {
             self.shell.overlays().dismiss(w, cx);
         }
+        self.catalog.destination.update(cx, |s, cx| {
+            s.set_disabled(false, w, cx);
+        });
+        self.catalog.profiles.set_busy(false, w, cx);
         let series = self.catalog.from_series;
         self.catalog.clear_review();
         if series && self.tv.is_open() {
@@ -477,11 +493,12 @@ impl Session {
         } else {
             t.bg_card
         };
-        let r = self
-            .catalog
-            .pending
-            .as_ref()
-            .expect("A request has a title");
+        let Some(r) = self.catalog.pending.as_ref() else {
+            return Panel::new(
+                div().id("review-request-empty").track_focus(&dialog.cancel),
+                FocusTrap::new([dialog.cancel.clone()]),
+            );
+        };
         let sending = self.busy && !self.catalog.needs_seasons();
         let selected = self
             .catalog
@@ -596,7 +613,11 @@ impl Session {
                 // A submitted POST cannot be cancelled by dismissing its dialog.
                 el.track_focus(&dialog.sending)
                     .capture_key_down(|e, _, cx| {
-                        if e.keystroke.key == "escape" {
+                        let is_cancel = e.keystroke.key == "escape"
+                            || (cfg!(target_os = "macos")
+                                && e.keystroke.key == "."
+                                && e.keystroke.modifiers == gpui::Modifiers::command());
+                        if is_cancel {
                             cx.stop_propagation();
                         }
                     })

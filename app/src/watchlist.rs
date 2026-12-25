@@ -4,8 +4,11 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+
+const MAX_WATCHLIST_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WatchlistEntry {
@@ -67,7 +70,7 @@ struct Store {
     entries: Vec<WatchlistEntry>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Watchlist {
     path: Option<PathBuf>,
     entries: Vec<WatchlistEntry>,
@@ -90,14 +93,25 @@ impl Watchlist {
     }
 
     pub(crate) fn open(dir: Option<PathBuf>) -> Self {
-        let path = dir.map(|d| d.join("watchlist-v1.json"));
-        let entries = path
-            .as_deref()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
-            .map(|store| store.entries)
-            .unwrap_or_default();
-        Self { path, entries }
+        let Some(dir) = dir else {
+            return Self::default();
+        };
+        let path = dir.join("watchlist-v1.json");
+        match read_store(&path) {
+            Ok(Some(store)) => Self {
+                path: Some(path),
+                entries: store.entries,
+            },
+            Ok(None) => Self {
+                path: Some(path),
+                entries: Vec::new(),
+            },
+            // Preserve unreadable/corrupt watchlists on disk instead of overwriting them on toggle.
+            Err(_) => Self {
+                path: None,
+                entries: Vec::new(),
+            },
+        }
     }
 
     pub(crate) fn key_for_tmdb(tmdb: u64, tv: bool) -> String {
@@ -165,16 +179,47 @@ impl Watchlist {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn read_store(path: &Path) -> io::Result<Option<Store>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_WATCHLIST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid watchlist file",
+        ));
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_WATCHLIST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WATCHLIST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Watchlist file exceeds maximum size",
+        ));
     }
-    fs::rename(&tmp, path)
+    let store: Store = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Corrupt watchlist JSON"))?;
+    Ok(Some(store))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing watchlist directory"))?;
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,5 +263,16 @@ mod tests {
         assert!(!wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into())));
         assert!(!wl.contains_movie(&movie));
         assert_eq!(wl.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_watchlist_is_not_overwritten_on_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watchlist-v1.json");
+        fs::write(&file, "{not-valid-json").unwrap();
+        let mut wl = Watchlist::open(Some(dir.path().to_owned()));
+        assert_eq!(wl.len(), 0);
+        assert!(wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into())));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{not-valid-json");
     }
 }

@@ -114,6 +114,7 @@ impl RenderOnce for TicketPlate {
             serial: self.serial,
             torn: self.torn,
             stamps_mask: stamps_bitmask(&self.stamps),
+            has_file: self.path.is_some(),
         };
         let cached = self.cache.borrow().images.get(&key).cloned();
         if cached.is_none() {

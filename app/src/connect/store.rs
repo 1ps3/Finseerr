@@ -191,11 +191,17 @@ fn profile_dir() -> Option<PathBuf> {
 
 fn read_metadata(dir: &Path) -> io::Result<Metadata> {
     let path = dir.join(FILE_NAME);
-    let meta = match fs::metadata(&path) {
+    let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Metadata::default()),
         Err(err) => return Err(err),
     };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid saved Jellyfin metadata file",
+        ));
+    }
     if meta.len() > MAX_METADATA_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -210,19 +216,45 @@ fn read_metadata(dir: &Path) -> io::Result<Metadata> {
 
 fn save_metadata(dir: &Path, metadata: &Metadata) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!("{FILE_NAME}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid FinSeerr profile directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let dest = dir.join(FILE_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to overwrite symlinked Jellyfin metadata file",
+        ));
+    }
+    let temp = dir.join(format!(
+        ".{FILE_NAME}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     let write_result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&temp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&temp)?;
         serde_json::to_writer_pretty(&mut file, metadata)
             .map_err(|_| io::Error::other("Could not serialize saved Jellyfin metadata"))?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, dir.join(FILE_NAME))
+        fs::rename(&temp, &dest)
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -254,6 +286,7 @@ pub(crate) struct AuthStore {
     vault: Arc<dyn Vault>,
     metadata: Metadata,
     load_error: Option<String>,
+    corrupt_on_disk: bool,
 }
 
 impl AuthStore {
@@ -265,10 +298,12 @@ impl AuthStore {
 
     pub(crate) fn open_at(dir: Option<PathBuf>, vault: Arc<dyn Vault>) -> Self {
         let mut load_error = None;
+        let mut corrupt_on_disk = false;
         let metadata = match dir.as_deref() {
             Some(path) => match read_metadata(path) {
                 Ok(data) => data,
                 Err(_) => {
+                    corrupt_on_disk = true;
                     load_error = Some(
                         "Couldn’t read saved Jellyfin server details. Sign in to reconnect.".into(),
                     );
@@ -282,6 +317,7 @@ impl AuthStore {
             vault,
             metadata,
             load_error,
+            corrupt_on_disk,
         }
     }
 
@@ -343,12 +379,26 @@ impl AuthStore {
             .any(|entry| entry.account_id() == server.id && entry.device_id == server.device_id())
     }
 
-    fn persist(&self, candidate: &Metadata) -> Result<(), String> {
+    fn persist(&mut self, candidate: &Metadata) -> Result<(), String> {
         let Some(dir) = self.dir.as_deref() else {
             return Ok(());
         };
+        if self.corrupt_on_disk {
+            let src = dir.join(FILE_NAME);
+            if let Ok(meta) = fs::symlink_metadata(&src)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let backup = dir.join(format!("{FILE_NAME}.corrupt"));
+                if fs::symlink_metadata(&backup).is_err() {
+                    let _ = fs::copy(&src, &backup);
+                }
+            }
+        }
         save_metadata(dir, candidate)
-            .map_err(|_| "Couldn’t save your Jellyfin server list to this profile.".into())
+            .map_err(|_| "Couldn’t save your Jellyfin server list to this profile.".to_owned())?;
+        self.corrupt_on_disk = false;
+        Ok(())
     }
 
     pub(crate) fn nickname_for(&self, account_id: &str) -> Option<&str> {
@@ -574,8 +624,8 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                     let Ok(key) = account.vault_key() else {
                         return Outcome::Revoked(account_id, label);
                     };
-                    let token = match vault.load_token(&key) {
-                        Ok(Some(token)) => token,
+                    let raw_secret = match vault.load_token(&key) {
+                        Ok(Some(secret)) => secret,
                         Ok(None) => return Outcome::Revoked(account_id, label),
                         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                             return Outcome::Revoked(account_id, label);
@@ -590,6 +640,19 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                             );
                         }
                     };
+                    let (bound_address, token) = match vault::decode_jellyfin_secret(&raw_secret) {
+                        Ok(parsed) => parsed,
+                        Err(_) => return Outcome::Revoked(account_id, label),
+                    };
+                    if let Some(bound) = bound_address
+                        && bound != account.address
+                    {
+                        return Outcome::Unavailable(
+                            label,
+                            "Saved Jellyfin server address does not match your credential store."
+                                .into(),
+                        );
+                    }
                     match Server::restore(
                         &account.address,
                         &account.server_id,

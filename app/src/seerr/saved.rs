@@ -3,7 +3,27 @@
 use super::{Seerr, SignIn};
 use crate::connect::vault::{Vault, VaultKey};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, sync::Mutex};
+
+static VAULT_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_safe_auto_restore(address: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(address) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host_str() {
+            Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+            Some(host) => host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            None => false,
+        },
+        _ => false,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +74,7 @@ pub(crate) fn update_with_nickname(
     client: &Seerr,
     save: Option<(&str, &str)>,
 ) -> io::Result<()> {
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = load(vault)?;
     let before = records.len();
     let existing_nick = records
@@ -96,6 +117,7 @@ pub(crate) fn update_with_nickname(
 }
 
 pub(crate) fn set_nickname(vault: &dyn Vault, client: &Seerr, nickname: &str) -> io::Result<()> {
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = load(vault)?;
     let clean: String = nickname
         .trim()
@@ -125,6 +147,7 @@ pub(crate) fn forget_unavailable(
     vault: &dyn Vault,
     unavailable: &[(String, u64)],
 ) -> io::Result<()> {
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = load(vault)?;
     records.retain(|record| {
         !unavailable
@@ -143,15 +166,24 @@ pub(crate) struct Restored {
 
 pub(crate) fn restore(vault: &dyn Vault) -> Restored {
     let mut result = Restored::default();
-    let Ok(records) = load(vault) else {
-        result.vault_error = true;
-        return result;
+    let records = {
+        let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match load(vault) {
+            Ok(records) => records,
+            Err(_) => {
+                result.vault_error = true;
+                return result;
+            }
+        }
     };
     let outcomes: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = records
             .into_iter()
             .map(|record| {
                 scope.spawn(move || {
+                    if !is_safe_auto_restore(&record.address) {
+                        return Err((record.address, record.user_id));
+                    }
                     let auth = SignIn::Resume {
                         sid: &record.sid,
                         user_id: record.user_id,
@@ -252,5 +284,31 @@ mod tests {
         assert!(validate(&bad).is_err());
         forget_unavailable(&vault, &[(url, 2)]).unwrap();
         assert_eq!(vault.len(), 0);
+    }
+
+    #[test]
+    fn non_loopback_http_is_not_auto_restored() {
+        assert!(is_safe_auto_restore("https://seerr.example.com"));
+        assert!(is_safe_auto_restore("http://127.0.0.1:5055"));
+        assert!(is_safe_auto_restore("http://localhost:5055"));
+        assert!(is_safe_auto_restore("http://[::1]:5055"));
+        assert!(!is_safe_auto_restore("http://192.168.1.50:5055"));
+        assert!(!is_safe_auto_restore("http://seerr.lan:5055"));
+
+        let vault = MemoryVault::new();
+        vault
+            .save_token(
+                &VaultKey::Seerr,
+                "Seerr",
+                r#"[{"address":"http://192.168.1.50:5055","user_id":7,"username":"u","sid":"abc"}]"#,
+            )
+            .unwrap();
+        let batch = restore(&vault);
+        assert!(batch.accounts.is_empty());
+        assert!(!batch.vault_error);
+        assert_eq!(
+            batch.unavailable,
+            vec![("http://192.168.1.50:5055".to_owned(), 7)]
+        );
     }
 }

@@ -1013,7 +1013,18 @@ pub(super) fn compose_torn(raw: &RgbaImage, serial: usize, cinema: bool) -> Rgba
 
 fn load_raw(path: Option<&Path>, serial: usize, cinema: bool) -> RgbaImage {
     let mut pixels = path
-        .and_then(|p| image::open(p).ok())
+        .filter(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file() && m.len() <= 8 * 1024 * 1024)
+        })
+        .and_then(|p| {
+            let mut reader = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(1440);
+            limits.max_image_height = Some(480);
+            limits.max_alloc = Some(8 * 1024 * 1024);
+            reader.limits(limits);
+            reader.decode().ok()
+        })
         .filter(|i| i.width() == 1440 && i.height() == 480)
         .map(|i| i.into_rgba8())
         .unwrap_or_else(|| render(serial, cinema, None));
@@ -1185,11 +1196,13 @@ pub(super) fn save(
     cinema: bool,
     art: Option<&artwork::Artwork>,
 ) -> io::Result<()> {
-    let temp = dir.join("plate.tmp");
+    let temp = tempfile::NamedTempFile::new_in(dir)?;
     render(serial, cinema, art)
-        .save_with_format(&temp, image::ImageFormat::Png)
+        .save_with_format(temp.path(), image::ImageFormat::Png)
         .map_err(io::Error::other)?;
-    fs::rename(temp, path(dir, serial))
+    temp.as_file().sync_all()?;
+    temp.persist(path(dir, serial)).map_err(|err| err.error)?;
+    Ok(())
 }
 
 #[test]

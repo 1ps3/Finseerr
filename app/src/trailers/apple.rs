@@ -139,12 +139,18 @@ fn canonical_redirect(from: &Url, to: &Url) -> bool {
 }
 
 fn valid_hls_url(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
     let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
     (url.scheme() == "https"
-        && url.host_str()?.ends_with(".apple.com")
+        && host.ends_with(".apple.com")
+        && host.len() > ".apple.com".len()
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
+        && url.fragment().is_none()
         && url.path().ends_with(".m3u8"))
     .then(|| url.into())
 }
@@ -230,7 +236,14 @@ pub(super) fn resolve(
     film: &Film,
     diagnostics: &Diagnostics,
 ) -> Option<Trailer> {
-    let region = screen.region.to_ascii_lowercase();
+    let region = match screen.region.to_ascii_lowercase().as_str() {
+        "au" => "au",
+        "nz" => "nz",
+        "us" => "us",
+        "gb" => "gb",
+        "ca" => "ca",
+        _ => "us",
+    };
     let client = Client::builder()
         .user_agent(concat!(
             "FinSeerr/",
@@ -254,7 +267,7 @@ pub(super) fn resolve(
         .ok()?;
     let mut url = Url::parse(&format!("https://tv.apple.com/{region}/search")).ok()?;
     url.query_pairs_mut().append_pair("term", &film.title);
-    let search = page(&client, url, diagnostics).and_then(|data| movie(&data, film, &region));
+    let search = page(&client, url, diagnostics).and_then(|data| movie(&data, film, region));
     let mut mapped_cache: Option<Option<String>> = None;
     let mut get_mapped = || -> Option<String> {
         mapped_cache
@@ -440,4 +453,8 @@ fn regional_year_skew_and_hero_preview_fallback_are_supported() {
         )
         .is_none()
     );
+    assert!(valid_hls_url(hls).is_some());
+    assert!(valid_hls_url("https://play-edge.itunes.apple.com/p.m3u8#frag").is_none());
+    assert!(valid_hls_url("https://.apple.com/p.m3u8").is_none());
+    assert!(valid_hls_url("https://play-edge.itunes.apple.com/p.m3u8\nX").is_none());
 }

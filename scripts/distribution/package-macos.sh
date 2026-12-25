@@ -37,6 +37,7 @@ YTDLP_LICENSE=""
 DENO=""
 DENO_LICENSE=""
 HELPER_ENTITLEMENTS=""
+DENO_ENTITLEMENTS=""
 SIGN_IDENTITY=""
 AD_HOC=0
 NO_TIMESTAMP=0
@@ -80,6 +81,7 @@ Runtime helpers (offline local paths; no downloads):
   --deno <path>                Optional deno binary (staged at Contents/MacOS/deno; see README limitation)
   --deno-license <path>        Optional deno license notice
   --helper-entitlements <path> Optional entitlements plist applied ONLY to optional helper binaries
+  --deno-entitlements <path>   Optional narrower entitlements plist applied ONLY to bundled deno
 
 Output options:
   --output-dir <path>          Destination directory (default: target/distribution/macos/<version>-<arch>[-adhoc])
@@ -116,6 +118,7 @@ while [[ $# -gt 0 ]]; do
         --deno) DENO="${2:?missing value for --deno}"; shift 2 ;;
         --deno-license) DENO_LICENSE="${2:?missing value for --deno-license}"; shift 2 ;;
         --helper-entitlements) HELPER_ENTITLEMENTS="${2:?missing value for --helper-entitlements}"; shift 2 ;;
+        --deno-entitlements) DENO_ENTITLEMENTS="${2:?missing value for --deno-entitlements}"; shift 2 ;;
         --sign-identity) SIGN_IDENTITY="${2:?missing value for --sign-identity}"; shift 2 ;;
         --ad-hoc) AD_HOC=1; shift ;;
         --no-timestamp) NO_TIMESTAMP=1; shift ;;
@@ -167,6 +170,10 @@ fi
 if [[ -n "$HELPER_ENTITLEMENTS" ]]; then
     [[ -f "$HELPER_ENTITLEMENTS" ]] || die "Helper entitlements file not found: $HELPER_ENTITLEMENTS"
     /usr/bin/plutil -lint "$HELPER_ENTITLEMENTS" >/dev/null
+fi
+if [[ -n "$DENO_ENTITLEMENTS" ]]; then
+    [[ -f "$DENO_ENTITLEMENTS" ]] || die "Deno entitlements file not found: $DENO_ENTITLEMENTS"
+    /usr/bin/plutil -lint "$DENO_ENTITLEMENTS" >/dev/null
 fi
 
 for tool in /usr/bin/python3 /usr/bin/plutil /usr/bin/codesign /usr/bin/lipo /usr/bin/otool /usr/bin/install_name_tool /usr/bin/ditto /usr/bin/shasum /usr/bin/xattr /usr/bin/file /usr/bin/hdiutil; do
@@ -238,7 +245,18 @@ build_slice() {
     # Metal embeds its absolute output directory independently of Rust's remapping.
     local cargo_target="$WORK_DIR/cargo"
     echo "Building $EXE_NAME ($triple) offline and locked..."
-    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" cargo build \
+    local encoded_flags
+    if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+        encoded_flags="${CARGO_ENCODED_RUSTFLAGS}"$'\x1f'"--remap-path-prefix=${HOME}=/build"
+    elif [[ -n "${RUSTFLAGS:-}" ]]; then
+        local -a raw_flags
+        read -r -a raw_flags <<< "$RUSTFLAGS"
+        local IFS=$'\x1f'
+        encoded_flags="${raw_flags[*]}"$'\x1f'"--remap-path-prefix=${HOME}=/build"
+    else
+        encoded_flags="--remap-path-prefix=${HOME}=/build"
+    fi
+    CARGO_ENCODED_RUSTFLAGS="$encoded_flags" cargo build \
         --manifest-path "$CARGO_MANIFEST" \
         --target-dir "$cargo_target" \
         --target "$triple" \
@@ -586,7 +604,11 @@ fi
 for helper in "${OPTIONAL_HELPERS[@]+"${OPTIONAL_HELPERS[@]}"}"; do
     helper_type="$(/usr/bin/file -b "$helper")"
     if [[ "$helper_type" == *"Mach-O"* ]]; then
-        sign_macho "$helper" "$HELPER_ENTITLEMENTS"
+        local_entitlements="$HELPER_ENTITLEMENTS"
+        if [[ "$(basename "$helper")" == "deno" && -n "$DENO_ENTITLEMENTS" ]]; then
+            local_entitlements="$DENO_ENTITLEMENTS"
+        fi
+        sign_macho "$helper" "$local_entitlements"
     else
         warn "Bundled helper '$helper' is not a Mach-O binary ($helper_type); signing without Hardened Runtime. Scripts in Contents/MacOS may require a standalone Mach-O build for Apple notarization."
         if [[ "$AD_HOC" -eq 1 ]]; then

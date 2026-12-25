@@ -130,6 +130,7 @@ pub(crate) struct MediaControls {
     timing: Entity<HikSlider>,
     pub(super) quality_tier: QualityTier,
     pub(super) switching_quality: bool,
+    pub(super) switch_generation: u64,
     layer: std::rc::Weak<()>,
     pub(super) dialog: Option<u64>,
 }
@@ -336,9 +337,39 @@ impl MediaControls {
                 QualityTier::Auto
             },
             switching_quality: false,
+            switch_generation: 0,
             layer: Default::default(),
             dialog: None,
         }
+    }
+
+    pub(crate) fn sync_default_quality(&mut self, original: bool, cx: &mut Context<Session>) {
+        let tier = if original {
+            QualityTier::Original
+        } else {
+            QualityTier::Auto
+        };
+        self.quality_tier = tier;
+        self.quality
+            .update(cx, |s, cx| s.set_by_value(tier.value(), cx));
+    }
+
+    pub(super) fn cancel_quality_switch(&mut self) {
+        self.switch_generation = self.switch_generation.wrapping_add(1);
+        self.switching_quality = false;
+    }
+
+    pub(super) fn current_speed(&self, cx: &App) -> f64 {
+        let percent = self.speed.read(cx).value();
+        if (25.0..=400.0).contains(&percent) {
+            percent / 100.0
+        } else {
+            1.0
+        }
+    }
+
+    pub(super) fn audio_delay_seconds(&self) -> f64 {
+        self.audio_delay_seconds
     }
     pub(super) fn over_buttons(&self, position: gpui::Point<gpui::Pixels>) -> bool {
         self.anchors
@@ -492,7 +523,11 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.media.switching_quality || self.watch.screening.pre_show() {
+        if self.media.switching_quality
+            || self.watch.screening.pre_show()
+            || self.watch.retry.is_active()
+            || self.watch.episodes.counting_down()
+        {
             return;
         }
         let Some((server, mut movie, current_source, art)) = self.watch.retry.active_target()
@@ -505,15 +540,26 @@ impl Session {
             .unwrap_or(current_source);
         let (mode, explicit_bps, max_height, force_transcode) = tier.cap();
         let cap_bps = explicit_bps.or_else(|| {
-            let est = self
-                .library
-                .throughput
-                .estimate(server.server_id(), Instant::now());
+            let est = self.library.throughput.estimate(&server.id, Instant::now());
             jellyfin::max_bitrate_for_mode(mode, est)
         });
-        movie.resume = position.max(0.);
+        let max_pos = if movie.duration.is_finite() && movie.duration > 1.0 {
+            (movie.duration - 1.0).max(0.)
+        } else if movie.duration.is_finite() && movie.duration > 0. {
+            movie.duration
+        } else {
+            position.max(0.)
+        };
+        movie.resume = if position.is_finite() {
+            position.clamp(0., max_pos)
+        } else {
+            0.
+        };
+        let previous_tier = self.media.quality_tier;
         self.media.quality_tier = tier;
         self.media.switching_quality = true;
+        self.media.switch_generation = self.media.switch_generation.wrapping_add(1);
+        let switch_gen = self.media.switch_generation;
         let epoch = self.epoch;
         let request = jellyfin::StreamRequest {
             mode,
@@ -541,15 +587,34 @@ impl Session {
                 .await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
+                    if v.media.switch_generation != switch_gen || v.quitting {
+                        return;
+                    }
                     v.media.switching_quality = false;
                     if v.epoch != epoch || !v.showing_player() {
+                        v.media.quality_tier = previous_tier;
+                        v.media
+                            .quality
+                            .update(cx, |s, cx| s.set_by_value(previous_tier.value(), cx));
                         return;
                     }
                     match negotiated {
                         Ok((server, movie, source, stream)) => {
-                            v.launch_feature(stream, (server, movie, source), false, art, w, cx);
+                            v.launch_feature_with_options(
+                                stream,
+                                (server, movie, source),
+                                false,
+                                art,
+                                true,
+                                w,
+                                cx,
+                            );
                         }
                         Err(err) => {
+                            v.media.quality_tier = previous_tier;
+                            v.media
+                                .quality
+                                .update(cx, |s, cx| s.set_by_value(previous_tier.value(), cx));
                             v.fail(err, cx);
                         }
                     }

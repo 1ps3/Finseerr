@@ -285,7 +285,13 @@ fn cancelled_relogin_restores_prior_token_and_failed_delete_keeps_it() {
         let change = TokenChange::apply(&vault, &server, save, true)
             .unwrap()
             .unwrap();
-        assert_eq!(vault.get_raw(&key).as_deref(), save.then_some("tok-new"));
+        let stored = vault
+            .get_raw(&key)
+            .map(|raw| vault::decode_jellyfin_secret(&raw).unwrap());
+        assert_eq!(
+            stored,
+            save.then(|| (Some(address.clone()), "tok-new".to_owned()))
+        );
         change.rollback(&vault).unwrap();
         assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-prior"));
     }
@@ -412,7 +418,8 @@ fn connect_stay_signed_in_restores_on_startup_and_forgets_cleanly(cx: &mut TestA
             assert!(v.auth.unsaved_servers(v.library.servers()).is_empty());
         });
         let key = VaultKey::new("main", "me").unwrap();
-        assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-persist-9"));
+        let stored = vault::decode_jellyfin_secret(&vault.get_raw(&key).unwrap()).unwrap();
+        assert_eq!(stored, (Some(address.clone()), "tok-persist-9".to_owned()));
         vcx.update(|w, _| w.remove_window());
     }
     cx.run_until_parked();
@@ -674,4 +681,43 @@ fn local_file_vault_round_trip_permissions_and_symlink_safety() {
         assert!(reopened.load_token(&jf).is_err());
         assert!(reopened.save_token(&jf, "Alex", "tok-gamma-789").is_err());
     }
+
+    // Corrupt token file must fail closed on save/delete instead of wiping existing keys.
+    let corrupt_dir = TempProfile::new();
+    let corrupt_vault = vault::local_file_vault::LocalFileVault::new(Some(corrupt_dir.path()));
+    let corrupt_file = corrupt_dir.path().join("sessions-v1.json");
+    fs::write(&corrupt_file, "{corrupt").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&corrupt_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(corrupt_vault.save_token(&jf, "Alex", "tok-1").is_err());
+    assert!(corrupt_vault.delete_token(&jf).is_err());
+    assert_eq!(fs::read_to_string(&corrupt_file).unwrap(), "{corrupt");
+}
+
+#[test]
+fn jellyfin_vault_origin_binding_rejects_tampered_address_without_network() {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let key = VaultKey::new("main", "me").unwrap();
+    let encoded = vault::encode_jellyfin_secret("https://real.example.com", "tok-bound").unwrap();
+    vault.save_token(&key, "Alex", &encoded).unwrap();
+    let tampered = store::SavedAccount {
+        server_id: "main".into(),
+        user_id: "me".into(),
+        device_id: "dev-1".into(),
+        address: "http://127.0.0.1:1".into(),
+        server_name: "Home".into(),
+        username: "Alex".into(),
+        nickname: String::new(),
+    };
+    let batch = restore_accounts(vec![tampered], vault.clone());
+    assert!(batch.connected.is_empty());
+    assert!(batch.revoked.is_empty());
+    assert_eq!(batch.unavailable.len(), 1);
+    assert!(batch.unavailable[0].1.contains("does not match"));
+    assert_eq!(vault.len(), 1);
+    drop(dir);
 }

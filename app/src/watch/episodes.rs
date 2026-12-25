@@ -254,6 +254,7 @@ impl Session {
         let Some(next) = self.watch.episodes.next.take() else {
             return;
         };
+        let was_fullscreen = crate::platform::fullscreen(w);
         let account =
             self.watch.identity.as_ref().and_then(|(server, _)| {
                 self.library.servers().iter().position(|s| s.id == *server)
@@ -264,9 +265,16 @@ impl Session {
             self.stop_playback(w, cx);
             self.go(PageId::Series, cx);
         } else {
-            self.back_to_library(w, cx);
+            self.restore_player_origin(cx);
+            self.stop_playback(w, cx);
+            self.go(PageId::Library, cx);
         }
-        let Some(server) = account else { return };
+        let Some(server) = account else {
+            if was_fullscreen && crate::platform::fullscreen(w) {
+                crate::platform::toggle_fullscreen(w);
+            }
+            return;
+        };
         let index = self.insert_episode(server, next, cx);
         self.show_sources(index, w, cx);
         if single
@@ -275,14 +283,21 @@ impl Session {
             && source.id == self.library.servers()[server].id
         {
             self.choose_source(0, 0, w, cx);
+        } else if was_fullscreen && crate::platform::fullscreen(w) {
+            crate::platform::toggle_fullscreen(w);
         }
     }
     pub(super) fn countdown_panel(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let remaining = seconds_left(self.watch.episodes.deadline?, Instant::now());
         let next = self.watch.episodes.next.as_ref()?;
-        let label = match (next.season_number, next.episode_number) {
-            (Some(s), Some(e)) => format!("S{s} E{e} · {}", next.title),
-            _ => next.title.clone(),
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers
+            && !next.played
+            && next.resume <= 0.0;
+        let label = match (next.season_number, next.episode_number, hide_spoilers) {
+            (Some(s), Some(e), true) => format!("S{s} E{e}"),
+            (Some(s), Some(e), false) => format!("S{s} E{e} · {}", next.title),
+            (_, _, true) => "Next episode".into(),
+            (_, _, false) => next.title.clone(),
         };
         let t = HikUiState::snapshot(cx).theme;
         Some(

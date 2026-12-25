@@ -56,14 +56,37 @@ impl Artwork {
         ])))
     }
 
-    fn decode_image(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
-        let kind = match image::guess_format(&bytes).ok()? {
-            image::ImageFormat::Jpeg => ImageFormat::JPEG,
-            image::ImageFormat::Png => ImageFormat::PNG,
-            image::ImageFormat::WebP => ImageFormat::WEBP,
-            _ => return None,
-        };
-        Image::from_bytes(kind, bytes).to_image_data(renderer).ok()
+    fn decode_image(bytes: Vec<u8>, _renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
+        // Decode a single static frame with strict dimension and allocation limits so
+        // untrusted artwork endpoints cannot trigger animated-WebP or decompression OOMs.
+        const MAX_ARTWORK_DIMENSION: u32 = 4096;
+        const MAX_ARTWORK_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let format = reader.format()?;
+        if !matches!(
+            format,
+            image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP
+        ) {
+            return None;
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
+        limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
+        limits.max_alloc = Some(MAX_ARTWORK_ALLOC_BYTES);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        if decoded.width() == 0 || decoded.height() == 0 {
+            return None;
+        }
+        let mut pixels = decoded.to_rgba8();
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(pixels)
+        ])))
     }
 
     /// Use the transparent network wordmark as a mask in HIK's button ink.

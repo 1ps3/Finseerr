@@ -280,6 +280,23 @@ impl Details {
             self.pages.push(current);
         }
     }
+    /// Remap or purge cached scenes after a Jellyfin server at `removed` disconnects.
+    /// Returns `true` if the active scene belonged to the disconnected server.
+    pub(crate) fn on_jellyfin_account_removed(&mut self, removed: usize, cx: &mut App) -> bool {
+        self.artwork_generation += 1;
+        let active_removed = self
+            .pages
+            .last()
+            .is_some_and(|scene| matches!(scene.target, Target::Film(i, _) | Target::Person(i, _) if i == removed));
+        for stack in [&mut self.pages, &mut self.forward_pages] {
+            stack.retain_mut(|scene| {
+                scene.release_images(cx);
+                scene.view = None;
+                scene.target.remap_server(removed)
+            });
+        }
+        active_removed
+    }
 }
 
 impl Session {
@@ -450,10 +467,16 @@ impl Session {
             }
             PageId::Sources => self.close_sources(w, cx),
             PageId::Details if self.details.pages.len() > 1 => {
+                if self.history.can_back(self.watch.is_active()) {
+                    self.history_back(w, cx);
+                    return;
+                }
                 if let Some(mut page) = self.details.pages.pop() {
                     page.release_images(cx);
                 }
+                self.history.set_navigating(true);
                 self.resume_detail(w, cx);
+                self.history.set_navigating(false);
             }
             _ => self.back_to_library(w, cx),
         }

@@ -36,8 +36,7 @@ mod watch;
 mod watchlist;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat, Window, div, img,
-    prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, Window, div, img, prelude::*, px,
 };
 use hik_gpui::{
     HikUiState,
@@ -57,6 +56,7 @@ const TITLE: &str = "FinSeerr";
 const COMPACT_SIZE: gpui::Size<gpui::Pixels> = gpui::size(px(480.), px(270.));
 
 fn main() -> gpui::Result<()> {
+    platform::harden_dll_search_order();
     let Some(profile) = preferences::Profile::load()? else {
         return Ok(());
     };
@@ -99,6 +99,9 @@ enum PageId {
     Sources,
     Player,
 }
+
+struct QuitTarget(gpui::WeakEntity<Session>);
+impl gpui::Global for QuitTarget {}
 
 #[cfg(test)]
 type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
@@ -191,6 +194,7 @@ impl Session {
         if let Some(custom) = initial.custom_theme {
             HikUiState::set_custom_theme(cx, custom);
         }
+        cx.set_global(QuitTarget(cx.weak_entity()));
         let shell = HikAppShell::new(window, cx)
             .app_icon(TitleBarIcon::svg(logo::ART))
             .compact(COMPACT_SIZE)
@@ -198,7 +202,11 @@ impl Session {
             .on_palette(Self::open_spotlight)
             .window_policy(Lifecycle::should_close, |_, cx| {
                 cx.defer(|cx| {
-                    let _ = Lifecycle::request_quit(cx);
+                    if let Some(target) = cx.try_global::<QuitTarget>().map(|g| g.0.clone()) {
+                        Self::finish_quit_request(target, cx);
+                    } else {
+                        let _ = Lifecycle::request_quit(cx);
+                    }
                 });
             });
         let catalog = catalog::Catalog::new(&shell, window, cx);
@@ -279,6 +287,8 @@ impl Session {
                             let _ = owner.update(cx, |v, cx| {
                                 v.quitting = false;
                                 v.quitting_flag.set(false);
+                                v.ready_to_quit = false;
+                                v.busy = false;
                                 v.fail("Could not save your preferences before quitting.", cx);
                             });
                         });
@@ -344,6 +354,16 @@ impl Session {
             } else {
                 view.auth.unsaved_servers(view.library.servers())
             };
+            let seerr_clients: Vec<_> = if view.ready_to_quit {
+                vec![]
+            } else {
+                view.catalog
+                    .connections
+                    .iter()
+                    .filter(|c| !c.client.saved)
+                    .map(|c| c.client.clone())
+                    .collect()
+            };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
             stops.extend(view.watch.take_session());
@@ -356,6 +376,9 @@ impl Session {
                 }
                 for server in servers {
                     server.logout();
+                }
+                for client in seerr_clients {
+                    client.logout();
                 }
             })
         })
@@ -428,6 +451,8 @@ impl Session {
             let _ = owner.update(cx, |v, cx| {
                 v.quitting = false;
                 v.quitting_flag.set(false);
+                v.ready_to_quit = false;
+                v.busy = false;
                 v.fail("Could not save your preferences before quitting.", cx);
             });
         }
@@ -448,6 +473,14 @@ impl Session {
         mode: preferences::MacTokenStorage,
         cx: &mut Context<Self>,
     ) {
+        if self.busy
+            || self.quitting
+            || self.auth.restoring
+            || self.auth.has_mutation()
+            || self.catalog.is_busy()
+        {
+            return;
+        }
         self.auth
             .store
             .set_mac_local_file(mode == preferences::MacTokenStorage::LocalFile);
@@ -455,6 +488,89 @@ impl Session {
         if let Some(select) = &self.mac_storage_select {
             select.update(cx, |select, cx| select.set_by_value(mode.id(), cx));
         }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn switch_mac_token_storage(
+        &mut self,
+        mode: preferences::MacTokenStorage,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.preferences.snapshot().mac_token_storage;
+        if mode == current {
+            return;
+        }
+        if self.busy
+            || self.quitting
+            || self.auth.restoring
+            || self.auth.has_mutation()
+            || self.catalog.is_busy()
+        {
+            if let Some(select) = &self.mac_storage_select {
+                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+            }
+            return;
+        }
+        let current_local = current == preferences::MacTokenStorage::LocalFile;
+        let next_local = mode == preferences::MacTokenStorage::LocalFile;
+        if current_local == next_local {
+            self.auth.store.set_mac_local_file(next_local);
+            self.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
+            if let Some(select) = &self.mac_storage_select {
+                select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(lease) = self.auth.begin_mutation() else {
+            if let Some(select) = &self.mac_storage_select {
+                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+            }
+            return;
+        };
+        let mut keys: Vec<connect::vault::VaultKey> = self
+            .auth
+            .store
+            .saved_accounts()
+            .iter()
+            .filter_map(|acc| acc.vault_key().ok())
+            .collect();
+        keys.push(connect::vault::VaultKey::Seerr);
+        let vault = self.auth.store.vault();
+        self.busy = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { vault.migrate_local_file(next_local, &keys) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| {
+                let _lease = lease;
+                v.busy = false;
+                if v.quitting {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        v.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
+                        if let Some(select) = &v.mac_storage_select {
+                            select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(select) = &v.mac_storage_select {
+                            select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
+                        }
+                        v.fail(
+                            "Couldn’t move saved sign-ins to the new credential store.",
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn minimize_on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -510,7 +626,14 @@ impl Session {
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
         let servers = self.auth.unsaved_servers(self.library.servers());
-        if tickets.is_none() && stops.is_empty() && servers.is_empty() {
+        let seerr_clients: Vec<_> = self
+            .catalog
+            .connections
+            .iter()
+            .filter(|c| !c.client.saved)
+            .map(|c| c.client.clone())
+            .collect();
+        if tickets.is_none() && stops.is_empty() && servers.is_empty() && seerr_clients.is_empty() {
             self.ready_to_quit = true;
             return true;
         }
@@ -526,6 +649,9 @@ impl Session {
             }
             for server in servers {
                 server.logout();
+            }
+            for client in seerr_clients {
+                client.logout();
             }
         });
         cx.spawn(async move |this, cx| {
@@ -665,6 +791,14 @@ impl Render for Session {
         let ui = HikUiState::snapshot(cx);
         let t = ui.theme;
         let compact = self.shell.is_compact();
+        if compact && !self.quitting {
+            if self.reel.active() {
+                self.reel.clear(cx);
+            }
+            if self.watch.engine.is_some() && !self.watch.monitor_running {
+                self.monitor_player(window, cx);
+            }
+        }
         if self.page == PageId::Sources && !self.sources_open() && !self.quitting {
             self.close_sources(window, cx);
         }

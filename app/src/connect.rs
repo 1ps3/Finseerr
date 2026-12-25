@@ -229,13 +229,17 @@ impl AuthState {
         }
     }
 
-    fn begin_mutation(&mut self) -> Option<std::sync::Arc<()>> {
+    pub(crate) fn begin_mutation(&mut self) -> Option<std::sync::Arc<()>> {
         if self.mutation.upgrade().is_some() {
             return None;
         }
         let lease = std::sync::Arc::new(());
         self.mutation = std::sync::Arc::downgrade(&lease);
         Some(lease)
+    }
+
+    pub(crate) fn has_mutation(&self) -> bool {
+        self.mutation.upgrade().is_some()
     }
 
     pub(crate) fn is_session_saved(&self, server: &Server) -> bool {
@@ -273,7 +277,11 @@ impl TokenChange {
         }
         let key = vault::VaultKey::new(server.server_id(), server.user_id()).map_err(|_| ())?;
         let previous = if had_saved {
-            vault.load_token(&key).map_err(|_| ())?
+            match vault.load_token(&key) {
+                Ok(token) => token,
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
+                Err(_) => return Err(()),
+            }
         } else {
             None
         };
@@ -283,9 +291,9 @@ impl TokenChange {
             format!("{} ({})", server.username(), server.name)
         };
         if save {
-            vault
-                .save_token(&key, &label, server.token())
-                .map_err(|_| ())?;
+            let encoded =
+                vault::encode_jellyfin_secret(&server.address(), server.token()).map_err(|_| ())?;
+            vault.save_token(&key, &label, &encoded).map_err(|_| ())?;
         } else {
             vault.delete_token(&key).map_err(|_| ())?;
         }

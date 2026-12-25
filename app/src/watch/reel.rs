@@ -660,11 +660,12 @@ impl Session {
         let state = self.reel.engine.as_ref()?.poll();
         let delay = self.apply_reel_snapshot(state, visible, resident, w, cx);
         if let Some(hud) = self.reel.seek_hud {
-            if hud.updated.elapsed() >= SEEK_HUD_TTL {
+            let elapsed = hud.updated.elapsed();
+            if elapsed >= SEEK_HUD_TTL {
                 self.reel.seek_hud = None;
                 cx.notify();
             } else if !HikUiState::snapshot(cx).reduced_motion
-                && (SEEK_HUD_TTL - hud.updated.elapsed()).as_secs_f32() * 1000.
+                && SEEK_HUD_TTL.saturating_sub(elapsed).as_secs_f32() * 1000.
                     <= SEEK_HUD_FADE_MS + 32.
             {
                 cx.notify();

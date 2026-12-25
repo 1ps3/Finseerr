@@ -240,6 +240,15 @@ impl Preferences for Choices {
         if !is_known_theme(&self.theme) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unknown theme"));
         }
+        if !matches!(
+            self.cinema.region.as_str(),
+            "AU" | "NZ" | "US" | "GB" | "CA"
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unsupported cinema region",
+            ));
+        }
         Ok(())
     }
 }
@@ -263,8 +272,9 @@ impl Profile {
             .join(ID.product);
         // Only the replacement process waits for the old process to flush its
         // profile and release the single-instance lock.
-        let restarting =
-            std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--finish-update"));
+        let restarting = std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == std::ffi::OsStr::new("--finish-update"));
         let started = std::time::Instant::now();
         let placement = loop {
             match Lifecycle::open(&profile) {
@@ -283,9 +293,22 @@ impl Profile {
                 Err(e) => return Err(e),
             }
         };
+        let store = loop {
+            match PreferenceStore::open(&profile) {
+                Ok(store) => break store,
+                Err(e)
+                    if restarting
+                        && e.kind() == io::ErrorKind::WouldBlock
+                        && started.elapsed().as_secs() < 60 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         Ok(Some(Self {
             placement: Some(placement),
-            store: Arc::new(PreferenceStore::open(&profile)?),
+            store: Arc::new(store),
         }))
     }
 
@@ -660,11 +683,7 @@ pub fn configure(
             });
             cx.subscribe(&storage, |v, _, e: &SelectChanged, cx| {
                 if let Some(mode) = MacTokenStorage::parse(&e.0.value) {
-                    v.auth
-                        .store
-                        .set_mac_local_file(mode == MacTokenStorage::LocalFile);
-                    v.edit_preferences(|p| p.mac_token_storage = mode, cx);
-                    cx.notify();
+                    v.switch_mac_token_storage(mode, cx);
                 }
             })
             .detach();

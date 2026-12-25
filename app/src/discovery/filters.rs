@@ -113,20 +113,29 @@ impl Filters {
         {
             return false;
         }
-        let ids = m
-            .genres
-            .iter()
-            .filter_map(|genre| {
-                let s = genre.trim();
-                if s.eq_ignore_ascii_case("Science Fiction") || s.eq_ignore_ascii_case("Sci Fi") {
-                    return Some(878);
-                }
-                GENRES
-                    .iter()
-                    .position(|name| name.eq_ignore_ascii_case(s))
-                    .map(|i| MOVIE[i])
-            })
-            .collect::<Vec<_>>();
+        let mut ids = Vec::new();
+        for genre in &m.genres {
+            let s = genre.trim();
+            if s.eq_ignore_ascii_case("Science Fiction") || s.eq_ignore_ascii_case("Sci Fi") {
+                ids.push(878);
+                continue;
+            }
+            if s.eq_ignore_ascii_case("Sci-Fi & Fantasy") {
+                ids.extend([878, 14]);
+                continue;
+            }
+            if s.eq_ignore_ascii_case("Action & Adventure") {
+                ids.extend([28, 12]);
+                continue;
+            }
+            if s.eq_ignore_ascii_case("War & Politics") {
+                ids.push(10752);
+                continue;
+            }
+            if let Some(i) = GENRES.iter().position(|name| name.eq_ignore_ascii_case(s)) {
+                ids.push(MOVIE[i]);
+            }
+        }
         self.matches_genres(&ids, false)
     }
     pub fn matches_genres(&self, ids: &[u32], tv: bool) -> bool {
@@ -637,5 +646,25 @@ mod tests {
         assert!(!f.matches_genres(&[27, 35, 80, 12], false));
         f.genres[6] = Choice::Off;
         assert!(f.matches_genres(&[27, 35], false));
+    }
+
+    #[test]
+    fn matches_movie_handles_tv_compound_genres() {
+        let show = Movie::parse(
+            &serde_json::json!({
+                "Id": "tv-1",
+                "Type": "Series",
+                "Name": "Compound Show",
+                "Genres": ["Sci-Fi & Fantasy", "Action & Adventure", "War & Politics"]
+            }),
+            "srv:user",
+        )
+        .unwrap();
+        for genre in ["Action", "Adventure", "Fantasy", "Sci-Fi", "War"] {
+            let idx = GENRES.iter().position(|&g| g == genre).unwrap();
+            let mut f = Filters::default();
+            f.genres[idx] = Choice::Must;
+            assert!(f.matches_movie(&show), "expected {genre} to match");
+        }
     }
 }

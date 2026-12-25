@@ -344,6 +344,8 @@ pub struct Playback {
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
     pending_transcode_seek: Option<f64>,
+    pub(crate) monitor_running: bool,
+    monitor_generation: u64,
 }
 
 impl Playback {
@@ -427,6 +429,8 @@ impl Playback {
             seek_hud: None,
             toggle_pulse: None,
             pending_transcode_seek: None,
+            monitor_running: false,
+            monitor_generation: 0,
         }
     }
     pub fn aspect(&self) -> f64 {
@@ -449,6 +453,9 @@ impl Playback {
         self.stats.reset();
         self.seek_hud = None;
         self.toggle_pulse = None;
+        self.pending_transcode_seek = None;
+        self.monitor_generation = self.monitor_generation.wrapping_add(1);
+        self.monitor_running = false;
         self.engine.take();
         self.stream.take();
         let mut reports = self.reports.take()?;
@@ -620,23 +627,43 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.launch_feature_with_options(stream, info, cinema, art, false, w, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_feature_with_options(
+        &mut self,
+        stream: jellyfin::Stream,
+        info: (Server, Movie, jellyfin::Source),
+        cinema: bool,
+        art: Option<artwork::Artwork>,
+        seamless_switch: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (server, mut movie, source) = info;
-        if let Some(at) = self.watch.retry.override_resume(&server, &movie) {
+        if !seamless_switch
+            && let Some(at) = self.watch.retry.override_resume(&server, &movie)
+        {
             movie.resume = at;
         }
-        let cinema = cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
+        let cinema =
+            !seamless_switch && cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
         let title = movie.title.clone();
         let recovering = self.displayed_page() == PageId::Player && self.watch.retry.is_active();
         let resume = resume_start(
             movie.resume,
-            recovering,
+            recovering || seamless_switch,
             self.preferences.snapshot().disable_resume_rewind,
         );
         let chapters = movie.chapters.clone();
         let duration = movie.duration;
         let metadata = retry::format_metadata(&server, &movie, &source, &stream);
-        let from_series =
-            self.displayed_page() == PageId::Series || (recovering && self.came_from_series());
+        let from_series = self.displayed_page() == PageId::Series
+            || ((recovering || seamless_switch) && self.came_from_series());
+        let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
+        let preserved_speed = seamless_switch.then(|| self.media.current_speed(cx));
+        let preserved_audio_delay = seamless_switch.then(|| self.media.audio_delay_seconds());
         self.library.choice = None;
         self.library.quality_prompt = None;
         self.library.quality_override = None;
@@ -646,12 +673,20 @@ impl Session {
             self.restore_episode_selection();
             self.shell.overlays().dismiss(w, cx);
         }
-        self.stop_playback(w, cx);
+        if !seamless_switch {
+            self.media.cancel_quality_switch();
+            self.media
+                .sync_default_quality(self.preferences.snapshot().original_quality, cx);
+        }
+        self.stop_playback_inner(seamless_switch, w, cx);
+        if let Some(id) = preserved_screening_id {
+            self.watch.screening_id = id;
+        }
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
         self.watch.origin = match self.discovery.nav.read(cx).selected() {
-            "player" if recovering => self.watch.origin,
+            "player" if recovering || seamless_switch => self.watch.origin,
             "discovery" => "discovery",
             "tickets" => "tickets",
             "requests" => "requests",
@@ -667,7 +702,7 @@ impl Session {
         let is_episode = movie.is_episode();
         if is_episode {
             self.start_episode(&server, &movie, from_series, cx);
-        } else {
+        } else if !seamless_switch {
             self.tickets
                 .begin(&server, &movie, cinema, source.quality, art.clone());
         }
@@ -714,6 +749,16 @@ impl Session {
             watch.hide_screening();
         }
         engine.volume(watch.volume.read(cx).value());
+        if let Some(speed) = preserved_speed
+            && (speed - 1.0).abs() > 0.005
+        {
+            engine.speed(speed);
+        }
+        if let Some(delay) = preserved_audio_delay
+            && delay.abs() > 0.001
+        {
+            engine.audio_delay(delay);
+        }
         if self.preferences.snapshot().volume_levelling {
             engine.level_audio();
         }
@@ -765,6 +810,7 @@ impl Session {
     }
 
     pub(crate) fn pause_for_browsing(&mut self) {
+        let ended_or_countdown = self.watch.episodes.counting_down() || self.watch.state.ended;
         self.watch.release_display();
         self.watch.retry.cancel_pending();
         self.cancel_countdown();
@@ -775,7 +821,14 @@ impl Session {
         watch.pause_stats_sampling(logging);
         watch.hide_screening();
         watch.state.paused = true;
-        if let Some(reports) = &mut watch.reports {
+        if ended_or_countdown {
+            if let Some(mut reports) = watch.reports.take() {
+                reports.send("stop", &watch.state);
+                self.record_current_progress();
+                self.pending_stops.retain(|f| !f.0.is_finished());
+                self.pending_stops.push(Finish(reports.worker));
+            }
+        } else if let Some(reports) = &mut watch.reports {
             reports.send("progress", &watch.state);
             self.record_current_progress();
         }
@@ -797,8 +850,10 @@ impl Session {
         self.tv.record_playback(server, item, position, ended);
     }
 
-    fn monitor_player(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let epoch = self.epoch;
+    pub(crate) fn monitor_player(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.watch.monitor_generation = self.watch.monitor_generation.wrapping_add(1);
+        self.watch.monitor_running = true;
+        let monitor_gen = self.watch.monitor_generation;
         let timer = cx.background_executor().clone();
         cx.spawn_in(w, async move |this, cx| {
             let mut interval = 16;
@@ -806,10 +861,19 @@ impl Session {
                 timer.timer(Duration::from_millis(interval)).await;
                 let result = cx.update(|w, cx| {
                     this.update(cx, |v, cx| {
-                        if v.epoch != epoch {
+                        if v.watch.monitor_generation != monitor_gen
+                            || v.quitting
+                            || v.watch.engine.is_none()
+                            || !v.showing_player()
+                        {
+                            if v.watch.monitor_generation == monitor_gen {
+                                v.watch.monitor_running = false;
+                            }
                             return false;
                         }
-                        if let Some(target_secs) = v.watch.pending_transcode_seek.take() {
+                        if !v.media.switching_quality
+                            && let Some(target_secs) = v.watch.pending_transcode_seek.take()
+                        {
                             let tier = v.media.quality_tier;
                             v.switch_quality_at(tier, None, target_secs, w, cx);
                         }
@@ -849,11 +913,12 @@ impl Session {
                         }
                         v.watch.last_controls_visible = controls_now;
                         if let Some(hud) = v.watch.seek_hud {
-                            if hud.updated.elapsed() >= SEEK_HUD_TTL {
+                            let elapsed = hud.updated.elapsed();
+                            if elapsed >= SEEK_HUD_TTL {
                                 v.watch.seek_hud = None;
                                 cx.notify();
                             } else if !HikUiState::snapshot(cx).reduced_motion
-                                && (SEEK_HUD_TTL - hud.updated.elapsed()).as_secs_f32() * 1000.
+                                && SEEK_HUD_TTL.saturating_sub(elapsed).as_secs_f32() * 1000.
                                     <= SEEK_HUD_FADE_MS + 32.
                             {
                                 cx.notify();
@@ -878,6 +943,7 @@ impl Session {
                                 state.position,
                                 state.duration,
                                 state.paused || state.buffering || v.watch.screening.in_break(),
+                                state.tracks.speed,
                             )
                         {
                             v.watch.screening.awarded = Some(Instant::now());
@@ -912,8 +978,20 @@ impl Session {
     }
 
     pub fn stop_playback(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.media.cancel_quality_switch();
+        self.stop_playback_inner(false, w, cx);
+    }
+
+    fn stop_playback_inner(
+        &mut self,
+        preserve_session_controls: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.watch.retry.clear();
-        self.cancel_sleep_timer(cx);
+        if !preserve_session_controls {
+            self.cancel_sleep_timer(cx);
+        }
         self.watch
             .seek
             .update(cx, |timeline, cx| timeline.clear_preview_source(cx));
@@ -926,7 +1004,9 @@ impl Session {
             }
             host.dismiss_instance(dialog, w, cx);
         }
-        self.tickets.stop();
+        if !preserve_session_controls {
+            self.tickets.stop();
+        }
         self.watch.screening.drop_images(w, cx);
         if let Some(finish) = self.watch.take_session() {
             self.record_current_progress();
@@ -945,6 +1025,7 @@ impl Session {
         self.watch.last_controls_visible = false;
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
+        self.watch.pending_transcode_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -985,6 +1066,7 @@ impl Session {
     }
 
     fn toggle_movie(&mut self, cx: &mut Context<Self>) {
+        self.watch.screening.clear_sleep_pause();
         if self.watch.screening.in_break() {
             self.watch.resume_feature(cx);
             return;
@@ -1195,12 +1277,12 @@ impl Session {
                     "Back 10 seconds",
                     icon!("arrow-counter-clockwise"),
                 )
-                .disabled(!watch.can_seek())
+                .disabled(!watch.can_seek_any())
                 .on_click(cx.listener(|v, _, _, cx| v.skip(-10., cx))),
             )
             .child(
                 Transport::new("forward", "Forward 30 seconds", icon!("arrow-clockwise"))
-                    .disabled(!watch.can_seek())
+                    .disabled(!watch.can_seek_any())
                     .on_click(cx.listener(|v, _, _, cx| v.skip(30., cx))),
             )
             .child(volume)
@@ -1241,7 +1323,7 @@ impl Session {
 
     fn jump_chapter(&mut self, forward: bool, cx: &mut Context<Self>) {
         if let Some(target) = self.watch.chapter(forward) {
-            self.watch.seek_to(target);
+            self.seek_player_or_trailer(target, cx);
             cx.notify();
         }
     }
@@ -1678,6 +1760,14 @@ impl Playback {
             && self.state.duration.is_finite()
             && self.state.duration > 0.
     }
+    fn can_seek_any(&self) -> bool {
+        self.can_seek()
+            || (!self.screening.pre_show()
+                && !self.screening.in_break()
+                && self.retry.active_target().is_some()
+                && self.state.duration.is_finite()
+                && self.state.duration > 0.)
+    }
     fn seek_to(&mut self, seconds: f64) {
         if self.can_seek()
             && seconds.is_finite()
@@ -1712,7 +1802,7 @@ impl Playback {
         .on_click(cx.listener(|v, _, _, cx| v.toggle_movie(cx)))
     }
     fn chapter(&self, forward: bool) -> Option<f64> {
-        if !self.can_seek() {
+        if !self.can_seek_any() {
             return None;
         }
         let now = self.state.position;

@@ -66,6 +66,68 @@ pub(crate) trait Vault: Send + Sync {
 
     /// Switch between OS Keychain and profile-local file storage on macOS.
     fn set_local_file(&self, _local: bool) {}
+
+    /// Move stored credentials between macOS Keychain and the local app file.
+    fn migrate_local_file(&self, to_local: bool, _keys: &[VaultKey]) -> io::Result<()> {
+        self.set_local_file(to_local);
+        Ok(())
+    }
+}
+
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JellyfinVaultEntry {
+    address: String,
+    token: String,
+}
+
+pub(crate) fn encode_jellyfin_secret(address: &str, token: &str) -> io::Result<String> {
+    let address = crate::jellyfin::normalize_address(address).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Jellyfin server address",
+        )
+    })?;
+    if !crate::jellyfin::valid_id(token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Jellyfin session token",
+        ));
+    }
+    serde_json::to_string(&JellyfinVaultEntry { address, token: token.to_owned() })
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))
+}
+
+pub(crate) fn decode_jellyfin_secret(raw: &str) -> io::Result<(Option<String>, String)> {
+    if raw.starts_with('{') {
+        let entry: JellyfinVaultEntry = serde_json::from_str(raw).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid Jellyfin session token")
+        })?;
+        if crate::jellyfin::normalize_address(&entry.address).as_ref() != Ok(&entry.address)
+            || !crate::jellyfin::valid_id(&entry.token)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid Jellyfin session token",
+            ));
+        }
+        return Ok((Some(entry.address), entry.token));
+    }
+    if !crate::jellyfin::valid_id(raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Jellyfin session token",
+        ));
+    }
+    Ok((None, raw.to_owned()))
 }
 
 #[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]
@@ -149,7 +211,25 @@ pub(crate) mod local_file_vault {
             }
         }
 
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        pub(crate) fn file_exists(&self) -> bool {
+            self.dir
+                .as_deref()
+                .is_some_and(|dir| fs::symlink_metadata(dir.join(FILE_NAME)).is_ok())
+        }
+
         fn read_map(&self, dir: &Path) -> io::Result<BTreeMap<String, String>> {
+            let dir_meta = match fs::symlink_metadata(dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+                Err(e) => return Err(e),
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Invalid FinSeerr profile directory",
+                ));
+            }
             let path = dir.join(FILE_NAME);
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
@@ -161,6 +241,16 @@ pub(crate) mod local_file_vault {
                     io::ErrorKind::InvalidData,
                     "Invalid local session token file",
                 ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Local session token file permissions are too broad",
+                    ));
+                }
             }
             let raw = fs::read_to_string(&path)?;
             serde_json::from_str(&raw).map_err(|_| {
@@ -180,6 +270,11 @@ pub(crate) mod local_file_vault {
                     "Invalid FinSeerr profile directory",
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
             let path = dir.join(FILE_NAME);
             if let Ok(meta) = fs::symlink_metadata(&path)
                 && meta.file_type().is_symlink()
@@ -196,8 +291,15 @@ pub(crate) mod local_file_vault {
                     Err(e) => Err(e),
                 };
             }
-            let bytes = serde_json::to_vec_pretty(map)
+            let mut bytes = serde_json::to_vec_pretty(map)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
+            if bytes.len() as u64 > MAX_BYTES {
+                super::zeroize_bytes(&mut bytes);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Local session token file exceeds size limit",
+                ));
+            }
             let tmp = dir.join(format!(
                 ".{FILE_NAME}.{}.tmp",
                 uuid::Uuid::new_v4().simple()
@@ -210,7 +312,9 @@ pub(crate) mod local_file_vault {
                 opts.mode(0o600);
             }
             let mut file = opts.open(&tmp)?;
-            if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
+            super::zeroize_bytes(&mut bytes);
+            if let Err(err) = write_res {
                 drop(file);
                 let _ = fs::remove_file(&tmp);
                 return Err(err);
@@ -234,7 +338,7 @@ pub(crate) mod local_file_vault {
                 ));
             };
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut map = self.read_map(dir).unwrap_or_default();
+            let mut map = self.read_map(dir)?;
             map.insert(key.macos_account(), token.to_owned());
             self.write_map(dir, &map)
         }
@@ -257,10 +361,7 @@ pub(crate) mod local_file_vault {
                 return Ok(());
             };
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut map = match self.read_map(dir) {
-                Ok(m) => m,
-                Err(_) => return Ok(()),
-            };
+            let mut map = self.read_map(dir)?;
             if map.remove(&key.macos_account()).is_some() {
                 self.write_map(dir, &map)?;
             }
@@ -323,10 +424,15 @@ mod macos_adaptive {
 
         fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
             if self.is_local() {
-                self.local.delete_token(key)
+                self.local.delete_token(key)?;
+                let _ = MacKeychainVault.delete_token(key);
             } else {
-                MacKeychainVault.delete_token(key)
+                MacKeychainVault.delete_token(key)?;
+                if self.local.file_exists() {
+                    let _ = self.local.delete_token(key);
+                }
             }
+            Ok(())
         }
 
         fn supported(&self) -> bool {
@@ -348,6 +454,42 @@ mod macos_adaptive {
         fn set_local_file(&self, local: bool) {
             self.use_local_file.store(local, Ordering::Release);
         }
+
+        fn migrate_local_file(&self, to_local: bool, keys: &[VaultKey]) -> io::Result<()> {
+            if self.is_local() == to_local {
+                return Ok(());
+            }
+            let (src, dst): (&dyn Vault, &dyn Vault) = if to_local {
+                (&MacKeychainVault, &self.local)
+            } else {
+                (&self.local, &MacKeychainVault)
+            };
+            let mut copied = Vec::new();
+            for key in keys {
+                let value = match src.load_token(key) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        for migrated in &copied {
+                            let _ = dst.delete_token(migrated);
+                        }
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = dst.save_token(key, &key.account_id(), &value) {
+                    for migrated in &copied {
+                        let _ = dst.delete_token(migrated);
+                    }
+                    return Err(err);
+                }
+                copied.push(key.clone());
+            }
+            self.use_local_file.store(to_local, Ordering::Release);
+            for migrated in &copied {
+                let _ = src.delete_token(migrated);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -355,13 +497,7 @@ pub(super) fn validate_token(key: &VaultKey, token: &str) -> io::Result<()> {
     if matches!(key, VaultKey::Seerr) {
         return crate::seerr::saved::validate(token);
     }
-    if !crate::jellyfin::valid_id(token) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid Jellyfin session token",
-        ));
-    }
-    Ok(())
+    decode_jellyfin_secret(token).map(drop)
 }
 
 pub(super) fn sanitize_label(label: &str, fallback: &str) -> String {
@@ -426,8 +562,18 @@ pub(super) mod windows_vault {
     impl Drop for CredGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `CredReadW` and is freed once here.
-                unsafe { CredFree(self.0 as *const c_void) };
+                // SAFETY: `self.0` was allocated by `CredReadW` and is uniquely owned here.
+                unsafe {
+                    let cred = &*self.0;
+                    if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+                        let slice = std::slice::from_raw_parts_mut(
+                            cred.CredentialBlob,
+                            cred.CredentialBlobSize as usize,
+                        );
+                        super::zeroize_bytes(slice);
+                    }
+                    CredFree(self.0 as *const c_void);
+                }
             }
         }
     }
@@ -486,7 +632,7 @@ pub(super) mod windows_vault {
             } else {
                 None
             };
-            blob.fill(0);
+            super::zeroize_bytes(&mut blob);
             match error {
                 Some(err) => Err(err),
                 None => Ok(()),
