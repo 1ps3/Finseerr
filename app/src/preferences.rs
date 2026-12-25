@@ -79,50 +79,15 @@ impl CloseAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MacTokenStorage {
-    #[default]
-    Ask,
-    Keychain,
-    LocalFile,
-}
-
-impl MacTokenStorage {
-    pub const ALL: [Self; 3] = [Self::Ask, Self::Keychain, Self::LocalFile];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Keychain => "keychain",
-            Self::LocalFile => "local_file",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "ask" => Some(Self::Ask),
-            "keychain" => Some(Self::Keychain),
-            "local_file" => Some(Self::LocalFile),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask on first sign-in",
-            Self::Keychain => "macOS Keychain",
-            Self::LocalFile => "Local app file",
-        }
-    }
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Choices {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mac_title_bar_icon: bool,
-    pub mac_token_storage: MacTokenStorage,
+    // Tolerate legacy profiles that wrote `mac_token_storage` before macOS
+    // standardized on macOS Keychain; ignored on load and never re-serialized.
+    #[serde(default, skip_serializing, rename = "mac_token_storage")]
+    _legacy_mac_token_storage: Option<serde_json::Value>,
     pub theme: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_theme: Option<CustomThemeSpec>,
@@ -163,7 +128,7 @@ impl Default for Choices {
             theme: ThemeId::Obsidian.id_str().into(),
             custom_theme: None,
             mac_title_bar_icon: false,
-            mac_token_storage: MacTokenStorage::Ask,
+            _legacy_mac_token_storage: None,
             close_action: CloseAction::default(),
             glow: Glow::default(),
             original_quality: false,
@@ -506,7 +471,6 @@ pub(crate) struct SettingsBindings {
     pub shell: HikAppShell<Session>,
     pub sheet: Entity<hik_gpui::settings::SettingsSheet>,
     pub close_select: Entity<HikSelect>,
-    pub mac_storage_select: Option<Entity<HikSelect>>,
     pub tools: Tools,
 }
 
@@ -660,50 +624,7 @@ pub fn configure(
     } else {
         appearance
     };
-    let (general, mac_storage_select) = {
-        let base = SettingsCategory::new("general", "General").row(close_row);
-        if cfg!(target_os = "macos") {
-            let storage = cx.new(|cx| {
-                HikSelect::new(
-                    "mac-token-storage",
-                    "Saved sign-in storage",
-                    SelectState::new(
-                        MacTokenStorage::ALL
-                            .iter()
-                            .map(|m| SelectItem::new(m.id(), m.label()))
-                            .collect(),
-                        MacTokenStorage::ALL
-                            .iter()
-                            .position(|m| *m == choices.mac_token_storage)
-                            .unwrap_or(0),
-                    ),
-                    shell.overlays(),
-                    cx,
-                )
-            });
-            cx.subscribe_in(&storage, window, |v, _, e: &SelectChanged, w, cx| {
-                if let Some(mode) = MacTokenStorage::parse(&e.0.value) {
-                    v.switch_mac_token_storage(mode, w, cx);
-                }
-            })
-            .detach();
-            (
-                base.row(
-                    select_row(
-                        "mac-token-storage",
-                        "Saved sign-in storage",
-                        storage.clone(),
-                    )
-                    .description(
-                        "Choose macOS Keychain or a private local file in FinSeerr’s Application Support folder for saved sessions.",
-                    ),
-                ),
-                Some(storage),
-            )
-        } else {
-            (base, None)
-        }
-    };
+    let general = SettingsCategory::new("general", "General").row(close_row);
     let updates = tools::update_controller(&choices, cx);
     let [auto_updates, github_releases] = hik_gpui::settings::updater_rows(updates.clone(), cx);
     let plan = SettingsPlan::new([
@@ -821,7 +742,6 @@ pub fn configure(
         shell: shell.settings(sheet.clone(), cx),
         sheet,
         close_select,
-        mac_storage_select,
         tools: Tools::new(updates),
     }
 }
@@ -956,7 +876,7 @@ fn choices_validate_all_hik_themes_and_default_older_profiles() {
     }
     assert_eq!(store.snapshot().theme, ThemeId::Obsidian.id_str());
     let older = format!(
-        r#"{{"app":"{}","schema":1,"settings":{{"play_hidden":true}}}}"#,
+        r#"{{"app":"{}","schema":1,"settings":{{"play_hidden":true,"mac_token_storage":"keychain"}}}}"#,
         ID.settings
     );
     store.import_json(older.as_bytes()).unwrap();

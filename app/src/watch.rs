@@ -390,6 +390,7 @@ impl Playback {
         self.monitor_running
             || self.episodes.counting_down()
             || (self.engine.is_some() && self.state.ended)
+            || self.retry.has_pending_work()
     }
     pub(crate) fn is_playing_account(&self, server_id: &str) -> bool {
         self.identity

@@ -269,7 +269,7 @@ pub fn jellyfin_settings(
     let stay_desc = if connect::platform_vault_supported() {
         format!(
             "Save a session token in {}. Passwords are never saved.",
-            connect::platform_storage_summary()
+            connect::platform_vault_name()
         )
     } else {
         "Requires Windows Credential Manager or macOS Keychain.".into()
@@ -496,14 +496,7 @@ pub fn jellyfin_settings(
                         || v.auth.has_mutation()
                         || !v.can_manage_accounts();
                     if saved.is_empty() && remembered.is_empty() {
-                        if !v.auth.store.vault_supported()
-                            && !v
-                                .auth
-                                .store
-                                .vault()
-                                .has_local_file_artifacts()
-                                .unwrap_or(false)
-                        {
+                        if !v.auth.store.vault_supported() {
                             return div().text_role(TextRole::Secondary, t).child("None");
                         }
                         return div()
@@ -588,13 +581,7 @@ pub fn jellyfin_settings(
                                 .child(div().w_full().child(saved_select.clone()))
                                 .child(buttons),
                         );
-                    } else if v.auth.store.vault_supported()
-                        || v.auth
-                            .store
-                            .vault()
-                            .has_local_file_artifacts()
-                            .unwrap_or(false)
-                    {
+                    } else if v.auth.store.vault_supported() {
                         body = body.child(
                             div()
                                 .flex()
@@ -621,13 +608,7 @@ pub fn jellyfin_settings(
                         );
                     }
                     if !remembered.is_empty()
-                        && (!saved.is_empty()
-                            || v.auth.store.vault_supported()
-                            || v.auth
-                                .store
-                                .vault()
-                                .has_local_file_artifacts()
-                                .unwrap_or(false))
+                        && (!saved.is_empty() || v.auth.store.vault_supported())
                     {
                         body = body.child(div().h(px(1.)).w_full().bg(t.border_subtle));
                     }
@@ -693,7 +674,7 @@ pub fn jellyfin_settings(
             })
             .description(format!(
                 "Tokens in {} and remembered addresses.",
-                connect::platform_storage_summary()
+                connect::platform_vault_name()
             )),
         )
 }
@@ -723,7 +704,7 @@ pub fn seerr_settings(catalog: &Catalog, cx: &mut Context<Session>) -> SettingsC
             })
             .description(format!(
                 "Save this session in {}. Disconnect to forget it. Passwords are never saved.",
-                connect::platform_storage_summary()
+                connect::platform_vault_name()
             )),
         )
         .row(sign_in("seerr-login", false, cx))
@@ -1213,13 +1194,7 @@ impl Session {
         let account = client.account_key();
         let needs_vault_cleanup = client.saved
             || self.auth.store.vault_supported()
-            || self.catalog.vault_error
-            || self
-                .auth
-                .store
-                .vault()
-                .has_local_file_artifacts()
-                .unwrap_or(true);
+            || self.catalog.vault_error;
         if needs_vault_cleanup {
             let Some(lease) = self.auth.begin_mutation() else {
                 return;
@@ -1322,8 +1297,12 @@ impl Session {
         if let Some(lease) = lease {
             self.detach_mutation_work(lease, cx, move || removed.client.logout());
         } else {
+            let guard = self.auth.begin_logout();
             cx.background_executor()
-                .spawn_blocking(move || removed.client.logout())
+                .spawn_blocking(move || {
+                    let _guard = guard;
+                    removed.client.logout();
+                })
                 .detach();
         }
         self.sync_seerr_accounts(w, cx);
@@ -1404,13 +1383,6 @@ impl Session {
         }
         let form = &self.catalog;
         let stay = form.stay.read(cx).value();
-        if self.needs_mac_storage_prompt(stay) && self.mac_storage_switch_blocked() {
-            self.settings_notice(
-                "Finishing account setup — try signing in again in a moment.",
-                cx,
-            );
-            return;
-        }
         let address = form
             .address
             .read(cx)
@@ -1443,26 +1415,6 @@ impl Session {
             }
         }
         let generation = form.generation;
-        if stay {
-            let pending = std::rc::Rc::new(std::cell::RefCell::new(Some((
-                address.clone(),
-                username.clone(),
-                password.clone(),
-                nickname.clone(),
-            ))));
-            let pending_for_modal = std::rc::Rc::clone(&pending);
-            if self.prompt_mac_token_storage(w, cx, move |v, w, cx| {
-                if let Some((address, username, password, nickname)) =
-                    pending_for_modal.borrow_mut().take()
-                {
-                    v.start_seerr_login(
-                        address, username, password, nickname, local, true, generation, w, cx,
-                    );
-                }
-            }) {
-                return;
-            }
-        }
         self.start_seerr_login(
             address, username, password, nickname, local, stay, generation, w, cx,
         );
@@ -1552,12 +1504,7 @@ impl Session {
                         || v.auth.store.vault_supported()
                         || v.catalog.vault_error
                         || v.catalog.unavailable.contains(&client.account_key())
-                        || existing.is_some_and(|i| v.catalog.connections[i].client.saved)
-                        || v.auth
-                            .store
-                            .vault()
-                            .has_local_file_artifacts()
-                            .unwrap_or(true);
+                        || existing.is_some_and(|i| v.catalog.connections[i].client.saved);
                     if !needs_update {
                         v.accept_seerr(client, username, nickname, false, lease, w, cx);
                         return;
@@ -1732,7 +1679,7 @@ impl Session {
         }
     }
 
-    fn disconnect_jellyfin_account(
+    pub(crate) fn disconnect_jellyfin_account(
         &mut self,
         account_id: &str,
         w: &mut Window,
@@ -1766,8 +1713,12 @@ impl Session {
             self.watch.retry.on_jellyfin_account_removed(&removed.id);
         }
         if !self.auth.is_session_saved(&removed) {
+            let guard = self.auth.begin_logout();
             cx.background_executor()
-                .spawn(async move { removed.logout() })
+                .spawn_blocking(move || {
+                    let _guard = guard;
+                    removed.logout();
+                })
                 .detach();
         }
         self.library.refresh_server_selector(w, cx, true);
@@ -1834,9 +1785,10 @@ impl Session {
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |v, cx| {
-                    let _lease = lease;
+                    drop(lease);
                     v.catalog.saving = false;
                     if v.quitting {
+                        cx.notify();
                         return;
                     }
                     if result.is_err() {
@@ -2014,10 +1966,7 @@ impl Session {
         }
         let form = &self.catalog.jellyfin;
         let stay_signed_in = form.stay_signed_in(cx);
-        if self.auth.has_mutation()
-            || self.waiting_for_auth_quit
-            || (self.needs_mac_storage_prompt(stay_signed_in) && self.mac_storage_switch_blocked())
-        {
+        if self.auth.has_mutation() || self.waiting_for_auth_quit {
             return self.settings_notice(
                 "Finishing account setup — try signing in again in a moment.",
                 cx,
@@ -2152,93 +2101,63 @@ fn sign_in_jellyfin_blocked_by_active_mutation_preserves_password_and_reports_no
 
 #[cfg(all(test, debug_assertions))]
 #[gpui::test]
-fn unsaved_seerr_disconnect_clears_inactive_local_copy_and_preserves_other_accounts(
+fn unsaved_seerr_login_and_disconnect_clear_saved_account_preserving_others(
     cx: &mut gpui::TestAppContext,
 ) {
     use crate::connect::vault::{Vault, VaultKey};
-    struct DualSeerrDisconnectVault {
-        local: crate::connect::vault::local_file_vault::LocalFileVault,
-        keychain: crate::connect::vault::MemoryVault,
-    }
-    impl Vault for DualSeerrDisconnectVault {
-        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
-            self.keychain.save_token(key, label, token)
-        }
-        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
-            self.keychain.load_token(key)
-        }
-        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
-            self.keychain.delete_token(key)
-        }
-        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
-            let mut first_err = saved::remove_accounts_from_store(&self.keychain, targets).err();
-            if let Err(err) = saved::remove_accounts_from_store(&self.local, targets)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            if let Err(err) = self.local.cleanup_staging_files()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            }
-        }
-        fn has_local_file_artifacts(&self) -> std::io::Result<bool> {
-            self.local.has_artifacts()
-        }
-        fn supported(&self) -> bool {
-            true
-        }
-        fn backend_name(&self) -> &'static str {
-            "Keychain"
-        }
-    }
 
-    let tmp = std::env::temp_dir().join(format!(
-        "finseerr-seerr-disc-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let _ = std::fs::create_dir_all(&tmp);
-    let dual = std::sync::Arc::new(DualSeerrDisconnectVault {
-        local: crate::connect::vault::local_file_vault::LocalFileVault::new(Some(tmp.clone())),
-        keychain: crate::connect::vault::MemoryVault::new(),
-    });
+    let vault = std::sync::Arc::new(crate::connect::vault::MemoryVault::new());
     let (url_a, server_a) = crate::seerr::tests::mock(vec![
         (200, "", serde_json::json!({"initialized":true})),
-        (200, "Set-Cookie: connect.sid=s%3Aa-sess\r\n", serde_json::json!({"id":1})),
+        (
+            200,
+            "Set-Cookie: connect.sid=s%3Aa-temp\r\n",
+            serde_json::json!({"id":1}),
+        ),
         (200, "", serde_json::json!({"id":1})),
         (200, "", serde_json::json!({"status":"ok"})),
     ]);
-    let client_a = crate::seerr::Seerr::login(&url_a, "alice", "pw", true).unwrap();
-    assert!(!client_a.saved);
-    let local_raw = serde_json::to_string(&serde_json::json!([
-        {"address":url_a,"user_id":1,"username":"alice","sid":"s%3Aa-local","nickname":"A"},
-        {"address":"https://seerr-b.example","user_id":2,"username":"bob","sid":"s%3Ab-local","nickname":"B"}
+    let (url_b, server_b) = crate::seerr::tests::mock(vec![
+        (200, "", serde_json::json!({"initialized":true})),
+        (200, "", serde_json::json!({"id":2,"permissions":17})),
+    ]);
+    let initial_raw = serde_json::to_string(&serde_json::json!([
+        {"address":url_a,"user_id":1,"username":"alice","sid":"s%3Aa-saved","nickname":"A"},
+        {"address":url_b,"user_id":2,"username":"bob","sid":"s%3Ab-saved","nickname":"B"}
     ]))
     .unwrap();
-    dual.local
-        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
+    vault
+        .save_token(&VaultKey::Seerr, "Seerr", &initial_raw)
         .unwrap();
 
     let (view, vcx) = crate::tests::setup(cx);
     vcx.update(|w, app| {
         view.update(app, |v, cx| {
-            v.auth.store = crate::connect::store::AuthStore::open_at(Some(tmp.clone()), dual.clone());
-            v.catalog.connections.push(Connection::new(client_a, "alice".into(), "A".into()));
-            v.catalog.active = 0;
+            v.auth.store = crate::connect::store::AuthStore::open_at(None, vault.clone());
+            v.catalog.panel = Some(SEERR);
+            v.catalog.address.update(cx, |s, cx| s.set_text(&url_a, cx));
+            v.catalog.user.update(cx, |s, cx| s.set_text("alice", cx));
+            v.catalog.password.update(cx, |s, cx| s.set_text("pw", cx));
+            v.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
+            v.connect_seerr(w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert!(!v.catalog.connections[0].client.saved);
             v.disconnect_seerr(w, cx);
         });
     });
     vcx.run_until_parked();
-    let remaining = dual.local.load_token(&VaultKey::Seerr).unwrap().unwrap();
-    assert!(!remaining.contains("s%3Aa-local"));
-    assert!(remaining.contains("s%3Ab-local"));
+
+    let restored = saved::restore(vault.as_ref());
+    assert_eq!(restored.accounts.len(), 1);
+    assert_eq!(restored.accounts[0].0.account_key().1, 2);
+    assert!(restored.unavailable.is_empty());
     let _ = server_a.join();
-    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = server_b.join();
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -2258,92 +2177,6 @@ fn settings_jellyfin_exposes_cleanup_action_with_empty_metadata(cx: &mut gpui::T
     });
     vcx.update(|w, app| w.draw(app).clear(app));
     assert!(vcx.debug_bounds("forget-all-jellyfin-saved").is_some());
-}
-
-#[cfg(all(test, debug_assertions))]
-#[gpui::test]
-fn post_migration_unsaved_seerr_login_and_disconnect_do_not_resurrect_account(
-    cx: &mut gpui::TestAppContext,
-) {
-    use crate::connect::vault::{Vault, VaultKey};
-
-    let tmp = std::env::temp_dir().join(format!(
-        "finseerr-seerr-postmig-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let _ = std::fs::create_dir_all(&tmp);
-    let local = crate::connect::vault::local_file_vault::LocalFileVault::new(Some(tmp.clone()));
-    let keychain = std::sync::Arc::new(crate::connect::vault::MemoryVault::new());
-
-    let (url_a, server_a) = crate::seerr::tests::mock(vec![
-        (200, "", serde_json::json!({"initialized":true})),
-        (200, "Set-Cookie: connect.sid=s%3Aa-temp\r\n", serde_json::json!({"id":1})),
-        (200, "", serde_json::json!({"id":1})),
-        (200, "", serde_json::json!({"status":"ok"})),
-    ]);
-    let (url_b, server_b) = crate::seerr::tests::mock(vec![
-        (200, "", serde_json::json!({"initialized":true})),
-        (200, "", serde_json::json!({"id":2,"permissions":17})),
-    ]);
-
-    // 1. Start in Ask mode with Seerr accounts [A, B] saved only in the local file.
-    let local_raw = serde_json::to_string(&serde_json::json!([
-        {"address":url_a,"user_id":1,"username":"alice","sid":"s%3Aa-old","nickname":"A"},
-        {"address":url_b,"user_id":2,"username":"bob","sid":"s%3Ab-saved","nickname":"B"}
-    ]))
-    .unwrap();
-    local
-        .save_token(&VaultKey::Seerr, "Seerr", &local_raw)
-        .unwrap();
-
-    // 2. Migrate Ask -> Keychain (copies [A, B] into Keychain and empties local file).
-    let mig = crate::connect::vault::prepare_stale_local_to_keychain(
-        &local,
-        keychain.as_ref(),
-        &[VaultKey::Seerr],
-    )
-    .unwrap();
-    crate::connect::vault::cleanup_migrated_source(&local, &mig.copied).unwrap();
-    assert!(local.is_empty().unwrap());
-    assert!(keychain.load_token(&VaultKey::Seerr).unwrap().is_some());
-
-    // 3. Sign into A with Stay signed in disabled (`stay = false`), then Disconnect A.
-    //    Notice `connections`, `unavailable`, `vault_error`, and local artifacts are all empty/false!
-    let (view, vcx) = crate::tests::setup(cx);
-    vcx.update(|w, app| {
-        view.update(app, |v, cx| {
-            v.auth.store =
-                crate::connect::store::AuthStore::open_at(Some(tmp.clone()), keychain.clone());
-            v.catalog.panel = Some(SEERR);
-            v.catalog
-                .address
-                .update(cx, |s, cx| s.set_text(&url_a, cx));
-            v.catalog.user.update(cx, |s, cx| s.set_text("alice", cx));
-            v.catalog
-                .password
-                .update(cx, |s, cx| s.set_text("pw", cx));
-            v.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
-            v.connect_seerr(w, cx);
-        });
-    });
-    vcx.run_until_parked();
-    vcx.update(|w, app| {
-        view.update(app, |v, cx| {
-            assert_eq!(v.catalog.connections.len(), 1);
-            assert!(!v.catalog.connections[0].client.saved);
-            v.disconnect_seerr(w, cx);
-        });
-    });
-    vcx.run_until_parked();
-
-    // 4. Restart restore reads Keychain: B restores cleanly and forgotten A NEVER returns.
-    let restored = saved::restore(keychain.as_ref());
-    assert_eq!(restored.accounts.len(), 1);
-    assert_eq!(restored.accounts[0].0.account_key().1, 2);
-    assert!(restored.unavailable.is_empty());
-    let _ = server_a.join();
-    let _ = server_b.join();
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -2622,16 +2455,13 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
             self.inner.load_token(key)
         }
         fn delete_token(&self, key: &crate::connect::vault::VaultKey) -> std::io::Result<()> {
-            self.inner.delete_token(key)
-        }
-        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
             if let Some(tx) = self.save_hit_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
             if let Some(rx) = self.allow_save_rx.lock().unwrap().take() {
                 let _ = rx.recv();
             }
-            saved::remove_accounts_from_store(&self.inner, targets)
+            self.inner.delete_token(key)
         }
         fn supported(&self) -> bool {
             true
@@ -2785,6 +2615,12 @@ fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
             label: &str,
             token: &str,
         ) -> std::io::Result<()> {
+            if let Some(tx) = self.hit_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
             self.inner.save_token(key, label, token)
         }
         fn load_token(
@@ -2795,15 +2631,6 @@ fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
         }
         fn delete_token(&self, key: &crate::connect::vault::VaultKey) -> std::io::Result<()> {
             self.inner.delete_token(key)
-        }
-        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
-            if let Some(tx) = self.hit_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = self.release_rx.lock().unwrap().take() {
-                let _ = rx.recv();
-            }
-            saved::remove_accounts_from_store(&self.inner, targets)
         }
         fn supported(&self) -> bool {
             true

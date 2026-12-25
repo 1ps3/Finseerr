@@ -103,39 +103,6 @@ enum PageId {
 struct QuitTarget(gpui::WeakEntity<Session>);
 impl gpui::Global for QuitTarget {}
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-type MacStorageCallback = Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>;
-
-struct ActiveMigration {
-    gate: connect::vault::MigrationGate,
-    done: std::sync::mpsc::Receiver<()>,
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-enum PrepareStatus {
-    Ready,
-    Cancelled,
-    PendingCleanupFailed,
-    Failed(connect::vault::PrepareMigrationError),
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-struct CancelOnDrop(Option<connect::vault::MigrationGate>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(gate) = self.0.take() {
-            gate.request_cancel();
-        }
-    }
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-enum MigrationOutcome {
-    Committed { cleanup_ok: bool },
-    RolledBack { rollback_ok: bool },
-}
-
 #[cfg(test)]
 type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
 
@@ -144,7 +111,6 @@ struct Session {
     spotlight: Entity<spotlight::Spotlight>,
     settings: Entity<hik_gpui::settings::SettingsSheet>,
     close_select: Entity<HikSelect>,
-    mac_storage_select: Option<Entity<HikSelect>>,
     preferences: preferences::Store,
     tools: preferences::Tools,
     alerts: notifications::Alerts,
@@ -180,7 +146,6 @@ struct Session {
     quitting_flag: Rc<Cell<bool>>,
     ready_to_quit: bool,
     pending_stops: Vec<watch::Finish>,
-    active_migration: Option<ActiveMigration>,
     #[cfg(test)]
     quit_requests: Rc<Cell<usize>>,
     #[cfg(test)]
@@ -254,7 +219,6 @@ impl Session {
             shell,
             sheet: settings,
             close_select,
-            mac_storage_select,
             tools,
         } = preferences::configure(shell, &preferences, &catalog, &auth, &media, window, cx);
         // A second launch or a Dock activation can restore the owner without
@@ -412,21 +376,17 @@ impl Session {
             };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
-            let migration = view.active_migration.take();
-            if let Some(ref active) = migration {
-                active.gate.request_cancel();
-            }
             let mutation = view.auth.active_mutation();
+            let logouts = view.auth.logout_tracker();
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
-                // GPUI's final shutdown hook grants ~200 ms; if migration or an active
-                // credential transaction is still blocked past that budget, the on-disk
-                // journal recovers on next launch.
-                if let Some(active) = migration {
-                    let _ = active.done.recv_timeout(Duration::from_millis(120));
-                }
+                // GPUI's final shutdown hook grants ~200 ms; wait briefly for any active
+                // credential transaction or logout before flushing stops.
                 if let Some(tracker) = mutation {
                     let _ = tracker.wait_timeout(Duration::from_millis(80));
+                }
+                if logouts.has_pending() {
+                    let _ = logouts.wait_timeout(Duration::from_millis(80));
                 }
                 if let Some(writer) = tickets {
                     let _ = writer.join();
@@ -459,7 +419,6 @@ impl Session {
             spotlight,
             settings,
             close_select,
-            mac_storage_select,
             tools,
             alerts: notifications::Alerts::new(cx),
             preferences,
@@ -495,7 +454,6 @@ impl Session {
             quitting_flag,
             ready_to_quit: false,
             pending_stops: vec![],
-            active_migration: None,
             #[cfg(test)]
             quit_requests: Default::default(),
             #[cfg(test)]
@@ -647,423 +605,6 @@ impl Session {
             .update(cx, |select, cx| select.set_by_value(action.id(), cx));
     }
 
-    pub(crate) fn needs_mac_storage_prompt(&self, stay_signed_in: bool) -> bool {
-        cfg!(target_os = "macos")
-            && stay_signed_in
-            && self.auth.store.vault_supported()
-            && self.preferences.snapshot().mac_token_storage == preferences::MacTokenStorage::Ask
-    }
-
-    pub(crate) fn mac_storage_switch_blocked(&self) -> bool {
-        self.busy
-            || self.quitting
-            || self.waiting_for_auth_quit
-            || self.auth.restoring
-            || self.auth.has_mutation()
-            || self.catalog.is_busy()
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn switch_mac_token_storage(
-        &mut self,
-        mode: preferences::MacTokenStorage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.switch_mac_token_storage_then(mode, window, None, cx);
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn switch_mac_token_storage_then(
-        &mut self,
-        mode: preferences::MacTokenStorage,
-        window: &mut Window,
-        on_complete: Option<MacStorageCallback>,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self.preferences.snapshot().mac_token_storage;
-        if mode == current {
-            return;
-        }
-        let report_failure = |v: &mut Session, msg: &'static str, cx: &mut Context<Session>| {
-            if v.catalog.has_panel() {
-                v.settings_notice(msg, cx);
-            }
-            v.fail(msg, cx);
-        };
-        if self.mac_storage_switch_blocked() {
-            if let Some(select) = &self.mac_storage_select {
-                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-            }
-            if on_complete.is_some() {
-                report_failure(
-                    self,
-                    "Finishing account setup — try signing in again in a moment.",
-                    cx,
-                );
-            }
-            return;
-        }
-        let current_local = current == preferences::MacTokenStorage::LocalFile;
-        let next_local = mode == preferences::MacTokenStorage::LocalFile;
-        let has_local_artifacts = self
-            .auth
-            .store
-            .vault()
-            .has_local_file_artifacts()
-            .unwrap_or(true);
-        let has_pending_journal = self
-            .auth
-            .store
-            .dir()
-            .is_some_and(connect::vault::has_migration_journal);
-        if current_local == next_local
-            && (next_local || (!has_local_artifacts && !has_pending_journal))
-        {
-            let mut choices = self.preferences.snapshot();
-            choices.mac_token_storage = mode;
-            if self
-                .preferences
-                .save(choices)
-                .and_then(|_| self.preferences.flush())
-                .is_err()
-            {
-                let mut revert = self.preferences.snapshot();
-                revert.mac_token_storage = current;
-                let _ = self.preferences.save(revert);
-                if let Some(select) = &self.mac_storage_select {
-                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-                }
-                report_failure(self, "Couldn’t save your credential storage preference.", cx);
-                return;
-            }
-            self.auth.store.set_mac_local_file(next_local);
-            self.auth
-                .store
-                .set_mac_storage_ask(mode == preferences::MacTokenStorage::Ask);
-            if let Some(select) = &self.mac_storage_select {
-                select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
-            }
-            cx.notify();
-            if let Some(run) = on_complete {
-                run(self, window, cx);
-            }
-            return;
-        }
-        let Some(lease) = self.auth.begin_mutation() else {
-            if let Some(select) = &self.mac_storage_select {
-                select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-            }
-            return;
-        };
-        let mut keys: Vec<connect::vault::VaultKey> = self
-            .auth
-            .store
-            .saved_accounts()
-            .iter()
-            .filter_map(|acc| acc.vault_key().ok())
-            .collect();
-        keys.push(connect::vault::VaultKey::Seerr);
-        let vault = self.auth.store.vault();
-        let profile_dir = self.auth.store.dir().map(std::path::Path::to_path_buf);
-        let gate = connect::vault::MigrationGate::new();
-        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel::<PrepareStatus>();
-        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel::<MigrationOutcome>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        self.active_migration = Some(ActiveMigration {
-            gate: gate.clone(),
-            done: done_rx,
-        });
-        self.busy = true;
-        let worker_gate = gate.clone();
-        let migration_op = if current == preferences::MacTokenStorage::Ask && next_local {
-            connect::vault::MigrationOp::ReconcileAskToLocal
-        } else if !next_local && !current_local {
-            connect::vault::MigrationOp::ReconcileLocalToKeychain
-        } else {
-            connect::vault::MigrationOp::Switch {
-                target_local: next_local,
-            }
-        };
-        // Dedicated worker owns prior-journal reconciliation -> journal write -> Phase 1 ->
-        // commit/rollback -> journal cleanup independently of the foreground UI continuation.
-        std::thread::spawn(move || {
-            let _done = done_tx;
-            if let Some(dir) = profile_dir.as_deref() {
-                if connect::vault::has_migration_journal(dir)
-                    && connect::vault::reconcile_interrupted_migration(
-                        dir,
-                        current_local,
-                        vault.as_ref(),
-                    )
-                    .is_err()
-                {
-                    let _ = prepared_tx.send(PrepareStatus::PendingCleanupFailed);
-                    return;
-                }
-                if worker_gate.is_cancelled() {
-                    let _ = prepared_tx.send(PrepareStatus::Cancelled);
-                    return;
-                }
-            }
-            let keys = match vault.expand_migration_keys(next_local, &keys) {
-                Ok(expanded) => expanded,
-                Err(err) => {
-                    let _ = prepared_tx.send(PrepareStatus::Failed(
-                        connect::vault::PrepareMigrationError {
-                            cause: err,
-                            rollback_failed: false,
-                        },
-                    ));
-                    return;
-                }
-            };
-            if let Some(dir) = profile_dir.as_deref()
-                && let Err(err) = connect::vault::write_migration_journal(
-                    dir,
-                    migration_op,
-                    connect::vault::MigrationPhase::Preparing,
-                    &keys,
-                )
-            {
-                let _ = prepared_tx.send(PrepareStatus::Failed(
-                    connect::vault::PrepareMigrationError {
-                        cause: err,
-                        rollback_failed: false,
-                    },
-                ));
-                return;
-            }
-            let migration = match vault.prepare_local_file_migration(migration_op, &keys) {
-                Ok(migration) => migration,
-                Err(err) => {
-                    if !err.rollback_failed
-                        && let Some(dir) = profile_dir.as_deref()
-                    {
-                        let _ = connect::vault::remove_migration_journal(dir);
-                    }
-                    let _ = prepared_tx.send(PrepareStatus::Failed(err));
-                    return;
-                }
-            };
-            let decision = if worker_gate.is_cancelled() {
-                let _ = prepared_tx.send(PrepareStatus::Cancelled);
-                connect::vault::MigrationDecision::Cancel
-            } else if prepared_tx.send(PrepareStatus::Ready).is_err() {
-                worker_gate.request_cancel();
-                connect::vault::MigrationDecision::Cancel
-            } else {
-                // Blocks until foreground commits or quit/drop cancels via `MigrationGate`.
-                worker_gate.wait_decision()
-            };
-            let outcome = if decision == connect::vault::MigrationDecision::Commit {
-                if let Some(dir) = profile_dir.as_deref() {
-                    let _ = connect::vault::write_migration_journal(
-                        dir,
-                        migration_op,
-                        connect::vault::MigrationPhase::CleaningSource,
-                        &keys,
-                    );
-                }
-                let cleanup_ok = vault.commit_local_file_migration(&migration).is_ok();
-                if cleanup_ok
-                    && let Some(dir) = profile_dir.as_deref()
-                {
-                    let _ = connect::vault::remove_migration_journal(dir);
-                }
-                MigrationOutcome::Committed { cleanup_ok }
-            } else {
-                let rollback_ok = vault.rollback_local_file_migration(&migration).is_ok();
-                if rollback_ok
-                    && let Some(dir) = profile_dir.as_deref()
-                {
-                    let _ = connect::vault::remove_migration_journal(dir);
-                }
-                MigrationOutcome::RolledBack { rollback_ok }
-            };
-            let _ = outcome_tx.send(outcome);
-        });
-        let bg = cx.background_executor().clone();
-        let prepared_wait = bg.spawn(async move { prepared_rx.recv() });
-        cx.spawn_in(window, async move |this, cx| {
-            let mut cancel_guard = CancelOnDrop(Some(gate.clone()));
-            let prepared = prepared_wait.await;
-            let mut revert_select = false;
-            match prepared {
-                Ok(PrepareStatus::Ready) => {
-                    let authorized = cx
-                        .update(|_, cx| {
-                            this.update(cx, |v, cx| {
-                                gate.authorize_commit(|| {
-                                    if v.quitting || v.waiting_for_auth_quit {
-                                        return false;
-                                    }
-                                    let mut choices = v.preferences.snapshot();
-                                    choices.mac_token_storage = mode;
-                                    let saved = v
-                                        .preferences
-                                        .save(choices)
-                                        .and_then(|_| v.preferences.flush());
-                                    if saved.is_err() {
-                                        let mut revert = v.preferences.snapshot();
-                                        revert.mac_token_storage = current;
-                                        let _ = v.preferences.save(revert);
-                                        if let Some(select) = &v.mac_storage_select {
-                                            select.update(cx, |s, cx| {
-                                                s.set_by_value(current.id(), cx)
-                                            });
-                                        }
-                                        report_failure(
-                                            v,
-                                            "Couldn’t save your credential storage preference.",
-                                            cx,
-                                        );
-                                        return false;
-                                    }
-                                    if let Some(select) = &v.mac_storage_select {
-                                        select.update(cx, |s, cx| s.set_by_value(mode.id(), cx));
-                                    }
-                                    true
-                                })
-                            })
-                        })
-                        .ok()
-                        .and_then(|res| res.ok())
-                        .unwrap_or(false);
-                    if authorized {
-                        cancel_guard.0 = None;
-                    } else {
-                        gate.request_cancel();
-                        cancel_guard.0 = None;
-                        revert_select = true;
-                    }
-                }
-                Ok(PrepareStatus::Cancelled) => {
-                    cancel_guard.0 = None;
-                    revert_select = true;
-                }
-                Ok(PrepareStatus::PendingCleanupFailed) => {
-                    cancel_guard.0 = None;
-                    let _ = cx.update(|_, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            drop(lease);
-                            v.busy = false;
-                            v.active_migration = None;
-                            if !v.quitting {
-                                if let Some(select) = &v.mac_storage_select {
-                                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-                                }
-                                report_failure(
-                                    v,
-                                    "Couldn’t finish cleaning up a previous credential storage switch. Unlock your credential store and try again.",
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        });
-                    });
-                    return;
-                }
-                Ok(PrepareStatus::Failed(err)) => {
-                    cancel_guard.0 = None;
-                    let msg = if err.rollback_failed {
-                        "Couldn’t move saved sign-ins, and rollback of the destination store failed. FinSeerr will retry cleanup on next launch."
-                    } else {
-                        "Couldn’t move saved sign-ins to the new credential store."
-                    };
-                    let _ = cx.update(|_, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            drop(lease);
-                            v.busy = false;
-                            v.active_migration = None;
-                            if !v.quitting {
-                                if let Some(select) = &v.mac_storage_select {
-                                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-                                }
-                                report_failure(v, msg, cx);
-                            }
-                            cx.notify();
-                        });
-                    });
-                    return;
-                }
-                Err(_) => {
-                    cancel_guard.0 = None;
-                    let _ = cx.update(|_, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            drop(lease);
-                            v.busy = false;
-                            v.active_migration = None;
-                            if !v.quitting {
-                                if let Some(select) = &v.mac_storage_select {
-                                    select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-                                }
-                                report_failure(
-                                    v,
-                                    "Couldn’t move saved sign-ins to the new credential store.",
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        });
-                    });
-                    return;
-                }
-            }
-            let outcome = bg.spawn(async move { outcome_rx.recv().ok() }).await;
-            let _ = cx.update(|w, cx| {
-                let _ = this.update(cx, |v, cx| {
-                    drop(lease);
-                    v.busy = false;
-                    v.active_migration = None;
-                    if revert_select && !v.quitting
-                        && let Some(select) = &v.mac_storage_select
-                    {
-                        select.update(cx, |s, cx| s.set_by_value(current.id(), cx));
-                    }
-                    match outcome {
-                        Some(MigrationOutcome::Committed { cleanup_ok: true }) => {
-                            v.auth
-                                .store
-                                .set_mac_storage_ask(mode == preferences::MacTokenStorage::Ask);
-                            v.auth.startup_warning = None;
-                            if !v.quitting
-                                && let Some(run) = on_complete
-                            {
-                                run(v, w, cx);
-                            }
-                        }
-                        Some(MigrationOutcome::Committed { cleanup_ok: false }) => {
-                            v.auth
-                                .store
-                                .set_mac_storage_ask(mode == preferences::MacTokenStorage::Ask);
-                            if !v.quitting {
-                                report_failure(
-                                    v,
-                                    "Moved saved sign-ins, but couldn’t clear the previous credential store. FinSeerr will retry cleanup on next launch.",
-                                    cx,
-                                );
-                            }
-                        }
-                        Some(MigrationOutcome::RolledBack { rollback_ok: true }) => {}
-                        Some(MigrationOutcome::RolledBack { rollback_ok: false }) | None => {
-                            if !v.quitting {
-                                report_failure(
-                                    v,
-                                    "Couldn’t roll back credential storage after a failed switch. FinSeerr will retry cleanup on next launch.",
-                                    cx,
-                                );
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn minimize_on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.form.erase_password(cx);
         self.catalog.clear_secret(cx);
@@ -1111,44 +652,30 @@ impl Session {
         if self.quitting || self.waiting_for_auth_quit {
             return false;
         }
-        // Complete any active credential migration or ordinary credential mutation/rollback
+        // Complete any active credential mutation/rollback or pending session logout
         // BEFORE touching cursor/reel, setting `quitting`, or stopping playback/sessions so
         // a timeout leaves playback monitoring, pending callbacks, and live sessions intact.
-        let active_migration = self.active_migration.take();
         let active_mutation = self.auth.active_mutation();
-        if active_migration.is_some() || active_mutation.is_some() {
-            if let Some(ref active) = active_migration {
-                active.gate.request_cancel();
-            }
+        let pending_logouts = self.auth.logout_tracker();
+        if active_mutation.is_some() || pending_logouts.has_pending() {
             self.waiting_for_auth_quit = true;
             self.quitting_flag.set(true);
             let wait = cx.background_executor().spawn_blocking(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                if let Some(active) = active_migration {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    match active.done.recv_timeout(remaining) {
-                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            return (Some(active), true);
-                        }
-                    }
-                }
                 if let Some(tracker) = active_mutation {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     if !tracker.wait_timeout(remaining) {
-                        return (None, true);
+                        return true;
                     }
                 }
-                (None, false)
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                !pending_logouts.wait_timeout(remaining)
             });
             cx.spawn(async move |this, cx| {
-                let (still_migrating, timed_out) = wait.await;
+                let timed_out = wait.await;
                 let _ = this.update(cx, |v, cx| {
                     v.waiting_for_auth_quit = false;
                     v.quitting_flag.set(false);
-                    if let Some(still_running) = still_migrating {
-                        v.active_migration = Some(still_running);
-                    }
                     if timed_out {
                         v.fail(
                             "Still finishing credential cleanup. Wait a moment and try quitting again.",
@@ -1296,23 +823,15 @@ impl Session {
     }
 
     fn warning_banner(&self, cx: &Context<Self>) -> Option<HikBanner> {
-        let (msg, clears_startup) = match (&self.error, &self.auth.startup_warning) {
-            (Some(err), Some(startup)) => (format!("{startup} {err}"), true),
-            (Some(err), None) => (err.clone(), false),
-            (None, Some(startup)) => (startup.clone(), true),
-            (None, None) => return None,
-        };
+        let msg = self.error.clone()?;
         Some(
             HikBanner::new("notice", msg)
                 .tone(BannerTone::Warn)
                 .action(
                     HikButton::new("dismiss", "Dismiss")
                         .small(true)
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_click(cx.listener(|v, _, _, cx| {
                             v.error = None;
-                            if clears_startup {
-                                v.auth.startup_warning = None;
-                            }
                             cx.notify();
                         })),
                 ),

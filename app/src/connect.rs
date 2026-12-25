@@ -6,7 +6,7 @@ pub(crate) mod store;
 mod tests;
 pub(crate) mod vault;
 
-pub(crate) use vault::{platform_storage_summary, platform_vault_supported};
+pub(crate) use vault::{platform_vault_name, platform_vault_supported};
 
 enum PersistControl {
     Checkbox(Entity<HikCheckbox>),
@@ -223,14 +223,58 @@ impl Drop for MutationLease {
     }
 }
 
+/// Counts in-flight background `logout()` tasks (superseded sessions, unsaved
+/// disconnects) so orderly quit waits until server sessions are terminated
+/// without blocking normal account controls while an offline server times out.
+pub(crate) struct LogoutTracker {
+    pending: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl LogoutTracker {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |count| *count > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *pending == 0
+    }
+}
+
+pub(crate) struct LogoutGuard {
+    tracker: std::sync::Arc<LogoutTracker>,
+}
+
+impl Drop for LogoutGuard {
+    fn drop(&mut self) {
+        let mut count = self.tracker.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.cv.notify_all();
+        }
+    }
+}
+
 pub(crate) struct AuthState {
     pub(crate) store: store::AuthStore,
     pub(crate) restoring: bool,
     pub(crate) restore_generation: u64,
-    pub(crate) startup_warning: Option<String>,
     // Unlike page busy state, a vault mutation lasts through metadata commit
     // or rollback, even if the user has already navigated to another page.
     mutation: std::sync::Weak<MutationTracker>,
+    logouts: std::sync::Arc<LogoutTracker>,
     pub(crate) saved_select: Entity<HikSelect>,
     pub(crate) remembered_select: Entity<HikSelect>,
 }
@@ -259,11 +303,23 @@ impl AuthState {
             store: store::AuthStore::open_default(),
             restoring: false,
             restore_generation: 0,
-            startup_warning: None,
             mutation: Default::default(),
+            logouts: std::sync::Arc::new(LogoutTracker::new()),
             saved_select,
             remembered_select,
         }
+    }
+
+    pub(crate) fn begin_logout(&self) -> LogoutGuard {
+        let mut count = self.logouts.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        LogoutGuard {
+            tracker: self.logouts.clone(),
+        }
+    }
+
+    pub(crate) fn logout_tracker(&self) -> std::sync::Arc<LogoutTracker> {
+        self.logouts.clone()
     }
 
     pub(crate) fn begin_mutation(&mut self) -> Option<MutationLease> {
@@ -302,7 +358,7 @@ impl AuthState {
 
 struct TokenChange {
     key: vault::VaultKey,
-    snapshot: vault::TokenSnapshot,
+    previous: Option<String>,
     label: String,
 }
 
@@ -314,19 +370,15 @@ impl TokenChange {
         had_saved: bool,
     ) -> Result<Option<Self>, ()> {
         let key = vault::VaultKey::new(server.server_id(), server.user_id()).map_err(|_| ())?;
-        // Always snapshot the actual destination before overwriting or forgetting so
+        // Always snapshot the actual OS vault entry before overwriting or deleting so
         // an unindexed credential (beyond metadata cap or missing accounts.json) is
         // never erased on cancellation or commit failure.
-        let include_inactive = !save
-            && (had_saved || vault.has_local_file_artifacts().unwrap_or(true));
-        let snapshot = vault.snapshot_token(&key, include_inactive).map_err(|_| ())?;
-        if !save
-            && !had_saved
-            && snapshot.active.is_none()
-            && snapshot.inactive_local.is_none()
-            && snapshot.inactive_keychain.is_none()
-            && snapshot.inactive_backup.is_none()
-        {
+        let previous = match vault.load_token(&key) {
+            Ok(token) => token,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(_) => return Err(()),
+        };
+        if !save && !had_saved && previous.is_none() {
             return Ok(None);
         }
         let label = if server.username().is_empty() {
@@ -338,19 +390,21 @@ impl TokenChange {
             let encoded =
                 vault::encode_jellyfin_secret(&server.address(), server.token()).map_err(|_| ())?;
             vault.save_token(&key, &label, &encoded).map_err(|_| ())?;
-        } else if vault.forget_token(&key).is_err() {
-            let _ = vault.restore_token_snapshot(&key, &label, &snapshot);
-            return Err(());
+        } else {
+            vault.delete_token(&key).map_err(|_| ())?;
         }
         Ok(Some(Self {
             key,
-            snapshot,
+            previous,
             label,
         }))
     }
 
     fn rollback(self, vault: &dyn vault::Vault) -> std::io::Result<()> {
-        vault.restore_token_snapshot(&self.key, &self.label, &self.snapshot)
+        match &self.previous {
+            Some(previous) => vault.save_token(&self.key, &self.label, previous),
+            None => vault.delete_token(&self.key),
+        }
     }
 }
 
@@ -372,7 +426,7 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
         .map(|(label, _)| label.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let base = match (
+    match (
         batch.expired_labels.is_empty(),
         batch.unavailable.is_empty(),
     ) {
@@ -393,18 +447,6 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
         (false, false) => Some(format!(
             "Saved sign-in expired for {expired}. Couldn’t reconnect {unavailable}."
         )),
-    };
-    let upgrade = (!batch.upgrade_failed.is_empty()).then(|| {
-        let failed = batch.upgrade_failed.join(", ");
-        format!(
-            "Couldn’t lock the saved sign-in ({failed}) to its server in your credential store. Sign in again to update it."
-        )
-    });
-    match (base, upgrade) {
-        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
     }
 }
 
@@ -415,12 +457,6 @@ impl Session {
         restore_seerr: bool,
         cx: &mut Context<Self>,
     ) {
-        let storage = self.preferences.snapshot().mac_token_storage;
-        let active_local = storage == crate::preferences::MacTokenStorage::LocalFile;
-        self.auth.store.set_mac_local_file(active_local);
-        self.auth
-            .store
-            .set_mac_storage_ask(storage == crate::preferences::MacTokenStorage::Ask);
         let supported = self.auth.store.vault_supported();
         self.form.set_stay_signed_in_enabled(supported, cx);
         self.catalog
@@ -430,40 +466,6 @@ impl Session {
             self.error = Some(error);
         }
         self.sync_jellyfin_settings(window, cx);
-        #[cfg(any(target_os = "macos", test))]
-        if let Some(dir) = self.auth.store.dir().map(std::path::Path::to_path_buf)
-            && vault::has_migration_journal(&dir)
-            && let Some(lease) = self.auth.begin_mutation()
-        {
-            let vault = self.auth.store.vault();
-            self.busy = true;
-            let bg = cx.background_executor().clone();
-            let job = bg.spawn(async move {
-                vault::reconcile_interrupted_migration(&dir, active_local, vault.as_ref())
-            });
-            cx.spawn_in(window, async move |this, cx| {
-                let res = job.await;
-                let _ = cx.update(|window, cx| {
-                    let _ = this.update(cx, |v, cx| {
-                        drop(lease);
-                        v.busy = false;
-                        if res.is_err() && !v.quitting && !v.waiting_for_auth_quit {
-                            v.auth.startup_warning = Some(
-                                "Couldn’t finish cleaning up a previous credential storage switch."
-                                    .into(),
-                            );
-                        }
-                        if !v.quitting && !v.waiting_for_auth_quit {
-                            v.finish_startup_auth(window, restore_seerr, cx);
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
-            cx.notify();
-            return;
-        }
         self.finish_startup_auth(window, restore_seerr, cx);
     }
 
@@ -510,10 +512,7 @@ impl Session {
         }
         let stay_signed_in = self.form.stay_signed_in(cx);
         if (!quick || self.form.pair.is_some())
-            && (self.auth.has_mutation()
-                || self.waiting_for_auth_quit
-                || (self.needs_mac_storage_prompt(stay_signed_in)
-                    && self.mac_storage_switch_blocked()))
+            && (self.auth.has_mutation() || self.waiting_for_auth_quit)
         {
             self.fail(
                 "Finishing account setup — try signing in again in a moment.",
@@ -553,175 +552,6 @@ impl Session {
         }
     }
 
-    #[cfg(all(not(test), target_os = "macos"))]
-    pub(crate) fn prompt_mac_token_storage(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_chosen: impl FnOnce(&mut Session, &mut Window, &mut Context<Self>) + 'static,
-    ) -> bool {
-        use crate::preferences::MacTokenStorage;
-        if self.preferences.snapshot().mac_token_storage != MacTokenStorage::Ask {
-            return false;
-        }
-        type OnChosen = std::rc::Rc<
-            std::cell::RefCell<
-                Option<Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>>,
-            >,
-        >;
-        let callback: OnChosen =
-            std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(on_chosen))));
-        let cancel = cx.focus_handle().tab_stop(true);
-        let local_focus = cx.focus_handle().tab_stop(true);
-        let keychain_focus = cx.focus_handle().tab_stop(true);
-        let overlays = self.shell.overlays().clone();
-        overlays.present(
-            hik_gpui::foundation::overlay::Layer::new(
-                hik_gpui::foundation::overlay::OverlayKind::Confirmation,
-                keychain_focus.clone(),
-                window.focused(cx),
-            ),
-            window,
-            cx,
-            move |_v, _, _w, cx| {
-                let t = &HikUiState::snapshot(cx).theme;
-                let bg = if t.id.is_glass() {
-                    t.bg_panel
-                } else {
-                    t.bg_card
-                };
-                let cb_local = std::rc::Rc::clone(&callback);
-                let cb_keychain = std::rc::Rc::clone(&callback);
-                let choose = |mode: MacTokenStorage, cb: OnChosen| {
-                    cx.listener(move |v, _, w, cx| {
-                        v.shell.overlays().dismiss(w, cx);
-                        v.switch_mac_token_storage_then(mode, w, cb.borrow_mut().take(), cx);
-                    })
-                };
-                let option_bg = if t.id.is_glass() {
-                    t.bg_card
-                } else {
-                    t.bg_canvas
-                };
-                let option_card = |title: &'static str, body: &'static str| {
-                    div()
-                        .w_full()
-                        .rounded(px(10.))
-                        .bg(option_bg)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .px(px(12.))
-                        .py(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_primary)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
-                                .text_color(t.text_secondary)
-                                .child(body),
-                        )
-                };
-                let card = div()
-                    .id("mac-storage-dialog")
-                    .w(px(470.))
-                    .max_w(gpui::relative(0.92))
-                    .bg(bg)
-                    .text_color(t.text_primary)
-                    .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
-                    .border_1()
-                    .border_color(t.border_strong)
-                    .shadow(t.float_shadows())
-                    .p(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Where should FinSeerr save your sign-in?"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .text_color(t.text_secondary)
-                            .child("FinSeerr only saves session tokens, never your password. You can change this anytime in Settings → General."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(option_card(
-                                "macOS Keychain (Recommended)",
-                                "Encrypted by macOS. Best for Developer ID releases; unsigned or dev rebuilds may ask for Keychain permission again.",
-                            ))
-                            .child(option_card(
-                                "Local app file",
-                                "Saved privately (0600) in FinSeerr’s Application Support folder so updates keep your sessions and never break app signing or show Keychain prompts.",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .pt(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                HikButton::new("storage-cancel", "Cancel")
-                                    .track_focus(&cancel)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.shell.overlays().dismiss(w, cx);
-                                    })),
-                            )
-                            .child(
-                                HikButton::new("storage-local", "Use local file")
-                                    .track_focus(&local_focus)
-                                    .on_click(choose(MacTokenStorage::LocalFile, cb_local)),
-                            )
-                            .child(
-                                HikButton::new("storage-keychain", "Use Keychain")
-                                    .variant(ButtonVariant::PrimaryCta)
-                                    .track_focus(&keychain_focus)
-                                    .on_click(choose(MacTokenStorage::Keychain, cb_keychain)),
-                            ),
-                    );
-                hik_gpui::foundation::overlay::Panel::new(
-                    card,
-                    hik_gpui::foundation::focus::FocusTrap::new(vec![
-                        cancel.clone(),
-                        local_focus.clone(),
-                        keychain_focus.clone(),
-                    ])
-                    .arrows(),
-                )
-            },
-        );
-        true
-    }
-
-    #[cfg(any(test, not(target_os = "macos")))]
-    pub(crate) fn prompt_mac_token_storage(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-        _on_chosen: impl FnOnce(&mut Session, &mut Window, &mut Context<Self>) + 'static,
-    ) -> bool {
-        false
-    }
-
     /// Authenticate with Jellyfin on a worker thread, persist the session token
     /// in the OS credential vault only when explicitly requested, remember the
     /// server address in profile-local metadata, and enter the library safely.
@@ -745,44 +575,7 @@ impl Session {
             }
             return;
         }
-        if stay_signed_in {
-            if self.needs_mac_storage_prompt(true) && self.mac_storage_switch_blocked() {
-                let msg = "Finishing account setup — try signing in again in a moment.";
-                if from_settings {
-                    self.settings_notice(msg, cx);
-                } else {
-                    self.fail(msg, cx);
-                }
-                return;
-            }
-            let epoch = self.epoch;
-            let catalog_gen = self.jellyfin_settings_generation();
-            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
-            let slot_for_modal = std::sync::Arc::clone(&slot);
-            if self.prompt_mac_token_storage(window, cx, move |v, w, cx| {
-                if v.quitting
-                    || v.epoch != epoch
-                    || (from_settings && v.jellyfin_settings_generation() != catalog_gen)
-                {
-                    return;
-                }
-                if let Some(work) = slot_for_modal
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    v.run_jellyfin_connect(true, from_settings, w, cx, work);
-                }
-            }) {
-                return;
-            }
-            let Some(work) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-                return;
-            };
-            self.run_jellyfin_connect_inner(true, from_settings, window, cx, work);
-            return;
-        }
-        self.run_jellyfin_connect_inner(false, from_settings, window, cx, work);
+        self.run_jellyfin_connect_inner(stay_signed_in, from_settings, window, cx, work);
     }
 
     /// Run blocking logout or credential rollback work while holding `lease`,
@@ -845,7 +638,6 @@ impl Session {
                         if stale {
                             if view.epoch == epoch {
                                 view.busy = false;
-                                cx.notify();
                             }
                             if let Ok(Some(server)) = result {
                                 view.detach_mutation_work(lease, cx, move || {
@@ -854,6 +646,7 @@ impl Session {
                             } else {
                                 drop(lease);
                             }
+                            cx.notify();
                             return None;
                         }
                         match result {
@@ -1118,10 +911,7 @@ impl Session {
                 true
             };
             let mut mutation = None;
-            if !batch.revoked.is_empty()
-                || !batch.clear_active_only.is_empty()
-                || !batch.upgrade_tokens.is_empty()
-            {
+            if !batch.revoked.is_empty() {
                 mutation = this
                     .update(cx, |view, cx| {
                         if !current(view, cx) {
@@ -1140,12 +930,7 @@ impl Session {
                 }
                 batch = bg
                     .spawn_blocking(move || {
-                        if !batch.revoked.is_empty() || !batch.clear_active_only.is_empty() {
-                            store::clear_rejected(&mut batch, &accounts, vault.as_ref());
-                        }
-                        if !batch.upgrade_tokens.is_empty() {
-                            store::upgrade_legacy_tokens(&mut batch, vault.as_ref());
-                        }
+                        store::clear_rejected(&mut batch, &accounts, vault.as_ref());
                         batch
                     })
                     .await;
@@ -1274,7 +1059,7 @@ impl Session {
         let bg = cx.background_executor().clone();
         let task = bg.spawn(async move {
             match key_res {
-                Ok(key) => vault.forget_token(&key).map_err(|_| ()),
+                Ok(key) => vault.delete_token(&key).map_err(|_| ()),
                 Err(_) => Ok(()),
             }
         });
@@ -1382,13 +1167,7 @@ impl Session {
             .iter()
             .map(|account| (account.account_id(), account.vault_key()))
             .collect();
-        let has_local_artifacts = self
-            .auth
-            .store
-            .vault()
-            .has_local_file_artifacts()
-            .unwrap_or(true);
-        if targets.is_empty() && !has_local_artifacts && !self.auth.store.vault_supported() {
+        if targets.is_empty() && !self.auth.store.vault_supported() {
             return;
         }
         let Some(lease) = self.auth.begin_mutation() else {
@@ -1399,7 +1178,7 @@ impl Session {
         let vault = self.auth.store.vault();
         self.busy = true;
         let bg = cx.background_executor().clone();
-        let task = bg.spawn(async move {
+        let task = bg.spawn_blocking(move || {
             let mut removed = Vec::new();
             let mut seen = Vec::new();
             let mut failed = false;
@@ -1407,7 +1186,7 @@ impl Session {
                 match key_res {
                     Ok(key) => {
                         seen.push(key.clone());
-                        if vault.forget_token(&key).is_ok() {
+                        if vault.delete_token(&key).is_ok() {
                             removed.push(id);
                         } else {
                             failed = true;
@@ -1419,15 +1198,12 @@ impl Session {
             match vault.list_jellyfin_keys() {
                 Ok(vault_keys) => {
                     for key in vault_keys {
-                        if !seen.contains(&key) && vault.forget_token(&key).is_err() {
+                        if !seen.contains(&key) && vault.delete_token(&key).is_err() {
                             failed = true;
                         }
                     }
                 }
                 Err(_) => failed = true,
-            }
-            if vault.cleanup_local_staging_files().is_err() {
-                failed = true;
             }
             (removed, failed)
         });
@@ -1535,7 +1311,7 @@ impl Session {
             for (id, key_res) in linked {
                 match key_res {
                     Ok(key) => {
-                        if vault.forget_token(&key).is_ok() {
+                        if vault.delete_token(&key).is_ok() {
                             removed.push(id);
                         } else {
                             failed = true;
@@ -1666,11 +1442,6 @@ impl Session {
         let supported = self.auth.store.vault_supported();
         let hint = if !supported {
             "Stay signed in requires Windows Credential Manager or macOS Keychain.".into()
-        } else if cfg!(target_os = "macos")
-            && self.preferences.snapshot().mac_token_storage
-                == crate::preferences::MacTokenStorage::Ask
-        {
-            "You’ll choose macOS Keychain or a local app file on first sign-in. Passwords are never saved.".into()
         } else {
             format!(
                 "Saves a session token in {}. Passwords are never saved.",

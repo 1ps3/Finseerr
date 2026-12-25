@@ -56,53 +56,6 @@ pub(crate) fn validate(raw: &str) -> io::Result<()> {
     parse(raw).map(drop)
 }
 
-/// Merge two serialized Seerr session arrays by normalized `(address, user_id)`.
-/// Records in `primary_raw` take precedence on conflicts; disjoint records in
-/// `secondary_raw` are preserved after them. Returns `(merged_json, added_any)`.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn merge_serialized(primary_raw: &str, secondary_raw: &str) -> io::Result<(String, bool)> {
-    let mut merged = parse(primary_raw)?;
-    let secondary = parse(secondary_raw)?;
-    let mut added_any = false;
-    for record in secondary {
-        if !merged.iter().any(|existing| {
-            existing.address == record.address && existing.user_id == record.user_id
-        }) {
-            merged.push(record);
-            added_any = true;
-        }
-    }
-    let encoded = serde_json::to_string(&merged)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
-    validate(&encoded)?;
-    Ok((encoded, added_any))
-}
-
-/// Remove only the specified `(address, user_id)` Seerr records from a
-/// serialized Seerr JSON array. Returns `Ok(None)` if no records remain or
-/// `Ok(Some((encoded, changed)))` otherwise.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn remove_accounts_from_serialized(
-    raw: &str,
-    targets: &[(String, u64)],
-) -> io::Result<Option<(String, bool)>> {
-    let mut records = parse(raw)?;
-    let before = records.len();
-    records.retain(|record| {
-        !targets
-            .iter()
-            .any(|(name, id)| name == &record.address && *id == record.user_id)
-    });
-    if records.is_empty() {
-        return Ok(None);
-    }
-    let changed = records.len() != before;
-    let encoded = serde_json::to_string(&records)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
-    validate(&encoded)?;
-    Ok(Some((encoded, changed)))
-}
-
 /// Remove only the specified `(address, user_id)` Seerr records from `store`,
 /// preserving all unrelated saved Seerr accounts.
 pub(crate) fn remove_accounts_from_store<V: Vault + ?Sized>(
@@ -148,7 +101,7 @@ pub(crate) fn update_with_nickname(
 ) -> io::Result<()> {
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((username, nick)) = save else {
-        return vault.forget_seerr_accounts(&[(client.name.clone(), client.user_id)]);
+        return remove_accounts_from_store(vault, &[(client.name.clone(), client.user_id)]);
     };
     let mut records = load(vault)?;
     let existing_nick = records
@@ -218,7 +171,7 @@ pub(crate) fn forget_unavailable(
     unavailable: &[(String, u64)],
 ) -> io::Result<()> {
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    vault.forget_seerr_accounts(unavailable)
+    remove_accounts_from_store(vault, unavailable)
 }
 
 #[derive(Default)]

@@ -966,8 +966,12 @@ impl Session {
                 if old.token() != library.accounts[index].token()
                     && !self.auth.is_session_saved(&old)
                 {
+                    let guard = self.auth.begin_logout();
                     cx.background_executor()
-                        .spawn(async move { old.logout() })
+                        .spawn_blocking(move || {
+                            let _guard = guard;
+                            old.logout();
+                        })
                         .detach();
                 }
             } else {

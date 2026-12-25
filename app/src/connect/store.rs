@@ -292,7 +292,7 @@ pub(crate) struct AuthStore {
 impl AuthStore {
     pub(crate) fn open_default() -> Self {
         let dir = profile_dir();
-        let vault = vault::default_vault(dir.clone());
+        let vault = vault::default_vault();
         Self::open_at(dir, vault)
     }
 
@@ -325,24 +325,12 @@ impl AuthStore {
         Arc::clone(&self.vault)
     }
 
-    pub(crate) fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
-    }
-
     pub(crate) fn vault_supported(&self) -> bool {
         self.vault.supported()
     }
 
     pub(crate) fn vault_name(&self) -> &'static str {
         self.vault.backend_name()
-    }
-
-    pub(crate) fn set_mac_local_file(&self, local: bool) {
-        self.vault.set_local_file(local);
-    }
-
-    pub(crate) fn set_mac_storage_ask(&self, ask: bool) {
-        self.vault.set_mac_storage_ask(ask);
     }
 
     pub(crate) fn take_load_error(&mut self) -> Option<String> {
@@ -583,11 +571,8 @@ impl AuthStore {
 pub(crate) struct RestoreBatch {
     pub(crate) connected: Vec<Server>,
     pub(crate) revoked: Vec<String>,
-    pub(crate) clear_active_only: Vec<String>,
     pub(crate) expired_labels: Vec<String>,
     pub(crate) unavailable: Vec<(String, String)>,
-    pub(crate) upgrade_tokens: Vec<(VaultKey, String, String)>,
-    pub(crate) upgrade_failed: Vec<String>,
 }
 
 /// A cancelled restore only read the vault. Remove rejected entries once
@@ -613,40 +598,14 @@ pub(super) fn clear_rejected(
         ));
         false
     });
-    for id in batch.clear_active_only.drain(..) {
-        let Some(account) = accounts.iter().find(|a| a.account_id() == id) else {
-            continue;
-        };
-        if let Ok(key) = account.vault_key()
-            && vault.delete_token(&key).is_err()
-        {
-            batch.unavailable.push((
-                account.display_label(),
-                "Couldn’t remove the expired saved sign-in from macOS Keychain.".into(),
-            ));
-        }
-    }
-}
-
-/// Upgrade legacy unbound raw Jellyfin tokens to origin-bound vault entries once
-/// the foreground session accepts the verified restore under its write lease.
-pub(super) fn upgrade_legacy_tokens(batch: &mut RestoreBatch, vault: &dyn Vault) {
-    for (key, label, encoded) in batch.upgrade_tokens.drain(..) {
-        if vault.save_token(&key, &label, &encoded).is_err() {
-            batch.upgrade_failed.push(label);
-        }
-    }
 }
 
 /// Blocking startup/reconnect worker: loads session tokens from the OS vault and
 /// verifies server identity + token validity before admitting any session.
 pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault>) -> RestoreBatch {
-    const LOCAL_FILE_FALLBACK_MSG: &str = "Saved sign-in is in FinSeerr’s local file. Choose macOS Keychain or Local app file in Settings → General to reconnect.";
-
     enum Outcome {
-        Connected(Box<Server>, Option<(VaultKey, String, String)>),
+        Connected(Box<Server>),
         Revoked(String, String),
-        ClearActiveKeepLocal(String, String, String),
         Unavailable(String, String),
     }
 
@@ -663,18 +622,8 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                     };
                     let raw_secret = match vault.load_token(&key) {
                         Ok(Some(secret)) => secret,
-                        Ok(None) if vault.has_inactive_local_token(&key) => {
-                            return Outcome::Unavailable(label, LOCAL_FILE_FALLBACK_MSG.into());
-                        }
                         Ok(None) => return Outcome::Revoked(account_id, label),
                         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                            if vault.has_inactive_local_token(&key) {
-                                return Outcome::ClearActiveKeepLocal(
-                                    account_id,
-                                    label,
-                                    LOCAL_FILE_FALLBACK_MSG.into(),
-                                );
-                            }
                             return Outcome::Revoked(account_id, label);
                         }
                         Err(_) => {
@@ -689,20 +638,9 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                     };
                     let (bound_address, token) = match vault::decode_jellyfin_secret(&raw_secret) {
                         Ok(parsed) => parsed,
-                        Err(_) => {
-                            if vault.has_inactive_local_token(&key) {
-                                return Outcome::ClearActiveKeepLocal(
-                                    account_id,
-                                    label,
-                                    LOCAL_FILE_FALLBACK_MSG.into(),
-                                );
-                            }
-                            return Outcome::Revoked(account_id, label);
-                        }
+                        Err(_) => return Outcome::Revoked(account_id, label),
                     };
-                    if let Some(bound) = bound_address.as_deref()
-                        && bound != account.address
-                    {
+                    if bound_address != account.address {
                         return Outcome::Unavailable(
                             label,
                             "Saved Jellyfin server address does not match your credential store."
@@ -716,27 +654,8 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
                         &account.device_id,
                         &token,
                     ) {
-                        Ok(server) => {
-                            let upgrade = if bound_address.is_none() {
-                                vault::encode_jellyfin_secret(&server.address(), &token)
-                                    .ok()
-                                    .map(|encoded| (key, label, encoded))
-                            } else {
-                                None
-                            };
-                            Outcome::Connected(Box::new(server), upgrade)
-                        }
-                        Err(RestoreError::Rejected(_)) => {
-                            if vault.has_inactive_local_token(&key) {
-                                Outcome::ClearActiveKeepLocal(
-                                    account_id,
-                                    label,
-                                    LOCAL_FILE_FALLBACK_MSG.into(),
-                                )
-                            } else {
-                                Outcome::Revoked(account_id, label)
-                            }
-                        }
+                        Ok(server) => Outcome::Connected(Box::new(server)),
+                        Err(RestoreError::Rejected(_)) => Outcome::Revoked(account_id, label),
                         Err(RestoreError::Unavailable(message)) => {
                             Outcome::Unavailable(label, message)
                         }
@@ -753,27 +672,15 @@ pub(crate) fn restore_accounts(accounts: Vec<SavedAccount>, vault: Arc<dyn Vault
     let mut batch = RestoreBatch {
         connected: Vec::new(),
         revoked: Vec::new(),
-        clear_active_only: Vec::new(),
         expired_labels: Vec::new(),
         unavailable: Vec::new(),
-        upgrade_tokens: Vec::new(),
-        upgrade_failed: Vec::new(),
     };
     for outcome in outcomes {
         match outcome {
-            Outcome::Connected(server, upgrade) => {
-                batch.connected.push(*server);
-                if let Some(item) = upgrade {
-                    batch.upgrade_tokens.push(item);
-                }
-            }
+            Outcome::Connected(server) => batch.connected.push(*server),
             Outcome::Revoked(account_id, label) => {
                 batch.revoked.push(account_id);
                 batch.expired_labels.push(label);
-            }
-            Outcome::ClearActiveKeepLocal(account_id, label, message) => {
-                batch.clear_active_only.push(account_id);
-                batch.unavailable.push((label, message));
             }
             Outcome::Unavailable(label, message) => batch.unavailable.push((label, message)),
         }
