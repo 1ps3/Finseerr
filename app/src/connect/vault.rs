@@ -91,7 +91,6 @@ pub(crate) trait Vault: Send + Sync {
     fn backend_name(&self) -> &'static str;
 }
 
-#[cfg(windows)]
 pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.

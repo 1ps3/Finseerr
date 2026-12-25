@@ -710,7 +710,7 @@ impl Session {
         let cinema =
             !seamless_switch && cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
         let title = movie.title.clone();
-        let recovering = self.displayed_page() == PageId::Player && self.watch.retry.is_active();
+        let recovering = self.showing_player() && self.watch.retry.is_active();
         let resume = resume_start(
             movie.resume,
             recovering || seamless_switch,
@@ -762,7 +762,7 @@ impl Session {
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
-        let preserve_compact_browsing = seamless_switch && self.shell.is_compact();
+        let preserve_compact_browsing = (seamless_switch || recovering) && self.shell.is_compact();
         if !preserve_compact_browsing {
             self.watch.origin = match self.discovery.nav.read(cx).selected() {
                 "player" if recovering || seamless_switch => self.watch.origin,

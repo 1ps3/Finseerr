@@ -683,6 +683,13 @@ impl Session {
                         );
                         return;
                     }
+                    if v.auth.has_mutation() || v.auth.logout_tracker().has_pending() {
+                        if v.prepare_quit(cx) {
+                            let owner = cx.weak_entity();
+                            cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+                        }
+                        return;
+                    }
                     if v.begin_quit_cleanup(cx) {
                         let owner = cx.weak_entity();
                         cx.defer(move |cx| Self::finish_quit_request(owner, cx));

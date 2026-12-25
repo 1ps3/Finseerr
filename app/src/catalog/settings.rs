@@ -873,16 +873,18 @@ impl Session {
     }
 
     fn can_manage_accounts(&self) -> bool {
-        matches!(
-            self.page,
-            PageId::Connect
-                | PageId::Library
-                | PageId::Discovery
-                | PageId::Requests
-                | PageId::Details
-                | PageId::Series
-                | PageId::Tickets
-        )
+        !self.quitting
+            && !self.waiting_for_auth_quit
+            && matches!(
+                self.page,
+                PageId::Connect
+                    | PageId::Library
+                    | PageId::Discovery
+                    | PageId::Requests
+                    | PageId::Details
+                    | PageId::Series
+                    | PageId::Tickets
+            )
     }
 
     pub(crate) fn connection_panel_changed(
@@ -1182,6 +1184,8 @@ impl Session {
 
     fn disconnect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
+            || self.quitting
+            || self.waiting_for_auth_quit
             || self.catalog.saving
             || self.auth.has_mutation()
             || self.catalog.current().is_none()
@@ -1191,6 +1195,7 @@ impl Session {
         }
         let i = self.catalog.active;
         let client = self.catalog.connections[i].client.clone();
+        let was_saved = client.saved;
         let account = client.account_key();
         let needs_vault_cleanup = client.saved
             || self.auth.store.vault_supported()
@@ -1210,7 +1215,7 @@ impl Session {
                     this.update(cx, |v, cx| {
                         v.catalog.saving = false;
                         if v.quitting || v.waiting_for_auth_quit {
-                            if result.is_ok()
+                            if (result.is_ok() || !was_saved)
                                 && let Some(idx) = v
                                     .catalog
                                     .connections
@@ -1225,12 +1230,28 @@ impl Session {
                             return;
                         }
                         if result.is_err() {
-                            drop(lease);
-                            if v.catalog.panel == Some(SEERR) {
-                                v.settings_notice(
-                                    "Could not remove the saved Seerr session. Unlock your credential store and retry.",
-                                    cx,
-                                );
+                            if !was_saved
+                                && let Some(idx) = v
+                                    .catalog
+                                    .connections
+                                    .iter()
+                                    .position(|c| c.client.account_key() == account)
+                            {
+                                v.remove_seerr_with_lease(idx, Some(lease), w, cx);
+                                if v.catalog.panel == Some(SEERR) {
+                                    v.settings_notice(
+                                        "Disconnected this session, but couldn’t check saved Seerr sign-ins in your credential store.",
+                                        cx,
+                                    );
+                                }
+                            } else {
+                                drop(lease);
+                                if v.catalog.panel == Some(SEERR) {
+                                    v.settings_notice(
+                                        "Could not remove the saved Seerr session. Unlock your credential store and retry.",
+                                        cx,
+                                    );
+                                }
                             }
                         } else if let Some(idx) = v
                             .catalog
@@ -2767,4 +2788,61 @@ fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
         });
     });
     vcx.update(|w, app| w.draw(app).clear(app));
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn unsaved_seerr_disconnects_and_logs_out_despite_vault_failure_and_blocks_during_quit(
+    cx: &mut gpui::TestAppContext,
+) {
+    let vault = std::sync::Arc::new(crate::connect::vault::MemoryVault::new());
+    // Corrupt/unparseable stored Seerr payload makes `saved::update` fail on read.
+    vault.insert_raw(
+        crate::connect::vault::VaultKey::Seerr,
+        "{corrupt-seerr-entry".into(),
+    );
+    let (url, server) = crate::seerr::tests::mock(vec![
+        (200, "", serde_json::json!({"initialized":true})),
+        (
+            200,
+            "Set-Cookie: connect.sid=s%3Aunsaved-disc\r\n",
+            serde_json::json!({"id":5}),
+        ),
+        (200, "", serde_json::json!({"id":5})),
+        (200, "", serde_json::json!({"status":"ok"})),
+    ]);
+    let client = Seerr::login(&url, "alice", "pw", true).unwrap();
+    assert!(!client.saved);
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = crate::connect::store::AuthStore::open_at(None, vault.clone());
+            v.catalog
+                .connections
+                .push(Connection::new(client, "alice".into(), String::new()));
+            v.catalog.active = 0;
+            v.catalog.panel = Some(SEERR);
+            // During orderly quit wait, new Seerr disconnect mutations MUST be rejected.
+            v.waiting_for_auth_quit = true;
+            assert!(!v.can_manage_accounts());
+            v.disconnect_seerr(w, cx);
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert!(!v.auth.has_mutation());
+
+            // Outside quit wait, an unsaved Seerr session MUST disconnect and log out
+            // even if vault cleanup fails on a corrupt/locked vault, and show a warning.
+            v.waiting_for_auth_quit = false;
+            v.disconnect_seerr(w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert!(v.catalog.connections.is_empty());
+        assert!(!v.auth.has_mutation());
+        assert!(v.catalog.message.contains("Disconnected this session"));
+    });
 }

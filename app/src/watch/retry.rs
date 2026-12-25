@@ -2944,4 +2944,166 @@ mod tests {
             assert!(!v.watch.retry.has_pending_work());
         });
     }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn successful_compact_recovery_preserves_browsing_page_and_exact_resume_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let make_srv = |srv_id: &'static str, src_id: &'static str, play_calls: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let mut seen_play = 0usize;
+                loop {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("AuthenticateByName") {
+                        format!(
+                            r#"{{"User":{{"Id":"u1","Name":"Alex"}},"ServerId":"{srv_id}","AccessToken":"tok-{srv_id}"}}"#
+                        )
+                    } else if first.contains("/System/Info") {
+                        format!(r#"{{"Id":"{srv_id}","ServerName":"{srv_id}"}}"#)
+                    } else if first.contains("/PlaybackInfo") {
+                        seen_play += 1;
+                        format!(
+                            r#"{{"PlaySessionId":"ps-{srv_id}-{seen_play}","MediaSources":[{{"Id":"{src_id}","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}}]}}"#
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    if seen_play >= play_calls {
+                        break;
+                    }
+                }
+            });
+            (addr, worker)
+        };
+
+        let (addr_a, worker_a) = make_srv("srvA", "src-a", 2);
+        let (addr_b, worker_b) = make_srv("srvB", "src-b", 1);
+        let server_a = jellyfin::Server::login(&addr_a, "Alex", "pw").unwrap();
+        let server_b = jellyfin::Server::login(&addr_b, "Alex", "pw").unwrap();
+        let movie_a = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "mov-a",
+                "Type": "Movie",
+                "Name": "Shared Film",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Imdb": "tt7654321"},
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-a", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server_a.id,
+        )
+        .unwrap();
+        let movie_b = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "mov-b",
+                "Type": "Movie",
+                "Name": "Shared Film",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Imdb": "tt7654321"},
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-b", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server_b.id,
+        )
+        .unwrap();
+        let source_a = movie_a.sources[0].clone();
+        let initial_stream = match server_a
+            .negotiate_stream(
+                &movie_a,
+                &source_a,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+
+        let (view, vcx) = crate::tests::setup(cx);
+        // 1. Same-account Compact recovery over Library preserves Library page, nav, epoch, and exact 240s position (no 5s rewind).
+        let saved_epoch = vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.library.push_account_for_test(server_a.clone());
+                v.library.push_account_for_test(server_b.clone());
+                v.watch
+                    .retry
+                    .capture(&server_a, &movie_a, &source_a, &initial_stream, None);
+                v.watch.retry.failure = Some(FailureState::new(
+                    FailureKind::Connection,
+                    "Lost connection".into(),
+                    240.,
+                ));
+                v.go(PageId::Library, cx);
+                v.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("library", cx));
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                let epoch = v.epoch;
+                v.retry_playback(None, false, w, cx);
+                epoch
+            })
+        });
+        vcx.run_until_parked();
+        worker_a.join().unwrap();
+        vcx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.shell.is_compact());
+            assert!(v.page == PageId::Library);
+            assert_eq!(v.discovery.nav.read(app).selected(), "library");
+            assert_eq!(v.epoch, saved_epoch);
+            assert!(v.watch.engine.is_some());
+            assert_eq!(v.watch.state.position, 240.);
+        });
+
+        // 2. Cross-server Compact recovery over Library also preserves Library page, nav, epoch, and exact 315s position.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.watch.engine = None;
+                let mut f = FailureState::new(FailureKind::Connection, "Lost again".into(), 315.);
+                f.cross_server = CrossServerState::Ready {
+                    copies: vec![CrossServerCopy {
+                        server: server_b.clone(),
+                        movie: movie_b.clone(),
+                    }],
+                    errors: Vec::new(),
+                };
+                v.watch.retry.failure = Some(f);
+                v.switch_to_cross_server_copy(0, 0, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        worker_b.join().unwrap();
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+                assert_eq!(v.discovery.nav.read(cx).selected(), "library");
+                assert_eq!(v.epoch, saved_epoch);
+                assert!(v.watch.engine.is_some());
+                assert_eq!(v.watch.state.position, 315.);
+                // Expanding out of Compact mode returns cleanly to Library.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(!v.shell.is_compact() && v.page == PageId::Library);
+            });
+        });
+    }
 }
