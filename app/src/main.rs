@@ -55,6 +55,39 @@ const ID: AppIdentity = AppIdentity::uniform("com.1ps3.finseerr");
 const TITLE: &str = "FinSeerr";
 const COMPACT_SIZE: gpui::Size<gpui::Pixels> = gpui::size(px(480.), px(270.));
 
+gpui::actions!(finseerr, [Quit]);
+
+struct QuitShortcutInstalled;
+impl gpui::Global for QuitShortcutInstalled {}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_mac_quit_menu(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([gpui::Menu::new(TITLE).items([gpui::MenuItem::action(
+        format!("Quit {TITLE}"),
+        Quit,
+    )])]);
+}
+
+fn install_quit_shortcut(cx: &mut App) {
+    if cx.try_global::<QuitShortcutInstalled>().is_some() {
+        return;
+    }
+    cx.set_global(QuitShortcutInstalled);
+    cx.on_action(|_: &Quit, cx| {
+        cx.stop_propagation();
+        cx.defer(|cx| {
+            if let Some(target) = cx.try_global::<QuitTarget>().map(|g| g.0.clone()) {
+                Session::finish_quit_request(target, cx);
+            } else {
+                let _ = Lifecycle::request_quit(cx);
+            }
+        });
+    });
+    #[cfg(target_os = "macos")]
+    install_mac_quit_menu(cx);
+}
+
 fn main() -> gpui::Result<()> {
     platform::harden_dll_search_order();
     let Some(profile) = preferences::Profile::load()? else {
@@ -70,6 +103,7 @@ fn main() -> gpui::Result<()> {
 }
 
 fn open(app: &HikApp, cx: &mut App, profile: preferences::Profile) -> gpui::Result<()> {
+    install_quit_shortcut(cx);
     let mut options = WindowSpec::desktop(TITLE).into_options(cx)?;
     if let Some(placement) = &profile.placement {
         placement.restore(&mut options, cx);
@@ -198,6 +232,7 @@ impl Session {
             HikUiState::set_custom_theme(cx, custom);
         }
         cx.set_global(QuitTarget(cx.weak_entity()));
+        install_quit_shortcut(cx);
         let shell = HikAppShell::new(window, cx)
             .app_icon(TitleBarIcon::svg(logo::ART))
             .compact(COMPACT_SIZE)
