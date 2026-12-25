@@ -386,6 +386,11 @@ impl Playback {
             self.retry.is_active(),
         )
     }
+    pub(crate) fn needs_browse_pause(&self) -> bool {
+        self.monitor_running
+            || self.episodes.counting_down()
+            || (self.engine.is_some() && self.state.ended)
+    }
     pub(crate) fn is_playing_account(&self, server_id: &str) -> bool {
         self.identity
             .as_ref()
@@ -899,6 +904,8 @@ impl Session {
     }
 
     pub(crate) fn pause_for_browsing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.watch.monitor_generation = self.watch.monitor_generation.wrapping_add(1);
+        self.watch.monitor_running = false;
         if self.watch.episodes.counting_down() || self.watch.state.ended {
             self.stop_playback(w, cx);
             return;
@@ -910,6 +917,7 @@ impl Session {
         let watch = &mut self.watch;
         let Some(engine) = &watch.engine else { return };
         engine.pause();
+        watch.state.paused = true;
         watch.pause_pending_switch();
         watch.pause_stats_sampling(logging);
         watch.hide_screening();
@@ -949,11 +957,14 @@ impl Session {
                         if v.watch.monitor_generation != monitor_gen
                             || v.quitting
                             || v.watch.engine.is_none()
-                            || !v.showing_player()
                         {
                             if v.watch.monitor_generation == monitor_gen {
                                 v.watch.monitor_running = false;
                             }
+                            return false;
+                        }
+                        if !v.showing_player() {
+                            v.pause_for_browsing(w, cx);
                             return false;
                         }
                         if !v.media.switching_quality

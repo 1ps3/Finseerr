@@ -185,6 +185,8 @@ struct Session {
     quit_requests: Rc<Cell<usize>>,
     #[cfg(test)]
     hide_override: Option<HideOverride>,
+    #[cfg(test)]
+    fail_quit_flush_for_test: bool,
 }
 
 impl ShellHost for Session {
@@ -498,6 +500,8 @@ impl Session {
             quit_requests: Default::default(),
             #[cfg(test)]
             hide_override: None,
+            #[cfg(test)]
+            fail_quit_flush_for_test: false,
         };
         session.begin_startup_auth(window, true, cx);
         session.start_update_check(cx);
@@ -1167,7 +1171,11 @@ impl Session {
 
     fn begin_quit_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
         // Preflight preference persistence before irreversible playback stop and session logouts.
-        if self.preferences.flush().is_err() {
+        #[cfg(test)]
+        let flush_failed = self.fail_quit_flush_for_test || self.preferences.flush().is_err();
+        #[cfg(not(test))]
+        let flush_failed = self.preferences.flush().is_err();
+        if flush_failed {
             self.fail("Could not save your preferences before quitting.", cx);
             return false;
         }
@@ -1375,6 +1383,11 @@ impl Render for Session {
             if self.watch.needs_monitor() {
                 self.monitor_player(window, cx);
             }
+        } else if !self.quitting
+            && !self.showing_player()
+            && self.watch.needs_browse_pause()
+        {
+            self.pause_for_browsing(window, cx);
         }
         if self.page == PageId::Sources && !self.sources_open() && !self.quitting {
             self.close_sources(window, cx);

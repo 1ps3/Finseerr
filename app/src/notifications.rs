@@ -86,7 +86,9 @@ impl Session {
     pub(crate) fn refresh_alerts(&mut self, cx: &mut Context<Self>) {
         self.alerts.task = None;
         self.alerts.generation += 1;
-        if !self.preferences.snapshot().request_notifications || self.catalog.connections.is_empty()
+        if self.quitting
+            || !self.preferences.snapshot().request_notifications
+            || self.catalog.connections.is_empty()
         {
             return;
         }

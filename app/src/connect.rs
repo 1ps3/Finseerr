@@ -318,13 +318,14 @@ impl TokenChange {
         // an unindexed credential (beyond metadata cap or missing accounts.json) is
         // never erased on cancellation or commit failure.
         let include_inactive = !save
-            && (had_saved || vault.has_local_file_artifacts().unwrap_or(false));
+            && (had_saved || vault.has_local_file_artifacts().unwrap_or(true));
         let snapshot = vault.snapshot_token(&key, include_inactive).map_err(|_| ())?;
         if !save
             && !had_saved
             && snapshot.active.is_none()
             && snapshot.inactive_local.is_none()
             && snapshot.inactive_keychain.is_none()
+            && snapshot.inactive_backup.is_none()
         {
             return Ok(None);
         }
@@ -784,6 +785,26 @@ impl Session {
         self.run_jellyfin_connect_inner(false, from_settings, window, cx, work);
     }
 
+    /// Run blocking logout or credential rollback work while holding `lease`,
+    /// then notify the surviving `Session` view once `lease` has dropped so
+    /// mutation-gated controls immediately re-enable.
+    pub(crate) fn detach_mutation_work(
+        &self,
+        lease: MutationLease,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() + Send + 'static,
+    ) {
+        let task = cx.background_executor().spawn_blocking(move || {
+            let _lease = lease;
+            work();
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     fn run_jellyfin_connect_inner(
         &mut self,
         stay_signed_in: bool,
@@ -827,12 +848,9 @@ impl Session {
                                 cx.notify();
                             }
                             if let Ok(Some(server)) = result {
-                                bg_for_vault
-                                    .spawn_blocking(move || {
-                                        let _lease = lease;
-                                        server.logout();
-                                    })
-                                    .detach();
+                                view.detach_mutation_work(lease, cx, move || {
+                                    server.logout();
+                                });
                             } else {
                                 drop(lease);
                             }
@@ -848,12 +866,9 @@ impl Session {
                                     "Use the same Jellyfin server and account to resume this session.",
                                     cx,
                                 );
-                                bg_for_vault
-                                    .spawn_blocking(move || {
-                                        let _lease = lease;
-                                        server.logout();
-                                    })
-                                    .detach();
+                                view.detach_mutation_work(lease, cx, move || {
+                                    server.logout();
+                                });
                                 None
                             }
                             Ok(Some(server)) => {
@@ -935,15 +950,12 @@ impl Session {
                                 view.busy = false;
                                 cx.notify();
                             }
-                            bg_for_cleanup
-                                .spawn_blocking(move || {
-                                    let _lease = lease;
-                                    if let Ok(Some(change)) = vault_outcome {
-                                        let _ = change.rollback(vault.as_ref());
-                                    }
-                                    server.logout();
-                                })
-                                .detach();
+                            view.detach_mutation_work(lease, cx, move || {
+                                if let Ok(Some(change)) = vault_outcome {
+                                    let _ = change.rollback(vault.as_ref());
+                                }
+                                server.logout();
+                            });
                             return;
                         }
                         view.busy = false;
@@ -957,16 +969,16 @@ impl Session {
                                 if committed.is_err()
                                     && let Some(change) = change
                                 {
-                                    bg_for_cleanup
-                                        .spawn_blocking(move || {
-                                            let _lease = lease;
-                                            let _ = change.rollback(vault.as_ref());
-                                        })
-                                        .detach();
+                                    view.detach_mutation_work(lease, cx, move || {
+                                        let _ = change.rollback(vault.as_ref());
+                                    });
+                                } else {
+                                    drop(lease);
                                 }
                                 committed.err()
                             }
                             Err(()) => {
+                                drop(lease);
                                 if !had_saved {
                                     let _ = view.auth.store.commit_unsaved_connection(&server);
                                 }

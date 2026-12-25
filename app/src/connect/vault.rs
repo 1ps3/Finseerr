@@ -199,6 +199,7 @@ pub(crate) struct TokenSnapshot {
     pub(crate) active: Option<String>,
     pub(crate) inactive_local: Option<String>,
     pub(crate) inactive_keychain: Option<String>,
+    pub(crate) inactive_backup: Option<String>,
 }
 
 pub(crate) trait Vault: Send + Sync {
@@ -236,6 +237,7 @@ pub(crate) trait Vault: Send + Sync {
             active,
             inactive_local: None,
             inactive_keychain: None,
+            inactive_backup: None,
         })
     }
 
@@ -1287,6 +1289,37 @@ pub(crate) mod local_file_vault {
         }
 
         #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn load_token_from_backup(&self, key: &VaultKey) -> io::Result<Option<String>> {
+            let Some(dir) = self.dir.as_deref() else {
+                return Ok(None);
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = self.read_backup_map(dir)? else {
+                return Ok(None);
+            };
+            let Some(token) = map.get(&key.macos_account()) else {
+                return Ok(None);
+            };
+            validate_token(key, token)?;
+            Ok(Some(token.clone()))
+        }
+
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn save_token_to_backup(&self, key: &VaultKey, token: &str) -> io::Result<()> {
+            validate_token(key, token)?;
+            let Some(dir) = self.dir.as_deref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "FinSeerr profile folder unavailable",
+                ));
+            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.read_backup_map(dir)?.unwrap_or_default();
+            map.insert(key.macos_account(), token.to_owned());
+            self.write_backup_map(dir, &map)
+        }
+
+        #[cfg(any(target_os = "macos", test))]
         pub(crate) fn delete_token_from_backup(&self, key: &VaultKey) -> io::Result<()> {
             let Some(dir) = self.dir.as_deref() else {
                 return Ok(());
@@ -1588,6 +1621,55 @@ pub(crate) mod local_file_vault {
             }
         }
 
+        fn snapshot_token(
+            &self,
+            key: &VaultKey,
+            include_inactive: bool,
+        ) -> io::Result<super::TokenSnapshot> {
+            let active = match self.load_token(key) {
+                Ok(token) => token,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+                Err(err) => return Err(err),
+            };
+            let inactive_backup = if include_inactive {
+                match self.load_token_from_backup(key) {
+                    Ok(token) => token,
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                None
+            };
+            Ok(super::TokenSnapshot {
+                active,
+                inactive_local: None,
+                inactive_keychain: None,
+                inactive_backup,
+            })
+        }
+
+        fn restore_token_snapshot(
+            &self,
+            key: &VaultKey,
+            label: &str,
+            snapshot: &super::TokenSnapshot,
+        ) -> io::Result<()> {
+            let mut first_err = match &snapshot.active {
+                Some(previous) => self.save_token(key, label, previous).err(),
+                None => self.delete_token(key).err(),
+            };
+            if let Some(old_backup) = &snapshot.inactive_backup
+                && let Err(err) = self.save_token_to_backup(key, old_backup)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
         fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
             let mut keys: Vec<VaultKey> = self
                 .list_keys()?
@@ -1604,6 +1686,10 @@ pub(crate) mod local_file_vault {
 
         fn cleanup_local_staging_files(&self) -> io::Result<()> {
             self.cleanup_staging_files()
+        }
+
+        fn has_local_file_artifacts(&self) -> io::Result<bool> {
+            self.has_artifacts()
         }
 
         fn supported(&self) -> bool {
@@ -1761,6 +1847,7 @@ mod macos_adaptive {
                     active,
                     inactive_local: None,
                     inactive_keychain,
+                    inactive_backup: None,
                 })
             } else {
                 let active = load_opt(&MacKeychainVault)?;
@@ -1769,10 +1856,20 @@ mod macos_adaptive {
                 } else {
                     None
                 };
+                let inactive_backup = if include_inactive {
+                    match self.local.load_token_from_backup(key) {
+                        Ok(token) => token,
+                        Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
                 Ok(super::TokenSnapshot {
                     active,
                     inactive_local,
                     inactive_keychain: None,
+                    inactive_backup,
                 })
             }
         }
@@ -1795,6 +1892,12 @@ mod macos_adaptive {
             }
             if let Some(old_kc) = &snapshot.inactive_keychain
                 && let Err(err) = MacKeychainVault.save_token(key, label, old_kc)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Some(old_backup) = &snapshot.inactive_backup
+                && let Err(err) = self.local.save_token_to_backup(key, old_backup)
                 && first_err.is_none()
             {
                 first_err = Some(err);

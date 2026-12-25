@@ -1339,10 +1339,28 @@ mod tests {
                 assert!(v.page == PageId::Library);
                 assert_eq!(v.discovery.nav.read(cx).selected(), "library");
                 assert_eq!(v.epoch, saved_epoch);
+                // Active playback in Compact mode is monitored and holds display inhibition.
+                assert!(v.watch.monitor_running);
+                v.watch.state.paused = false;
+                v.watch.awake.set(true);
+                assert!(v.watch.awake.is_active());
                 // Expanding out of Compact mode returns cleanly to Library.
                 assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
                 assert!(!v.shell.is_compact());
                 assert!(v.page == PageId::Library);
+            });
+        });
+        // Advance through the next monitor tick without rendering: expanding back to Library
+        // must invoke `pause_for_browsing`, pausing playback, stopping monitoring, and
+        // releasing display inhibition.
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(50));
+        vcx.run_until_parked();
+        vcx.update(|_, app| {
+            view.update(app, |v, _| {
+                assert!(v.watch.state.paused);
+                assert!(!v.watch.monitor_running);
+                assert!(!v.watch.awake.is_active());
             });
         });
     }

@@ -1242,16 +1242,11 @@ impl Session {
                                     .iter()
                                     .position(|c| c.client.account_key() == account)
                             {
-                                let removed = v.catalog.connections.remove(idx);
-                                cx.background_executor()
-                                    .spawn_blocking(move || {
-                                        let _lease = lease;
-                                        removed.client.logout();
-                                    })
-                                    .detach();
+                                v.remove_seerr_with_lease(idx, Some(lease), w, cx);
                             } else {
                                 drop(lease);
                             }
+                            cx.notify();
                             return;
                         }
                         if result.is_err() {
@@ -1324,14 +1319,18 @@ impl Session {
         if self.page == PageId::Request {
             self.finish_request_review(w, cx);
         }
-        cx.background_executor()
-            .spawn_blocking(move || {
-                let _lease = lease;
-                removed.client.logout();
-            })
-            .detach();
+        if let Some(lease) = lease {
+            self.detach_mutation_work(lease, cx, move || removed.client.logout());
+        } else {
+            cx.background_executor()
+                .spawn_blocking(move || removed.client.logout())
+                .detach();
+        }
         self.sync_seerr_accounts(w, cx);
         self.sync_discovery_selectors(w, cx);
+        if self.quitting || self.waiting_for_auth_quit {
+            return;
+        }
         if self.catalog.panel == Some(SEERR) {
             self.settings_notice("", cx);
             w.focus(&self.catalog.address.focus_handle(cx), cx);
@@ -1528,12 +1527,7 @@ impl Session {
                         || v.catalog.generation != generation
                     {
                         if let Ok(client) = result {
-                            bg_for_logout
-                                .spawn_blocking(move || {
-                                    let _lease = lease;
-                                    client.logout();
-                                })
-                                .detach();
+                            v.detach_mutation_work(lease, cx, move || client.logout());
                         } else {
                             drop(lease);
                         }
@@ -1565,8 +1559,7 @@ impl Session {
                             .has_local_file_artifacts()
                             .unwrap_or(true);
                     if !needs_update {
-                        drop(lease);
-                        v.accept_seerr(client, username, nickname, false, w, cx);
+                        v.accept_seerr(client, username, nickname, false, lease, w, cx);
                         return;
                     }
                     let vault = v.auth.store.vault();
@@ -1593,15 +1586,50 @@ impl Session {
                                     let lease = lease_slot.take().unwrap();
                                     v.catalog.saving = false;
                                     if v.quitting || v.waiting_for_auth_quit {
+                                        let mut logouts = Vec::new();
+                                        let mut replaced_existing = false;
+                                        if result.is_ok() {
+                                            let account = client.account_key();
+                                            v.catalog.unavailable.retain(|k| k != &account);
+                                            if let Some(existing) = v
+                                                .catalog
+                                                .connections
+                                                .iter_mut()
+                                                .find(|c| c.client.same_account(&client))
+                                            {
+                                                if !existing.client.same_session(&client) {
+                                                    if client.saved {
+                                                        let old = std::mem::replace(
+                                                            &mut existing.client,
+                                                            client.clone(),
+                                                        );
+                                                        logouts.push(old);
+                                                        replaced_existing = true;
+                                                    } else {
+                                                        existing.client.saved = false;
+                                                        if v.quitting {
+                                                            logouts.push(existing.client.clone());
+                                                        }
+                                                    }
+                                                } else {
+                                                    existing.client.saved = client.saved;
+                                                }
+                                            }
+                                        }
+                                        if replaced_existing {
+                                            v.refresh_alerts(cx);
+                                        }
                                         if !client.saved {
-                                            bg_for_save_logout
-                                                .spawn_blocking(move || {
-                                                    let _lease = lease;
-                                                    client.logout();
-                                                })
-                                                .detach();
-                                        } else {
+                                            logouts.push(client);
+                                        }
+                                        if logouts.is_empty() {
                                             drop(lease);
+                                        } else {
+                                            v.detach_mutation_work(lease, cx, move || {
+                                                for session in logouts {
+                                                    session.logout();
+                                                }
+                                            });
                                         }
                                         cx.notify();
                                         return;
@@ -1619,12 +1647,9 @@ impl Session {
                                         && v.catalog.connections[i].client.saved
                                     {
                                         if !v.catalog.connections[i].client.same_session(&client) {
-                                            bg_for_save_logout
-                                                .spawn_blocking(move || {
-                                                    let _lease = lease;
-                                                    client.logout();
-                                                })
-                                                .detach();
+                                            v.detach_mutation_work(lease, cx, move || {
+                                                client.logout();
+                                            });
                                         } else {
                                             drop(lease);
                                         }
@@ -1637,12 +1662,12 @@ impl Session {
                                         cx.notify();
                                         return;
                                     }
-                                    drop(lease);
                                     v.accept_seerr(
                                         client,
                                         username,
                                         nickname,
                                         result.is_err(),
+                                        lease,
                                         w,
                                         cx,
                                     );
@@ -1850,12 +1875,14 @@ impl Session {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn accept_seerr(
         &mut self,
         client: Seerr,
         username: String,
         nickname: String,
         failed: bool,
+        lease: crate::connect::MutationLease,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1882,15 +1909,16 @@ impl Session {
         }
         if idx == self.catalog.connections.len() {
             self.catalog.connections.push(entry);
+            drop(lease);
         } else {
             let old = std::mem::replace(&mut self.catalog.connections[idx], entry);
             if !old
                 .client
                 .same_session(&self.catalog.connections[idx].client)
             {
-                cx.background_executor()
-                    .spawn(async move { old.client.logout() })
-                    .detach();
+                self.detach_mutation_work(lease, cx, move || old.client.logout());
+            } else {
+                drop(lease);
             }
         }
         self.catalog.active = idx;
@@ -2429,4 +2457,487 @@ fn orderly_quit_waits_for_delayed_seerr_login_logout(cx: &mut gpui::TestAppConte
         view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
     });
     vcx.background_executor.forbid_blocking_threads();
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
+    cx: &mut gpui::TestAppContext,
+) {
+    // Part 1: Normal replacement re-login holds `MutationLease` through superseded old-session logout.
+    let listener1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url1 = format!("http://{}", listener1.local_addr().unwrap());
+    let (old_logout_hit_tx, old_logout_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_old_logout_tx, allow_old_logout_rx) = std::sync::mpsc::channel::<()>();
+    let old_logout_cookie = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let old_logout_cookie_bg = old_logout_cookie.clone();
+    let worker1 = std::thread::spawn(move || {
+        let mut login_seq = 0u32;
+        loop {
+            let (mut stream, _) = listener1.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.contains("/api/v1/settings/public") || first.contains("/api/v1/status") {
+                let body = r#"{"initialized":true}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/api/v1/auth/local") || first.contains("/api/v1/auth/jellyfin") {
+                login_seq += 1;
+                let cookie = format!("connect.sid=s%3Asess-{login_seq}");
+                let body = r#"{"id":7}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/api/v1/auth/me") {
+                let body = r#"{"id":7}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/api/v1/auth/logout") {
+                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("cookie:")) {
+                    *old_logout_cookie_bg.lock().unwrap() = line.to_owned();
+                }
+                let _ = old_logout_hit_tx.send(());
+                let _ = allow_old_logout_rx.recv();
+                let body = r#"{"status":"ok"}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                break;
+            } else {
+                let body = r#"{}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    });
+
+    let mut initial = Seerr::login(&url1, "alice", "pw", true).unwrap();
+    initial.saved = true;
+    let vault = std::sync::Arc::new(crate::connect::vault::MemoryVault::new());
+    saved::update_with_nickname(vault.as_ref(), &initial, Some(("alice", ""))).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut gpui::VisualTestContext,
+                      cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let notified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notified_obs = notified.clone();
+    vcx.update(|w, app| {
+        app.observe(&view, move |_, _| {
+            notified_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+        view.update(app, |v, cx| {
+            v.auth.store = crate::connect::store::AuthStore::open_at(None, vault.clone());
+            v.catalog
+                .connections
+                .push(Connection::new(initial, "alice".into(), String::new()));
+            v.catalog.panel = Some(SEERR);
+            v.catalog.address.update(cx, |s, cx| s.set_text(&url1, cx));
+            v.catalog.user.update(cx, |s, cx| s.set_text("alice", cx));
+            v.catalog.password.update(cx, |s, cx| s.set_text("pw", cx));
+            v.catalog.stay.update(cx, |s, cx| s.set_value(true, cx));
+            v.connect_seerr(w, cx);
+        });
+    });
+    pump_until(vcx, &mut |_| old_logout_hit_rx.try_recv().is_ok());
+    // While superseded session 1 logout is blocked, MutationLease MUST still be held!
+    assert!(old_logout_cookie.lock().unwrap().contains("sess-1"));
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.auth.has_mutation());
+        });
+    });
+    let before = notified.load(std::sync::atomic::Ordering::SeqCst);
+    allow_old_logout_tx.send(()).unwrap();
+    worker1.join().unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.auth.has_mutation())
+            && notified.load(std::sync::atomic::Ordering::SeqCst) > before
+    });
+
+    // Part 2: Quitting during an unsaved re-login over a saved Seerr account MUST log out
+    // BOTH the discarded new session AND the previous session whose stored cookie was removed.
+    struct BlockingSaveVault {
+        inner: crate::connect::vault::MemoryVault,
+        save_hit_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        allow_save_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl crate::connect::vault::Vault for BlockingSaveVault {
+        fn save_token(
+            &self,
+            key: &crate::connect::vault::VaultKey,
+            label: &str,
+            token: &str,
+        ) -> std::io::Result<()> {
+            self.inner.save_token(key, label, token)
+        }
+        fn load_token(
+            &self,
+            key: &crate::connect::vault::VaultKey,
+        ) -> std::io::Result<Option<String>> {
+            self.inner.load_token(key)
+        }
+        fn delete_token(&self, key: &crate::connect::vault::VaultKey) -> std::io::Result<()> {
+            self.inner.delete_token(key)
+        }
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
+            if let Some(tx) = self.save_hit_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.allow_save_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            saved::remove_accounts_from_store(&self.inner, targets)
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Memory"
+        }
+    }
+
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url2 = format!("http://{}", listener2.local_addr().unwrap());
+    let logged_out_cookies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logged_out_cookies_bg = logged_out_cookies.clone();
+    let worker2 = std::thread::spawn(move || {
+        let mut login_seq = 0u32;
+        let mut logout_count = 0u32;
+        loop {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.contains("/api/v1/settings/public") || first.contains("/api/v1/status") {
+                let body = r#"{"initialized":true}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/api/v1/auth/local") || first.contains("/api/v1/auth/jellyfin") {
+                login_seq += 1;
+                let cookie = format!("connect.sid=s%3Aquit-{login_seq}");
+                let body = r#"{"id":11}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/api/v1/auth/me") {
+                let body = r#"{"id":11}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/api/v1/auth/logout") {
+                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("cookie:")) {
+                    logged_out_cookies_bg.lock().unwrap().push(line.to_owned());
+                }
+                logout_count += 1;
+                let body = r#"{"status":"ok"}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                if logout_count >= 2 {
+                    break;
+                }
+            } else {
+                let body = r#"{}"#;
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    });
+
+    let mut saved_existing = Seerr::login(&url2, "bob", "pw", true).unwrap();
+    saved_existing.saved = true;
+    let (save_hit_tx, save_hit_rx) = std::sync::mpsc::channel();
+    let (allow_save_tx, allow_save_rx) = std::sync::mpsc::channel();
+    let v2 = std::sync::Arc::new(BlockingSaveVault {
+        inner: crate::connect::vault::MemoryVault::new(),
+        save_hit_tx: std::sync::Mutex::new(Some(save_hit_tx)),
+        allow_save_rx: std::sync::Mutex::new(Some(allow_save_rx)),
+    });
+    saved::update_with_nickname(&v2.inner, &saved_existing, Some(("bob", ""))).unwrap();
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = crate::connect::store::AuthStore::open_at(None, v2.clone());
+            v.catalog.connections.clear();
+            v.catalog
+                .connections
+                .push(Connection::new(saved_existing, "bob".into(), String::new()));
+            v.catalog.panel = Some(SEERR);
+            v.catalog.address.update(cx, |s, cx| s.set_text(&url2, cx));
+            v.catalog.user.update(cx, |s, cx| s.set_text("bob", cx));
+            v.catalog.password.update(cx, |s, cx| s.set_text("pw", cx));
+            v.catalog.stay.update(cx, |s, cx| s.set_value(false, cx));
+            v.connect_seerr(w, cx);
+        });
+    });
+    // Wait until vault deletion for the unsaved re-login is in progress, then start orderly quit.
+    pump_until(vcx, &mut |_| save_hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+        });
+    });
+    allow_save_tx.send(()).unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
+    });
+    worker2.join().unwrap();
+    vcx.background_executor.forbid_blocking_threads();
+    let cookies = logged_out_cookies.lock().unwrap();
+    assert!(
+        cookies.iter().any(|c| c.contains("quit-1")),
+        "previous session whose stored cookie was removed must be logged out on quit: {cookies:?}"
+    );
+    assert!(
+        cookies.iter().any(|c| c.contains("quit-2")),
+        "discarded new session must be logged out on quit: {cookies:?}"
+    );
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui::test]
+fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct BlockingDeleteVault {
+        inner: crate::connect::vault::MemoryVault,
+        hit_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl crate::connect::vault::Vault for BlockingDeleteVault {
+        fn save_token(
+            &self,
+            key: &crate::connect::vault::VaultKey,
+            label: &str,
+            token: &str,
+        ) -> std::io::Result<()> {
+            self.inner.save_token(key, label, token)
+        }
+        fn load_token(
+            &self,
+            key: &crate::connect::vault::VaultKey,
+        ) -> std::io::Result<Option<String>> {
+            self.inner.load_token(key)
+        }
+        fn delete_token(&self, key: &crate::connect::vault::VaultKey) -> std::io::Result<()> {
+            self.inner.delete_token(key)
+        }
+        fn forget_seerr_accounts(&self, targets: &[(String, u64)]) -> std::io::Result<()> {
+            if let Some(tx) = self.hit_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            saved::remove_accounts_from_store(&self.inner, targets)
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Memory"
+        }
+    }
+
+    let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url_a = format!("http://{}", listener_a.local_addr().unwrap());
+    let worker_a = std::thread::spawn(move || {
+        for (extra, body) in [
+            ("", r#"{"initialized":true}"#),
+            ("Set-Cookie: connect.sid=s%3Aacc-a\r\n", r#"{"id":1}"#),
+            ("", r#"{"id":1}"#),
+        ] {
+            let (mut s, _) = listener_a.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let _ = std::io::Write::write_all(
+                &mut s,
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url_b = format!("http://{}", listener_b.local_addr().unwrap());
+    let worker_b = std::thread::spawn(move || {
+        for (extra, body) in [
+            ("", r#"{"initialized":true}"#),
+            ("Set-Cookie: connect.sid=s%3Aacc-b\r\n", r#"{"id":2}"#),
+            ("", r#"{"id":2}"#),
+            ("", r#"{"status":"ok"}"#),
+        ] {
+            let (mut s, _) = listener_b.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let _ = std::io::Write::write_all(
+                &mut s,
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let mut client_a = Seerr::login(&url_a, "alice", "pw", true).unwrap();
+    client_a.saved = true;
+    let mut client_b = Seerr::login(&url_b, "bob", "pw", true).unwrap();
+    client_b.saved = true;
+    worker_a.join().unwrap();
+
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let vault = std::sync::Arc::new(BlockingDeleteVault {
+        inner: crate::connect::vault::MemoryVault::new(),
+        hit_tx: std::sync::Mutex::new(Some(hit_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    saved::update_with_nickname(&vault.inner, &client_a, Some(("alice", ""))).unwrap();
+    saved::update_with_nickname(&vault.inner, &client_b, Some(("bob", ""))).unwrap();
+    let key_a = client_a.account_key();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut gpui::VisualTestContext,
+                      cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = crate::connect::store::AuthStore::open_at(None, vault.clone());
+            v.catalog
+                .connections
+                .push(Connection::new(client_a, "alice".into(), String::new()));
+            v.catalog
+                .connections
+                .push(Connection::new(client_b, "bob".into(), String::new()));
+            // Select account B (index 1) and record request history on both accounts.
+            v.catalog.active = 1;
+            v.catalog.sent.insert((0, false, 100), vec![]);
+            v.catalog.sent.insert((1, false, 200), vec![]);
+            v.catalog.panel = Some(SEERR);
+            // Force `begin_quit_cleanup`'s preference flush to fail so quit aborts.
+            v.fail_quit_flush_for_test = true;
+            v.disconnect_seerr(w, cx);
+        });
+    });
+    pump_until(vcx, &mut |_| hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+        });
+    });
+    release_tx.send(()).unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && !v.auth.has_mutation())
+    });
+    worker_b.join().unwrap();
+    vcx.background_executor.forbid_blocking_threads();
+
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            // Quit aborted due to failed preference flush, and remaining account A must stay accessible.
+            assert!(!v.ready_to_quit);
+            assert!(!v.quitting);
+            assert!(v.error.is_some());
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert_eq!(v.catalog.active, 0);
+            assert_eq!(
+                v.catalog.current().expect("remaining account accessible").client.account_key(),
+                key_a
+            );
+            assert!(v.catalog.sent.contains_key(&(0, false, 100)));
+            assert!(!v.catalog.sent.contains_key(&(1, false, 200)));
+        });
+    });
+    vcx.update(|w, app| w.draw(app).clear(app));
 }

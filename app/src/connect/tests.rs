@@ -2128,6 +2128,7 @@ fn cancelled_or_partial_forget_relogin_restores_both_stores() {
                 active,
                 inactive_local,
                 inactive_keychain: None,
+                inactive_backup: None,
             })
         }
         fn restore_token_snapshot(
@@ -2902,4 +2903,232 @@ fn cancelling_restore_during_mutation_phase_notifies_and_reenables_controls(
     vcx.background_executor.forbid_blocking_threads();
     // Stale completion MUST have dropped the lease and notified the view so controls re-enable!
     assert!(notified.load(std::sync::atomic::Ordering::SeqCst) > notifications_before_release);
+}
+
+#[test]
+fn cancelled_unsaved_login_restores_pending_migration_backup_credential() {
+    struct AskBackupVault {
+        keychain: MemoryVault,
+        local: vault::local_file_vault::LocalFileVault,
+    }
+    impl Vault for AskBackupVault {
+        fn save_token(&self, key: &VaultKey, label: &str, token: &str) -> std::io::Result<()> {
+            self.keychain.save_token(key, label, token)
+        }
+        fn load_token(&self, key: &VaultKey) -> std::io::Result<Option<String>> {
+            self.keychain.load_token(key)
+        }
+        fn delete_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)
+        }
+        fn forget_token(&self, key: &VaultKey) -> std::io::Result<()> {
+            self.keychain.delete_token(key)?;
+            self.local.delete_token(key)?;
+            self.local.delete_token_from_backup(key)?;
+            self.local.cleanup_staging_files()
+        }
+        fn snapshot_token(
+            &self,
+            key: &VaultKey,
+            include_inactive: bool,
+        ) -> std::io::Result<vault::TokenSnapshot> {
+            let active = self.keychain.load_token(key)?;
+            let inactive_local = if include_inactive {
+                self.local.load_token(key)?
+            } else {
+                None
+            };
+            let inactive_backup = if include_inactive {
+                self.local.load_token_from_backup(key)?
+            } else {
+                None
+            };
+            Ok(vault::TokenSnapshot {
+                active,
+                inactive_local,
+                inactive_keychain: None,
+                inactive_backup,
+            })
+        }
+        fn restore_token_snapshot(
+            &self,
+            key: &VaultKey,
+            label: &str,
+            snapshot: &vault::TokenSnapshot,
+        ) -> std::io::Result<()> {
+            let mut first_err = match &snapshot.active {
+                Some(prev) => self.keychain.save_token(key, label, prev).err(),
+                None => self.keychain.delete_token(key).err(),
+            };
+            if let Some(old_local) = &snapshot.inactive_local
+                && let Err(err) = self.local.save_token(key, label, old_local)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Some(old_backup) = &snapshot.inactive_backup
+                && let Err(err) = self.local.save_token_to_backup(key, old_backup)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+        fn has_local_file_artifacts(&self) -> std::io::Result<bool> {
+            self.local.has_artifacts()
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
+    }
+
+    let dir = TempProfile::new();
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-bak","Name":"Alex"},"ServerId":"srv-bak","AccessToken":"tok-new-unsaved"}),
+        ),
+        (200, json!({"Id":"srv-bak","ServerName":"Home"})),
+    ]);
+    let srv = Server::login(&addr, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+
+    let v = AskBackupVault {
+        keychain: MemoryVault::new(),
+        local: vault::local_file_vault::LocalFileVault::new(Some(dir.path())),
+    };
+    let key = VaultKey::new("srv-bak", "u-bak").unwrap();
+    let original = vault::encode_jellyfin_secret(&addr, "tok-original-in-backup").unwrap();
+    // Simulate a pending recovery backup where the live file no longer holds the token
+    // and Keychain is empty, leaving `sessions-v1.json.pre-migration.bak` as the sole copy.
+    v.local.save_token(&key, "Alex", &original).unwrap();
+    v.local.save_migration_backup().unwrap();
+    v.local.delete_token(&key).unwrap();
+    assert_eq!(v.load_token(&key).unwrap(), None);
+    assert_eq!(v.local.load_token(&key).unwrap(), None);
+    assert_eq!(
+        v.local.load_token_from_backup(&key).unwrap().as_deref(),
+        Some(original.as_str())
+    );
+
+    // Unsaved login with no metadata (`had_saved = false`) must NOT treat the snapshot as empty:
+    // it snapshots the backup copy, scrubs it on apply, and restores it cleanly on rollback.
+    let change = super::TokenChange::apply(&v, &srv, false, false)
+        .unwrap()
+        .expect("backup-only credential must produce a rollbackable TokenChange");
+    assert_eq!(v.local.load_token_from_backup(&key).unwrap(), None);
+    change.rollback(&v).unwrap();
+    assert_eq!(
+        v.local.load_token_from_backup(&key).unwrap().as_deref(),
+        Some(original.as_str())
+    );
+    // Subsequent migration recovery restores the exact original local credential.
+    assert!(v.local.restore_migration_backup().unwrap());
+    assert_eq!(
+        v.local.load_token(&key).unwrap().as_deref(),
+        Some(original.as_str())
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn detached_logout_completion_notifies_surviving_view_and_reenables_controls(
+    cx: &mut TestAppContext,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let (auth_hit_tx, auth_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_auth_tx, allow_auth_rx) = std::sync::mpsc::channel::<()>();
+    let (logout_hit_tx, logout_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_logout_tx, allow_logout_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let handle = |body: String,
+                      hit_tx: Option<std::sync::mpsc::Sender<()>>,
+                      wait_rx: Option<std::sync::mpsc::Receiver<()>>| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            if let Some(tx) = hit_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = wait_rx {
+                let _ = rx.recv();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        };
+        handle(
+            json!({"User":{"Id":"u-not","Name":"Notify"},"ServerId":"srv-not","AccessToken":"tok-not"}).to_string(),
+            Some(auth_hit_tx),
+            Some(allow_auth_rx),
+        );
+        handle(json!({"Id":"srv-not","ServerName":"NotifySrv"}).to_string(), None, None);
+        handle(String::new(), Some(logout_hit_tx), Some(allow_logout_rx));
+    });
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notified_obs = notified.clone();
+    let addr_login = addr.clone();
+    vcx.update(|w, app| {
+        app.observe(&view, move |_, _| {
+            notified_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+        view.update(app, |v, cx| {
+            v.connection_panel_changed(Some("jellyfin"), w, cx);
+            v.run_jellyfin_connect(false, true, w, cx, move || {
+                Server::login(&addr_login, "Notify", "pw").map(Some)
+            });
+        });
+    });
+    pump_until(vcx, &mut |_| auth_hit_rx.try_recv().is_ok());
+    // Dismiss the settings panel while login is in flight so completion becomes stale
+    // and routes `/Sessions/Logout` through `detach_mutation_work`.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.connection_panel_changed(None, w, cx);
+        });
+    });
+    allow_auth_tx.send(()).unwrap();
+    pump_until(vcx, &mut |_| logout_hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.auth.has_mutation());
+        });
+    });
+    let before_release = notified.load(std::sync::atomic::Ordering::SeqCst);
+    allow_logout_tx.send(()).unwrap();
+    worker.join().unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.auth.has_mutation())
+            && notified.load(std::sync::atomic::Ordering::SeqCst) > before_release
+    });
+    vcx.background_executor.forbid_blocking_threads();
+    assert!(notified.load(std::sync::atomic::Ordering::SeqCst) > before_release);
 }
