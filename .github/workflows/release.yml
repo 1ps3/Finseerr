@@ -38,34 +38,31 @@ jobs:
 
     steps:
       - name: Checkout FinSeerr
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
 
       - name: Set up Rust (aarch64-apple-darwin)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin
           components: clippy
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app
-
-      - name: Configure optional HIK repository access
+      - name: Prepare pinned HIK kit
         env:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
         run: |
+          set -euo pipefail
           if [[ -n "${HIK_REPO_TOKEN:-}" ]]; then
-            git config --global url."https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK".insteadOf "https://github.com/1ps3/HIK"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="url.https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK.insteadOf"
+            export GIT_CONFIG_VALUE_0="https://github.com/1ps3/HIK"
           fi
-
-      - name: Prepare pinned HIK kit
-        run: |
           python3 scripts/setup-hik.py
 
       - name: Fetch locked Cargo dependencies
@@ -123,9 +120,35 @@ jobs:
           Deno ${DENO_VERSION} (https://github.com/denoland/deno) — MIT License.
           EOF
 
-      - name: Import Apple Developer ID certificate (optional)
+      - name: Build Apple Silicon finseerr binary (before unlocking signing keychain)
+        run: |
+          set -euo pipefail
+          # Metal embeds its absolute Cargo target directory independently of Rust path remapping.
+          # Build in a neutral temp directory outside $HOME so the binary passes package-macos.sh's privacy check.
+          BUILD_DIR="$(mktemp -d /tmp/finseerr-cargo-build.XXXXXX)"
+          chmod 0700 "$BUILD_DIR"
+          trap 'rm -rf "$BUILD_DIR" || true' EXIT
+          CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build" cargo build \
+            --manifest-path app/Cargo.toml \
+            --target-dir "$BUILD_DIR" \
+            --target aarch64-apple-darwin \
+            --offline \
+            --locked \
+            --release \
+            --bin finseerr
+          mkdir -p "$RUNNER_TEMP/prebuilt"
+          cp "$BUILD_DIR/aarch64-apple-darwin/release/finseerr" "$RUNNER_TEMP/prebuilt/finseerr"
+          chmod 0755 "$RUNNER_TEMP/prebuilt/finseerr"
+          test -f "$RUNNER_TEMP/prebuilt/finseerr"
+          if LC_ALL=C grep -aFq "$HOME/" "$RUNNER_TEMP/prebuilt/finseerr"; then
+            echo "::error::Built macOS binary still contains a local home path."
+            exit 1
+          fi
+
+      - name: Import Apple Developer ID certificate
         id: cert
         env:
+          IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
@@ -135,8 +158,16 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
-            echo "No Developer ID certificate secrets configured; falling back to ad-hoc signing."
+            if [[ "$IS_RELEASE" == "true" ]]; then
+              echo "::error::Developer ID signing secrets are required for release builds; refusing ad-hoc fallback."
+              exit 1
+            fi
+            echo "No Developer ID certificate secrets configured; falling back to ad-hoc signing for non-release build."
             exit 0
+          fi
+          if [[ "$IS_RELEASE" == "true" && ( -z "${MACOS_NOTARY_APPLE_ID:-}" || -z "${MACOS_NOTARY_TEAM_ID:-}" || -z "${MACOS_NOTARY_PASSWORD:-}" ) ]]; then
+            echo "::error::Apple notarization secrets are required for release builds."
+            exit 1
           fi
           KEYCHAIN="$RUNNER_TEMP/finseerr-build.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
@@ -160,14 +191,16 @@ jobs:
             echo "has_notary=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and package Apple Silicon FinSeerr.app & DMG
+      - name: Package, sign, and notarize Apple Silicon FinSeerr.app & DMG
         env:
+          IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/dist"
           PKG_ARGS=(
             --arch arm64
+            --binary "$RUNNER_TEMP/prebuilt/finseerr"
             --require-sdk-26
             --libmpv "$RUNNER_TEMP/mac-runtime/libs/libmpv.2.dylib"
             --libmpv-license "$RUNNER_TEMP/mac-runtime/mpv-notice"
@@ -181,6 +214,7 @@ jobs:
             PKG_ARGS+=(
               --sign-identity "$MACOS_SIGN_IDENTITY"
               --helper-entitlements "scripts/distribution/macos-helper-entitlements.plist"
+              --deno-entitlements "scripts/distribution/macos-deno-entitlements.plist"
             )
             if [[ "${{ steps.cert.outputs.has_notary }}" == "true" ]]; then
               PKG_ARGS+=(--notarize-profile "finseerr-notary")
@@ -192,13 +226,17 @@ jobs:
           bash scripts/distribution/package-macos.sh "${PKG_ARGS[@]}"
 
           mkdir -p "$RUNNER_TEMP/release-assets"
-          DMG_SRC="$(find "$OUT" -maxdepth 1 -name 'FinSeerr-*-macos-arm64*.dmg' | head -n 1)"
+          if [[ "$IS_RELEASE" == "true" ]]; then
+            DMG_SRC="$(find "$OUT" -maxdepth 1 -name 'FinSeerr-*-macos-arm64.dmg' | head -n 1)"
+          else
+            DMG_SRC="$(find "$OUT" -maxdepth 1 -name 'FinSeerr-*-macos-arm64*.dmg' | head -n 1)"
+          fi
           test -f "$DMG_SRC"
           cp "$DMG_SRC" "$RUNNER_TEMP/release-assets/FinSeerr-macos-aarch64.dmg"
           (cd "$RUNNER_TEMP/release-assets" && shasum -a 256 FinSeerr-macos-aarch64.dmg > SHA256SUMS-macos-aarch64.txt)
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: finseerr-macos-aarch64
           path: ${{ runner.temp }}/release-assets/*
@@ -218,34 +256,30 @@ jobs:
 
     steps:
       - name: Checkout FinSeerr
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
 
       - name: Set up Rust (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
           components: clippy
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app
-
-      - name: Configure optional HIK repository access
+      - name: Prepare pinned HIK kit
         env:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
         run: |
           if ($env:HIK_REPO_TOKEN) {
-            git config --global "url.https://x-access-token:$($env:HIK_REPO_TOKEN)@github.com/1ps3/HIK.insteadOf" "https://github.com/1ps3/HIK"
+            $env:GIT_CONFIG_COUNT = "1"
+            $env:GIT_CONFIG_KEY_0 = "url.https://x-access-token:$($env:HIK_REPO_TOKEN)@github.com/1ps3/HIK.insteadOf"
+            $env:GIT_CONFIG_VALUE_0 = "https://github.com/1ps3/HIK"
           }
-
-      - name: Prepare pinned HIK kit
-        run: |
           python scripts/setup-hik.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -275,7 +309,7 @@ jobs:
           "$hash  FinSeerr-windows-x86_64.exe" | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS-windows-x86_64.txt') -Encoding ascii
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: finseerr-windows-x86_64
           path: ${{ runner.temp }}/release-assets/*
@@ -295,11 +329,11 @@ jobs:
       SOURCE_RUN: ${{ inputs.source_run }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
 
@@ -321,10 +355,20 @@ jobs:
               [.jobs[] | select(.conclusion == "success" and
                 (.name == "build-macos-arm64" or .name == "build-windows-x64")) | .name] | unique | length')"
             [[ "$builds" == 2 ]]
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="url.https://x-access-token:${GH_TOKEN}@github.com/.insteadOf" \
+              GIT_CONFIG_VALUE_0="https://github.com/" \
+              git fetch --depth=1 origin "$expected"
+            git checkout --detach "$expected"
           fi
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')"
-          if [[ "$TAG" != "v$version" || "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$expected" ]]; then
-            echo "::error::Expected tag v$version pointing to $expected"
+          tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '[.object.type, .object.sha] | @tsv')"
+          read -r ref_type tag_sha <<< "$tag_ref"
+          if [[ "$ref_type" == "tag" ]]; then
+            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq .object.sha)"
+          fi
+          if [[ "$TAG" != "v$version" || "$tag_sha" != "$expected" ]]; then
+            echo "::error::Expected tag v$version pointing to $expected (got $tag_sha)"
             exit 1
           fi
           if [[ "$HAS_KEY" != true ]]; then
@@ -332,7 +376,7 @@ jobs:
             exit 1
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build pinned HIK release signer
         env:
@@ -348,7 +392,7 @@ jobs:
           cargo build --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --no-default-features --features updater --bin hik-release-sign
 
       - name: Download macOS release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.source_run || github.run_id }}
@@ -356,7 +400,7 @@ jobs:
           path: ${{ runner.temp }}/release-assets
 
       - name: Download Windows release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.source_run || github.run_id }}
@@ -366,12 +410,31 @@ jobs:
       - name: Sign and verify both updater manifests
         env:
           HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ -z "${MACOS_NOTARY_TEAM_ID:-}" ]]; then
+            echo "::error::MACOS_NOTARY_TEAM_ID secret is required to verify macOS release signatures."
+            exit 1
+          fi
           assets="$RUNNER_TEMP/release-assets"
           # PowerShell writes CRLF. Normalize checksum text only, never the packages.
           (cd "$assets" && tr -d '\r' < SHA256SUMS-windows-x86_64.txt | shasum -a 256 -c -)
           (cd "$assets" && shasum -a 256 -c SHA256SUMS-macos-aarch64.txt)
+          # Refuse to sign and publish an ad-hoc, un-notarized, or wrong-team macOS DMG.
+          mnt="$RUNNER_TEMP/verify-dmg-mnt"
+          mkdir -p "$mnt"
+          hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$mnt" "$assets/FinSeerr-macos-aarch64.dmg"
+          trap 'hdiutil detach -quiet -force "$mnt" || true' EXIT
+          /usr/bin/codesign --verify --deep --strict "$mnt/FinSeerr.app"
+          sig_info="$(/usr/bin/codesign --display --verbose=4 "$mnt/FinSeerr.app" 2>&1)"
+          grep -Fxq "Identifier=com.1ps3.finseerr" <<<"$sig_info"
+          grep -Eq "^Authority=Developer ID Application: " <<<"$sig_info"
+          grep -Fxq "TeamIdentifier=$MACOS_NOTARY_TEAM_ID" <<<"$sig_info"
+          grep -Eq "flags=.*runtime" <<<"$sig_info"
+          xcrun stapler validate "$assets/FinSeerr-macos-aarch64.dmg"
+          hdiutil detach -quiet -force "$mnt"
+          trap - EXIT
           "$RUNNER_TEMP/hik-signer/debug/hik-release-sign" sign --product com.1ps3.finseerr --version "${TAG#v}" --stem FinSeerr --pin app/update-public-key.hex --dir "$assets"
           cd "$assets"
           for name in macos-aarch64.dmg windows-x86_64.exe; do

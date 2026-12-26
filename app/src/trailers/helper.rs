@@ -105,12 +105,20 @@ pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if meta.is_dir() {
+            if name.starts_with(".tmp")
+                && now.duration_since(modified).unwrap_or_default() > Duration::from_secs(3600)
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
         if name.contains(".tmp.") || name.ends_with(".part") || name.ends_with(".ytdl") {
             if now.duration_since(modified).unwrap_or_default() > Duration::from_secs(3600) {
                 let _ = std::fs::remove_file(&path);
@@ -137,16 +145,26 @@ pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
         }
     }
 }
-fn base(path: &Path) -> Command {
+fn base(path: &Path, workdir: Option<&Path>) -> Command {
     let mut cmd = Command::new(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
+    if let Some(dir) = workdir.or_else(|| path.parent().filter(|p| p.is_absolute()))
+        && dir.is_dir()
+    {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["--no-js-runtimes", "--no-remote-components"]);
     if let Some(dir) = path.parent().filter(|p| p.is_absolute()) {
         let deno = dir.join(if cfg!(windows) { "deno.exe" } else { "deno" });
-        if deno.is_file() {
+        if deno
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
             let mut runtime = std::ffi::OsString::from("deno:");
             runtime.push(deno);
             cmd.arg("--js-runtimes").arg(runtime);
@@ -180,7 +198,7 @@ fn command(path: &Path, cut: &Cut, dir: Option<&Path>) -> Option<Command> {
         Site::Youtube => format!("https://www.youtube.com/watch?v={key}"),
         Site::Vimeo => format!("https://vimeo.com/{key}"),
     };
-    let mut cmd = base(path);
+    let mut cmd = base(path, dir);
     cmd.args(["--no-playlist", "-f", FORMAT_SELECTOR]);
     if let Some(dir) = dir {
         // Use the empty staging directory for ffmpeg discovery. yt-dlp then
@@ -202,8 +220,9 @@ fn command(path: &Path, cut: &Cut, dir: Option<&Path>) -> Option<Command> {
             "--ffmpeg-location",
         ])
         .arg(dir)
-        .arg("-o")
-        .arg(dir.join("media.%(ext)s"));
+        .arg("-P")
+        .arg(dir)
+        .args(["-o", "media.%(ext)s"]);
     } else {
         cmd.arg("-J");
     }
@@ -307,7 +326,8 @@ pub(super) fn search(
     if title.trim().is_empty() {
         return None;
     }
-    let mut cmd = base(path);
+    let workdir = cache_dir();
+    let mut cmd = base(path, workdir.as_deref());
     cmd.args(["--flat-playlist", "-J", "--"]).arg(format!(
         "ytsearch3:{} {} official trailer",
         title.trim(),
@@ -328,6 +348,215 @@ fn category(bytes: &[u8]) -> Failure {
         Failure::FormatMissing
     } else {
         Failure::Helper
+    }
+}
+
+#[cfg(windows)]
+mod containment {
+    use std::{
+        ffi::c_void,
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::{ChildExt, CommandExt},
+        },
+        process::{Child, Command},
+        ptr,
+    };
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BasicLimitInfo {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ExtendedLimitInfo {
+        basic: BasicLimitInfo,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn ResumeThread(thread: *mut c_void) -> u32;
+    }
+
+    pub(super) struct Guard {
+        job: OwnedHandle,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: `job` is exclusively owned by this Guard and contains only this child tree.
+            unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1);
+            }
+        }
+    }
+
+    impl Guard {
+        pub(super) fn prepare(cmd: &mut Command) -> Option<Self> {
+            // SAFETY: null parameters create an unnamed, non-inheritable Job Object.
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: handle is freshly created and exclusively owned here.
+            let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let mut info = ExtendedLimitInfo::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: info matches JOBOBJECT_EXTENDED_LIMIT_INFORMATION layout and size.
+            if unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ptr::from_ref(&info).cast(),
+                    std::mem::size_of::<ExtendedLimitInfo>() as u32,
+                )
+            } == 0
+            {
+                return None;
+            }
+            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+            Some(Self { job })
+        }
+
+        pub(super) fn attach(&mut self, child: &mut Child) -> bool {
+            // SAFETY: child was spawned with CREATE_SUSPENDED and both handles are live.
+            let assigned = unsafe {
+                AssignProcessToJobObject(self.job.as_raw_handle(), child.as_raw_handle()) != 0
+            };
+            if !assigned {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            // SAFETY: main_thread_handle belongs to the suspended child.
+            if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
+                self.terminate(child);
+                return false;
+            }
+            true
+        }
+
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            // SAFETY: job is owned by this Guard and contains only this child tree.
+            unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+mod containment {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Child, Command},
+    };
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub(super) struct Guard {
+        pgid: Option<i32>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            const SIGKILL: i32 = 9;
+            if let Some(pgid) = self.pgid.take() {
+                // SAFETY: child leads its own process group created via process_group(0).
+                unsafe {
+                    kill(-pgid, SIGKILL);
+                }
+            }
+        }
+    }
+
+    impl Guard {
+        pub(super) fn prepare(cmd: &mut Command) -> Option<Self> {
+            cmd.process_group(0);
+            Some(Self { pgid: None })
+        }
+
+        pub(super) fn attach(&mut self, child: &mut Child) -> bool {
+            self.pgid = i32::try_from(child.id()).ok().filter(|&pgid| pgid > 0);
+            self.pgid.is_some()
+        }
+
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            const SIGKILL: i32 = 9;
+            if let Some(pgid) = self.pgid.take().or_else(|| i32::try_from(child.id()).ok().filter(|&p| p > 0)) {
+                // SAFETY: child leads its own process group created via process_group(0).
+                unsafe {
+                    kill(-pgid, SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod containment {
+    use std::process::{Child, Command};
+    pub(super) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {}
+    }
+    impl Guard {
+        pub(super) fn prepare(_cmd: &mut Command) -> Option<Self> {
+            Some(Self)
+        }
+        pub(super) fn attach(&mut self, _child: &mut Child) -> bool {
+            true
+        }
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -363,10 +592,18 @@ fn run(
         return None;
     }
     let deadline = Instant::now() + Duration::from_secs(seconds);
+    let Some(mut guard) = containment::Guard::prepare(&mut cmd) else {
+        diagnostics.record(Failure::Helper);
+        return None;
+    };
     let mut child = cmd
         .spawn()
         .inspect_err(|_| diagnostics.record(Failure::Helper))
         .ok()?;
+    if !guard.attach(&mut child) {
+        diagnostics.record(Failure::Helper);
+        return None;
+    }
     let pipe = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (signal, errors) = mpsc::sync_channel(1);
@@ -402,8 +639,7 @@ fn run(
                 thread::sleep(Duration::from_millis(40));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                guard.terminate(&mut child);
                 if screening.cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -412,6 +648,9 @@ fn run(
             }
         }
     };
+    // Always terminate any surviving descendant processes (e.g. deno) so pipe
+    // writers close promptly and bounded channel reads never hang the caller.
+    drop(guard);
     let failure = errors
         .recv_timeout(Duration::from_millis(300))
         .unwrap_or(Failure::Helper);
@@ -445,11 +684,13 @@ fn runtime_is_found_next_to_the_packaged_helper() {
     std::fs::create_dir(&dir).unwrap();
     let runtime = dir.join(if cfg!(windows) { "deno.exe" } else { "deno" });
     std::fs::write(&runtime, []).unwrap();
-    let cmd = base(&dir.join("yt-dlp"));
+    let cmd = base(&dir.join("yt-dlp"), None);
     let args: Vec<_> = cmd.get_args().collect();
-    assert_eq!(args[0], "--js-runtimes");
+    assert_eq!(args[0], "--no-js-runtimes");
+    assert_eq!(args[1], "--no-remote-components");
+    assert_eq!(args[2], "--js-runtimes");
     assert_eq!(
-        args[1].to_string_lossy(),
+        args[3].to_string_lossy(),
         format!("deno:{}", runtime.display())
     );
     std::fs::remove_file(runtime).unwrap();

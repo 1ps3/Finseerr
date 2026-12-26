@@ -176,8 +176,9 @@ impl Session {
             let was_paused = self.watch.state.paused;
             // Always send an explicit pause; never toggle an already-paused player.
             engine.pause();
+            self.watch.pause_pending_switch();
             self.watch.release_display();
-            self.watch.hide_screening();
+            self.watch.pause_for_sleep();
             self.watch.state.paused = true;
             if !was_paused && let Some(reports) = &mut self.watch.reports {
                 reports.send("progress", &self.watch.state);

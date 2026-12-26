@@ -265,7 +265,7 @@ impl Session {
         if is_tv {
             return None;
         }
-        let tmdb = scene.rating_id();
+        let tmdb = scene.rating_id().filter(|&id| id > 0)?;
         let year = match &scene.target {
             Target::Film(_, movie) => movie.year.get(..4).and_then(|y| y.parse::<i32>().ok()),
             _ => None,
@@ -281,7 +281,7 @@ impl Session {
             HikButton::new("detail-trailer", "Watch trailer")
                 .icon(TRAILER)
                 .on_click(cx.listener(move |v, _, w, cx| {
-                    v.start_movie_trailer(tmdb, title.clone(), year, w, cx);
+                    v.start_movie_trailer(Some(tmdb), title.clone(), year, w, cx);
                 })),
         )
     }
@@ -313,7 +313,13 @@ impl Session {
                 })
                 .when(saved, |b| b.variant(ButtonVariant::Active))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    let added = v.watchlist.toggle(entry.clone());
+                    let added = match v.watchlist.toggle(entry.clone()) {
+                        Ok(added) => added,
+                        Err(msg) => {
+                            v.fail(msg, cx);
+                            return;
+                        }
+                    };
                     let msg = if added {
                         format!("Added {} to Watchlist", entry.title)
                     } else {

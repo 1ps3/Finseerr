@@ -1,5 +1,8 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Restrict static DLL imports to System32 so portable launches from Downloads
+    // cannot be hijacked by side-by-side non-KnownDLL system libraries.
+    println!("cargo:rustc-link-arg-bin=finseerr=/DEPENDENTLOADFLAG:0x800");
     println!("cargo:rustc-check-cfg=cfg(portable)");
     println!("cargo:rerun-if-env-changed=FINSEERR_BUNDLE");
     if let Some(root) = std::env::var_os("FINSEERR_BUNDLE") {

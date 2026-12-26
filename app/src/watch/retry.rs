@@ -44,7 +44,7 @@ impl PlaybackTarget {
 }
 
 impl Retry {
-    pub(super) fn active_target(
+    pub(crate) fn active_target(
         &self,
     ) -> Option<(Server, Movie, jellyfin::Source, Option<artwork::Artwork>)> {
         let t = self.captured.as_ref()?;
@@ -54,6 +54,23 @@ impl Retry {
             t.source.clone(),
             t.art.clone(),
         ))
+    }
+
+    pub(crate) fn on_jellyfin_account_removed(&mut self, server_id: &str) {
+        let Some(failure) = self.failure.as_mut() else {
+            return;
+        };
+        if failure
+            .conversion
+            .as_ref()
+            .is_some_and(|pending| pending.server.id == server_id)
+        {
+            failure.conversion = None;
+            failure.reason = "The selected server is no longer connected.".into();
+        }
+        if let CrossServerState::Ready { copies, .. } = &mut failure.cross_server {
+            copies.retain(|copy| copy.server.id != server_id);
+        }
     }
 }
 
@@ -124,6 +141,9 @@ impl FailureState {
         self.servers_token = self.servers_token.wrapping_add(1);
         self.retrying = false;
         self.retry_status = None;
+        if matches!(self.cross_server, CrossServerState::Searching) {
+            self.cross_server = CrossServerState::Idle;
+        }
     }
 
     fn heading(&self) -> &'static str {
@@ -251,6 +271,13 @@ impl Retry {
     /// True while the friendly recovery UI is active for a failed feature.
     pub(crate) fn is_active(&self) -> bool {
         self.failure.is_some() && self.captured.is_some()
+    }
+
+    /// True while a background recovery retry or cross-server search is in flight.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.failure.as_ref().is_some_and(|f| {
+            f.retrying || matches!(f.cross_server, CrossServerState::Searching)
+        })
     }
 
     pub(crate) fn sign_in_target(&self) -> Option<&Server> {
@@ -761,6 +788,7 @@ impl Session {
         if self.quitting {
             return;
         }
+        self.media.cancel_quality_switch();
         let clean = sanitize_reason(&reason);
         let kind = classify_failure(&clean);
         let in_pre_show = self.watch.screening.pre_show();
@@ -769,7 +797,7 @@ impl Session {
         let live_duration = self.watch.state.duration;
 
         if !self.watch.retry.has_valid_target() {
-            self.back_to_library(w, cx);
+            self.finish_ended_playback(w, cx);
             self.fail(clean, cx);
             return;
         }
@@ -854,7 +882,7 @@ impl Session {
 
     fn cancel_playback_recovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.watch.retry.clear();
-        self.back_to_library(w, cx);
+        self.finish_ended_playback(w, cx);
     }
 
     fn retry_playback(
@@ -938,7 +966,7 @@ impl Session {
 
         let worker_target = target.clone();
         let bg = cx.background_executor().clone();
-        let job = bg.spawn(async move {
+        let job = bg.spawn_blocking(move || {
             attempt_same_account_retry(live_server, worker_target, resume_position, request, cancel)
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -957,6 +985,10 @@ impl Session {
                         true
                     });
                     if !active {
+                        return;
+                    }
+                    if !v.showing_player() {
+                        cx.notify();
                         return;
                     }
                     match outcome {
@@ -1043,6 +1075,18 @@ impl Session {
         else {
             return;
         };
+        if !self
+            .library
+            .servers()
+            .iter()
+            .any(|s| is_same_account(s, &pending.server))
+        {
+            if let Some(failure) = self.watch.retry.failure.as_mut() {
+                failure.reason = format!("{} is no longer connected.", pending.server.name);
+            }
+            cx.notify();
+            return;
+        }
         self.launch_recovered_playback(
             pending.server,
             pending.movie,
@@ -1187,10 +1231,18 @@ impl Session {
                     if v.quitting || v.watch.retry.generation != generation {
                         return;
                     }
+                    let showing = v.showing_player();
                     let Some(failure) = v.watch.retry.failure.as_mut() else {
                         return;
                     };
                     if failure.servers_token != servers_token {
+                        return;
+                    }
+                    if !showing {
+                        if matches!(failure.cross_server, CrossServerState::Searching) {
+                            failure.cross_server = CrossServerState::Idle;
+                        }
+                        cx.notify();
                         return;
                     }
                     if let Some((copies, errors)) = result {
@@ -1296,7 +1348,7 @@ impl Session {
         let source_for_job = source.clone();
         let server_for_job = live_server.clone();
         let bg = cx.background_executor().clone();
-        let job = bg.spawn(async move {
+        let job = bg.spawn_blocking(move || {
             if cancel.load(Ordering::Acquire) {
                 return None;
             }
@@ -1320,9 +1372,26 @@ impl Session {
                     if !active {
                         return;
                     }
+                    if !v.showing_player() {
+                        cx.notify();
+                        return;
+                    }
                     let Some(result) = result else {
                         return;
                     };
+                    if !v
+                        .library
+                        .servers()
+                        .iter()
+                        .any(|s| is_same_account(s, &live_server))
+                    {
+                        if let Some(failure) = v.watch.retry.failure.as_mut() {
+                            failure.reason =
+                                format!("{} is no longer connected.", live_server.name);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     match result {
                         Ok(jellyfin::StreamOffer::Ready(stream)) => {
                             let target_pos = movie.resume;
@@ -2628,5 +2697,413 @@ mod tests {
         });
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_cross_server_search_resets_to_idle_and_preserves_ready_copies() {
+        let mut failure = FailureState::new(FailureKind::Connection, "offline".into(), 120.);
+        failure.cross_server = CrossServerState::Searching;
+        failure.cancel_in_flight();
+        assert!(matches!(failure.cross_server, CrossServerState::Idle));
+
+        failure.cross_server = CrossServerState::Ready {
+            copies: Vec::new(),
+            errors: vec!["Server B offline".into()],
+        };
+        failure.cancel_in_flight();
+        assert!(matches!(failure.cross_server, CrossServerState::Ready { .. }));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn compact_expansion_cancels_and_rejects_delayed_same_account_and_cross_server_retries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let pump_until = |vcx: &mut gpui::VisualTestContext,
+                          cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for async condition"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // Server A: login + initial negotiate + delayed same-account retry negotiate.
+        let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = format!("http://{}", listener_a.local_addr().unwrap());
+        let (retry_a_hit_tx, retry_a_hit_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_retry_a_tx, allow_retry_a_rx) = std::sync::mpsc::channel::<()>();
+        let worker_a = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut s, _) = listener_a.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.contains("AuthenticateByName") {
+                    r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"srvA","AccessToken":"tokA"}"#
+                } else if first.contains("/System/Info") {
+                    r#"{"Id":"srvA","ServerName":"Home"}"#
+                } else if first.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 2 {
+                        let _ = retry_a_hit_tx.send(());
+                        let _ = allow_retry_a_rx.recv();
+                    }
+                    r#"{"PlaySessionId":"ps-a","MediaSources":[{"Id":"src-a","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#
+                } else {
+                    ""
+                };
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                if playback_calls >= 2 {
+                    break;
+                }
+            }
+        });
+
+        // Server B: login + delayed cross-server retry negotiate.
+        let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = format!("http://{}", listener_b.local_addr().unwrap());
+        let (retry_b_hit_tx, retry_b_hit_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_retry_b_tx, allow_retry_b_rx) = std::sync::mpsc::channel::<()>();
+        let worker_b = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut s, _) = listener_b.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.contains("AuthenticateByName") {
+                    r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"srvB","AccessToken":"tokB"}"#
+                } else if first.contains("/System/Info") {
+                    r#"{"Id":"srvB","ServerName":"Backup"}"#
+                } else if first.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    let _ = retry_b_hit_tx.send(());
+                    let _ = allow_retry_b_rx.recv();
+                    r#"{"PlaySessionId":"ps-b","MediaSources":[{"Id":"src-b","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#
+                } else {
+                    ""
+                };
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                if playback_calls >= 1 {
+                    break;
+                }
+            }
+        });
+
+        let server_a = jellyfin::Server::login(&addr_a, "Alex", "pw").unwrap();
+        let server_b = jellyfin::Server::login(&addr_b, "Alex", "pw").unwrap();
+        let movie_a = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "mov-a",
+                "Type": "Movie",
+                "Name": "Shared Film",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Imdb": "tt1234567"},
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-a", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server_a.id,
+        )
+        .unwrap();
+        let movie_b = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "mov-b",
+                "Type": "Movie",
+                "Name": "Shared Film",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Imdb": "tt1234567"},
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-b", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server_b.id,
+        )
+        .unwrap();
+        let source_a = movie_a.sources[0].clone();
+        let initial_offer = server_a
+            .negotiate_stream(
+                &movie_a,
+                &source_a,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap();
+        let initial_stream = match initial_offer {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.background_executor.allow_blocking_threads();
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.library.push_account_for_test(server_a.clone());
+                v.library.push_account_for_test(server_b.clone());
+                v.watch
+                    .retry
+                    .capture(&server_a, &movie_a, &source_a, &initial_stream, None);
+                v.watch.retry.failure = Some(FailureState::new(
+                    FailureKind::Connection,
+                    "Lost connection".into(),
+                    120.,
+                ));
+                v.go(PageId::Library, cx);
+                // Enter Compact mode over Library while engine is None and recovery is active.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(v.shell.is_compact() && v.page == PageId::Library);
+                assert!(v.watch.engine.is_none());
+                // Start delayed same-account retry.
+                v.retry_playback(None, false, w, cx);
+                assert!(v.watch.needs_browse_pause());
+            });
+        });
+        pump_until(vcx, &mut |_| retry_a_hit_rx.try_recv().is_ok());
+        // Expand back to Library before negotiation completes (and draw so render runs browse pause).
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(!v.shell.is_compact() && v.page == PageId::Library);
+            });
+        });
+        vcx.update(|w, app| w.draw(app).clear(app));
+        vcx.update(|_, app| {
+            let v = view.read(app);
+            assert!(!v.watch.retry.has_pending_work());
+        });
+        allow_retry_a_tx.send(()).unwrap();
+        worker_a.join().unwrap();
+        vcx.run_until_parked();
+        vcx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.page == PageId::Library);
+            assert!(v.watch.engine.is_none());
+        });
+
+        // Now test delayed cross-server retry: expand WITHOUT drawing first so `!v.showing_player()`
+        // in the completion handler ALSO rejects launching playback on its own.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                if let Some(f) = v.watch.retry.failure.as_mut() {
+                    f.cross_server = CrossServerState::Ready {
+                        copies: vec![CrossServerCopy {
+                            server: server_b.clone(),
+                            movie: movie_b.clone(),
+                        }],
+                        errors: Vec::new(),
+                    };
+                }
+                v.switch_to_cross_server_copy(0, 0, w, cx);
+                assert!(v.watch.needs_browse_pause());
+            });
+        });
+        pump_until(vcx, &mut |_| retry_b_hit_rx.try_recv().is_ok());
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(!v.shell.is_compact() && v.page == PageId::Library);
+            });
+        });
+        allow_retry_b_tx.send(()).unwrap();
+        worker_b.join().unwrap();
+        pump_until(vcx, &mut |vcx| {
+            view.read_with(vcx, |v, _| !v.watch.retry.has_pending_work())
+        });
+        vcx.background_executor.forbid_blocking_threads();
+        vcx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.page == PageId::Library);
+            assert!(v.watch.engine.is_none());
+            assert!(!v.watch.retry.has_pending_work());
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn successful_compact_recovery_preserves_browsing_page_and_exact_resume_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let make_srv = |srv_id: &'static str, src_id: &'static str, play_calls: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let mut seen_play = 0usize;
+                loop {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("AuthenticateByName") {
+                        format!(
+                            r#"{{"User":{{"Id":"u1","Name":"Alex"}},"ServerId":"{srv_id}","AccessToken":"tok-{srv_id}"}}"#
+                        )
+                    } else if first.contains("/System/Info") {
+                        format!(r#"{{"Id":"{srv_id}","ServerName":"{srv_id}"}}"#)
+                    } else if first.contains("/PlaybackInfo") {
+                        seen_play += 1;
+                        format!(
+                            r#"{{"PlaySessionId":"ps-{srv_id}-{seen_play}","MediaSources":[{{"Id":"{src_id}","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}}]}}"#
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    if seen_play >= play_calls {
+                        break;
+                    }
+                }
+            });
+            (addr, worker)
+        };
+
+        let (addr_a, worker_a) = make_srv("srvA", "src-a", 2);
+        let (addr_b, worker_b) = make_srv("srvB", "src-b", 1);
+        let server_a = jellyfin::Server::login(&addr_a, "Alex", "pw").unwrap();
+        let server_b = jellyfin::Server::login(&addr_b, "Alex", "pw").unwrap();
+        let movie_a = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "mov-a",
+                "Type": "Movie",
+                "Name": "Shared Film",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Imdb": "tt7654321"},
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-a", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server_a.id,
+        )
+        .unwrap();
+        let movie_b = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "mov-b",
+                "Type": "Movie",
+                "Name": "Shared Film",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Imdb": "tt7654321"},
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-b", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server_b.id,
+        )
+        .unwrap();
+        let source_a = movie_a.sources[0].clone();
+        let initial_stream = match server_a
+            .negotiate_stream(
+                &movie_a,
+                &source_a,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+
+        let (view, vcx) = crate::tests::setup(cx);
+        // 1. Same-account Compact recovery over Library preserves Library page, nav, epoch, and exact 240s position (no 5s rewind).
+        let saved_epoch = vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.library.push_account_for_test(server_a.clone());
+                v.library.push_account_for_test(server_b.clone());
+                v.watch
+                    .retry
+                    .capture(&server_a, &movie_a, &source_a, &initial_stream, None);
+                v.watch.retry.failure = Some(FailureState::new(
+                    FailureKind::Connection,
+                    "Lost connection".into(),
+                    240.,
+                ));
+                v.go(PageId::Library, cx);
+                v.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("library", cx));
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                let epoch = v.epoch;
+                v.retry_playback(None, false, w, cx);
+                epoch
+            })
+        });
+        vcx.run_until_parked();
+        worker_a.join().unwrap();
+        vcx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.shell.is_compact());
+            assert!(v.page == PageId::Library);
+            assert_eq!(v.discovery.nav.read(app).selected(), "library");
+            assert_eq!(v.epoch, saved_epoch);
+            assert!(v.watch.engine.is_some());
+            assert_eq!(v.watch.state.position, 240.);
+        });
+
+        // 2. Cross-server Compact recovery over Library also preserves Library page, nav, epoch, and exact 315s position.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.watch.engine = None;
+                let mut f = FailureState::new(FailureKind::Connection, "Lost again".into(), 315.);
+                f.cross_server = CrossServerState::Ready {
+                    copies: vec![CrossServerCopy {
+                        server: server_b.clone(),
+                        movie: movie_b.clone(),
+                    }],
+                    errors: Vec::new(),
+                };
+                v.watch.retry.failure = Some(f);
+                v.switch_to_cross_server_copy(0, 0, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        worker_b.join().unwrap();
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+                assert_eq!(v.discovery.nav.read(cx).selected(), "library");
+                assert_eq!(v.epoch, saved_epoch);
+                assert!(v.watch.engine.is_some());
+                assert_eq!(v.watch.state.position, 315.);
+                // Expanding out of Compact mode returns cleanly to Library.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(!v.shell.is_compact() && v.page == PageId::Library);
+            });
+        });
     }
 }

@@ -99,7 +99,9 @@ impl Server {
         )?;
         let items = reply["Items"].as_array().ok_or(INVALID)?;
         let mut seen = HashSet::new();
+        let mut seen_numbers = HashSet::new();
         let mut seasons = Vec::new();
+        let mut skipped_virtual_with_media = false;
         for item in items {
             let kind = field(item, "Type");
             if !kind.is_empty() && kind != "Season" {
@@ -108,6 +110,15 @@ impl Server {
             if field(item, "LocationType").eq_ignore_ascii_case("Virtual")
                 || item["IsVirtualItem"] == true
             {
+                let has_media = item["ChildCount"].as_u64().is_some_and(|n| n > 0)
+                    || item["RecursiveItemCount"].as_u64().is_some_and(|n| n > 0)
+                    || item["UserData"]["UnplayedItemCount"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+                    || item["UserData"]["Played"] == true;
+                if has_media {
+                    skipped_virtual_with_media = true;
+                }
                 continue;
             }
             let dto_series = field(item, "SeriesId");
@@ -122,6 +133,7 @@ impl Server {
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0);
+            seen_numbers.insert(number);
             let raw_name = field(item, "Name");
             let name = if !raw_name.is_empty() {
                 raw_name.to_owned()
@@ -136,10 +148,10 @@ impl Server {
                 number,
             });
         }
-        // A series can have playable files even when every season container
-        // is virtual. Recover the season index from the user's real episodes.
-        if seasons.is_empty() {
-            let reply = data(
+        // A series can have playable files even when some or all season containers
+        // are virtual. Recover missing seasons from the user's real episodes.
+        if seasons.is_empty() || skipped_virtual_with_media {
+            let fallback = data(
                 self.api
                     .request(Method::GET, &format!("Shows/{series_id}/Episodes"))
                     .query(&[
@@ -148,9 +160,14 @@ impl Server {
                         ("EnableImages", "false"),
                         ("EnableUserData", "false"),
                     ]),
-            )?;
-            let mut numbers = HashSet::new();
-            for item in reply["Items"].as_array().ok_or(INVALID)? {
+            );
+            let reply = match fallback {
+                Ok(reply) => reply,
+                Err(err) if seasons.is_empty() => return Err(err),
+                Err(_) => Value::Null,
+            };
+            let mut numbers = seen_numbers;
+            for item in reply["Items"].as_array().into_iter().flatten() {
                 if !episode_belongs(item, series_id) || !valid_id(field(item, "Id")) {
                     continue;
                 }

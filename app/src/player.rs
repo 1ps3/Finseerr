@@ -264,6 +264,71 @@ struct Event {
 }
 #[repr(C)]
 struct Param(i32, Ptr);
+const MPV_FORMAT_STRING: i32 = 1;
+const MPV_FORMAT_NODE: i32 = 6;
+const MPV_FORMAT_NODE_ARRAY: i32 = 7;
+
+#[repr(C)]
+union MpvNodeValue {
+    string: *mut c_char,
+    list: *mut MpvNodeList,
+    _int64: i64,
+}
+
+#[repr(C)]
+struct MpvNode {
+    u: MpvNodeValue,
+    format: i32,
+}
+
+#[repr(C)]
+struct MpvNodeList {
+    num: i32,
+    values: *mut MpvNode,
+    keys: *mut *mut c_char,
+}
+
+fn set_string_list_option(api: &Api, handle: Ptr, name: &CStr, values: &[String]) -> bool {
+    let Ok(owned) = values
+        .iter()
+        .map(|value| CString::new(value.as_str()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let mut nodes: Vec<MpvNode> = owned
+        .iter()
+        .map(|value| MpvNode {
+            u: MpvNodeValue {
+                string: value.as_ptr().cast_mut(),
+            },
+            format: MPV_FORMAT_STRING,
+        })
+        .collect();
+    let Ok(num) = i32::try_from(nodes.len()) else {
+        return false;
+    };
+    let mut list = MpvNodeList {
+        num,
+        values: nodes.as_mut_ptr(),
+        keys: null_mut(),
+    };
+    let mut root = MpvNode {
+        u: MpvNodeValue {
+            list: ptr::from_mut(&mut list),
+        },
+        format: MPV_FORMAT_NODE_ARRAY,
+    };
+    // SAFETY: `owned`, `nodes`, `list`, and `root` remain alive for the entire synchronous call.
+    unsafe {
+        (api.set_option)(
+            handle,
+            name.as_ptr(),
+            MPV_FORMAT_NODE,
+            ptr::from_mut(&mut root).cast(),
+        ) >= 0
+    }
+}
 #[repr(C)]
 struct StreamInfo {
     cookie: Ptr,
@@ -298,8 +363,22 @@ macro_rules! mpv_api {
                 #[cfg(all(windows,portable))]
                 let _ = file;
                 // SAFETY: load the app-local libmpv distribution using its C ABI.
+                // On Windows, restrict dependency resolution to System32 so portable
+                // launches from Downloads cannot be hijacked by side-by-side DLLs.
                 unsafe {
-                    let library = libloading::Library::new(path).map_err(|_| "The native player could not load. Check the FinSeerr package.")?;
+                    #[cfg(windows)]
+                    let library = {
+                        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+                        libloading::os::windows::Library::load_with_flags(
+                            &path,
+                            LOAD_LIBRARY_SEARCH_SYSTEM32,
+                        )
+                        .map(libloading::Library::from)
+                        .map_err(|_| "The native player could not load. Check the FinSeerr package.")?
+                    };
+                    #[cfg(not(windows))]
+                    let library = libloading::Library::new(path)
+                        .map_err(|_| "The native player could not load. Check the FinSeerr package.")?;
                     Ok(Self {
                         $($name: *library.get(concat!("mpv_", stringify!($name)).as_bytes()).map_err(|_| "This copy of libmpv is incompatible.")?,)*
                         _library: library,
@@ -313,6 +392,7 @@ mpv_api! {
     create: () -> Ptr,
     initialize: (Ptr) -> i32,
     terminate_destroy: (Ptr),
+    set_option: (Ptr,Text,i32,Ptr) -> i32,
     set_option_string: (Ptr,Text,Text) -> i32,
     get_property: (Ptr,Text,i32,Ptr) -> i32,
     observe_property: (Ptr,u64,Text,i32) -> i32,
@@ -492,6 +572,12 @@ pub(crate) fn play_intro(cue: &CStr, stopped: &AtomicBool) -> Result<()> {
         (c"vid", c"no"),
         (c"sub-auto", c"no"),
         (c"audio-file-auto", c"no"),
+        (c"ordered-chapters", c"no"),
+        (c"autoload-files", c"no"),
+        (c"cover-art-auto", c"no"),
+        (c"access-references", c"no"),
+        (c"load-unsafe-playlists", c"no"),
+        (c"cookies", c"no"),
         #[cfg(test)]
         (c"ao", c"null"),
     ] {
@@ -681,6 +767,16 @@ fn play(
         (c"ytdl", c"no"),
         (c"sub-auto", c"no"),
         (c"audio-file-auto", c"no"),
+        (c"ordered-chapters", c"no"),
+        (c"cover-art-auto", c"no"),
+        (c"load-unsafe-playlists", c"no"),
+        (c"cookies", c"no"),
+        // Both bundled libmpv builds use OS-native TLS (Schannel on Windows,
+        // Secure Transport on macOS) and trust system roots automatically.
+        // Do NOT set `tls-ca-file`: FFmpeg Secure Transport opens that path
+        // through `ffio_open_whitelist`, which fails when `protocol_whitelist`
+        // excludes `file` for HTTPS trailer streams.
+        (c"tls-verify", c"yes"),
         (c"vo", c"libmpv"),
         (c"hwdec", c"auto-safe"),
         (c"cache", c"yes"),
@@ -701,20 +797,21 @@ fn play(
     {
         return Err(INIT);
     }
+    let option = |name: &CStr, value: &str| -> Result<()> {
+        let value = CString::new(value).map_err(|_| INIT)?;
+        if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
+            return Err(INIT);
+        }
+        Ok(())
+    };
     if let Some(media) = trailer {
         use crate::trailers::Media as Preview;
-        let option = |name: &CStr, value: &str| -> Result<()> {
-            let value = CString::new(value).map_err(|_| INIT)?;
-            if unsafe { (api.set_option_string)(handle, name.as_ptr(), value.as_ptr()) } < 0 {
-                return Err(INIT);
-            }
-            Ok(())
-        };
         let (video, audio) = match media {
             Preview::Files { video, audio } => {
                 if !video.is_file() || audio.as_ref().is_some_and(|a| !a.is_file()) {
                     return Err("The cached trailer is incomplete.");
                 }
+                option(c"access-references", "no")?;
                 trailer_local = true;
                 (
                     video.to_string_lossy().into_owned(),
@@ -727,20 +824,38 @@ fn play(
                 headers,
             } => {
                 option(c"network-timeout", "20")?;
-                option(
-                    c"stream-lavf-o",
-                    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
-                )?;
-                let mut fields = Vec::new();
+                if url.starts_with("https://") {
+                    option(
+                        c"stream-lavf-o",
+                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
+                    )?;
+                    option(
+                        c"demuxer-lavf-o",
+                        "protocol_whitelist=\"https,tls,tcp,crypto\"",
+                    )?;
+                } else {
+                    option(
+                        c"stream-lavf-o",
+                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
+                    )?;
+                }
+                let mut header_fields = Vec::new();
                 for (name, value) in headers {
+                    if name.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                        || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    {
+                        return Err(INIT);
+                    }
                     if name.eq_ignore_ascii_case("user-agent") {
                         option(c"user-agent", &value)?;
                     } else {
-                        fields.push(format!("{name}: {}", value.replace(',', r"\,")));
+                        header_fields.push(format!("{name}: {value}"));
                     }
                 }
-                if !fields.is_empty() {
-                    option(c"http-header-fields", &fields.join(","))?;
+                if !header_fields.is_empty()
+                    && !set_string_list_option(api, handle, c"http-header-fields", &header_fields)
+                {
+                    return Err(INIT);
                 }
                 (url, audio)
             }
@@ -748,15 +863,15 @@ fn play(
         };
         target = CString::new(video).map_err(|_| INIT)?;
         if let Some(audio) = audio {
-            // audio-files is a platform-delimited path list, even for URLs.
-            let audio = if cfg!(windows) {
-                audio.replace(';', r"\;")
-            } else {
-                audio.replace(':', r"\:")
-            };
-            option(c"audio-files", &audio)?;
+            if !set_string_list_option(api, handle, c"audio-files", &[audio]) {
+                return Err(INIT);
+            }
             split_audio = true;
         }
+    } else {
+        // Private Jellyfin streams (finseerr://video) must never follow external
+        // playlist or container references out of the redirect-disabled Rust client.
+        option(c"access-references", "no")?;
     }
     let mut params = [
         Param(1, c"sw".as_ptr().cast_mut().cast()),
@@ -791,6 +906,20 @@ fn play(
     };
     thread::scope(|scope| {
         let thread = scope.spawn(|| renderer.run(surface, state));
+        struct StopGuard<'a> {
+            surface: &'a Surface,
+            thread: thread::Thread,
+        }
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                self.surface.stop.store(true, Ordering::Release);
+                self.thread.unpark();
+            }
+        }
+        let guard = StopGuard {
+            surface,
+            thread: thread.thread().clone(),
+        };
         let result = control(
             &core,
             commands,
@@ -804,8 +933,7 @@ fn play(
             surface,
             &thread,
         );
-        surface.stop.store(true, Ordering::Release);
-        thread.thread().unpark();
+        drop(guard);
         thread.join().map_err(|_| "The video renderer stopped.")??;
         result
     })
@@ -1112,6 +1240,8 @@ impl Source {
             // The blocking client applies this separately to each blocked read.
             .timeout(Duration::from_secs(20))
             .redirect(redirect::Policy::none())
+            .no_gzip()
+            .no_deflate()
             .build()
             .map_err(|_| "Cannot start the video connection.")?;
         Ok(Self {
@@ -1140,6 +1270,13 @@ impl Source {
             .header(header::RANGE, format!("bytes={offset}-"))
             .send()
             .ok()?;
+        if let Some(encoding) = response.headers().get(header::CONTENT_ENCODING)
+            && !encoding
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+        {
+            return None;
+        }
         match response.status().as_u16() {
             200 if offset == 0 => {
                 let length = response.content_length();
@@ -1225,12 +1362,15 @@ unsafe extern "C" fn read_stream(data: Ptr, buffer: *mut u8, size: u64) -> i64 {
     let Ok(mut cursor) = stream.cursor.lock() else {
         return -1;
     };
-    if size == 0 || stream.length == Some(cursor.position) {
+    if size == 0 || stream.length.is_some_and(|total| cursor.position >= total) {
         return 0;
     }
     // mpv supplies writable, potentially uninitialized storage. Read::read
     // requires an initialized slice, even for short reads.
-    let len = size.min(128 * 1024) as usize;
+    let remaining = stream
+        .length
+        .map_or(size, |total| total.saturating_sub(cursor.position));
+    let len = size.min(remaining).min(128 * 1024) as usize;
     let bytes = unsafe {
         ptr::write_bytes(buffer, 0, len);
         std::slice::from_raw_parts_mut(buffer, len)
@@ -1532,6 +1672,90 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::FrameStep(false))));
         drop(player);
         assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_https_and_list_options_accepted_by_libmpv() {
+        let api = Api::load().unwrap();
+        let handle = unsafe { (api.create)() };
+        assert!(!handle.is_null());
+        let _core = Core { api, handle };
+        let set_str = |k: &CStr, v: &CStr| unsafe {
+            (api.set_option_string)(handle, k.as_ptr(), v.as_ptr())
+        };
+        assert!(
+            set_str(
+                c"stream-lavf-o",
+                c"reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
+            ) >= 0
+        );
+        assert!(set_str(c"demuxer-lavf-o", c"protocol_whitelist=\"https,tls,tcp,crypto\"") >= 0);
+        assert!(set_string_list_option(
+            api,
+            handle,
+            c"http-header-fields",
+            &[
+                "Referer: https://example.com/a,b".into(),
+                "Accept-Language: en-US,en;q=0.9".into(),
+            ],
+        ));
+        assert!(set_string_list_option(
+            api,
+            handle,
+            c"audio-files",
+            &[if cfg!(windows) {
+                "clip;audio.wav".into()
+            } else {
+                "clip:audio.wav".into()
+            }],
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_https_trailer_reaches_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !quit.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                socket.set_nonblocking(false).unwrap();
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 5];
+                let n = socket.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(buf[..n].to_vec());
+                return;
+            }
+        });
+        let player = Player::trailer(crate::trailers::Trailer::new(
+            "HTTPS".into(),
+            crate::trailers::Media::Public {
+                url: format!("https://{addr}/trailer.m3u8"),
+                audio: None,
+                headers: vec![
+                    ("User-Agent".into(), "FinSeerr test".into()),
+                    ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+                ],
+            },
+        ));
+        let received = rx.recv_timeout(Duration::from_secs(10));
+        drop(player);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let bytes = received.expect("expected libmpv to connect to the HTTPS trailer endpoint");
+        assert!(
+            bytes.len() >= 3 && bytes[0] == 0x16 && bytes[1] == 0x03,
+            "expected TLS ClientHello after TCP connect (not pre-handshake protocol_whitelist rejection), got {bytes:02x?}"
+        );
     }
 
     #[test]

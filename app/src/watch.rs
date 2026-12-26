@@ -344,6 +344,10 @@ pub struct Playback {
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
     pending_transcode_seek: Option<f64>,
+    pub(super) pending_switch_speed: Option<f64>,
+    pending_switch_paused: Option<bool>,
+    pub(crate) monitor_running: bool,
+    monitor_generation: u64,
 }
 
 impl Playback {
@@ -360,6 +364,42 @@ impl Playback {
     }
     pub(crate) fn is_active(&self) -> bool {
         self.engine.is_some()
+    }
+    pub(super) fn should_monitor_state(
+        has_engine: bool,
+        monitor_running: bool,
+        ended: bool,
+        has_error: bool,
+        counting_down: bool,
+        retry_active: bool,
+    ) -> bool {
+        has_engine && !monitor_running && !ended && !has_error && !counting_down && !retry_active
+    }
+
+    pub(crate) fn needs_monitor(&self) -> bool {
+        Self::should_monitor_state(
+            self.engine.is_some(),
+            self.monitor_running,
+            self.state.ended,
+            self.state.error.is_some(),
+            self.episodes.counting_down(),
+            self.retry.is_active(),
+        )
+    }
+    pub(crate) fn needs_browse_pause(&self) -> bool {
+        self.monitor_running
+            || self.episodes.counting_down()
+            || (self.engine.is_some() && self.state.ended)
+            || self.retry.has_pending_work()
+    }
+    pub(crate) fn is_playing_account(&self, server_id: &str) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|(srv, _)| srv == server_id)
+            || self
+                .retry
+                .active_target()
+                .is_some_and(|(srv, _, _, _)| srv.id == server_id)
     }
     pub(crate) fn has_lit_frame(&self) -> bool {
         self.glow != Glow::Off
@@ -427,6 +467,10 @@ impl Playback {
             seek_hud: None,
             toggle_pulse: None,
             pending_transcode_seek: None,
+            pending_switch_speed: None,
+            pending_switch_paused: None,
+            monitor_running: false,
+            monitor_generation: 0,
         }
     }
     pub fn aspect(&self) -> f64 {
@@ -434,6 +478,10 @@ impl Playback {
     }
     pub(crate) fn release_display(&mut self) {
         self.awake.set(false);
+    }
+    pub(crate) fn pause_pending_switch(&mut self) {
+        self.pending_switch_paused = Some(true);
+        self.state.paused = true;
     }
     pub fn take_session(&mut self) -> Option<Finish> {
         self.release_display();
@@ -449,6 +497,11 @@ impl Playback {
         self.stats.reset();
         self.seek_hud = None;
         self.toggle_pulse = None;
+        self.pending_transcode_seek = None;
+        self.pending_switch_speed = None;
+        self.pending_switch_paused = None;
+        self.monitor_generation = self.monitor_generation.wrapping_add(1);
+        self.monitor_running = false;
         self.engine.take();
         self.stream.take();
         let mut reports = self.reports.take()?;
@@ -463,6 +516,20 @@ impl Playback {
             return false;
         };
         let mut state = engine.poll();
+        if let Some(target_speed) = self.pending_switch_speed {
+            if state.tracks.loaded && (state.tracks.speed - target_speed).abs() < 0.01 {
+                self.pending_switch_speed = None;
+            } else if !state.tracks.loaded && (state.tracks.speed - target_speed).abs() > 0.001 {
+                Arc::make_mut(&mut state.tracks).speed = target_speed;
+            }
+        }
+        if let Some(target_paused) = self.pending_switch_paused {
+            if (state.tracks.loaded || self.image.is_some()) && state.paused == target_paused {
+                self.pending_switch_paused = None;
+            } else if !state.tracks.loaded && self.image.is_none() {
+                state.paused = target_paused;
+            }
+        }
         self.stats
             .observe_source(self.stream.as_ref(), &self.metadata);
         let stats_changed = self.stats.update_telemetry(state.stats);
@@ -620,23 +687,57 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.launch_feature_with_options(stream, info, cinema, art, false, w, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_feature_with_options(
+        &mut self,
+        stream: jellyfin::Stream,
+        info: (Server, Movie, jellyfin::Source),
+        cinema: bool,
+        art: Option<artwork::Artwork>,
+        seamless_switch: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (server, mut movie, source) = info;
-        if let Some(at) = self.watch.retry.override_resume(&server, &movie) {
+        if !seamless_switch
+            && let Some(at) = self.watch.retry.override_resume(&server, &movie)
+        {
             movie.resume = at;
         }
-        let cinema = cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
+        let cinema =
+            !seamless_switch && cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
         let title = movie.title.clone();
-        let recovering = self.displayed_page() == PageId::Player && self.watch.retry.is_active();
+        let recovering = self.showing_player() && self.watch.retry.is_active();
         let resume = resume_start(
             movie.resume,
-            recovering,
+            recovering || seamless_switch,
             self.preferences.snapshot().disable_resume_rewind,
         );
         let chapters = movie.chapters.clone();
         let duration = movie.duration;
         let metadata = retry::format_metadata(&server, &movie, &source, &stream);
-        let from_series =
-            self.displayed_page() == PageId::Series || (recovering && self.came_from_series());
+        let from_series = self.displayed_page() == PageId::Series
+            || ((recovering || seamless_switch) && self.came_from_series());
+        let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
+        let preserved_speed = seamless_switch
+            .then(|| {
+                self.watch
+                    .pending_switch_speed
+                    .unwrap_or_else(|| self.watch.active_tracks().speed)
+            })
+            .filter(|speed| speed.is_finite() && (0.25..=3.0).contains(speed));
+        let preserved_audio_delay = seamless_switch.then(|| self.media.audio_delay_seconds());
+        let queued_seek = seamless_switch
+            .then(|| self.watch.pending_transcode_seek.take())
+            .flatten();
+        let was_paused = seamless_switch
+            && self
+                .watch
+                .pending_switch_paused
+                .unwrap_or(self.watch.state.paused);
         self.library.choice = None;
         self.library.quality_prompt = None;
         self.library.quality_override = None;
@@ -646,28 +747,45 @@ impl Session {
             self.restore_episode_selection();
             self.shell.overlays().dismiss(w, cx);
         }
-        self.stop_playback(w, cx);
+        if !seamless_switch {
+            self.media.cancel_quality_switch();
+            self.media
+                .sync_default_quality(stream.quality == jellyfin::QualityMode::Original, cx);
+        }
+        self.stop_playback_inner(seamless_switch, w, cx);
+        if let Some(id) = preserved_screening_id {
+            self.watch.screening_id = id;
+        }
+        self.watch.pending_transcode_seek = queued_seek;
+        self.watch.pending_switch_speed = preserved_speed;
+        self.watch.pending_switch_paused = seamless_switch.then_some(was_paused);
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
-        self.watch.origin = match self.discovery.nav.read(cx).selected() {
-            "player" if recovering => self.watch.origin,
-            "discovery" => "discovery",
-            "tickets" => "tickets",
-            "requests" => "requests",
-            _ => "library",
-        };
-        self.discovery
-            .nav
-            .update(cx, |nav, cx| nav.set_selected("player", cx));
-        self.go(PageId::Player, cx);
+        let preserve_compact_browsing = (seamless_switch || recovering) && self.shell.is_compact();
+        if !preserve_compact_browsing {
+            self.watch.origin = match self.discovery.nav.read(cx).selected() {
+                "player" if recovering || seamless_switch => self.watch.origin,
+                "discovery" => "discovery",
+                "tickets" => "tickets",
+                "requests" => "requests",
+                _ => "library",
+            };
+            self.discovery
+                .nav
+                .update(cx, |nav, cx| nav.set_selected("player", cx));
+            self.go(PageId::Player, cx);
+        } else {
+            self.error = None;
+            cx.notify();
+        }
         self.watch.identity = Some((server.id.clone(), movie.id.clone()));
         let preview_server = server.clone();
         let preview_item = movie.id.clone();
         let is_episode = movie.is_episode();
         if is_episode {
             self.start_episode(&server, &movie, from_series, cx);
-        } else {
+        } else if !seamless_switch {
             self.tickets
                 .begin(&server, &movie, cinema, source.quality, art.clone());
         }
@@ -708,12 +826,29 @@ impl Session {
         } else {
             Player::open(stream.url.clone(), stream.authorization.clone(), resume)
         };
-        // Playback preparation may finish after the viewer chose Minimise.
-        if hik_gpui::backend::system::resident(cx) && !self.preferences.snapshot().play_hidden {
+        // Playback preparation may finish after the viewer chose Minimise,
+        // or a seamless switch may complete while paused / after sleep timer fired.
+        if was_paused
+            || (hik_gpui::backend::system::resident(cx) && !self.preferences.snapshot().play_hidden)
+        {
             engine.pause();
-            watch.hide_screening();
+            if !was_paused {
+                watch.hide_screening();
+            }
         }
         engine.volume(watch.volume.read(cx).value());
+        if let Some(speed) = preserved_speed
+            && speed.is_finite()
+            && (0.25..=3.0).contains(&speed)
+            && (speed - 1.0).abs() > 0.005
+        {
+            engine.speed(speed);
+        }
+        if let Some(delay) = preserved_audio_delay
+            && delay.abs() > 0.001
+        {
+            engine.audio_delay(delay);
+        }
         if self.preferences.snapshot().volume_levelling {
             engine.level_audio();
         }
@@ -734,7 +869,12 @@ impl Session {
         watch.volume_hovered = false;
         watch.state = Snapshot {
             buffering: true,
+            paused: was_paused,
             position: resume,
+            tracks: Arc::new(player::Tracks {
+                speed: preserved_speed.unwrap_or(1.0),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         watch.last_seek = None;
@@ -752,7 +892,7 @@ impl Session {
         self.go(PageId::Player, cx);
         self.watch.show();
         w.focus(&self.watch.area, cx);
-        if self.watch.engine.is_some() {
+        if self.watch.needs_monitor() {
             self.monitor_player(w, cx);
         }
     }
@@ -764,7 +904,13 @@ impl Session {
             .update(cx, |nav, cx| nav.set_selected(origin, cx));
     }
 
-    pub(crate) fn pause_for_browsing(&mut self) {
+    pub(crate) fn pause_for_browsing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.watch.monitor_generation = self.watch.monitor_generation.wrapping_add(1);
+        self.watch.monitor_running = false;
+        if self.watch.episodes.counting_down() || self.watch.state.ended {
+            self.stop_playback(w, cx);
+            return;
+        }
         self.watch.release_display();
         self.watch.retry.cancel_pending();
         self.cancel_countdown();
@@ -772,9 +918,10 @@ impl Session {
         let watch = &mut self.watch;
         let Some(engine) = &watch.engine else { return };
         engine.pause();
+        watch.state.paused = true;
+        watch.pause_pending_switch();
         watch.pause_stats_sampling(logging);
         watch.hide_screening();
-        watch.state.paused = true;
         if let Some(reports) = &mut watch.reports {
             reports.send("progress", &watch.state);
             self.record_current_progress();
@@ -797,8 +944,10 @@ impl Session {
         self.tv.record_playback(server, item, position, ended);
     }
 
-    fn monitor_player(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let epoch = self.epoch;
+    pub(crate) fn monitor_player(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.watch.monitor_generation = self.watch.monitor_generation.wrapping_add(1);
+        self.watch.monitor_running = true;
+        let monitor_gen = self.watch.monitor_generation;
         let timer = cx.background_executor().clone();
         cx.spawn_in(w, async move |this, cx| {
             let mut interval = 16;
@@ -806,10 +955,22 @@ impl Session {
                 timer.timer(Duration::from_millis(interval)).await;
                 let result = cx.update(|w, cx| {
                     this.update(cx, |v, cx| {
-                        if v.epoch != epoch {
+                        if v.watch.monitor_generation != monitor_gen
+                            || v.quitting
+                            || v.watch.engine.is_none()
+                        {
+                            if v.watch.monitor_generation == monitor_gen {
+                                v.watch.monitor_running = false;
+                            }
                             return false;
                         }
-                        if let Some(target_secs) = v.watch.pending_transcode_seek.take() {
+                        if !v.showing_player() {
+                            v.pause_for_browsing(w, cx);
+                            return false;
+                        }
+                        if !v.media.switching_quality
+                            && let Some(target_secs) = v.watch.pending_transcode_seek.take()
+                        {
                             let tier = v.media.quality_tier;
                             v.switch_quality_at(tier, None, target_secs, w, cx);
                         }
@@ -849,11 +1010,12 @@ impl Session {
                         }
                         v.watch.last_controls_visible = controls_now;
                         if let Some(hud) = v.watch.seek_hud {
-                            if hud.updated.elapsed() >= SEEK_HUD_TTL {
+                            let elapsed = hud.updated.elapsed();
+                            if elapsed >= SEEK_HUD_TTL {
                                 v.watch.seek_hud = None;
                                 cx.notify();
                             } else if !HikUiState::snapshot(cx).reduced_motion
-                                && (SEEK_HUD_TTL - hud.updated.elapsed()).as_secs_f32() * 1000.
+                                && SEEK_HUD_TTL.saturating_sub(elapsed).as_secs_f32() * 1000.
                                     <= SEEK_HUD_FADE_MS + 32.
                             {
                                 cx.notify();
@@ -878,6 +1040,7 @@ impl Session {
                                 state.position,
                                 state.duration,
                                 state.paused || state.buffering || v.watch.screening.in_break(),
+                                state.tracks.speed,
                             )
                         {
                             v.watch.screening.awarded = Some(Instant::now());
@@ -892,9 +1055,12 @@ impl Session {
                             16
                         };
                         if !playing {
+                            if v.watch.monitor_generation == monitor_gen {
+                                v.watch.monitor_running = false;
+                            }
                             if v.watch.state.ended {
                                 if !v.start_countdown(w, cx) {
-                                    v.back_to_library(w, cx);
+                                    v.finish_ended_playback(w, cx);
                                 }
                             } else if let Some(reason) = v.watch.state.error.clone() {
                                 v.handle_playback_failure(reason, w, cx);
@@ -912,8 +1078,62 @@ impl Session {
     }
 
     pub fn stop_playback(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.media.cancel_quality_switch();
+        self.stop_playback_inner(false, w, cx);
+    }
+
+    pub(crate) fn clear_playback_for_quit(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.media.cancel_quality_switch();
         self.watch.retry.clear();
         self.cancel_sleep_timer(cx);
+        self.watch
+            .seek
+            .update(cx, |timeline, cx| timeline.clear_preview_source(cx));
+        self.tickets.stop();
+        if let Some(w) = window {
+            if self.media.open()
+                && let Some(dialog) = self.media.dialog.take()
+            {
+                let host = self.shell.overlays();
+                if host.top(cx).is_some_and(|kind| kind.is_transient_popup()) {
+                    host.dismiss(w, cx);
+                }
+                host.dismiss_instance(dialog, w, cx);
+            }
+            self.watch.screening.drop_images(w, cx);
+            if let Some(frame) = self.watch.image.take() {
+                cx.drop_image(frame, Some(w));
+            }
+        } else {
+            self.watch.image = None;
+        }
+        self.locked = false;
+        self.watch.identity = None;
+        self.watch.light = Default::default();
+        self.watch.surface.set(None);
+        self.watch.video_hovered = false;
+        self.watch.video_bounds.set(None);
+        self.watch.last_controls_visible = false;
+        self.watch.seek_hud = None;
+        self.watch.toggle_pulse = None;
+        self.watch.pending_transcode_seek = None;
+        self.cursor.set_hidden(None, false);
+    }
+
+    fn stop_playback_inner(
+        &mut self,
+        preserve_session_controls: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.watch.retry.clear();
+        if !preserve_session_controls {
+            self.cancel_sleep_timer(cx);
+        }
         self.watch
             .seek
             .update(cx, |timeline, cx| timeline.clear_preview_source(cx));
@@ -926,7 +1146,9 @@ impl Session {
             }
             host.dismiss_instance(dialog, w, cx);
         }
-        self.tickets.stop();
+        if !preserve_session_controls {
+            self.tickets.stop();
+        }
         self.watch.screening.drop_images(w, cx);
         if let Some(finish) = self.watch.take_session() {
             self.record_current_progress();
@@ -945,6 +1167,7 @@ impl Session {
         self.watch.last_controls_visible = false;
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
+        self.watch.pending_transcode_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -985,6 +1208,7 @@ impl Session {
     }
 
     fn toggle_movie(&mut self, cx: &mut Context<Self>) {
+        self.watch.screening.clear_sleep_pause();
         if self.watch.screening.in_break() {
             self.watch.resume_feature(cx);
             return;
@@ -1002,11 +1226,28 @@ impl Session {
         }
         self.watch.show();
         if let Some(engine) = &self.watch.engine {
+            let next_paused = !self
+                .watch
+                .pending_switch_paused
+                .unwrap_or(self.watch.state.paused);
             self.watch.toggle_pulse = Some(TogglePulse {
-                paused: !self.watch.state.paused,
+                paused: next_paused,
                 started: Instant::now(),
             });
-            engine.toggle();
+            if self.media.switching_quality
+                || self.watch.pending_switch_paused.is_some()
+                || !self.watch.state.tracks.loaded
+            {
+                self.watch.pending_switch_paused = Some(next_paused);
+                self.watch.state.paused = next_paused;
+                if next_paused {
+                    engine.pause();
+                } else {
+                    engine.resume();
+                }
+            } else {
+                engine.toggle();
+            }
         }
         cx.notify();
     }
@@ -1195,12 +1436,12 @@ impl Session {
                     "Back 10 seconds",
                     icon!("arrow-counter-clockwise"),
                 )
-                .disabled(!watch.can_seek())
+                .disabled(!watch.can_seek_any())
                 .on_click(cx.listener(|v, _, _, cx| v.skip(-10., cx))),
             )
             .child(
                 Transport::new("forward", "Forward 30 seconds", icon!("arrow-clockwise"))
-                    .disabled(!watch.can_seek())
+                    .disabled(!watch.can_seek_any())
                     .on_click(cx.listener(|v, _, _, cx| v.skip(30., cx))),
             )
             .child(volume)
@@ -1241,7 +1482,7 @@ impl Session {
 
     fn jump_chapter(&mut self, forward: bool, cx: &mut Context<Self>) {
         if let Some(target) = self.watch.chapter(forward) {
-            self.watch.seek_to(target);
+            self.seek_player_or_trailer(target, cx);
             cx.notify();
         }
     }
@@ -1282,6 +1523,15 @@ impl Session {
         }
         if self.watch.can_seek() {
             self.watch.seek_to(seconds);
+            if self.media.switching_quality
+                && !self.watch.screening.pre_show()
+                && !self.watch.screening.in_break()
+                && seconds.is_finite()
+                && self.watch.state.duration > 0.
+            {
+                self.watch.pending_transcode_seek =
+                    Some(seconds.clamp(0., self.watch.state.duration));
+            }
         } else if !self.watch.screening.pre_show()
             && !self.watch.screening.in_break()
             && seconds.is_finite()
@@ -1678,6 +1928,14 @@ impl Playback {
             && self.state.duration.is_finite()
             && self.state.duration > 0.
     }
+    fn can_seek_any(&self) -> bool {
+        self.can_seek()
+            || (!self.screening.pre_show()
+                && !self.screening.in_break()
+                && self.retry.active_target().is_some()
+                && self.state.duration.is_finite()
+                && self.state.duration > 0.)
+    }
     fn seek_to(&mut self, seconds: f64) {
         if self.can_seek()
             && seconds.is_finite()
@@ -1712,7 +1970,7 @@ impl Playback {
         .on_click(cx.listener(|v, _, _, cx| v.toggle_movie(cx)))
     }
     fn chapter(&self, forward: bool) -> Option<f64> {
-        if !self.can_seek() {
+        if !self.can_seek_any() {
             return None;
         }
         let now = self.state.position;
@@ -1853,5 +2111,32 @@ mod cursor_tests {
                 .progress(t0 + TOGGLE_PULSE_TTL + Duration::from_millis(1))
                 .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn compact_playback_completion_clears_playback_and_preserves_browsing_page(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(Session::new);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Library, cx);
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(v.showing_player());
+                assert!(v.page == PageId::Library);
+                v.watch.image = Some(sample_frame());
+                v.watch.identity = Some(("srv1".into(), "mov1".into()));
+                v.watch.episodes.deadline = Some(Instant::now() + Duration::from_secs(10));
+                assert!(v.watch.is_playing_account("srv1"));
+
+                v.finish_ended_playback(w, cx);
+
+                assert!(v.page == PageId::Library);
+                assert!(v.watch.image.is_none());
+                assert!(v.watch.identity.is_none());
+                assert!(!v.watch.episodes.counting_down());
+                assert!(!v.watch.is_playing_account("srv1"));
+            });
+        });
     }
 }

@@ -12,6 +12,21 @@ pub(crate) enum Target {
 }
 
 impl Target {
+    pub(crate) fn remap_server(&mut self, removed: usize) -> bool {
+        match self {
+            Self::Film(i, _) | Self::Person(i, _) => {
+                if *i == removed {
+                    return false;
+                }
+                if *i > removed {
+                    *i -= 1;
+                }
+                true
+            }
+            Self::Title(..) | Self::Star(..) => true,
+        }
+    }
+
     pub(crate) fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Film(a_i, a_m), Self::Film(b_i, b_m)) => a_i == b_i && a_m.id == b_m.id,
@@ -386,7 +401,14 @@ fn profile(
     servers: &[Server],
     client: Option<&Seerr>,
 ) -> Result<View, String> {
-    let person = origin.map(|(i, key)| servers[i].person(key)).transpose()?;
+    let person = origin
+        .map(|(i, key)| {
+            let server = servers
+                .get(i)
+                .ok_or_else(|| "That Jellyfin server is no longer connected.".to_owned())?;
+            server.person(key)
+        })
+        .transpose()?;
     let id = id.or_else(|| person.as_ref().and_then(|p| p.tmdb));
     let online = id.zip(client);
     let more = online.map(|(id, s)| s.person(id)).transpose();
@@ -479,7 +501,12 @@ fn profile(
 impl Target {
     pub(super) fn load(&self, servers: &[Server], catalog: Option<&Seerr>) -> Result<View, String> {
         match self {
-            Self::Film(i, movie) => local(*i, movie, &servers[*i], None, catalog),
+            Self::Film(i, movie) => {
+                let server = servers
+                    .get(*i)
+                    .ok_or_else(|| "That Jellyfin server is no longer connected.".to_owned())?;
+                local(*i, movie, server, None, catalog)
+            }
             Self::Person(i, id) => profile(Some((*i, id)), None, servers, catalog),
             Self::Star(id) => profile(None, Some(*id), servers, catalog),
             Self::Title(id, tv) => online(

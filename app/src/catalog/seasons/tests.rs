@@ -41,12 +41,9 @@ fn review_resets_per_destination_and_posts_only_explicit_seasons(cx: &mut TestAp
         let client = Seerr::login(&url, "tester", "test", false).unwrap();
         cx.update(|_, app| {
             view.update(app, |v, _| {
-                v.catalog.connections.push(Connection {
-                    client,
-                    label: format!("Server {i}"),
-                    username: "tester".into(),
-                    nickname: String::new(),
-                });
+                let mut conn = Connection::new(client, "tester".into(), String::new());
+                conn.label = format!("Server {i}");
+                v.catalog.connections.push(conn);
             })
         });
     }
@@ -102,8 +99,9 @@ fn review_resets_per_destination_and_posts_only_explicit_seasons(cx: &mut TestAp
     click(cx, "season-3");
     cx.update(|_, app| {
         view.update(app, |v, cx| {
+            let value = Catalog::connection_value(&v.catalog.connections[1]);
             v.catalog.destination.update(cx, |select, cx| {
-                select.set_by_value("1", cx);
+                select.set_by_value(&value, cx);
                 cx.emit(SelectChanged(select.selected().unwrap()));
             });
         })

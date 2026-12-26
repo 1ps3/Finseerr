@@ -31,11 +31,217 @@ impl Geometry {
     }
 }
 
+/// Zero-history single-line secret buffer backed by HIK's grapheme/UTF-16
+/// navigation (`TextBuffer`) while performing all text mutations directly so
+/// plaintext undo/redo snapshots are never allocated and replaced buffers are
+/// volatile-zeroized.
+struct SecretBuffer(TextBuffer);
+
+impl Drop for SecretBuffer {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl SecretBuffer {
+    fn new(value: &str) -> Self {
+        Self(TextBuffer::new(value))
+    }
+
+    fn content(&self) -> &str {
+        &self.0.content
+    }
+
+    fn selected_range(&self) -> &Range<usize> {
+        &self.0.selected_range
+    }
+
+    fn selection_reversed(&self) -> bool {
+        self.0.selection_reversed
+    }
+
+    fn marked_range(&self) -> Option<&Range<usize>> {
+        self.0.marked_range.as_ref()
+    }
+
+    fn wipe(&mut self) {
+        // SAFETY: zero bytes are valid UTF-8 and we immediately clear the string.
+        unsafe {
+            crate::connect::vault::zeroize_bytes(self.0.content.as_bytes_mut());
+        }
+        self.0.content.clear();
+        self.0.selected_range = 0..0;
+        self.0.selection_reversed = false;
+        self.0.marked_range = None;
+    }
+
+    fn clamp_boundary(&self, offset: usize) -> usize {
+        let mut clamped = offset.min(self.0.content.len());
+        while clamped > 0 && !self.0.content.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        clamped
+    }
+
+    fn align_committed_caret(&mut self) {
+        if !self.0.selected_range.is_empty() {
+            return;
+        }
+        let pos = self.0.cursor_offset();
+        if pos > 0 && pos < self.0.content.len() {
+            let prev = self.0.previous_boundary(pos);
+            let next = self.0.next_boundary(prev);
+            if next > pos {
+                self.0.move_to(next);
+            }
+        }
+    }
+
+    fn cursor_offset(&self) -> usize {
+        self.0.cursor_offset()
+    }
+
+    fn move_to(&mut self, offset: usize) {
+        self.0.move_to(offset);
+    }
+
+    fn select_to(&mut self, offset: usize) {
+        self.0.select_to(offset);
+    }
+
+    fn select_all(&mut self) {
+        self.0.select_all();
+    }
+
+    fn left(&mut self) {
+        self.0.left();
+    }
+
+    fn right(&mut self) {
+        self.0.right();
+    }
+
+    fn select_left(&mut self) {
+        self.0.select_left();
+    }
+
+    fn select_right(&mut self) {
+        self.0.select_right();
+    }
+
+    fn backspace(&mut self) {
+        let range = if self.0.selected_range.is_empty() {
+            let caret = self.0.cursor_offset();
+            self.0.previous_boundary(caret)..caret
+        } else {
+            self.0.selected_range.clone()
+        };
+        if !range.is_empty() {
+            self.replace_utf8_range(Some(range), "");
+        }
+    }
+
+    fn delete(&mut self) {
+        let range = if self.0.selected_range.is_empty() {
+            let caret = self.0.cursor_offset();
+            caret..self.0.next_boundary(caret)
+        } else {
+            self.0.selected_range.clone()
+        };
+        if !range.is_empty() {
+            self.replace_utf8_range(Some(range), "");
+        }
+    }
+
+    fn insert_without_history(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+    ) -> Range<usize> {
+        let raw = range
+            .or_else(|| self.0.marked_range.clone())
+            .unwrap_or_else(|| self.0.selected_range.clone());
+        let start = self.clamp_boundary(raw.start.min(raw.end));
+        let end = self.clamp_boundary(raw.start.max(raw.end));
+        let mut clean = if new_text.contains(['\r', '\n']) {
+            new_text.replace(['\r', '\n'], " ")
+        } else {
+            new_text.to_owned()
+        };
+        let inserted_len = clean.len();
+        let mut next = String::with_capacity(self.0.content.len() - (end - start) + inserted_len);
+        next.push_str(&self.0.content[..start]);
+        next.push_str(&clean);
+        next.push_str(&self.0.content[end..]);
+        // SAFETY: zero bytes are valid UTF-8 and both buffers are dropped/replaced immediately.
+        unsafe {
+            crate::connect::vault::zeroize_bytes(clean.as_bytes_mut());
+            crate::connect::vault::zeroize_bytes(self.0.content.as_bytes_mut());
+        }
+        self.0.content = next;
+        let inserted = start..(start + inserted_len);
+        self.0.move_to(inserted.end);
+        self.0.marked_range = None;
+        inserted
+    }
+
+    fn replace_utf8_range(&mut self, range: Option<Range<usize>>, new_text: &str) {
+        self.insert_without_history(range, new_text);
+        self.align_committed_caret();
+    }
+
+    fn unmark(&mut self) {
+        if self.0.marked_range.take().is_some() {
+            self.align_committed_caret();
+        }
+    }
+
+    fn select_utf16(&mut self, range_utf16: Range<usize>) {
+        self.0.selected_range = self.0.range_from_utf16(&range_utf16);
+        self.0.selection_reversed =
+            range_utf16.start > range_utf16.end && !self.0.selected_range.is_empty();
+    }
+
+    fn replace_and_mark_utf16(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf16: Option<Range<usize>>,
+    ) {
+        let range = range_utf16.as_ref().map(|r| self.0.range_from_utf16(r));
+        let inserted = self.insert_without_history(range, new_text);
+        if !inserted.is_empty() {
+            if let Some(sel) = new_selected_utf16 {
+                let start = self.0.offset_to_utf16(inserted.start);
+                let inserted_utf16 = self.0.content[inserted.clone()].encode_utf16().count();
+                let sel_start = start + sel.start.min(inserted_utf16);
+                let sel_end = start + sel.end.min(inserted_utf16);
+                self.select_utf16(sel_start..sel_end);
+            }
+            self.0.marked_range = Some(inserted);
+        } else {
+            self.align_committed_caret();
+        }
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        self.0.offset_to_utf16(offset)
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.0.range_to_utf16(range)
+    }
+
+    fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.0.range_from_utf16(range)
+    }
+}
+
 pub(crate) struct PasswordField {
     id: &'static str,
     focus: FocusHandle,
     pub(crate) eye: FocusHandle,
-    buffer: TextBuffer,
+    buffer: SecretBuffer,
     revealed: bool,
     geometry: Geometry,
     observing: bool,
@@ -53,23 +259,24 @@ impl PasswordField {
             id,
             focus: cx.focus_handle().tab_stop(true),
             eye: cx.focus_handle().tab_stop(true),
-            buffer: TextBuffer::new(""),
+            buffer: SecretBuffer::new(""),
             revealed: false,
             geometry: Default::default(),
             observing: false,
         }
     }
     pub fn text(&self) -> &str {
-        &self.buffer.content
+        self.buffer.content()
     }
     pub fn set_text(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.buffer = TextBuffer::new(value);
+        self.buffer.wipe();
+        self.buffer = SecretBuffer::new(value);
         self.revealed = false;
         self.geometry = Geometry::default();
         cx.notify();
     }
     fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.text().is_empty() && self.buffer.marked_range.is_none() {
+        if self.text().is_empty() && self.buffer.marked_range().is_none() {
             self.set_text("", cx);
         }
         w.notify_text_input_changed(&self.focus);
@@ -106,7 +313,7 @@ impl PasswordField {
         let line = w
             .text_system()
             .shape_line(display.into(), px(13.), &[run], None);
-        let text = &self.buffer.content;
+        let text = self.buffer.content();
         let geo = &mut self.geometry;
         let offset = |i| {
             if self.revealed {
@@ -127,7 +334,7 @@ impl PasswordField {
         for (n, i) in text
             .char_indices()
             .map(|(i, _)| i)
-            .chain([self.buffer.content.len()])
+            .chain([text.len()])
             .enumerate()
         {
             geo.stops.push((
@@ -140,7 +347,7 @@ impl PasswordField {
                     }),
             ));
         }
-        let selection = &self.buffer.selected_range;
+        let selection = self.buffer.selected_range();
         if self.focus.is_focused(w) {
             let x = geo.x(selection.start);
             let width = (geo.x(selection.end) - x).max(px(1.));
@@ -201,14 +408,12 @@ impl EntityInputHandler for PasswordField {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.buffer.range_to_utf16(&self.buffer.selected_range),
-            reversed: self.buffer.selection_reversed,
+            range: self.buffer.range_to_utf16(self.buffer.selected_range()),
+            reversed: self.buffer.selection_reversed(),
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        let range = self.buffer.range_from_utf16(&r);
-        self.buffer.move_to(range.start);
-        self.buffer.select_to(range.end);
+        self.buffer.select_utf16(r);
         w.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -217,12 +422,11 @@ impl EntityInputHandler for PasswordField {
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         self.buffer
-            .marked_range
-            .as_ref()
+            .marked_range()
             .map(|r| self.buffer.range_to_utf16(r))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.buffer.marked_range = None;
+        self.buffer.unmark();
         self.changed(w, cx);
     }
     fn replace_text_in_range(
@@ -273,7 +477,7 @@ impl EntityInputHandler for PasswordField {
     ) -> Option<usize> {
         Some(
             self.buffer
-                .offset_to_utf16(self.geometry.index(p.x).min(self.buffer.content.len())),
+                .offset_to_utf16(self.geometry.index(p.x).min(self.buffer.content().len())),
         )
     }
 }
@@ -355,19 +559,19 @@ impl Render for PasswordField {
                     cx.notify();
                 }
             }))
-            .on_action(edit!(Backspace, TextBuffer::backspace))
-            .on_action(edit!(Delete, TextBuffer::delete))
-            .on_action(edit!(Left, TextBuffer::left))
-            .on_action(edit!(Right, TextBuffer::right))
-            .on_action(edit!(SelectLeft, TextBuffer::select_left))
-            .on_action(edit!(SelectRight, TextBuffer::select_right))
-            .on_action(edit!(SelectAll, TextBuffer::select_all))
-            .on_action(edit!(Home, |b: &mut TextBuffer| b.move_to(0)))
-            .on_action(edit!(End, |b: &mut TextBuffer| b.move_to(b.content.len())))
-            .on_action(edit!(SelectHome, |b: &mut TextBuffer| b.select_to(0)))
-            .on_action(edit!(SelectEnd, |b: &mut TextBuffer| b.select_to(b.content.len())))
-            .on_action(edit!(Undo, TextBuffer::undo))
-            .on_action(edit!(Redo, TextBuffer::redo))
+            .on_action(edit!(Backspace, SecretBuffer::backspace))
+            .on_action(edit!(Delete, SecretBuffer::delete))
+            .on_action(edit!(Left, SecretBuffer::left))
+            .on_action(edit!(Right, SecretBuffer::right))
+            .on_action(edit!(SelectLeft, SecretBuffer::select_left))
+            .on_action(edit!(SelectRight, SecretBuffer::select_right))
+            .on_action(edit!(SelectAll, SecretBuffer::select_all))
+            .on_action(edit!(Home, |b: &mut SecretBuffer| b.move_to(0)))
+            .on_action(edit!(End, |b: &mut SecretBuffer| b.move_to(b.content().len())))
+            .on_action(edit!(SelectHome, |b: &mut SecretBuffer| b.select_to(0)))
+            .on_action(edit!(SelectEnd, |b: &mut SecretBuffer| b.select_to(b.content().len())))
+            .on_action(|_: &keys::Undo, _, cx| cx.stop_propagation())
+            .on_action(|_: &keys::Redo, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Copy, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Cut, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|s, _: &keys::Paste, w, cx| {
@@ -463,12 +667,75 @@ mod tests {
         } else {
             "ctrl-a ctrl-v"
         });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        cx.update(|_, app| {
+            assert_eq!(field.read(app).text(), "safe");
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        });
         cx.update(|_, app| {
             field.update(app, |f, cx| {
                 assert_eq!(f.text(), "safe");
+                assert!(!f.buffer.0.undo());
                 f.set_text("", cx);
-                assert!(!f.revealed && !f.buffer.undo());
+                assert!(!f.revealed && f.text().is_empty());
             })
         });
+    }
+
+    #[test]
+    fn secret_buffer_grapheme_editing_utf16_ranges_and_reversed_ime_selection() {
+        // Combining acute accent (e + U+0301) is a single grapheme cluster.
+        let mut buf = SecretBuffer::new("ae\u{0301}b");
+        buf.left();
+        buf.left();
+        assert_eq!(buf.cursor_offset(), 1);
+        buf.right();
+        assert_eq!(buf.cursor_offset(), "ae\u{0301}".len());
+        buf.backspace();
+        assert_eq!(buf.content(), "ab");
+        assert!(!buf.0.undo());
+
+        // Surrogate pair and ZWJ family emoji delete/navigate as whole graphemes.
+        let mut emoji = SecretBuffer::new("a🔐👨‍👩‍👧‍👦z");
+        emoji.left();
+        emoji.backspace();
+        assert_eq!(emoji.content(), "a🔐z");
+        emoji.backspace();
+        assert_eq!(emoji.content(), "az");
+        assert!(!emoji.0.undo());
+
+        // Reversed UTF-16 ranges normalize cleanly instead of collapsing to the end.
+        let mut ascii = SecretBuffer::new("abc");
+        let rev_range = Range { start: 2, end: 1 };
+        assert_eq!(ascii.range_from_utf16(&rev_range), 1..2);
+        ascii.select_utf16(rev_range);
+        assert_eq!(ascii.selected_range(), &(1..2));
+        assert!(ascii.selection_reversed());
+        assert_eq!(ascii.cursor_offset(), 1);
+
+        // Reversed marked-text IME selection retains selection_reversed and zero history.
+        let mut ime = SecretBuffer::new("x");
+        ime.replace_and_mark_utf16(None, "🔐ab", Some(Range { start: 3, end: 2 }));
+        assert_eq!(ime.content(), "x🔐ab");
+        assert_eq!(ime.marked_range(), Some(&(1.."x🔐ab".len())));
+        assert_eq!(ime.range_to_utf16(ime.selected_range()), 3..4);
+        assert!(ime.selection_reversed());
+        assert!(!ime.0.undo());
+
+        // Relative IME selection endpoints beyond the inserted span clamp within the marked span.
+        let mut clamped = SecretBuffer::new("abc");
+        clamped.replace_and_mark_utf16(Some(1..1), "X", Some(2..2));
+        assert_eq!(clamped.content(), "aXbc");
+        assert_eq!(clamped.marked_range(), Some(&(1..2)));
+        assert_eq!(clamped.selected_range(), &(2..2));
+        assert!(!clamped.selection_reversed());
     }
 }

@@ -29,12 +29,12 @@ impl Session {
             .jelly
             .read(cx)
             .selected()
-            .and_then(|s| s.value.parse::<usize>().ok());
+            .and_then(|s| s.value.strip_prefix("server:").map(str::to_owned));
         self.library
             .servers()
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| selected.is_none_or(|s| s == *i))
+            .filter(|(_, s)| selected.as_deref().is_none_or(|id| s.id == id))
             .map(|(i, s)| {
                 let cache = self
                     .discovery

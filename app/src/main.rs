@@ -36,8 +36,7 @@ mod watch;
 mod watchlist;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat, Window, div, img,
-    prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, Window, div, img, prelude::*, px,
 };
 use hik_gpui::{
     HikUiState,
@@ -56,7 +55,41 @@ const ID: AppIdentity = AppIdentity::uniform("com.1ps3.finseerr");
 const TITLE: &str = "FinSeerr";
 const COMPACT_SIZE: gpui::Size<gpui::Pixels> = gpui::size(px(480.), px(270.));
 
+gpui::actions!(finseerr, [Quit]);
+
+struct QuitShortcutInstalled;
+impl gpui::Global for QuitShortcutInstalled {}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_mac_quit_menu(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([gpui::Menu::new(TITLE).items([gpui::MenuItem::action(
+        format!("Quit {TITLE}"),
+        Quit,
+    )])]);
+}
+
+fn install_quit_shortcut(cx: &mut App) {
+    if cx.try_global::<QuitShortcutInstalled>().is_some() {
+        return;
+    }
+    cx.set_global(QuitShortcutInstalled);
+    cx.on_action(|_: &Quit, cx| {
+        cx.stop_propagation();
+        cx.defer(|cx| {
+            if let Some(target) = cx.try_global::<QuitTarget>().map(|g| g.0.clone()) {
+                Session::finish_quit_request(target, cx);
+            } else {
+                let _ = Lifecycle::request_quit(cx);
+            }
+        });
+    });
+    #[cfg(target_os = "macos")]
+    install_mac_quit_menu(cx);
+}
+
 fn main() -> gpui::Result<()> {
+    platform::harden_dll_search_order();
     let Some(profile) = preferences::Profile::load()? else {
         return Ok(());
     };
@@ -70,6 +103,7 @@ fn main() -> gpui::Result<()> {
 }
 
 fn open(app: &HikApp, cx: &mut App, profile: preferences::Profile) -> gpui::Result<()> {
+    install_quit_shortcut(cx);
     let mut options = WindowSpec::desktop(TITLE).into_options(cx)?;
     if let Some(placement) = &profile.placement {
         placement.restore(&mut options, cx);
@@ -100,6 +134,9 @@ enum PageId {
     Player,
 }
 
+struct QuitTarget(gpui::WeakEntity<Session>);
+impl gpui::Global for QuitTarget {}
+
 #[cfg(test)]
 type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
 
@@ -108,7 +145,6 @@ struct Session {
     spotlight: Entity<spotlight::Spotlight>,
     settings: Entity<hik_gpui::settings::SettingsSheet>,
     close_select: Entity<HikSelect>,
-    mac_storage_select: Option<Entity<HikSelect>>,
     preferences: preferences::Store,
     tools: preferences::Tools,
     alerts: notifications::Alerts,
@@ -139,6 +175,8 @@ struct Session {
     busy: bool,
     epoch: u64,
     quitting: bool,
+    waiting_for_auth_quit: bool,
+    logged_out_unsaved_on_quit: bool,
     quitting_flag: Rc<Cell<bool>>,
     ready_to_quit: bool,
     pending_stops: Vec<watch::Finish>,
@@ -146,6 +184,8 @@ struct Session {
     quit_requests: Rc<Cell<usize>>,
     #[cfg(test)]
     hide_override: Option<HideOverride>,
+    #[cfg(test)]
+    fail_quit_flush_for_test: bool,
 }
 
 impl ShellHost for Session {
@@ -191,6 +231,8 @@ impl Session {
         if let Some(custom) = initial.custom_theme {
             HikUiState::set_custom_theme(cx, custom);
         }
+        cx.set_global(QuitTarget(cx.weak_entity()));
+        install_quit_shortcut(cx);
         let shell = HikAppShell::new(window, cx)
             .app_icon(TitleBarIcon::svg(logo::ART))
             .compact(COMPACT_SIZE)
@@ -198,7 +240,11 @@ impl Session {
             .on_palette(Self::open_spotlight)
             .window_policy(Lifecycle::should_close, |_, cx| {
                 cx.defer(|cx| {
-                    let _ = Lifecycle::request_quit(cx);
+                    if let Some(target) = cx.try_global::<QuitTarget>().map(|g| g.0.clone()) {
+                        Self::finish_quit_request(target, cx);
+                    } else {
+                        let _ = Lifecycle::request_quit(cx);
+                    }
                 });
             });
         let catalog = catalog::Catalog::new(&shell, window, cx);
@@ -208,7 +254,6 @@ impl Session {
             shell,
             sheet: settings,
             close_select,
-            mac_storage_select,
             tools,
         } = preferences::configure(shell, &preferences, &catalog, &auth, &media, window, cx);
         // A second launch or a Dock activation can restore the owner without
@@ -275,12 +320,20 @@ impl Session {
                     std::io::ErrorKind::WouldBlock => {}
                     _ => {
                         let owner = report_owner.clone();
+                        let handle = window.window_handle();
                         cx.defer(move |cx| {
-                            let _ = owner.update(cx, |v, cx| {
-                                v.quitting = false;
-                                v.quitting_flag.set(false);
-                                v.fail("Could not save your preferences before quitting.", cx);
-                            });
+                            if handle
+                                .update(cx, |_, window, cx| {
+                                    let _ = owner.update(cx, |v, cx| {
+                                        v.handle_quit_persistence_failure(Some(window), cx);
+                                    });
+                                })
+                                .is_err()
+                            {
+                                let _ = owner.update(cx, |v, cx| {
+                                    v.handle_quit_persistence_failure(None, cx);
+                                });
+                            }
                         });
                         return;
                     }
@@ -338,16 +391,38 @@ impl Session {
         )
         .expect("Install the main window close policy");
         cx.on_app_quit(|view, cx| {
+            view.quitting = true;
+            view.quitting_flag.set(true);
             view.auth.cancel_pending();
             let servers = if view.ready_to_quit {
                 vec![]
             } else {
                 view.auth.unsaved_servers(view.library.servers())
             };
+            let seerr_clients: Vec<_> = if view.ready_to_quit {
+                vec![]
+            } else {
+                view.catalog
+                    .connections
+                    .iter()
+                    .filter(|c| !c.client.saved)
+                    .map(|c| c.client.clone())
+                    .collect()
+            };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
+            let mutation = view.auth.active_mutation();
+            let logouts = view.auth.logout_tracker();
             stops.extend(view.watch.take_session());
             cx.background_executor().spawn(async move {
+                // GPUI's final shutdown hook grants ~200 ms; wait briefly for any active
+                // credential transaction or logout before flushing stops.
+                if let Some(tracker) = mutation {
+                    let _ = tracker.wait_timeout(Duration::from_millis(80));
+                }
+                if logouts.has_pending() {
+                    let _ = logouts.wait_timeout(Duration::from_millis(80));
+                }
                 if let Some(writer) = tickets {
                     let _ = writer.join();
                 }
@@ -356,6 +431,9 @@ impl Session {
                 }
                 for server in servers {
                     server.logout();
+                }
+                for client in seerr_clients {
+                    client.logout();
                 }
             })
         })
@@ -376,7 +454,6 @@ impl Session {
             spotlight,
             settings,
             close_select,
-            mac_storage_select,
             tools,
             alerts: notifications::Alerts::new(cx),
             preferences,
@@ -407,6 +484,8 @@ impl Session {
             busy: false,
             epoch: 0,
             quitting: false,
+            waiting_for_auth_quit: false,
+            logged_out_unsaved_on_quit: false,
             quitting_flag,
             ready_to_quit: false,
             pending_stops: vec![],
@@ -414,9 +493,10 @@ impl Session {
             quit_requests: Default::default(),
             #[cfg(test)]
             hide_override: None,
+            #[cfg(test)]
+            fail_quit_flush_for_test: false,
         };
-        session.begin_startup_auth(window, cx);
-        session.restore_seerr(window, cx);
+        session.begin_startup_auth(window, true, cx);
         session.start_update_check(cx);
         session
     }
@@ -425,12 +505,130 @@ impl Session {
         if let Err(error) = Lifecycle::request_quit(cx)
             && error.kind() != std::io::ErrorKind::Interrupted
         {
-            let _ = owner.update(cx, |v, cx| {
-                v.quitting = false;
-                v.quitting_flag.set(false);
-                v.fail("Could not save your preferences before quitting.", cx);
-            });
+            if let Some(handle) = cx.windows().into_iter().next() {
+                if handle
+                    .update(cx, |_, window, cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            v.handle_quit_persistence_failure(Some(window), cx);
+                        });
+                    })
+                    .is_err()
+                {
+                    let _ = owner.update(cx, |v, cx| {
+                        v.handle_quit_persistence_failure(None, cx);
+                    });
+                }
+            } else {
+                let _ = owner.update(cx, |v, cx| {
+                    v.handle_quit_persistence_failure(None, cx);
+                });
+            }
         }
+    }
+
+    pub(crate) fn handle_quit_persistence_failure(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.quitting = false;
+        self.waiting_for_auth_quit = false;
+        self.quitting_flag.set(false);
+        self.ready_to_quit = false;
+        self.busy = false;
+        if self.page == PageId::Sources {
+            if let Some(w) = window.as_deref_mut() {
+                self.close_sources(w, cx);
+            } else {
+                self.library.choice = None;
+                self.library.quality_prompt = None;
+                self.page = self.displayed_page();
+            }
+        }
+        if self.page == PageId::Request {
+            if let Some(w) = window.as_deref_mut() {
+                self.finish_request_review(w, cx);
+            } else {
+                self.catalog.clear_review();
+                self.page = self.request_origin();
+            }
+        }
+        self.clear_playback_for_quit(window.as_deref_mut(), cx);
+        if self.page == PageId::Player && !self.library.servers().is_empty() {
+            self.discovery
+                .nav
+                .update(cx, |nav, cx| nav.set_selected("library", cx));
+            self.go(PageId::Library, cx);
+        }
+        if std::mem::take(&mut self.logged_out_unsaved_on_quit) {
+            let removed_seerr =
+                self.drop_unsaved_seerr_after_quit_failure(window.as_deref_mut(), cx);
+            let unsaved_ids: Vec<String> = self
+                .auth
+                .unsaved_servers(self.library.servers())
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            let removed_jf = !unsaved_ids.is_empty();
+            if removed_jf {
+                let mut active_detail_removed = false;
+                let mut active_series_removed = false;
+                for id in &unsaved_ids {
+                    if let Some((pos, removed)) =
+                        self.library.remove_account_opt(id, window.as_deref_mut(), cx)
+                    {
+                        self.catalog.clear_jf_rename_for(id);
+                        active_detail_removed |= self.details.on_jellyfin_account_removed(pos, cx);
+                        self.history.on_jellyfin_account_removed(pos, &removed.id);
+                        if self.tv.active_account() == Some(removed.id.as_str()) {
+                            self.tv.clear(cx);
+                            active_series_removed = true;
+                        }
+                    }
+                }
+                self.discovery.invalidate_connections(cx);
+                if let Some(w) = window.as_deref_mut() {
+                    self.library.refresh_server_selector(w, cx, true);
+                    self.sync_jellyfin_settings(w, cx);
+                    self.sync_discovery_selectors(w, cx);
+                }
+                if self.library.servers().is_empty() {
+                    self.details.clear(cx);
+                    self.tv.clear(cx);
+                    if let Some(w) = window.as_deref_mut() {
+                        self.settings.update(cx, |sheet, cx| sheet.close(w, cx));
+                    }
+                    self.go(PageId::Connect, cx);
+                } else if (self.page == PageId::Details
+                    && (active_detail_removed || !self.details.is_open()))
+                    || (self.page == PageId::Series
+                        && (active_series_removed || !self.tv.is_open()))
+                    || self.page == PageId::Player
+                {
+                    self.discovery
+                        .nav
+                        .update(cx, |nav, cx| nav.set_selected("library", cx));
+                    self.go(PageId::Library, cx);
+                }
+            }
+            if !self.library.servers().is_empty()
+                && let Some(w) = window
+            {
+                if self.page == PageId::Library && removed_jf {
+                    self.library_return(w, cx);
+                } else if removed_seerr || removed_jf {
+                    match self.page {
+                        PageId::Discovery => self.return_discovery(w, cx),
+                        PageId::Requests if removed_seerr => self.refresh_requests(w, cx),
+                        PageId::Details if self.details.is_open() => {
+                            self.reload_detail(w, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.fail("Could not save your preferences before quitting.", cx);
     }
 
     fn remember_close_action(&mut self, action: preferences::CloseAction, cx: &mut Context<Self>) {
@@ -440,21 +638,6 @@ impl Session {
         self.edit_preferences(|settings| settings.close_action = action, cx);
         self.close_select
             .update(cx, |select, cx| select.set_by_value(action.id(), cx));
-    }
-
-    #[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))]
-    pub(crate) fn choose_mac_token_storage(
-        &mut self,
-        mode: preferences::MacTokenStorage,
-        cx: &mut Context<Self>,
-    ) {
-        self.auth
-            .store
-            .set_mac_local_file(mode == preferences::MacTokenStorage::LocalFile);
-        self.edit_preferences(|settings| settings.mac_token_storage = mode, cx);
-        if let Some(select) = &self.mac_storage_select {
-            select.update(cx, |select, cx| select.set_by_value(mode.id(), cx));
-        }
     }
 
     fn minimize_on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -484,6 +667,7 @@ impl Session {
         {
             // An explicit pause cannot restart a movie that was already paused.
             player.pause();
+            self.watch.pause_pending_switch();
             self.watch.hide_screening();
         }
         true
@@ -492,8 +676,6 @@ impl Session {
     // GPUI's final shutdown hook has a short deadline. Drain progress reports
     // before asking the platform to terminate, including Quit from the tray.
     fn prepare_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        self.cursor.set_hidden(None, false);
-        self.reel.clear(cx);
         // The GPUI test platform's quit() is a no-op. Observe the lifecycle
         // request here, before control passes to the platform.
         #[cfg(test)]
@@ -502,15 +684,87 @@ impl Session {
             self.auth.cancel_pending();
             return true;
         }
-        if self.quitting {
+        if self.quitting || self.waiting_for_auth_quit {
             return false;
         }
+        // Complete any active credential mutation/rollback or pending session logout
+        // BEFORE touching cursor/reel, setting `quitting`, or stopping playback/sessions so
+        // a timeout leaves playback monitoring, pending callbacks, and live sessions intact.
+        let active_mutation = self.auth.active_mutation();
+        let pending_logouts = self.auth.logout_tracker();
+        if active_mutation.is_some() || pending_logouts.has_pending() {
+            self.waiting_for_auth_quit = true;
+            self.quitting_flag.set(true);
+            let wait = cx.background_executor().spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                if let Some(tracker) = active_mutation {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if !tracker.wait_timeout(remaining) {
+                        return true;
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                !pending_logouts.wait_timeout(remaining)
+            });
+            cx.spawn(async move |this, cx| {
+                let timed_out = wait.await;
+                let _ = this.update(cx, |v, cx| {
+                    v.waiting_for_auth_quit = false;
+                    v.quitting_flag.set(false);
+                    if timed_out {
+                        v.fail(
+                            "Still finishing credential cleanup. Wait a moment and try quitting again.",
+                            cx,
+                        );
+                        return;
+                    }
+                    if v.auth.has_mutation() || v.auth.logout_tracker().has_pending() {
+                        if v.prepare_quit(cx) {
+                            let owner = cx.weak_entity();
+                            cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+                        }
+                        return;
+                    }
+                    if v.begin_quit_cleanup(cx) {
+                        let owner = cx.weak_entity();
+                        cx.defer(move |cx| Self::finish_quit_request(owner, cx));
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return false;
+        }
+        self.begin_quit_cleanup(cx)
+    }
+
+    fn begin_quit_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
+        // Preflight preference persistence before irreversible playback stop and session logouts.
+        #[cfg(test)]
+        let flush_failed = self.fail_quit_flush_for_test || self.preferences.flush().is_err();
+        #[cfg(not(test))]
+        let flush_failed = self.preferences.flush().is_err();
+        if flush_failed {
+            self.fail("Could not save your preferences before quitting.", cx);
+            return false;
+        }
+        self.cursor.set_hidden(None, false);
+        self.reel.clear(cx);
         self.auth.cancel_pending();
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
         stops.extend(self.watch.take_session());
+        self.clear_playback_for_quit(None, cx);
         let servers = self.auth.unsaved_servers(self.library.servers());
-        if tickets.is_none() && stops.is_empty() && servers.is_empty() {
+        let seerr_clients: Vec<_> = self
+            .catalog
+            .connections
+            .iter()
+            .filter(|c| !c.client.saved)
+            .map(|c| c.client.clone())
+            .collect();
+        self.logged_out_unsaved_on_quit = !servers.is_empty() || !seerr_clients.is_empty();
+        if tickets.is_none() && stops.is_empty() && servers.is_empty() && seerr_clients.is_empty() {
             self.ready_to_quit = true;
             return true;
         }
@@ -526,6 +780,9 @@ impl Session {
             }
             for server in servers {
                 server.logout();
+            }
+            for client in seerr_clients {
+                client.logout();
             }
         });
         cx.spawn(async move |this, cx| {
@@ -608,8 +865,9 @@ impl Session {
     }
 
     fn warning_banner(&self, cx: &Context<Self>) -> Option<HikBanner> {
-        self.error.as_ref().map(|msg| {
-            HikBanner::new("notice", msg.clone())
+        let msg = self.error.clone()?;
+        Some(
+            HikBanner::new("notice", msg)
                 .tone(BannerTone::Warn)
                 .action(
                     HikButton::new("dismiss", "Dismiss")
@@ -618,8 +876,22 @@ impl Session {
                             v.error = None;
                             cx.notify();
                         })),
-                )
-        })
+                ),
+        )
+    }
+
+    pub(crate) fn finish_ended_playback(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == PageId::Player {
+            self.back_to_library(window, cx);
+        } else {
+            self.cancel_countdown();
+            self.stop_playback(window, cx);
+            cx.notify();
+        }
     }
 
     fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -665,6 +937,19 @@ impl Render for Session {
         let ui = HikUiState::snapshot(cx);
         let t = ui.theme;
         let compact = self.shell.is_compact();
+        if compact && !self.quitting {
+            if self.reel.active() {
+                self.reel.clear(cx);
+            }
+            if self.watch.needs_monitor() {
+                self.monitor_player(window, cx);
+            }
+        } else if !self.quitting
+            && !self.showing_player()
+            && self.watch.needs_browse_pause()
+        {
+            self.pause_for_browsing(window, cx);
+        }
         if self.page == PageId::Sources && !self.sources_open() && !self.quitting {
             self.close_sources(window, cx);
         }

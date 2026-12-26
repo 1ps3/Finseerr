@@ -169,12 +169,9 @@ fn attach(view: &Entity<Session>, cx: &mut VisualTestContext, url: &str, label: 
     let label = label.to_owned();
     cx.update(|_, app| {
         view.update(app, |v, _| {
-            v.catalog.connections.push(Connection {
-                client,
-                label,
-                username: "tester".into(),
-                nickname: String::new(),
-            });
+            let mut conn = Connection::new(client, "tester".into(), String::new());
+            conn.label = label;
+            v.catalog.connections.push(conn);
         })
     });
 }
@@ -382,8 +379,9 @@ fn switching_destination_resets_profile_override_and_scopes_unauthorized_fallbac
     // Switch destination to the unauthorised Server 1.
     cx.update(|_, app| {
         view.update(app, |v, cx| {
+            let value = Catalog::connection_value(&v.catalog.connections[1]);
             v.catalog.destination.update(cx, |select, cx| {
-                select.set_by_value("1", cx);
+                select.set_by_value(&value, cx);
                 cx.emit(SelectChanged(select.selected().unwrap()));
             });
         })
@@ -500,8 +498,9 @@ fn optional_profile_failure_does_not_block_normal_request_and_retry_recovers(
     // Switch to a server whose profile endpoint stays down; Confirm still works.
     cx.update(|_, app| {
         view.update(app, |v, cx| {
+            let value = Catalog::connection_value(&v.catalog.connections[1]);
             v.catalog.destination.update(cx, |select, cx| {
-                select.set_by_value("1", cx);
+                select.set_by_value(&value, cx);
                 cx.emit(SelectChanged(select.selected().unwrap()));
             });
         })
@@ -584,8 +583,9 @@ fn fallback_explains_server_setting_for_missing_english_or_ambiguous_server(
 
     cx.update(|_, app| {
         view.update(app, |v, cx| {
+            let value = Catalog::connection_value(&v.catalog.connections[1]);
             v.catalog.destination.update(cx, |select, cx| {
-                select.set_by_value("1", cx);
+                select.set_by_value(&value, cx);
                 cx.emit(SelectChanged(select.selected().unwrap()));
             });
         })

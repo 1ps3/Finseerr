@@ -92,6 +92,7 @@ impl Requests {
     pub(crate) fn invalidate(&mut self, cx: &mut App) {
         self.generation = self.generation.wrapping_add(1);
         self.items.clear();
+        self.meta_cache.clear();
         self.loading = false;
         self.error = None;
         for (_, art) in self.posters.drain() {
@@ -291,14 +292,31 @@ impl Session {
                     v.requests.loading = false;
                     match fetched {
                         Ok((entries, hydrated, posters)) => {
+                            let active_keys: std::collections::HashSet<(bool, u64)> =
+                                entries.iter().map(|e| (e.tv, e.tmdb_id)).collect();
                             for (k, meta) in hydrated {
                                 v.requests.meta_cache.insert(k, meta);
                             }
+                            v.requests.meta_cache.retain(|k, _| active_keys.contains(k));
                             for (path, art) in posters {
                                 if let Some(prev) = v.requests.posters.insert(path, art) {
                                     prev.release(cx);
                                 }
                             }
+                            let active_posters: std::collections::HashSet<String> = v
+                                .requests
+                                .meta_cache
+                                .values()
+                                .filter(|m| !m.poster.is_empty())
+                                .map(|m| m.poster.clone())
+                                .collect();
+                            v.requests.posters.retain(|path, art| {
+                                let keep = active_posters.contains(path);
+                                if !keep {
+                                    art.release(cx);
+                                }
+                                keep
+                            });
                             v.requests.items = entries
                                 .into_iter()
                                 .map(|entry| {

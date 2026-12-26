@@ -13,6 +13,7 @@ fn watch(book: &mut Book, from: u32, to: u32) -> usize {
                 f64::from(*p),
                 100.,
                 false,
+                1.0,
             )
         })
         .count()
@@ -24,13 +25,34 @@ fn gaps_seeks_pauses_and_replays_do_not_count_twice() {
     book.start("s:u", &film(), false, "1080p".into(), None);
     assert_eq!(watch(&mut book, 0, 40), 0);
     assert_eq!(watch(&mut book, 20, 40), 0);
-    assert!(!book.sample(95., 100., false));
-    assert!(!book.sample(95., 100., true));
-    assert!(!book.sample(f64::NAN, 100., false));
+    assert!(!book.sample(95., 100., false, 1.0));
+    assert!(!book.sample(95., 100., true, 1.0));
+    assert!(!book.sample(f64::NAN, 100., false, 1.0));
     assert_eq!(watch(&mut book, 70, 100), 0);
     assert_eq!(watch(&mut book, 40, 59), 0);
     assert_eq!(watch(&mut book, 59, 60), 1);
     assert_eq!(watch(&mut book, 0, 100), 0);
+    assert_eq!(book.ledger.issued.len(), 1);
+}
+
+#[test]
+fn double_speed_and_duplicate_timestamps_still_award_ticket() {
+    let mut book = Book::new();
+    book.start("s:u", &film(), false, "1080p".into(), None);
+    let now = Instant::now();
+    let mut awarded = 0usize;
+    for sec in 0..=46u32 {
+        let at = now + Duration::from_secs(u64::from(sec));
+        let pos = (f64::from(sec) * 2.0).min(100.0);
+        // Simulate repeated polling at the exact same position between frames.
+        if book.sample_at(at, pos, 100., false, 2.0) {
+            awarded += 1;
+        }
+        if book.sample_at(at + Duration::from_millis(16), pos, 100., false, 2.0) {
+            awarded += 1;
+        }
+    }
+    assert_eq!(awarded, 1);
     assert_eq!(book.ledger.issued.len(), 1);
 }
 #[test]

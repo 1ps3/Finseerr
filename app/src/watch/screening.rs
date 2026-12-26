@@ -155,6 +155,7 @@ pub(super) struct Screening {
     gain: f64,
     gain_at: Option<Instant>,
     hidden: bool,
+    sleep_paused: bool,
     pub(super) golden_curtains: bool,
     break_theme: flavour::BreakTheme,
     seat_stub: flavour::SeatStub,
@@ -171,6 +172,10 @@ impl Drop for Screening {
 }
 
 impl Screening {
+    pub(super) fn clear_sleep_pause(&mut self) {
+        self.sleep_paused = false;
+    }
+
     pub(super) fn set_glow(&mut self, mode: Glow) {
         self.glow = mode;
         if let Some(p) = &self.trailer {
@@ -384,7 +389,17 @@ impl Session {
                         let pic = server
                             .art(&id, "Backdrop", 480)
                             .ok()
-                            .and_then(|b| image::load_from_memory(&b).ok())
+                            .and_then(|b| {
+                                let mut reader = image::ImageReader::new(std::io::Cursor::new(b))
+                                    .with_guessed_format()
+                                    .ok()?;
+                                let mut limits = image::Limits::default();
+                                limits.max_image_width = Some(4096);
+                                limits.max_image_height = Some(4096);
+                                limits.max_alloc = Some(32 * 1024 * 1024);
+                                reader.limits(limits);
+                                reader.decode().ok()
+                            })
                             .map(|i| {
                                 let mut pixels = i.to_rgba8();
                                 for p in pixels.pixels_mut() {
@@ -475,7 +490,6 @@ impl Playback {
         s.hidden = true;
         s.ticket_rip_sound = None;
         s.audience_sound = None;
-        s.lobby_slide = None;
         if let Some(p) = &s.trailer {
             p.pause();
         }
@@ -483,6 +497,10 @@ impl Playback {
             s.sound = None;
             s.started = None;
         }
+    }
+    pub(super) fn pause_for_sleep(&mut self) {
+        self.hide_screening();
+        self.screening.sleep_paused = true;
     }
     fn finish_intro(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
@@ -518,7 +536,7 @@ impl Playback {
     pub(super) fn advance_programme(&mut self, w: &mut Window, cx: &mut Context<Session>) {
         let volume = self.volume.read(cx).value();
         let s = &mut self.screening;
-        if s.hidden && hik_gpui::backend::system::resident(cx) {
+        if s.sleep_paused || (s.hidden && hik_gpui::backend::system::resident(cx)) {
             return;
         }
         s.hidden = false;
@@ -548,7 +566,12 @@ impl Playback {
                     cx.notify();
                     return;
                 }
-                let Some(player) = &s.trailer else { return };
+                let Some(player) = &s.trailer else {
+                    s.next(w, cx, volume);
+                    self.show();
+                    cx.notify();
+                    return;
+                };
                 let mut state = player.poll();
                 if let Some(error) = state.error.take() {
                     s.diagnostics.record(trailers::Failure::Mpv);
@@ -694,6 +717,7 @@ impl Playback {
     fn skip_programme(&mut self, all: bool, w: &mut Window, cx: &mut Context<Session>) {
         let image_ready = self.image.is_some();
         let s = &mut self.screening;
+        s.sleep_paused = false;
         s.prep.clear_hover();
         s.lobby_slide = None;
         if s.phase == Phase::Opening {
@@ -717,6 +741,7 @@ impl Playback {
     }
     pub(super) fn resume_feature(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
+        s.sleep_paused = false;
         if s.break_resume.is_some() {
             return;
         }
@@ -758,6 +783,9 @@ impl Playback {
         if s.awarded.is_some_and(|t| t.elapsed().as_secs() > 4) {
             s.awarded = None;
             cx.notify();
+        }
+        if s.sleep_paused {
+            return;
         }
         if let Some(resume) = &s.break_resume {
             if !hik_gpui::backend::system::resident(cx) {
@@ -2128,6 +2156,31 @@ mod tests {
                 v.watch.finish_break_resume(cx);
                 assert_eq!(v.watch.screening.section_start, 4500.);
                 assert_eq!(v.watch.screening.audience_cue, SectionAudience::Pending);
+
+                // Sleep timer pause blocks automatic intermission resume and curtain finish until explicit user resume.
+                v.watch.screening.options.minutes = 5;
+                v.watch.screening.break_start = Some(Instant::now() - Duration::from_secs(600));
+                v.watch.screening.break_resume = None;
+                v.watch.pause_for_sleep();
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.break_start.is_some());
+                assert!(v.watch.screening.break_resume.is_none());
+                assert!(v.watch.screening.hidden);
+                assert!(v.watch.screening.sleep_paused);
+
+                v.watch.screening.break_start = None;
+                v.watch.screening.break_resume = Some(BreakResume {
+                    started: Instant::now() - Duration::from_secs(30),
+                    elapsed_secs: 300.,
+                    curtains: false,
+                });
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.break_resume.is_some());
+                assert!(v.watch.screening.hidden);
+
+                // Explicit user resume clears sleep_paused.
+                v.watch.resume_feature(cx);
+                assert!(!v.watch.screening.sleep_paused);
             });
         });
     }

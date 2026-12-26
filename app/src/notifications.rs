@@ -16,6 +16,11 @@ impl Alerts {
             generation: 0,
         }
     }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 pub(crate) fn requests(data: &serde_json::Value, user: u64) -> Option<Vec<(u64, u8)>> {
@@ -81,7 +86,9 @@ impl Session {
     pub(crate) fn refresh_alerts(&mut self, cx: &mut Context<Self>) {
         self.alerts.task = None;
         self.alerts.generation += 1;
-        if !self.preferences.snapshot().request_notifications || self.catalog.connections.is_empty()
+        if self.quitting
+            || !self.preferences.snapshot().request_notifications
+            || self.catalog.connections.is_empty()
         {
             return;
         }

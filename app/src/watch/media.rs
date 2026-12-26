@@ -130,6 +130,7 @@ pub(crate) struct MediaControls {
     timing: Entity<HikSlider>,
     pub(super) quality_tier: QualityTier,
     pub(super) switching_quality: bool,
+    pub(super) switch_generation: u64,
     layer: std::rc::Weak<()>,
     pub(super) dialog: Option<u64>,
 }
@@ -336,9 +337,30 @@ impl MediaControls {
                 QualityTier::Auto
             },
             switching_quality: false,
+            switch_generation: 0,
             layer: Default::default(),
             dialog: None,
         }
+    }
+
+    pub(crate) fn sync_default_quality(&mut self, original: bool, cx: &mut Context<Session>) {
+        let tier = if original {
+            QualityTier::Original
+        } else {
+            QualityTier::Auto
+        };
+        self.quality_tier = tier;
+        self.quality
+            .update(cx, |s, cx| s.set_by_value(tier.value(), cx));
+    }
+
+    pub(super) fn cancel_quality_switch(&mut self) {
+        self.switch_generation = self.switch_generation.wrapping_add(1);
+        self.switching_quality = false;
+    }
+
+    pub(super) fn audio_delay_seconds(&self) -> f64 {
+        self.audio_delay_seconds
     }
     pub(super) fn over_buttons(&self, position: gpui::Point<gpui::Pixels>) -> bool {
         self.anchors
@@ -492,7 +514,24 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.media.switching_quality || self.watch.screening.pre_show() {
+        let rollback_tier = self.media.quality_tier;
+        self.switch_quality_at_with_rollback(tier, rollback_tier, source_id, position, w, cx);
+    }
+
+    fn switch_quality_at_with_rollback(
+        &mut self,
+        tier: QualityTier,
+        rollback_tier: QualityTier,
+        source_id: Option<String>,
+        position: f64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.media.switching_quality
+            || self.watch.screening.pre_show()
+            || self.watch.retry.is_active()
+            || self.watch.episodes.counting_down()
+        {
             return;
         }
         let Some((server, mut movie, current_source, art)) = self.watch.retry.active_target()
@@ -505,15 +544,26 @@ impl Session {
             .unwrap_or(current_source);
         let (mode, explicit_bps, max_height, force_transcode) = tier.cap();
         let cap_bps = explicit_bps.or_else(|| {
-            let est = self
-                .library
-                .throughput
-                .estimate(server.server_id(), Instant::now());
+            let est = self.library.throughput.estimate(&server.id, Instant::now());
             jellyfin::max_bitrate_for_mode(mode, est)
         });
-        movie.resume = position.max(0.);
+        let max_pos = if movie.duration.is_finite() && movie.duration > 1.0 {
+            (movie.duration - 1.0).max(0.)
+        } else if movie.duration.is_finite() && movie.duration > 0. {
+            movie.duration
+        } else {
+            position.max(0.)
+        };
+        movie.resume = if position.is_finite() {
+            position.clamp(0., max_pos)
+        } else {
+            0.
+        };
+        let previous_tier = rollback_tier;
         self.media.quality_tier = tier;
         self.media.switching_quality = true;
+        self.media.switch_generation = self.media.switch_generation.wrapping_add(1);
+        let switch_gen = self.media.switch_generation;
         let epoch = self.epoch;
         let request = jellyfin::StreamRequest {
             mode,
@@ -541,15 +591,54 @@ impl Session {
                 .await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
+                    if v.media.switch_generation != switch_gen || v.quitting {
+                        return;
+                    }
                     v.media.switching_quality = false;
-                    if v.epoch != epoch || !v.showing_player() {
+                    if v.epoch != epoch
+                        || !v.showing_player()
+                        || v.watch.screening.pre_show()
+                        || v.watch.retry.is_active()
+                        || v.watch.episodes.counting_down()
+                        || v.watch.state.ended
+                        || v.watch.engine.is_none()
+                    {
+                        v.watch.pending_transcode_seek = None;
+                        v.media.quality_tier = previous_tier;
+                        v.media
+                            .quality
+                            .update(cx, |s, cx| s.set_by_value(previous_tier.value(), cx));
                         return;
                     }
                     match negotiated {
                         Ok((server, movie, source, stream)) => {
-                            v.launch_feature(stream, (server, movie, source), false, art, w, cx);
+                            if let Some(newer_target) = v.watch.pending_transcode_seek.take() {
+                                v.switch_quality_at_with_rollback(
+                                    tier,
+                                    previous_tier,
+                                    Some(source.id),
+                                    newer_target,
+                                    w,
+                                    cx,
+                                );
+                                return;
+                            }
+                            v.launch_feature_with_options(
+                                stream,
+                                (server, movie, source),
+                                false,
+                                art,
+                                true,
+                                w,
+                                cx,
+                            );
                         }
                         Err(err) => {
+                            v.watch.pending_transcode_seek = None;
+                            v.media.quality_tier = previous_tier;
+                            v.media
+                                .quality
+                                .update(cx, |s, cx| s.set_by_value(previous_tier.value(), cx));
                             v.fail(err, cx);
                         }
                     }
@@ -957,6 +1046,321 @@ mod tests {
                 // Without an active feature engine (or during pre-show/break), restore_captions must wait.
                 v.restore_captions(cx);
                 assert!(v.watch.restore_subtitles);
+            });
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn auto_override_initializes_quality_tier_and_seek_during_switch_queues_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = setup_player(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Finding 6: with Original Quality preference enabled, launching a stream
+                // negotiated with an explicit Auto override must initialize quality_tier to Auto.
+                v.edit_preferences(|p| p.original_quality = true, cx);
+                v.media.sync_default_quality(true, cx);
+                assert_eq!(v.media.quality_tier, QualityTier::Original);
+
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = format!("http://{}", listener.local_addr().unwrap());
+                let worker = std::thread::spawn(move || {
+                    for body in [
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                        r#"{"Id":"s1","ServerName":"Home"}"#,
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#,
+                    ] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                });
+                let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+                let movie = jellyfin::Movie::parse(
+                    &serde_json::json!({
+                        "Id": "m1",
+                        "Type": "Movie",
+                        "Name": "Film",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+                    }),
+                    &server.id,
+                )
+                .unwrap();
+                let source = movie.sources[0].clone();
+                let offer = server
+                    .negotiate_stream(
+                        &movie,
+                        &source,
+                        jellyfin::StreamRequest {
+                            mode: jellyfin::QualityMode::Auto,
+                            max_bitrate_bps: None,
+                            allow_conversion: true,
+                        },
+                    )
+                    .unwrap();
+                worker.join().unwrap();
+                let stream = match offer {
+                    jellyfin::StreamOffer::Ready(s)
+                    | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+                };
+                assert_eq!(stream.quality, jellyfin::QualityMode::Auto);
+
+                v.launch_feature_with_options(
+                    stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+
+                // Finding 7: seeking a seekable outgoing stream while switching quality
+                // must also record pending_transcode_seek so the replacement stream won't jump back.
+                v.watch.state.seekable = true;
+                v.watch.state.duration = 3600.0;
+                v.media.switching_quality = true;
+                v.seek_player_or_trailer(500.0, cx);
+                assert_eq!(v.watch.pending_transcode_seek, Some(500.0));
+            });
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn changing_default_quality_setting_preserves_active_stream_tier(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = setup_player(cx);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = format!("http://{}", listener.local_addr().unwrap());
+                let worker = std::thread::spawn(move || {
+                    for body in [
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                        r#"{"Id":"s1","ServerName":"Home"}"#,
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#,
+                    ] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    }
+                });
+                let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+                let movie = jellyfin::Movie::parse(
+                    &serde_json::json!({
+                        "Id": "m1",
+                        "Type": "Movie",
+                        "Name": "Film",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+                    }),
+                    &server.id,
+                )
+                .unwrap();
+                let source = movie.sources[0].clone();
+                let offer = server
+                    .negotiate_stream(
+                        &movie,
+                        &source,
+                        jellyfin::StreamRequest {
+                            mode: jellyfin::QualityMode::Auto,
+                            max_bitrate_bps: None,
+                            allow_conversion: true,
+                        },
+                    )
+                    .unwrap();
+                worker.join().unwrap();
+                let stream = match offer {
+                    jellyfin::StreamOffer::Ready(s)
+                    | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+                };
+                v.launch_feature_with_options(
+                    stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+                assert!(v.watch.retry.active_target().is_some());
+                // Open Playback settings and flip Streaming quality to Original Quality.
+                assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+                v.settings.update(cx, |sheet, cx| {
+                    let _ = sheet.select("playback", w, cx);
+                });
+            });
+        });
+        vcx.update(|w, app| w.draw(app).clear(app));
+        // Toggle the streaming quality preference via the UI control.
+        let bounds = vcx.debug_bounds("stream-quality").expect("stream-quality control");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        vcx.update(|w, app| w.draw(app).clear(app));
+        vcx.simulate_keystrokes("down enter");
+        vcx.update(|w, app| w.draw(app).clear(app));
+        vcx.update(|_, app| {
+            view.update(app, |v, _| {
+                assert!(v.preferences.snapshot().original_quality);
+                // Active stream tier MUST remain Auto until next movie launch.
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+            });
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn compact_transcode_seek_preserves_library_page_on_expand(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps2","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps2&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if playback_calls >= 2 {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_offer = server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap();
+        let initial_stream = match initial_offer {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+
+        let saved_epoch = vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Launch initial feature, then browse back to Library while keeping player alive.
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.go(PageId::Library, cx);
+                v.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("library", cx));
+                // Enter Compact mode from Library.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+                let epoch = v.epoch;
+                // Trigger a seamless transcode seek inside Compact mode.
+                v.switch_quality_at(v.media.quality_tier, None, 240.0, w, cx);
+                epoch
+            })
+        });
+        vcx.run_until_parked();
+        worker.join().unwrap();
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                // Seamless replacement in Compact mode MUST complete and preserve Library page, nav, and epoch.
+                assert!(!v.media.switching_quality);
+                assert!(v.watch.engine.is_some());
+                assert!(v.watch.retry.active_target().is_some());
+                assert!(v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+                assert_eq!(v.discovery.nav.read(cx).selected(), "library");
+                assert_eq!(v.epoch, saved_epoch);
+                // Active playback in Compact mode is monitored and holds display inhibition.
+                assert!(v.watch.monitor_running);
+                v.watch.state.paused = false;
+                v.watch.awake.set(true);
+                assert!(v.watch.awake.is_active());
+                // Expanding out of Compact mode returns cleanly to Library.
+                assert!(v.dispatch_shell_action(ShellAction::Compact, w, cx));
+                assert!(!v.shell.is_compact());
+                assert!(v.page == PageId::Library);
+            });
+        });
+        // Advance through the next monitor tick without rendering: expanding back to Library
+        // must invoke `pause_for_browsing`, pausing playback, stopping monitoring, and
+        // releasing display inhibition.
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(50));
+        vcx.run_until_parked();
+        vcx.update(|_, app| {
+            view.update(app, |v, _| {
+                assert!(v.watch.state.paused);
+                assert!(!v.watch.monitor_running);
+                assert!(!v.watch.awake.is_active());
             });
         });
     }

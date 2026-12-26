@@ -1,12 +1,12 @@
 use super::*;
 use jellyfin::Pairing;
 
-mod store;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) mod vault;
 
-pub(crate) use vault::{platform_storage_summary, platform_vault_supported};
+pub(crate) use vault::{platform_vault_name, platform_vault_supported};
 
 enum PersistControl {
     Checkbox(Entity<HikCheckbox>),
@@ -188,13 +188,93 @@ impl Form {
     }
 }
 
+pub(crate) struct MutationTracker {
+    done: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl MutationTracker {
+    fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+}
+
+pub(crate) struct MutationLease {
+    tracker: std::sync::Arc<MutationTracker>,
+}
+
+impl Drop for MutationLease {
+    fn drop(&mut self) {
+        let mut done = self.tracker.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.tracker.cv.notify_all();
+    }
+}
+
+/// Counts in-flight background `logout()` tasks (superseded sessions, unsaved
+/// disconnects) so orderly quit waits until server sessions are terminated
+/// without blocking normal account controls while an offline server times out.
+pub(crate) struct LogoutTracker {
+    pending: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl LogoutTracker {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |count| *count > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *pending == 0
+    }
+}
+
+pub(crate) struct LogoutGuard {
+    tracker: std::sync::Arc<LogoutTracker>,
+}
+
+impl Drop for LogoutGuard {
+    fn drop(&mut self) {
+        let mut count = self.tracker.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.cv.notify_all();
+        }
+    }
+}
+
 pub(crate) struct AuthState {
     pub(crate) store: store::AuthStore,
     pub(crate) restoring: bool,
     pub(crate) restore_generation: u64,
     // Unlike page busy state, a vault mutation lasts through metadata commit
     // or rollback, even if the user has already navigated to another page.
-    mutation: std::sync::Weak<()>,
+    mutation: std::sync::Weak<MutationTracker>,
+    logouts: std::sync::Arc<LogoutTracker>,
     pub(crate) saved_select: Entity<HikSelect>,
     pub(crate) remembered_select: Entity<HikSelect>,
 }
@@ -224,18 +304,39 @@ impl AuthState {
             restoring: false,
             restore_generation: 0,
             mutation: Default::default(),
+            logouts: std::sync::Arc::new(LogoutTracker::new()),
             saved_select,
             remembered_select,
         }
     }
 
-    fn begin_mutation(&mut self) -> Option<std::sync::Arc<()>> {
+    pub(crate) fn begin_logout(&self) -> LogoutGuard {
+        let mut count = self.logouts.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        LogoutGuard {
+            tracker: self.logouts.clone(),
+        }
+    }
+
+    pub(crate) fn logout_tracker(&self) -> std::sync::Arc<LogoutTracker> {
+        self.logouts.clone()
+    }
+
+    pub(crate) fn begin_mutation(&mut self) -> Option<MutationLease> {
         if self.mutation.upgrade().is_some() {
             return None;
         }
-        let lease = std::sync::Arc::new(());
-        self.mutation = std::sync::Arc::downgrade(&lease);
-        Some(lease)
+        let tracker = std::sync::Arc::new(MutationTracker::new());
+        self.mutation = std::sync::Arc::downgrade(&tracker);
+        Some(MutationLease { tracker })
+    }
+
+    pub(crate) fn active_mutation(&self) -> Option<std::sync::Arc<MutationTracker>> {
+        self.mutation.upgrade()
+    }
+
+    pub(crate) fn has_mutation(&self) -> bool {
+        self.mutation.upgrade().is_some()
     }
 
     pub(crate) fn is_session_saved(&self, server: &Server) -> bool {
@@ -268,24 +369,27 @@ impl TokenChange {
         save: bool,
         had_saved: bool,
     ) -> Result<Option<Self>, ()> {
-        if !save && !had_saved {
+        let key = vault::VaultKey::new(server.server_id(), server.user_id()).map_err(|_| ())?;
+        // Always snapshot the actual OS vault entry before overwriting or deleting so
+        // an unindexed credential (beyond metadata cap or missing accounts.json) is
+        // never erased on cancellation or commit failure.
+        let previous = match vault.load_token(&key) {
+            Ok(token) => token,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(_) => return Err(()),
+        };
+        if !save && !had_saved && previous.is_none() {
             return Ok(None);
         }
-        let key = vault::VaultKey::new(server.server_id(), server.user_id()).map_err(|_| ())?;
-        let previous = if had_saved {
-            vault.load_token(&key).map_err(|_| ())?
-        } else {
-            None
-        };
         let label = if server.username().is_empty() {
             server.name.clone()
         } else {
             format!("{} ({})", server.username(), server.name)
         };
         if save {
-            vault
-                .save_token(&key, &label, server.token())
-                .map_err(|_| ())?;
+            let encoded =
+                vault::encode_jellyfin_secret(&server.address(), server.token()).map_err(|_| ())?;
+            vault.save_token(&key, &label, &encoded).map_err(|_| ())?;
         } else {
             vault.delete_token(&key).map_err(|_| ())?;
         }
@@ -297,8 +401,8 @@ impl TokenChange {
     }
 
     fn rollback(self, vault: &dyn vault::Vault) -> std::io::Result<()> {
-        match self.previous {
-            Some(previous) => vault.save_token(&self.key, &self.label, &previous),
+        match &self.previous {
+            Some(previous) => vault.save_token(&self.key, &self.label, previous),
             None => vault.delete_token(&self.key),
         }
     }
@@ -347,11 +451,12 @@ fn format_restore_notice(batch: &store::RestoreBatch) -> Option<String> {
 }
 
 impl Session {
-    pub(super) fn begin_startup_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.auth.store.set_mac_local_file(
-            self.preferences.snapshot().mac_token_storage
-                == crate::preferences::MacTokenStorage::LocalFile,
-        );
+    pub(super) fn begin_startup_auth(
+        &mut self,
+        window: &mut Window,
+        restore_seerr: bool,
+        cx: &mut Context<Self>,
+    ) {
         let supported = self.auth.store.vault_supported();
         self.form.set_stay_signed_in_enabled(supported, cx);
         self.catalog
@@ -361,6 +466,18 @@ impl Session {
             self.error = Some(error);
         }
         self.sync_jellyfin_settings(window, cx);
+        self.finish_startup_auth(window, restore_seerr, cx);
+    }
+
+    fn finish_startup_auth(
+        &mut self,
+        window: &mut Window,
+        restore_seerr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if restore_seerr {
+            self.restore_seerr(window, cx);
+        }
         if self.auth.store.has_saved_accounts() {
             self.restore_saved_accounts(None, false, window, cx);
         } else if let Some(first) = self
@@ -386,17 +503,26 @@ impl Session {
         self.busy = false;
         self.error = None;
         self.auth.store = store;
-        self.begin_startup_auth(window, cx);
+        self.begin_startup_auth(window, false, cx);
     }
 
     pub(super) fn connect(&mut self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.auth.restoring {
+        if self.busy || self.quitting || self.auth.restoring {
+            return;
+        }
+        let stay_signed_in = self.form.stay_signed_in(cx);
+        if (!quick || self.form.pair.is_some())
+            && (self.auth.has_mutation() || self.waiting_for_auth_quit)
+        {
+            self.fail(
+                "Finishing account setup — try signing in again in a moment.",
+                cx,
+            );
             return;
         }
         let address = self.form.address.read(cx).text().trim().to_owned();
         let user = self.form.username.read(cx).text().trim().to_owned();
         let password = self.form.password.read(cx).text().to_owned();
-        let stay_signed_in = self.form.stay_signed_in(cx);
         self.form.erase_password(cx);
         if let Some(pair) = self.form.pair.clone() {
             self.run_jellyfin_connect(stay_signed_in, false, window, cx, move || pair.complete());
@@ -426,178 +552,6 @@ impl Session {
         }
     }
 
-    #[cfg(all(not(test), target_os = "macos"))]
-    pub(crate) fn prompt_mac_token_storage(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_chosen: impl FnOnce(&mut Session, &mut Window, &mut Context<Self>) + 'static,
-    ) -> bool {
-        use crate::preferences::MacTokenStorage;
-        if self.preferences.snapshot().mac_token_storage != MacTokenStorage::Ask {
-            return false;
-        }
-        type OnChosen = std::rc::Rc<
-            std::cell::RefCell<
-                Option<Box<dyn FnOnce(&mut Session, &mut Window, &mut Context<Session>)>>,
-            >,
-        >;
-        let callback: OnChosen =
-            std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(on_chosen))));
-        let cancel = cx.focus_handle().tab_stop(true);
-        let local_focus = cx.focus_handle().tab_stop(true);
-        let keychain_focus = cx.focus_handle().tab_stop(true);
-        let overlays = self.shell.overlays().clone();
-        overlays.present(
-            hik_gpui::foundation::overlay::Layer::new(
-                hik_gpui::foundation::overlay::OverlayKind::Confirmation,
-                keychain_focus.clone(),
-                window.focused(cx),
-            ),
-            window,
-            cx,
-            move |_v, _, _w, cx| {
-                let t = &HikUiState::snapshot(cx).theme;
-                let bg = if t.id.is_glass() {
-                    t.bg_panel
-                } else {
-                    t.bg_card
-                };
-                let cb_local = std::rc::Rc::clone(&callback);
-                let cb_keychain = std::rc::Rc::clone(&callback);
-                let choose = |mode: MacTokenStorage, cb: OnChosen| {
-                    cx.listener(move |v, _, w, cx| {
-                        v.choose_mac_token_storage(mode, cx);
-                        v.shell.overlays().dismiss(w, cx);
-                        if let Some(run) = cb.borrow_mut().take() {
-                            run(v, w, cx);
-                        }
-                    })
-                };
-                let option_bg = if t.id.is_glass() {
-                    t.bg_card
-                } else {
-                    t.bg_canvas
-                };
-                let option_card = |title: &'static str, body: &'static str| {
-                    div()
-                        .w_full()
-                        .rounded(px(10.))
-                        .bg(option_bg)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .px(px(12.))
-                        .py(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_primary)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
-                                .text_color(t.text_secondary)
-                                .child(body),
-                        )
-                };
-                let card = div()
-                    .id("mac-storage-dialog")
-                    .w(px(470.))
-                    .max_w(gpui::relative(0.92))
-                    .bg(bg)
-                    .text_color(t.text_primary)
-                    .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
-                    .border_1()
-                    .border_color(t.border_strong)
-                    .shadow(t.float_shadows())
-                    .p(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Where should FinSeerr save your sign-in?"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .text_color(t.text_secondary)
-                            .child("FinSeerr only saves session tokens, never your password. You can change this anytime in Settings → General."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(option_card(
-                                "macOS Keychain (Recommended)",
-                                "Encrypted by macOS. Best for Developer ID releases; unsigned or dev rebuilds may ask for Keychain permission again.",
-                            ))
-                            .child(option_card(
-                                "Local app file",
-                                "Saved privately (0600) in FinSeerr’s Application Support folder so updates keep your sessions and never break app signing or show Keychain prompts.",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .pt(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                HikButton::new("storage-cancel", "Cancel")
-                                    .track_focus(&cancel)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.shell.overlays().dismiss(w, cx);
-                                    })),
-                            )
-                            .child(
-                                HikButton::new("storage-local", "Use local file")
-                                    .track_focus(&local_focus)
-                                    .on_click(choose(MacTokenStorage::LocalFile, cb_local)),
-                            )
-                            .child(
-                                HikButton::new("storage-keychain", "Use Keychain")
-                                    .variant(ButtonVariant::PrimaryCta)
-                                    .track_focus(&keychain_focus)
-                                    .on_click(choose(MacTokenStorage::Keychain, cb_keychain)),
-                            ),
-                    );
-                hik_gpui::foundation::overlay::Panel::new(
-                    card,
-                    hik_gpui::foundation::focus::FocusTrap::new(vec![
-                        cancel.clone(),
-                        local_focus.clone(),
-                        keychain_focus.clone(),
-                    ])
-                    .arrows(),
-                )
-            },
-        );
-        true
-    }
-
-    #[cfg(any(test, not(target_os = "macos")))]
-    pub(crate) fn prompt_mac_token_storage(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-        _on_chosen: impl FnOnce(&mut Session, &mut Window, &mut Context<Self>) + 'static,
-    ) -> bool {
-        false
-    }
-
     /// Authenticate with Jellyfin on a worker thread, persist the session token
     /// in the OS credential vault only when explicitly requested, remember the
     /// server address in profile-local metadata, and enter the library safely.
@@ -609,34 +563,39 @@ impl Session {
         cx: &mut Context<Self>,
         work: impl FnOnce() -> Result<Option<Server>, String> + Send + 'static,
     ) {
-        if self.busy
-            || self.auth.restoring
-            || self.quitting
-            || self.auth.mutation.upgrade().is_some()
-        {
+        if self.busy || self.auth.restoring || self.quitting {
             return;
         }
-        if stay_signed_in {
-            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
-            let slot_for_modal = std::sync::Arc::clone(&slot);
-            if self.prompt_mac_token_storage(window, cx, move |v, w, cx| {
-                if let Some(work) = slot_for_modal
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    v.run_jellyfin_connect(true, from_settings, w, cx, work);
-                }
-            }) {
-                return;
+        if self.auth.has_mutation() || self.waiting_for_auth_quit {
+            let msg = "Finishing account setup — try signing in again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
             }
-            let Some(work) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-                return;
-            };
-            self.run_jellyfin_connect_inner(true, from_settings, window, cx, work);
             return;
         }
-        self.run_jellyfin_connect_inner(false, from_settings, window, cx, work);
+        self.run_jellyfin_connect_inner(stay_signed_in, from_settings, window, cx, work);
+    }
+
+    /// Run blocking logout or credential rollback work while holding `lease`,
+    /// then notify the surviving `Session` view once `lease` has dropped so
+    /// mutation-gated controls immediately re-enable.
+    pub(crate) fn detach_mutation_work(
+        &self,
+        lease: MutationLease,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() + Send + 'static,
+    ) {
+        let task = cx.background_executor().spawn_blocking(move || {
+            let _lease = lease;
+            work();
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn run_jellyfin_connect_inner(
@@ -660,40 +619,57 @@ impl Session {
         let recovering = from_settings && self.recovery_sign_in();
         let vault = self.auth.store.vault();
         let bg = cx.background_executor().clone();
-        let auth_task = bg.spawn(async move { work() });
+        let auth_task = bg.spawn_blocking(work);
         cx.spawn_in(window, async move |this, cx| {
             let result = auth_task.await;
             let bg_for_vault = bg.clone();
+            let mut result_slot = Some(result);
+            let mut lease_slot = Some(lease);
             let pending = cx
                 .update(|_, cx| {
                     this.update(cx, |view, cx| {
+                        let result = result_slot.take().unwrap();
+                        let lease = lease_slot.take().unwrap();
                         let stale = view.quitting
+                            || view.waiting_for_auth_quit
                             || view.epoch != epoch
                             || (from_settings
                                 && view.jellyfin_settings_generation() != catalog_gen);
                         if stale {
                             if view.epoch == epoch {
                                 view.busy = false;
-                                cx.notify();
                             }
                             if let Ok(Some(server)) = result {
-                                bg_for_vault.spawn(async move { server.logout() }).detach();
+                                view.detach_mutation_work(lease, cx, move || {
+                                    server.logout();
+                                });
+                            } else {
+                                drop(lease);
                             }
+                            cx.notify();
                             return None;
                         }
                         match result {
-                            Ok(Some(server)) if recovering && !view.watch.retry.accepts_sign_in(&server) => {
+                            Ok(Some(server))
+                                if recovering && !view.watch.retry.accepts_sign_in(&server) =>
+                            {
                                 view.busy = false;
                                 view.catalog.jellyfin.pair = None;
-                                view.settings_notice("Use the same Jellyfin server and account to resume this session.", cx);
-                                bg_for_vault.spawn(async move { server.logout() }).detach();
+                                view.settings_notice(
+                                    "Use the same Jellyfin server and account to resume this session.",
+                                    cx,
+                                );
+                                view.detach_mutation_work(lease, cx, move || {
+                                    server.logout();
+                                });
                                 None
                             }
                             Ok(Some(server)) => {
                                 let had_saved = view.auth.store.saved_account(&server.id).is_some();
-                                Some((server, had_saved))
+                                Some((server, had_saved, lease))
                             }
                             Ok(None) => {
+                                drop(lease);
                                 view.busy = false;
                                 if from_settings {
                                     view.settings_notice("Still waiting for approval.", cx);
@@ -706,6 +682,7 @@ impl Session {
                                 None
                             }
                             Err(message) => {
+                                drop(lease);
                                 view.busy = false;
                                 if from_settings {
                                     view.settings_notice(message, cx);
@@ -721,90 +698,136 @@ impl Session {
                 })
                 .ok()
                 .flatten();
-            let Some((server, had_saved)) = pending else {
+            let Some((server, had_saved, lease)) = pending else {
+                // Window or session entity dropped while auth was in flight: keep the
+                // mutation lease held until logout of the newly created session finishes.
+                if let (Some(Ok(Some(server))), Some(lease)) =
+                    (result_slot.take(), lease_slot.take())
+                {
+                    bg_for_vault
+                        .spawn_blocking(move || {
+                            let _lease = lease;
+                            server.logout();
+                        })
+                        .detach();
+                }
                 return;
             };
 
             let vault_for_op = vault.clone();
             let account = server.clone();
-            let vault_outcome = bg.spawn(async move {
-                TokenChange::apply(vault_for_op.as_ref(), &account, stay_signed_in, had_saved)
-            }).await;
+            let vault_outcome = bg
+                .spawn_blocking(move || {
+                    TokenChange::apply(vault_for_op.as_ref(), &account, stay_signed_in, had_saved)
+                })
+                .await;
 
             let bg_for_cleanup = bg.clone();
-            let _ = cx.update(|window, cx| {
-                let _ = this.update(cx, |view, cx| {
-                    let stale = view.quitting
-                        || view.epoch != epoch
-                        || (from_settings && view.jellyfin_settings_generation() != catalog_gen);
-                    if stale {
-                        if view.epoch == epoch {
-                            view.busy = false;
-                            cx.notify();
+            let vault_for_drop = vault.clone();
+            let mut vault_outcome = Some(vault_outcome);
+            let mut lease_slot = Some(lease);
+            let mut server_slot = Some(server);
+            let updated = cx
+                .update(|window, cx| {
+                    this.update(cx, |view, cx| {
+                        let vault_outcome = vault_outcome.take().unwrap();
+                        let lease = lease_slot.take().unwrap();
+                        let server = server_slot.take().unwrap();
+                        let stale = view.quitting
+                            || view.waiting_for_auth_quit
+                            || view.epoch != epoch
+                            || (from_settings
+                                && view.jellyfin_settings_generation() != catalog_gen);
+                        if stale {
+                            if view.epoch == epoch {
+                                view.busy = false;
+                                cx.notify();
+                            }
+                            view.detach_mutation_work(lease, cx, move || {
+                                if let Ok(Some(change)) = vault_outcome {
+                                    let _ = change.rollback(vault.as_ref());
+                                }
+                                server.logout();
+                            });
+                            return;
                         }
-                        bg_for_cleanup.spawn(async move {
+                        view.busy = false;
+                        let notice = match vault_outcome {
+                            Ok(change) => {
+                                let committed = if stay_signed_in {
+                                    view.auth.store.commit_saved_connection(&server)
+                                } else {
+                                    view.auth.store.commit_unsaved_connection(&server)
+                                };
+                                if committed.is_err()
+                                    && let Some(change) = change
+                                {
+                                    view.detach_mutation_work(lease, cx, move || {
+                                        let _ = change.rollback(vault.as_ref());
+                                    });
+                                } else {
+                                    drop(lease);
+                                }
+                                committed.err()
+                            }
+                            Err(()) => {
+                                drop(lease);
+                                if !had_saved {
+                                    let _ = view.auth.store.commit_unsaved_connection(&server);
+                                }
+                                let action = if stay_signed_in { "update" } else { "remove" };
+                                Some(format!(
+                                    "Connected for this session. Couldn’t {action} the saved sign-in in {}.",
+                                    view.auth.store.vault_name()
+                                ))
+                            }
+                        };
+                        let typed_nick = if from_settings {
+                            view.catalog.jellyfin.nickname.read(cx).text().trim().to_owned()
+                        } else {
+                            view.form.nickname.read(cx).text().trim().to_owned()
+                        };
+                        let mut server = server;
+                        if !typed_nick.is_empty() {
+                            if let Ok(clean) = view.auth.store.set_nickname(&server.id, &typed_nick)
+                            {
+                                server.apply_nickname(&clean);
+                            }
+                        } else if let Some(saved_nick) = view.auth.store.nickname_for(&server.id) {
+                            server.apply_nickname(saved_nick);
+                        }
+                        if from_settings {
+                            view.settings.update(cx, |sheet, cx| sheet.close(window, cx));
+                            view.catalog.jellyfin.clear_settings_fields(cx);
+                        }
+                        view.connected(server, window, cx);
+                        view.sync_jellyfin_settings(window, cx);
+                        if let Some(msg) = notice {
+                            view.fail(msg, cx);
+                        }
+                        cx.notify();
+                    })
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some();
+            if !updated {
+                // Window or session entity dropped before continuation ran: roll back
+                // the vault change while still holding the mutation lease.
+                if let (Some(vault_outcome), Some(lease), Some(server)) =
+                    (vault_outcome.take(), lease_slot.take(), server_slot.take())
+                {
+                    bg_for_cleanup
+                        .spawn_blocking(move || {
                             let _lease = lease;
                             if let Ok(Some(change)) = vault_outcome {
-                                let _ = change.rollback(vault.as_ref());
+                                let _ = change.rollback(vault_for_drop.as_ref());
                             }
                             server.logout();
-                        }).detach();
-                        return;
-                    }
-                    view.busy = false;
-                    let notice = match vault_outcome {
-                        Ok(change) => {
-                            let committed = if stay_signed_in {
-                                view.auth.store.commit_saved_connection(&server)
-                            } else {
-                                view.auth.store.commit_unsaved_connection(&server)
-                            };
-                            if committed.is_err()
-                                && let Some(change) = change
-                            {
-                                bg_for_cleanup.spawn(async move {
-                                    let _lease = lease;
-                                    let _ = change.rollback(vault.as_ref());
-                                }).detach();
-                            }
-                            committed.err()
-                        }
-                        Err(()) => {
-                            if !had_saved {
-                                let _ = view.auth.store.commit_unsaved_connection(&server);
-                            }
-                            let action = if stay_signed_in { "update" } else { "remove" };
-                            Some(format!(
-                                "Connected for this session. Couldn’t {action} the saved sign-in in {}.",
-                                view.auth.store.vault_name()
-                            ))
-                        }
-                    };
-                    let typed_nick = if from_settings {
-                        view.catalog.jellyfin.nickname.read(cx).text().trim().to_owned()
-                    } else {
-                        view.form.nickname.read(cx).text().trim().to_owned()
-                    };
-                    let mut server = server;
-                    if !typed_nick.is_empty() {
-                        if let Ok(clean) = view.auth.store.set_nickname(&server.id, &typed_nick) {
-                            server.apply_nickname(&clean);
-                        }
-                    } else if let Some(saved_nick) = view.auth.store.nickname_for(&server.id) {
-                        server.apply_nickname(saved_nick);
-                    }
-                    if from_settings {
-                        view.settings.update(cx, |sheet, cx| sheet.close(window, cx));
-                        view.catalog.jellyfin.clear_settings_fields(cx);
-                    }
-                    view.connected(server, window, cx);
-                    view.sync_jellyfin_settings(window, cx);
-                    if let Some(msg) = notice {
-                        view.fail(msg, cx);
-                    }
-                    cx.notify();
-                });
-            });
+                        })
+                        .detach();
+                }
+            }
         })
         .detach();
         cx.notify();
@@ -817,11 +840,16 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy
-            || self.auth.restoring
-            || self.quitting
-            || self.auth.mutation.upgrade().is_some()
-        {
+        if self.busy || self.auth.restoring || self.quitting {
+            return;
+        }
+        if self.auth.has_mutation() || self.waiting_for_auth_quit {
+            let msg = "Finishing account setup — try signing in again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
+            }
             return;
         }
         let connected_ids: std::collections::HashSet<String> = self
@@ -862,7 +890,7 @@ impl Session {
         let epoch = self.epoch;
         let panel = self.jellyfin_settings_generation();
         let bg = cx.background_executor().clone();
-        let task = bg.spawn(async move {
+        let task = bg.spawn_blocking(move || {
             let batch = store::restore_accounts(accounts.clone(), vault.clone());
             (batch, accounts, vault)
         });
@@ -889,7 +917,11 @@ impl Session {
                         if !current(view, cx) {
                             return None;
                         }
-                        view.auth.begin_mutation()
+                        let lease = view.auth.begin_mutation();
+                        if lease.is_some() {
+                            cx.notify();
+                        }
+                        lease
                     })
                     .ok()
                     .flatten();
@@ -897,7 +929,7 @@ impl Session {
                     return;
                 }
                 batch = bg
-                    .spawn(async move {
+                    .spawn_blocking(move || {
                         store::clear_rejected(&mut batch, &accounts, vault.as_ref());
                         batch
                     })
@@ -905,8 +937,9 @@ impl Session {
             }
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |view, cx| {
-                    let _lease = mutation;
+                    drop(mutation);
                     if !current(view, cx) {
+                        cx.notify();
                         return;
                     }
                     view.auth.restoring = false;
@@ -993,11 +1026,23 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.quitting || self.waiting_for_auth_quit {
+            return;
+        }
+        if self.auth.has_mutation() {
+            let msg = "Finishing credential cleanup — try again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
+            }
+            return;
+        }
         if self.auth.restoring {
             self.auth.cancel_pending();
             self.busy = false;
         }
-        if self.busy || self.quitting {
+        if self.busy {
             return;
         }
         let Some(account) = self.auth.store.saved_account(&account_id).cloned() else {
@@ -1096,11 +1141,23 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.quitting || self.waiting_for_auth_quit {
+            return;
+        }
+        if self.auth.has_mutation() {
+            let msg = "Finishing credential cleanup — try again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
+            }
+            return;
+        }
         if self.auth.restoring {
             self.auth.cancel_pending();
             self.busy = false;
         }
-        if self.busy || self.quitting {
+        if self.busy {
             return;
         }
         let targets: Vec<(String, std::io::Result<vault::VaultKey>)> = self
@@ -1110,7 +1167,7 @@ impl Session {
             .iter()
             .map(|account| (account.account_id(), account.vault_key()))
             .collect();
-        if targets.is_empty() {
+        if targets.is_empty() && !self.auth.store.vault_supported() {
             return;
         }
         let Some(lease) = self.auth.begin_mutation() else {
@@ -1121,12 +1178,14 @@ impl Session {
         let vault = self.auth.store.vault();
         self.busy = true;
         let bg = cx.background_executor().clone();
-        let task = bg.spawn(async move {
+        let task = bg.spawn_blocking(move || {
             let mut removed = Vec::new();
+            let mut seen = Vec::new();
             let mut failed = false;
             for (id, key_res) in targets {
                 match key_res {
                     Ok(key) => {
+                        seen.push(key.clone());
                         if vault.delete_token(&key).is_ok() {
                             removed.push(id);
                         } else {
@@ -1135,6 +1194,16 @@ impl Session {
                     }
                     Err(_) => removed.push(id),
                 }
+            }
+            match vault.list_jellyfin_keys() {
+                Ok(vault_keys) => {
+                    for key in vault_keys {
+                        if !seen.contains(&key) && vault.delete_token(&key).is_err() {
+                            failed = true;
+                        }
+                    }
+                }
+                Err(_) => failed = true,
             }
             (removed, failed)
         });
@@ -1202,11 +1271,23 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.quitting || self.waiting_for_auth_quit {
+            return;
+        }
+        if self.auth.has_mutation() {
+            let msg = "Finishing credential cleanup — try again in a moment.";
+            if from_settings {
+                self.settings_notice(msg, cx);
+            } else {
+                self.fail(msg, cx);
+            }
+            return;
+        }
         if self.auth.restoring {
             self.auth.cancel_pending();
             self.busy = false;
         }
-        if self.busy || self.quitting {
+        if self.busy {
             return;
         }
         let linked: Vec<(String, std::io::Result<vault::VaultKey>)> = self
@@ -1361,11 +1442,6 @@ impl Session {
         let supported = self.auth.store.vault_supported();
         let hint = if !supported {
             "Stay signed in requires Windows Credential Manager or macOS Keychain.".into()
-        } else if cfg!(target_os = "macos")
-            && self.preferences.snapshot().mac_token_storage
-                == crate::preferences::MacTokenStorage::Ask
-        {
-            "You’ll choose macOS Keychain or a local app file on first sign-in. Passwords are never saved.".into()
         } else {
             format!(
                 "Saves a session token in {}. Passwords are never saved.",
@@ -1472,6 +1548,7 @@ impl Session {
                     HikButton::new("forget-restoring", "Forget saved sign-in")
                         .variant(ButtonVariant::DangerSoft)
                         .full_width(true)
+                        .disabled(self.auth.has_mutation())
                         .on_click(cx.listener(|v, _, w, cx| {
                             v.forget_all_saved_accounts(false, w, cx);
                         })),
@@ -1573,7 +1650,7 @@ impl Session {
                                         )
                                         .small(true)
                                         .aria_label(format!("Reconnect {title}"))
-                                        .disabled(self.busy)
+                                        .disabled(self.busy || self.auth.has_mutation())
                                         .on_click(
                                             cx.listener(move |v, _, w, cx| {
                                                 v.restore_saved_accounts(
@@ -1590,7 +1667,7 @@ impl Session {
                                             .small(true)
                                             .variant(ButtonVariant::DangerSoft)
                                             .aria_label(format!("Forget saved sign-in {title}"))
-                                            .disabled(self.busy)
+                                            .disabled(self.busy || self.auth.has_mutation())
                                             .on_click(cx.listener(move |v, _, w, cx| {
                                                 v.forget_saved_account(
                                                     id_forget.clone(),
@@ -1651,7 +1728,7 @@ impl Session {
                                     .small(true)
                                     .variant(ButtonVariant::DangerSoft)
                                     .aria_label(format!("Forget server {}", entry.address))
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || self.auth.has_mutation())
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         v.forget_remembered_address(
                                             forget_addr.clone(),

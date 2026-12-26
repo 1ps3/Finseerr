@@ -1041,3 +1041,107 @@ fn mac_title_bar_mark_follows_appearance_and_window_size(cx: &mut TestAppContext
         }
     }
 }
+
+#[gpui::test]
+fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = setup(cx);
+    let draw = |cx: &mut VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|_, app| {
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(app.get_menus().is_none());
+            install_mac_quit_menu(app);
+        }
+        assert!(app.is_action_available(&Quit));
+        let menus = app.get_menus().expect("native app menu installed");
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].name.as_ref(), TITLE);
+        assert!(menus[0].items.iter().any(|item| matches!(
+            item,
+            gpui::MenuItem::Action { name, .. } if name.as_ref() == "Quit FinSeerr"
+        )));
+    });
+    let quits = view.read_with(cx, |v, _| v.quit_requests.clone());
+
+    // 1) Cmd+Q while focus is inside the password input triggers guarded quit without typing 'q'.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.form
+                .password
+                .update(cx, |p, cx| p.set_text("secret", cx));
+            let handle = v.form.password.focus_handle(cx);
+            w.focus(&handle, cx);
+        });
+    });
+    draw(cx);
+    cx.simulate_keystrokes("cmd-q");
+    cx.run_until_parked();
+    assert_eq!(quits.get(), 1);
+    view.read_with(cx, |v, app| {
+        assert!(v.ready_to_quit);
+        assert_eq!(v.form.password.read(app).text(), "secret");
+    });
+
+    // 2) Cmd+Q while focus is inside a live HikTextInput routes through guarded quit (and surfaces flush failure).
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.ready_to_quit = false;
+            v.quitting = false;
+            v.quitting_flag.set(false);
+            v.fail_quit_flush_for_test = true;
+            v.go(PageId::Library, cx);
+            w.focus(&v.library.search.focus_handle(cx), cx);
+        });
+    });
+    draw(cx);
+    cx.update(|w, _| {
+        assert!(
+            w.context_stack()
+                .iter()
+                .any(|ctx| ctx.contains("HikTextInput"))
+        );
+    });
+    cx.simulate_keystrokes("cmd-q");
+    cx.run_until_parked();
+    assert_eq!(quits.get(), 2);
+    view.read_with(cx, |v, app| {
+        assert!(!v.ready_to_quit);
+        assert!(v.library.search.read(app).text().is_empty());
+        assert!(
+            v.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Could not save your preferences before quitting."))
+        );
+    });
+
+    // 3) Cmd+Q while a modal overlay (Settings) is open still triggers guarded quit.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.fail_quit_flush_for_test = false;
+            v.error = None;
+            assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+        });
+    });
+    draw(cx);
+    assert!(view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)));
+    cx.simulate_keystrokes("cmd-q");
+    cx.run_until_parked();
+    assert_eq!(quits.get(), 3);
+    assert!(view.read_with(cx, |v, _| v.ready_to_quit));
+
+    // 4) Direct menu-bar dispatch of `Quit` routes through `QuitTarget` -> `Session::finish_quit_request`.
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.ready_to_quit = false;
+            v.quitting = false;
+            v.quitting_flag.set(false);
+        });
+    });
+    (**cx).update(|app| app.dispatch_action(&Quit));
+    cx.run_until_parked();
+    assert_eq!(quits.get(), 4);
+    assert!(view.read_with(cx, |v, _| v.ready_to_quit));
+}

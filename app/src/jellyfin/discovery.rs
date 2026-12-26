@@ -6,8 +6,17 @@ const LAST_WATCHED_LIMIT: usize = 8;
 const DISCOVERY_MOVIES_LIMIT: usize = 20;
 const DISCOVERY_MOVIES_FETCH: usize = 24;
 type ProviderMap = std::collections::HashMap<(u64, bool), String>;
+
 #[derive(Default)]
-pub(crate) struct DiscoveryIndex(std::sync::OnceLock<Result<ProviderMap, String>>);
+enum IndexState {
+    #[default]
+    Pending,
+    Failed,
+    Ready(ProviderMap),
+}
+
+#[derive(Default)]
+pub(crate) struct DiscoveryIndex(std::sync::Mutex<IndexState>);
 
 impl Server {
     fn discovery_items(&self, params: &[(&str, &str)]) -> Result<Value, String> {
@@ -78,13 +87,33 @@ impl Server {
         }
         Err("Jellyfin could not verify the full list of library IDs.".into())
     }
+    fn ensure_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
+        {
+            let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, IndexState::Ready(_)) {
+                return Ok(());
+            }
+        }
+        match self.discovery_ids() {
+            Ok(fetched) => {
+                let mut guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(*guard, IndexState::Ready(_)) {
+                    *guard = IndexState::Ready(fetched);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let mut guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*guard, IndexState::Pending) {
+                    *guard = IndexState::Failed;
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub fn warm_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
-        index
-            .0
-            .get_or_init(|| self.discovery_ids())
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+        self.ensure_discovery_index(index)
     }
 
     pub fn discovery_matches_if_ready(
@@ -92,10 +121,14 @@ impl Server {
         index: &DiscoveryIndex,
         ids: &[(u64, bool)],
     ) -> Option<Result<Vec<Movie>, String>> {
-        let cached = index.0.get()?;
-        Some(match cached {
-            Ok(map) => ids
-                .iter()
+        let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        let map = match &*guard {
+            IndexState::Pending => return None,
+            IndexState::Failed => return Some(Err("Library index unavailable.".into())),
+            IndexState::Ready(map) => map,
+        };
+        Some(
+            ids.iter()
                 .filter_map(|&(tmdb, tv)| {
                     let id = map.get(&(tmdb, tv))?;
                     Some(Movie::parse(
@@ -104,8 +137,7 @@ impl Server {
                     ))
                 })
                 .collect(),
-            Err(err) => Err(err.clone()),
-        })
+        )
     }
 
     pub fn discovery_matches(
@@ -113,15 +145,20 @@ impl Server {
         index: &DiscoveryIndex,
         ids: &[(u64, bool)],
     ) -> Result<Vec<Movie>, String> {
-        let map = index
-            .0
-            .get_or_init(|| self.discovery_ids())
-            .as_ref()
-            .map_err(Clone::clone)?;
-        ids.iter().filter_map(|&(tmdb,tv)| {
-            let id=map.get(&(tmdb,tv))?;
-            Some(Movie::parse(&json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),&self.id))
-        }).collect()
+        self.ensure_discovery_index(index)?;
+        let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        let IndexState::Ready(map) = &*guard else {
+            return Err(INVALID.to_owned());
+        };
+        ids.iter()
+            .filter_map(|&(tmdb, tv)| {
+                let id = map.get(&(tmdb, tv))?;
+                Some(Movie::parse(
+                    &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
+                    &self.id,
+                ))
+            })
+            .collect()
     }
 
     pub fn last_watched_movie(&self) -> Result<Option<Movie>, String> {
@@ -426,5 +463,40 @@ mod tests {
         assert_eq!(param(&params, "ImageTypeLimit"), "1");
         assert_eq!(param(&params, "EnableTotalRecordCount"), "false");
         assert_eq!(param(&params, "Limit"), "24");
+    }
+
+    #[test]
+    fn discovery_index_distinguishes_failed_from_pending_and_retries() {
+        let (server, worker) = connect(vec![
+            (500, json!({})),
+            (
+                200,
+                json!({
+                    "Items": [{"Id": "m99", "Type": "Movie", "ProviderIds": {"Tmdb": "99"}}],
+                    "TotalRecordCount": 1
+                }),
+            ),
+        ]);
+        let index = DiscoveryIndex::default();
+
+        // Pending before any warm attempt.
+        assert!(server.discovery_matches_if_ready(&index, &[(99, false)]).is_none());
+
+        // Failed warm marks the index Failed (Some(Err)) instead of staying Pending (None).
+        assert!(server.warm_discovery_index(&index).is_err());
+        assert!(matches!(
+            server.discovery_matches_if_ready(&index, &[(99, false)]),
+            Some(Err(_))
+        ));
+
+        // Subsequent warm retries the failed server and transitions to Ready.
+        server.warm_discovery_index(&index).unwrap();
+        let matches = server
+            .discovery_matches_if_ready(&index, &[(99, false)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "m99");
+        worker.join().unwrap();
     }
 }

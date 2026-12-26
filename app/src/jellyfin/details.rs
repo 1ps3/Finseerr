@@ -35,8 +35,11 @@ impl Movie {
 
 impl Credit {
     fn for_person(item: &Value, id: &str) -> Option<Box<Self>> {
+        const MAX_ROLES: usize = 32;
         let mut cast = Vec::new();
         let mut crew = Vec::new();
+        let mut cast_seen = std::collections::HashSet::new();
+        let mut crew_seen = std::collections::HashSet::new();
         for person in item["People"].as_array().into_iter().flatten() {
             if field(person, "Id") != id {
                 continue;
@@ -44,12 +47,12 @@ impl Credit {
             let kind = field(person, "Type");
             let role = field(person, "Role");
             let label = if role.is_empty() { kind } else { role };
-            let roles = match kind {
-                "Actor" | "GuestStar" | "VoiceActor" => &mut cast,
+            let (roles, seen) = match kind {
+                "Actor" | "GuestStar" | "VoiceActor" => (&mut cast, &mut cast_seen),
                 "" | "Unknown" => continue,
-                _ => &mut crew,
+                _ => (&mut crew, &mut crew_seen),
             };
-            if !roles.contains(&label) {
+            if roles.len() < MAX_ROLES && seen.insert(label) {
                 roles.push(label);
             }
         }

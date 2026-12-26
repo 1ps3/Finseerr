@@ -85,6 +85,33 @@ impl History {
         self.navigating = false;
     }
 
+    pub(crate) fn set_navigating(&mut self, value: bool) {
+        self.navigating = value;
+    }
+
+    pub(crate) fn on_jellyfin_account_removed(&mut self, removed: usize, account_id: &str) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut next = Vec::with_capacity(self.entries.len());
+        let mut new_cursor = 0usize;
+        for (idx, mut entry) in self.entries.drain(..).enumerate() {
+            let keep = match &mut entry {
+                HistoryEntry::Detail { target, .. } => target.remap_server(removed),
+                HistoryEntry::Series { server_id, .. } => server_id != account_id,
+                _ => true,
+            };
+            if keep {
+                if idx <= self.cursor {
+                    new_cursor = next.len();
+                }
+                next.push(entry);
+            }
+        }
+        self.entries = next;
+        self.cursor = new_cursor.min(self.entries.len().saturating_sub(1));
+    }
+
     pub(crate) fn push(&mut self, entry: HistoryEntry) {
         if self.navigating {
             return;
@@ -266,7 +293,7 @@ impl Session {
             if crate::platform::fullscreen(w) {
                 crate::platform::toggle_fullscreen(w);
             }
-            self.pause_for_browsing();
+            self.pause_for_browsing(w, cx);
         }
         if self.page == PageId::Discovery {
             self.discovery.offset = self.discovery.scroll.offset();

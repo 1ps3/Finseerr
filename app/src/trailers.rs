@@ -213,8 +213,11 @@ pub(crate) fn movie_trailer(
     if trimmed.is_empty() {
         return Err("No trailer details are available for this movie.".into());
     }
+    let Some(tmdb_id) = tmdb.filter(|&id| id > 0) else {
+        return Err("No verified TMDB identifier is available for this movie’s trailer.".into());
+    };
     let mut film = Film {
-        tmdb: tmdb.unwrap_or(0),
+        tmdb: tmdb_id,
         title: trimmed.to_owned(),
         release: Day::parse(&format!(
             "{:04}-01-01",

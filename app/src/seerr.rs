@@ -530,7 +530,7 @@ impl Seerr {
     }
 
     pub fn logout(&self) {
-        let _ = send(self.post("auth/logout"));
+        let _ = send(self.post("auth/logout").timeout(Duration::from_secs(3)));
     }
 
     #[cfg(test)]
@@ -730,8 +730,11 @@ fn credit(raw: &Value, tv: bool) -> Option<Credit> {
 }
 
 fn filmography(raw: &Value) -> Result<Vec<Credit>, String> {
+    const MAX_ROLES_PER_CREDIT: usize = 32;
     let mut indices = HashMap::new();
     let mut credits = Vec::new();
+    let mut seen_roles: Vec<(std::collections::HashSet<String>, std::collections::HashSet<String>)> =
+        Vec::new();
     for (list, role) in [("cast", "character"), ("crew", "job")] {
         for item in raw[list].as_array().ok_or(INVALID)? {
             let tv = match field(item, "mediaType") {
@@ -742,20 +745,27 @@ fn filmography(raw: &Value) -> Result<Vec<Credit>, String> {
             let Some(work) = credit(item, tv) else {
                 continue;
             };
-            let index = indices.entry((tv, work.tmdb)).or_insert_with(|| {
+            let index = *indices.entry((tv, work.tmdb)).or_insert_with(|| {
                 credits.push(work);
+                seen_roles.push((
+                    std::collections::HashSet::new(),
+                    std::collections::HashSet::new(),
+                ));
                 credits.len() - 1
             });
-            let work = &mut credits[*index];
-            let roles = if list == "cast" {
+            let work = &mut credits[index];
+            let (roles, seen) = if list == "cast" {
                 work.acting = true;
-                &mut work.role
+                (&mut work.role, &mut seen_roles[index].0)
             } else {
                 work.crew = true;
-                &mut work.crew_role
+                (&mut work.crew_role, &mut seen_roles[index].1)
             };
             let name = field(item, role);
-            if !name.is_empty() && !roles.split(" · ").any(|value| value == name) {
+            if !name.is_empty()
+                && seen.len() < MAX_ROLES_PER_CREDIT
+                && seen.insert(name.to_owned())
+            {
                 if !roles.is_empty() {
                     roles.push_str(" · ");
                 }
@@ -764,6 +774,22 @@ fn filmography(raw: &Value) -> Result<Vec<Credit>, String> {
         }
     }
     Ok(credits)
+}
+
+fn regular_status(info: &Value) -> Option<String> {
+    let regular = info["status"].as_u64();
+    for (code, label) in [
+        (5, "Available on Seerr"),
+        (4, "Partially available on Seerr"),
+        (3, "Processing"),
+        (2, "Requested"),
+        (6, "Blocked on Seerr"),
+    ] {
+        if regular == Some(code) {
+            return Some(label.into());
+        }
+    }
+    None
 }
 
 fn status(info: &Value) -> Option<String> {
@@ -795,14 +821,21 @@ fn seasons(raw: &Value) -> Vec<Season> {
     };
     let info = &raw["mediaInfo"];
     let mut unavailable = HashMap::new();
+    let mut has_season_statuses = false;
     for item in info["seasons"].as_array().into_iter().flatten() {
-        if let (Some(n), Some(reason)) = (number(item), status(item)) {
+        let Some(n) = number(item) else {
+            continue;
+        };
+        has_season_statuses = true;
+        if let Some(reason) = regular_status(item) {
             unavailable.insert(n, reason);
         }
     }
     for request in info["requests"].as_array().into_iter().flatten() {
-        // Declined and completed requests no longer reserve seasons.
-        if matches!(request["status"].as_u64(), Some(3 | 5)) {
+        // Declined (3), failed (4), completed (5), and 4K-only requests do not reserve standard seasons.
+        if request["is4k"].as_bool() == Some(true)
+            || matches!(request["status"].as_u64(), Some(3..=5))
+        {
             continue;
         }
         for n in request["seasons"]
@@ -814,14 +847,13 @@ fn seasons(raw: &Value) -> Vec<Season> {
             unavailable.entry(n).or_insert_with(|| "Requested".into());
         }
     }
-    // A series can be partially available. Use season-level data when present,
-    // but never offer a fully available or blocked series.
-    let whole = status(info).filter(|_| {
-        unavailable.is_empty()
-            || [info["status"].as_u64(), info["status4k"].as_u64()]
-                .iter()
-                .any(|s| matches!(s, Some(5 | 6)))
-    });
+    // Always respect a blocked series; otherwise only fall back to series-level
+    // non-partial status when Seerr supplied no per-season status rows at all.
+    let whole = match info["status"].as_u64() {
+        Some(6) => regular_status(info),
+        Some(2 | 3 | 5) if !has_season_statuses && unavailable.is_empty() => regular_status(info),
+        _ => None,
+    };
     let mut rows: Vec<_> = raw["seasons"]
         .as_array()
         .into_iter()
@@ -1050,6 +1082,36 @@ pub(crate) mod tests {
         assert_eq!(rows[2].unavailable, None);
         show["mediaInfo"]["status"] = json!(6);
         assert!(seasons(&show).iter().all(|s| s.unavailable.is_some()));
+
+        // Failed requests (4), 4K-only availability/requests, and newly announced
+        // seasons on a series with status 5 remain requestable for standard HD.
+        let mixed = json!({
+            "seasons": [
+                {"seasonNumber": 1, "episodeCount": 10},
+                {"seasonNumber": 2, "episodeCount": 8},
+                {"seasonNumber": 3, "episodeCount": 6}
+            ],
+            "mediaInfo": {
+                "status": 5,
+                "status4k": 5,
+                "seasons": [
+                    {"seasonNumber": 1, "status": 5},
+                    {"seasonNumber": 2, "status": 1, "status4k": 5}
+                ],
+                "requests": [
+                    {"status": 4, "seasons": [{"seasonNumber": 2}]},
+                    {"status": 2, "is4k": true, "seasons": [{"seasonNumber": 3}]}
+                ]
+            }
+        });
+        let mixed_rows = seasons(&mixed);
+        assert_eq!(mixed_rows.len(), 3);
+        assert_eq!(
+            mixed_rows[0].unavailable.as_deref(),
+            Some("Available on Seerr")
+        );
+        assert_eq!(mixed_rows[1].unavailable, None);
+        assert_eq!(mixed_rows[2].unavailable, None);
     }
 
     #[test]

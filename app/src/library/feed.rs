@@ -123,12 +123,18 @@ impl ServerCursor {
     /// Filter out IDs already received from this server and advance the cursor.
     /// A short page or a page with zero unseen IDs marks the server exhausted so
     /// a server that ignores `StartIndex` cannot trigger an infinite fetch loop.
-    pub(super) fn record_page(&mut self, items: Vec<Movie>, page_size: usize) -> Vec<Movie> {
-        let raw_len = items.len();
+    pub(super) fn record_page_with_raw(
+        &mut self,
+        items: Vec<Movie>,
+        raw_len: usize,
+        page_size: usize,
+    ) -> Vec<Movie> {
+        let items_len = items.len();
+        let effective_raw = raw_len.max(items_len);
         if let Some(last) = items.last() {
             self.last_added.clone_from(&last.added);
         }
-        let mut fresh = Vec::with_capacity(raw_len);
+        let mut fresh = Vec::with_capacity(items_len);
         for movie in items {
             if self
                 .seen_ids
@@ -137,11 +143,11 @@ impl ServerCursor {
                 fresh.push(movie);
             }
         }
-        if fresh.is_empty() {
+        if effective_raw == 0 || (fresh.is_empty() && items_len > 0) {
             self.exhausted = true;
         } else {
-            self.next_offset = self.next_offset.saturating_add(raw_len);
-            if raw_len < page_size {
+            self.next_offset = self.next_offset.saturating_add(effective_raw);
+            if effective_raw < page_size {
                 self.exhausted = true;
             }
         }
@@ -153,9 +159,15 @@ impl ServerCursor {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct BatchOutcome {
     pub(super) server: usize,
     pub(super) result: Result<Vec<Movie>, String>,
+}
+
+pub(super) struct PageOutcome {
+    pub(super) server: usize,
+    pub(super) result: Result<(Vec<Movie>, usize), String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -240,9 +252,30 @@ impl FeedState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn apply_batch<T>(
         &mut self,
         outcomes: Vec<BatchOutcome>,
+        titles: &mut Vec<T>,
+        make_title: impl FnMut(Vec<MovieCopy>) -> T,
+        copies_of: impl FnMut(&mut T) -> &mut Vec<MovieCopy>,
+    ) -> BatchSummary {
+        let pages = outcomes
+            .into_iter()
+            .map(|o| PageOutcome {
+                server: o.server,
+                result: o.result.map(|list| {
+                    let len = list.len();
+                    (list, len)
+                }),
+            })
+            .collect();
+        self.apply_batch_pages(pages, titles, make_title, copies_of)
+    }
+
+    pub(super) fn apply_batch_pages<T>(
+        &mut self,
+        outcomes: Vec<PageOutcome>,
         titles: &mut Vec<T>,
         mut make_title: impl FnMut(Vec<MovieCopy>) -> T,
         mut copies_of: impl FnMut(&mut T) -> &mut Vec<MovieCopy>,
@@ -255,8 +288,8 @@ impl FeedState {
                 continue;
             };
             match outcome.result {
-                Ok(list) => {
-                    let fresh = cursor.record_page(list, PAGE_SIZE);
+                Ok((list, raw_len)) => {
+                    let fresh = cursor.record_page_with_raw(list, raw_len, PAGE_SIZE);
                     fresh_rows.extend(fresh.into_iter().map(|movie| (outcome.server, movie)));
                 }
                 Err(error) => {

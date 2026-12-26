@@ -102,10 +102,13 @@ fn os_vault_is_blocked_during_tests_and_keys_are_validated() {
     let mem = MemoryVault::new();
     assert!(mem.save_token(&key, "Alex", "").is_err());
     assert!(mem.save_token(&key, "Alex", "not a valid token!").is_err());
-    mem.save_token(&key, "Alex", "valid-token-123").unwrap();
+    // Bare unbound tokens must be rejected; Jellyfin tokens must be server-address-bound.
+    assert!(mem.save_token(&key, "Alex", "valid-token-123").is_err());
+    let bound = vault::encode_jellyfin_secret("https://jellyfin.example", "valid-token-123").unwrap();
+    mem.save_token(&key, "Alex", &bound).unwrap();
     assert_eq!(
         mem.load_token(&key).unwrap().as_deref(),
-        Some("valid-token-123")
+        Some(bound.as_str())
     );
     mem.delete_token(&key).unwrap();
     assert_eq!(mem.load_token(&key).unwrap(), None);
@@ -160,8 +163,9 @@ fn metadata_stores_addresses_and_account_ids_never_passwords_or_tokens() {
     worker.join().unwrap();
 
     let key = VaultKey::new(server.server_id(), server.user_id()).unwrap();
+    let secret = vault::encode_jellyfin_secret(&server.address(), server.token()).unwrap();
     vault
-        .save_token(&key, server.username(), server.token())
+        .save_token(&key, server.username(), &secret)
         .unwrap();
     let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
     store.commit_saved_connection(&server).unwrap();
@@ -215,7 +219,8 @@ fn restore_verifies_server_identity_first_and_distinguishes_revoked_from_unavail
     ]);
     let server = Server::login(&address, "Alex", "pw").unwrap();
     let key = VaultKey::new(server.server_id(), server.user_id()).unwrap();
-    vault.save_token(&key, "Alex", server.token()).unwrap();
+    let encoded = vault::encode_jellyfin_secret(&server.address(), server.token()).unwrap();
+    vault.save_token(&key, "Alex", &encoded).unwrap();
 
     let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
     store.commit_saved_connection(&server).unwrap();
@@ -226,7 +231,7 @@ fn restore_verifies_server_identity_first_and_distinguishes_revoked_from_unavail
     assert!(mismatch.connected.is_empty());
     assert!(mismatch.revoked.is_empty());
     assert_eq!(mismatch.unavailable.len(), 1);
-    assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-valid"));
+    assert_eq!(vault.get_raw(&key).as_deref(), Some(encoded.as_str()));
 
     // Valid restore: connects with matching DeviceId and refreshes server name.
     let ok = restore_accounts(saved.clone(), vault.clone());
@@ -280,18 +285,25 @@ fn cancelled_relogin_restores_prior_token_and_failed_delete_keeps_it() {
     let server = Server::login(&address, "Alex", "pw").unwrap();
     worker.join().unwrap();
     let key = VaultKey::new("main", "me").unwrap();
-    vault.save_token(&key, "Alex", "tok-prior").unwrap();
+    let prior = vault::encode_jellyfin_secret(&address, "tok-prior").unwrap();
+    vault.save_token(&key, "Alex", &prior).unwrap();
     for save in [true, false] {
         let change = TokenChange::apply(&vault, &server, save, true)
             .unwrap()
             .unwrap();
-        assert_eq!(vault.get_raw(&key).as_deref(), save.then_some("tok-new"));
+        let stored = vault
+            .get_raw(&key)
+            .map(|raw| vault::decode_jellyfin_secret(&raw).unwrap());
+        assert_eq!(
+            stored,
+            save.then(|| (address.clone(), "tok-new".to_owned()))
+        );
         change.rollback(&vault).unwrap();
-        assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-prior"));
+        assert_eq!(vault.get_raw(&key).as_deref(), Some(prior.as_str()));
     }
     vault.set_fail_deletes(true);
     assert!(TokenChange::apply(&vault, &server, false, true).is_err());
-    assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-prior"));
+    assert_eq!(vault.get_raw(&key).as_deref(), Some(prior.as_str()));
 }
 
 #[test]
@@ -315,7 +327,9 @@ fn logout_filter_targets_only_unsaved_sessions() {
     worker.join().unwrap();
 
     let key = VaultKey::new(saved_server.server_id(), saved_server.user_id()).unwrap();
-    vault.save_token(&key, "Sam", saved_server.token()).unwrap();
+    let secret =
+        vault::encode_jellyfin_secret(&saved_server.address(), saved_server.token()).unwrap();
+    vault.save_token(&key, "Sam", &secret).unwrap();
     let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
     store.commit_saved_connection(&saved_server).unwrap();
     store.commit_unsaved_connection(&unsaved_server).unwrap();
@@ -412,7 +426,8 @@ fn connect_stay_signed_in_restores_on_startup_and_forgets_cleanly(cx: &mut TestA
             assert!(v.auth.unsaved_servers(v.library.servers()).is_empty());
         });
         let key = VaultKey::new("main", "me").unwrap();
-        assert_eq!(vault.get_raw(&key).as_deref(), Some("tok-persist-9"));
+        let stored = vault::decode_jellyfin_secret(&vault.get_raw(&key).unwrap()).unwrap();
+        assert_eq!(stored, (address.clone(), "tok-persist-9".to_owned()));
         vcx.update(|w, _| w.remove_window());
     }
     cx.run_until_parked();
@@ -617,61 +632,1004 @@ fn vault_write_failure_keeps_connection_in_memory_and_warns(cx: &mut TestAppCont
 }
 
 #[test]
-fn local_file_vault_round_trip_permissions_and_symlink_safety() {
+fn jellyfin_vault_origin_binding_rejects_tampered_address_without_network() {
     let dir = TempProfile::new();
-    let vault = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
-    assert!(vault.supported());
+    let vault = Arc::new(MemoryVault::new());
+    let key = VaultKey::new("main", "me").unwrap();
+    let encoded = vault::encode_jellyfin_secret("https://real.example.com", "tok-bound").unwrap();
+    vault.save_token(&key, "Alex", &encoded).unwrap();
+    let tampered = store::SavedAccount {
+        server_id: "main".into(),
+        user_id: "me".into(),
+        device_id: "dev-1".into(),
+        address: "http://127.0.0.1:1".into(),
+        server_name: "Home".into(),
+        username: "Alex".into(),
+        nickname: String::new(),
+    };
+    let batch = restore_accounts(vec![tampered], vault.clone());
+    assert!(batch.connected.is_empty());
+    assert!(batch.revoked.is_empty());
+    assert_eq!(batch.unavailable.len(), 1);
+    assert!(batch.unavailable[0].1.contains("does not match"));
+    assert_eq!(vault.len(), 1);
+    drop(dir);
+}
 
-    let jf = VaultKey::new("server-a", "user-1").unwrap();
-    let seerr_payload = r#"[{"address":"https://seerr.example.com","user_id":1,"username":"alex","sid":"sid-123"}]"#;
+#[test]
+fn legacy_bare_jellyfin_token_is_rejected_and_revoked_on_restore() {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let key = VaultKey::new("main", "me").unwrap();
+    vault.insert_raw(key.clone(), "bare-unbound-token".into());
+    let account = store::SavedAccount {
+        server_id: "main".into(),
+        user_id: "me".into(),
+        device_id: "dev-1".into(),
+        address: "https://real.example.com".into(),
+        server_name: "Home".into(),
+        username: "Alex".into(),
+        nickname: String::new(),
+    };
+    let mut batch = restore_accounts(vec![account.clone()], vault.clone());
+    assert!(batch.connected.is_empty());
+    assert_eq!(batch.revoked, vec!["main:me".to_string()]);
+    store::clear_rejected(&mut batch, &[account], vault.as_ref());
+    assert_eq!(vault.len(), 0);
+    drop(dir);
+}
 
-    assert_eq!(vault.load_token(&jf).unwrap(), None);
-    assert!(vault.save_token(&jf, "Alex", "not valid!").is_err());
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn forget_all_clears_unindexed_os_vault_jellyfin_keys(cx: &mut TestAppContext) {
+    let vault = Arc::new(MemoryVault::new());
+    let unindexed = VaultKey::new("srv-orphan", "u-orphan").unwrap();
+    let secret = vault::encode_jellyfin_secret("https://jf.example", "tok-orphan").unwrap();
+    vault.save_token(&unindexed, "Orphan", &secret).unwrap();
 
-    vault.save_token(&jf, "Alex", "tok-alpha-123").unwrap();
-    vault
-        .save_token(&VaultKey::Seerr, "Seerr", seerr_payload)
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = AuthStore::open_at(None, vault.clone());
+            assert!(v.auth.store.saved_accounts().is_empty());
+            v.forget_all_saved_accounts(false, w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(vault.len(), 0);
+}
+
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_final_quit_flush_cleans_unsaved_sessions_and_preserves_saved_bookkeeping(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (addr_unsaved, w_unsaved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-temp","Name":"Temp"}, "ServerId":"srv-temp", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"srv-temp","ServerName":"TempSrv"})),
+    ]);
+    let (addr_saved, w_saved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-saved","Name":"Saved"}, "ServerId":"srv-saved", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"srv-saved","ServerName":"SavedSrv"})),
+    ]);
+    let unsaved_srv = Server::login(&addr_unsaved, "Temp", "pw").unwrap();
+    let saved_srv = Server::login(&addr_saved, "Saved", "pw").unwrap();
+    let saved_id = saved_srv.id.clone();
+    let unsaved_id = unsaved_srv.id.clone();
+
+    let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
+    store.commit_saved_connection(&saved_srv).unwrap();
+
+    let mut unsaved_seerr = crate::catalog::Connection::sample();
+    unsaved_seerr.label = "Unsaved Seerr".into();
+    unsaved_seerr.client.saved = false;
+    let mut saved_seerr = crate::catalog::Connection::sample();
+    saved_seerr.label = "Saved Seerr".into();
+    saved_seerr.client.saved = true;
+    let saved_seerr_id = saved_seerr.id;
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.library.push_account_for_test(unsaved_srv);
+            v.library.push_account_for_test(saved_srv);
+            v.catalog.connections.push(unsaved_seerr);
+            v.catalog.connections.push(saved_seerr);
+            v.catalog.active = 1;
+            v.catalog.test_mark_sent(0, false, 100);
+            v.catalog.test_mark_sent(1, false, 200);
+            let alerts_before = v.alerts.generation();
+            v.logged_out_unsaved_on_quit = true;
+            v.page = PageId::Player;
+
+            v.handle_quit_persistence_failure(Some(w), cx);
+
+            // Saved Jellyfin + Seerr survive; unsaved ones are removed cleanly without duplicate logouts.
+            assert_eq!(v.library.servers().len(), 1);
+            assert_eq!(v.library.servers()[0].id, saved_id);
+            assert!(!v.library.servers().iter().any(|s| s.id == unsaved_id));
+            assert_eq!(v.catalog.connections.len(), 1);
+            assert_eq!(v.catalog.connections[0].id, saved_seerr_id);
+            assert_eq!(v.catalog.active, 0);
+
+            // Seerr request history was remapped from index 1 -> index 0 and unsaved index 0 was dropped.
+            let unsaved_req = crate::catalog::Request {
+                title: "Unsaved".into(),
+                id: 100,
+                tv: false,
+            };
+            let saved_req = crate::catalog::Request {
+                title: "Saved".into(),
+                id: 200,
+                tv: false,
+            };
+            assert!(v.catalog.requested(&unsaved_req).is_none());
+            assert_eq!(
+                v.catalog.requested(&saved_req).as_deref(),
+                Some("Requested from Saved Seerr")
+            );
+
+            // Alerts polling refreshed, player navigated away, and error banner surfaced.
+            assert!(v.alerts.generation() > alerts_before);
+            assert!(v.page == PageId::Library);
+            assert!(v.error.is_some());
+        });
+    });
+    // Neither Jellyfin mock received a duplicate logout request during failure recovery.
+    assert_eq!(w_unsaved.join().unwrap().len(), 2);
+    assert_eq!(w_saved.join().unwrap().len(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_final_quit_with_source_picker_open_over_unsaved_detail_draws_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (addr_unsaved, w_unsaved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-temp","Name":"Temp"}, "ServerId":"srv-temp", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"srv-temp","ServerName":"TempSrv"})),
+    ]);
+    let (addr_saved, w_saved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-saved","Name":"Saved"}, "ServerId":"srv-saved", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"srv-saved","ServerName":"SavedSrv"})),
+    ]);
+    let unsaved_srv = Server::login(&addr_unsaved, "Temp", "pw").unwrap();
+    let saved_srv = Server::login(&addr_saved, "Saved", "pw").unwrap();
+    let saved_id = saved_srv.id.clone();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault);
+    store.commit_saved_connection(&saved_srv).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    let movie = Movie::parse(
+        &json!({
+            "Id": "mov-temp",
+            "Type": "Movie",
+            "Name": "Temp Movie",
+            "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+        }),
+        &unsaved_srv.id,
+    )
+    .unwrap();
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.library.push_account_for_test(unsaved_srv);
+            v.library.push_account_for_test(saved_srv);
+            v.go(PageId::Details, cx);
+            v.play_detail(0, movie, None, w, cx);
+            assert!(v.page == PageId::Sources);
+            v.logged_out_unsaved_on_quit = true;
+
+            v.handle_quit_persistence_failure(Some(w), cx);
+
+            assert!(v.page == PageId::Library);
+            assert_eq!(v.library.servers().len(), 1);
+            assert_eq!(v.library.servers()[0].id, saved_id);
+            assert!(v.error.is_some());
+        });
+    });
+    // Drawing the recovered window must succeed without panicking on an empty detail scene stack.
+    vcx.run_until_parked();
+    vcx.update(|w, app| w.draw(app).clear(app));
+    assert_eq!(w_unsaved.join().unwrap().len(), 2);
+    assert_eq!(w_saved.join().unwrap().len(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn failed_final_quit_reloads_and_draws_surviving_detail_page_cleanly(cx: &mut TestAppContext) {
+    let dir = TempProfile::new();
+    let vault = Arc::new(MemoryVault::new());
+    let (addr_unsaved, w_unsaved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-temp","Name":"Temp"}, "ServerId":"srv-temp", "AccessToken":"tok-temp"}),
+        ),
+        (200, json!({"Id":"srv-temp","ServerName":"TempSrv"})),
+    ]);
+    let detail_json = json!({
+        "Id": "mov-saved",
+        "Type": "Movie",
+        "Name": "Saved Film",
+        "ProductionYear": 2024,
+        "Overview": "Survives failed quit."
+    });
+    let (addr_saved, w_saved) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-saved","Name":"Saved"}, "ServerId":"srv-saved", "AccessToken":"tok-saved"}),
+        ),
+        (200, json!({"Id":"srv-saved","ServerName":"SavedSrv"})),
+        (200, detail_json.clone()),
+        (200, json!({"Items": []})),
+        (200, detail_json),
+        (200, json!({"Items": []})),
+    ]);
+    let unsaved_srv = Server::login(&addr_unsaved, "Temp", "pw").unwrap();
+    let saved_srv = Server::login(&addr_saved, "Saved", "pw").unwrap();
+    let saved_id = saved_srv.id.clone();
+    let saved_movie = Arc::new(
+        Movie::parse(
+            &json!({"Id":"mov-saved","Type":"Movie","Name":"Saved Film"}),
+            &saved_id,
+        )
+        .unwrap(),
+    );
+    let mut store = AuthStore::open_at(Some(dir.path()), vault);
+    store.commit_saved_connection(&saved_srv).unwrap();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.library.push_account_for_test(unsaved_srv);
+            v.library.push_account_for_test(saved_srv);
+            v.open_pick(0, false, Some((1, saved_movie)), w, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.page == PageId::Details);
+            assert!(v.details.has_loaded_view());
+            v.logged_out_unsaved_on_quit = true;
+
+            v.handle_quit_persistence_failure(Some(w), cx);
+
+            assert!(v.page == PageId::Details);
+            assert!(v.details.is_open());
+            assert_eq!(v.library.servers().len(), 1);
+            assert_eq!(v.library.servers()[0].id, saved_id);
+            assert!(v.error.is_some());
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.page == PageId::Details);
+            assert!(v.details.has_loaded_view());
+            assert!(v.error.is_some());
+        });
+    });
+    vcx.update(|w, app| w.draw(app).clear(app));
+    assert_eq!(w_unsaved.join().unwrap().len(), 2);
+    assert!(w_saved.join().unwrap().len() >= 4);
+}
+
+#[test]
+fn cancelled_saved_login_preserves_unindexed_vault_credential() {
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-unidx","Name":"Alex"}, "ServerId":"srv-unidx", "AccessToken":"tok-replacement"}),
+        ),
+        (200, json!({"Id":"srv-unidx","ServerName":"Home"})),
+    ]);
+    let srv = Server::login(&addr, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+
+    let vault = MemoryVault::new();
+    let key = VaultKey::new("srv-unidx", "u-unidx").unwrap();
+    let original = vault::encode_jellyfin_secret(&addr, "tok-original-unindexed").unwrap();
+    vault.save_token(&key, "Alex", &original).unwrap();
+
+    // `had_saved = false` (missing metadata), yet vault holds `original`:
+    // save + rollback MUST restore `original` instead of deleting it.
+    let change = super::TokenChange::apply(&vault, &srv, true, false)
+        .unwrap()
         .unwrap();
-    assert_eq!(
-        vault.load_token(&jf).unwrap().as_deref(),
-        Some("tok-alpha-123")
+    assert_ne!(
+        vault.load_token(&key).unwrap().as_deref(),
+        Some(original.as_str())
     );
+    change.rollback(&vault).unwrap();
     assert_eq!(
-        vault.load_token(&VaultKey::Seerr).unwrap().as_deref(),
-        Some(seerr_payload)
+        vault.load_token(&key).unwrap().as_deref(),
+        Some(original.as_str())
     );
+}
 
-    let token_file = dir.path().join("sessions-v1.json");
-    assert!(token_file.is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn startup_forget_does_not_silently_cancel_restore_while_mutation_active(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.auth.restoring = true;
+            let _lease = v.auth.begin_mutation().expect("acquire mutation lease");
+            v.forget_all_saved_accounts(false, w, cx);
+            assert!(v.auth.restoring);
+            assert!(
+                v.error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Finishing credential cleanup"))
+            );
+        });
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn orderly_quit_waits_for_active_credential_mutation_and_rollback(cx: &mut TestAppContext) {
+    let (view, vcx) = crate::tests::setup(cx);
+    let lease = vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let lease = v.auth.begin_mutation().expect("acquire mutation lease");
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+            lease
+        })
+    });
+    // Releasing the credential mutation lease allows orderly quit to proceed cleanly.
+    drop(lease);
+    vcx.run_until_parked();
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(!v.waiting_for_auth_quit);
+            assert!(v.ready_to_quit);
+        });
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn orderly_quit_waits_for_delayed_logout_of_newly_authenticated_sessions(
+    cx: &mut TestAppContext,
+) {
+    // Mock Jellyfin server that blocks `/Sessions/Logout` on a barrier so we can prove
+    // `prepare_quit` does NOT mark `ready_to_quit` until logout actually completes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let (auth_hit_tx, auth_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_auth_tx, allow_auth_rx) = std::sync::mpsc::channel::<()>();
+    let (logout_hit_tx, logout_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_logout_tx, allow_logout_rx) = std::sync::mpsc::channel::<()>();
+    let logout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let logout_done_bg = logout_done.clone();
+    let worker = std::thread::spawn(move || {
+        let handle = |body: String, wait_rx: Option<std::sync::mpsc::Receiver<()>>, hit_tx: Option<std::sync::mpsc::Sender<()>>, mark_done: bool| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            if let Some(tx) = hit_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = wait_rx {
+                let _ = rx.recv();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            if mark_done {
+                logout_done_bg.store(true, std::sync::atomic::Ordering::Release);
+            }
+        };
+        handle(
+            json!({"User":{"Id":"u-q","Name":"QuitTest"},"ServerId":"srv-q","AccessToken":"tok-q"}).to_string(),
+            Some(allow_auth_rx),
+            Some(auth_hit_tx),
+            false,
+        );
+        handle(json!({"Id":"srv-q","ServerName":"QuitSrv"}).to_string(), None, None, false);
+        handle(String::new(), Some(allow_logout_rx), Some(logout_hit_tx), true);
+    });
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let addr_login = addr.clone();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.run_jellyfin_connect(false, false, w, cx, move || {
+                Server::login(&addr_login, "QuitTest", "pw").map(Some)
+            });
+        });
+    });
+    // Wait until login request reached the mock server, then start orderly quit while auth is in flight.
+    pump_until(vcx, &mut |_| auth_hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    // Let login succeed; the stale handler must hold the mutation lease through `/Sessions/Logout`.
+    allow_auth_tx.send(()).unwrap();
+    pump_until(vcx, &mut |_| logout_hit_rx.try_recv().is_ok());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    vcx.run_until_parked();
+    // While logout is still blocked, orderly quit MUST still be waiting!
+    assert!(!logout_done.load(std::sync::atomic::Ordering::Acquire));
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    // Allow logout to finish; now quit completes cleanly AFTER logout finished.
+    allow_logout_tx.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(logout_done.load(std::sync::atomic::Ordering::Acquire));
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
+    });
+    vcx.background_executor.forbid_blocking_threads();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cancelling_restore_during_mutation_phase_notifies_and_reenables_controls(
+    cx: &mut TestAppContext,
+) {
+    struct BlockingDeleteVault {
+        entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl Vault for BlockingDeleteVault {
+        fn save_token(&self, _: &VaultKey, _: &str, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn load_token(&self, _: &VaultKey) -> std::io::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_token(&self, _: &VaultKey) -> std::io::Result<()> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(())
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &'static str {
+            "Keychain"
+        }
     }
 
-    // Update existing token and confirm persistence on a fresh instance.
-    vault.save_token(&jf, "Alex", "tok-beta-456").unwrap();
-    let reopened = vault::local_file_vault::LocalFileVault::new(Some(dir.path()));
-    assert_eq!(
-        reopened.load_token(&jf).unwrap().as_deref(),
-        Some("tok-beta-456")
-    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let dir = TempProfile::new();
+    let vault = Arc::new(BlockingDeleteVault {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let (addr, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({"User":{"Id":"u-can","Name":"Alex"},"ServerId":"srv-can","AccessToken":"tok-can"}),
+        ),
+        (200, json!({"Id":"srv-can","ServerName":"Home"})),
+    ]);
+    let srv = Server::login(&addr, "Alex", "pw").unwrap();
+    worker.join().unwrap();
+    let mut store = AuthStore::open_at(Some(dir.path()), vault);
+    store.commit_saved_connection(&srv).unwrap();
 
-    // Deleting all tokens removes the file completely.
-    reopened.delete_token(&jf).unwrap();
-    assert!(token_file.exists());
-    reopened.delete_token(&VaultKey::Seerr).unwrap();
-    assert!(!token_file.exists());
-    assert_eq!(reopened.load_token(&jf).unwrap(), None);
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notified_obs = notified.clone();
+    vcx.update(|w, app| {
+        app.observe(&view, move |_, _| {
+            notified_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+        view.update(app, |v, cx| {
+            v.auth.store = store;
+            v.restore_saved_accounts(None, false, w, cx);
+        });
+    });
+    // Wait until Phase 2 holds the mutation lease inside `clear_rejected`.
+    pump_until(vcx, &mut |_| entered_rx.try_recv().is_ok());
+    // User clicks "Sign in manually" while Phase 2 mutation is active.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.auth.has_mutation());
+            v.cancel_restore(w, cx);
+            assert!(!v.auth.restoring);
+            assert!(v.auth.has_mutation());
+        });
+    });
+    let notifications_before_release = notified.load(std::sync::atomic::Ordering::SeqCst);
+    release_tx.send(()).unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.auth.has_mutation())
+    });
+    vcx.background_executor.forbid_blocking_threads();
+    // Stale completion MUST have dropped the lease and notified the view so controls re-enable!
+    assert!(notified.load(std::sync::atomic::Ordering::SeqCst) > notifications_before_release);
+}
 
-    // Symlinked token file must be rejected on both load and save.
-    #[cfg(unix)]
-    {
-        let target = dir.path().join("outside.json");
-        fs::write(&target, "{}").unwrap();
-        std::os::unix::fs::symlink(&target, &token_file).unwrap();
-        assert!(reopened.load_token(&jf).is_err());
-        assert!(reopened.save_token(&jf, "Alex", "tok-gamma-789").is_err());
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn detached_logout_completion_notifies_surviving_view_and_reenables_controls(
+    cx: &mut TestAppContext,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let (auth_hit_tx, auth_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_auth_tx, allow_auth_rx) = std::sync::mpsc::channel::<()>();
+    let (logout_hit_tx, logout_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_logout_tx, allow_logout_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let handle = |body: String,
+                      hit_tx: Option<std::sync::mpsc::Sender<()>>,
+                      wait_rx: Option<std::sync::mpsc::Receiver<()>>| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            if let Some(tx) = hit_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = wait_rx {
+                let _ = rx.recv();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        };
+        handle(
+            json!({"User":{"Id":"u-not","Name":"Notify"},"ServerId":"srv-not","AccessToken":"tok-not"}).to_string(),
+            Some(auth_hit_tx),
+            Some(allow_auth_rx),
+        );
+        handle(json!({"Id":"srv-not","ServerName":"NotifySrv"}).to_string(), None, None);
+        handle(String::new(), Some(logout_hit_tx), Some(allow_logout_rx));
+    });
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notified_obs = notified.clone();
+    let addr_login = addr.clone();
+    vcx.update(|w, app| {
+        app.observe(&view, move |_, _| {
+            notified_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+        view.update(app, |v, cx| {
+            v.connection_panel_changed(Some("jellyfin"), w, cx);
+            v.run_jellyfin_connect(false, true, w, cx, move || {
+                Server::login(&addr_login, "Notify", "pw").map(Some)
+            });
+        });
+    });
+    pump_until(vcx, &mut |_| auth_hit_rx.try_recv().is_ok());
+    // Dismiss the settings panel while login is in flight so completion becomes stale
+    // and routes `/Sessions/Logout` through `detach_mutation_work`.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.connection_panel_changed(None, w, cx);
+        });
+    });
+    allow_auth_tx.send(()).unwrap();
+    pump_until(vcx, &mut |_| logout_hit_rx.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, _| {
+            assert!(v.auth.has_mutation());
+        });
+    });
+    let before_release = notified.load(std::sync::atomic::Ordering::SeqCst);
+    allow_logout_tx.send(()).unwrap();
+    worker.join().unwrap();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| !v.auth.has_mutation())
+            && notified.load(std::sync::atomic::Ordering::SeqCst) > before_release
+    });
+    vcx.background_executor.forbid_blocking_threads();
+    assert!(notified.load(std::sync::atomic::Ordering::SeqCst) > before_release);
+
+    // Also verify stale `Err(...)` and stale `Ok(None)` (pending Quick Connect) after an
+    // epoch change release the mutation lease AND notify the surviving view.
+    for outcome in [Err("Auth failed".to_string()), Ok(None)] {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_tx, allow_rx) = std::sync::mpsc::channel::<()>();
+        vcx.background_executor.allow_blocking_threads();
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.run_jellyfin_connect(false, true, w, cx, move || {
+                    let _ = started_tx.send(());
+                    let _ = allow_rx.recv();
+                    outcome
+                });
+            });
+        });
+        pump_until(vcx, &mut |_| started_rx.try_recv().is_ok());
+        // Change epoch via navigation while auth is in flight.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Library, cx);
+                assert!(v.auth.has_mutation());
+            });
+        });
+        let before = notified.load(std::sync::atomic::Ordering::SeqCst);
+        allow_tx.send(()).unwrap();
+        pump_until(vcx, &mut |vcx| {
+            view.read_with(vcx, |v, _| !v.auth.has_mutation())
+                && notified.load(std::sync::atomic::Ordering::SeqCst) > before
+        });
+        vcx.background_executor.forbid_blocking_threads();
+        assert!(notified.load(std::sync::atomic::Ordering::SeqCst) > before);
     }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn orderly_quit_waits_for_superseded_jellyfin_relogin_and_unsaved_disconnect_logouts(
+    cx: &mut TestAppContext,
+) {
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    let make_blocking_logout_server = |srv_id: &'static str, user_id: &'static str| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (logout_hit_tx, logout_hit_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_logout_tx, allow_logout_rx) = std::sync::mpsc::channel::<()>();
+        let logout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let logout_done_bg = logout_done.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut login_seq = 0u32;
+            let mut first_logout = Some((logout_hit_tx, allow_logout_rx));
+            let mut logout_threads = Vec::new();
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                let (mut s, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.contains("AuthenticateByName") {
+                    login_seq += 1;
+                    let body = json!({
+                        "User": {"Id": user_id, "Name": "Alex"},
+                        "ServerId": srv_id,
+                        "AccessToken": format!("tok-{srv_id}-{login_seq}")
+                    })
+                    .to_string();
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                } else if first.contains("/System/Info") {
+                    let body = json!({"Id": srv_id, "ServerName": srv_id}).to_string();
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                } else if first.contains("Sessions/Logout") {
+                    if let Some((hit_tx, allow_rx)) = first_logout.take() {
+                        let done_flag = logout_done_bg.clone();
+                        logout_threads.push(std::thread::spawn(move || {
+                            let _ = hit_tx.send(());
+                            let _ = allow_rx.recv();
+                            let _ = std::io::Write::write_all(
+                                &mut s,
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            done_flag.store(true, std::sync::atomic::Ordering::Release);
+                        }));
+                    } else {
+                        let _ = std::io::Write::write_all(
+                            &mut s,
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                } else {
+                    let body = r#"{"Items":[]}"#;
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+            for t in logout_threads {
+                let _ = t.join();
+            }
+        });
+        (addr, logout_hit_rx, allow_logout_tx, logout_done, stop, worker)
+    };
+
+    // Part 1: Normal Jellyfin replacement re-login (`connected_batch`) tracks old session logout.
+    let (addr1, logout_hit_rx1, allow_logout_tx1, logout_done1, stop1, worker1) =
+        make_blocking_logout_server("srv-rep", "u-rep");
+    let old_srv = Server::login(&addr1, "Alex", "pw").unwrap();
+    let new_srv = Server::login(&addr1, "Alex", "pw").unwrap();
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.library.push_account_for_test(old_srv);
+            v.connected_batch(vec![new_srv], w, cx);
+        });
+    });
+    pump_until(vcx, &mut |_| logout_hit_rx1.try_recv().is_ok());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    vcx.run_until_parked();
+    assert!(!logout_done1.load(std::sync::atomic::Ordering::Acquire));
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert!(v.waiting_for_auth_quit);
+        assert!(!v.ready_to_quit);
+    });
+    allow_logout_tx1.send(()).unwrap();
+    pump_until(vcx, &mut |vcx| {
+        logout_done1.load(std::sync::atomic::Ordering::Acquire)
+            && view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
+    });
+    stop1.store(true, std::sync::atomic::Ordering::Release);
+    worker1.join().unwrap();
+    vcx.background_executor.forbid_blocking_threads();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn orderly_quit_waits_for_unsaved_jellyfin_disconnect_logout(cx: &mut TestAppContext) {
+    let pump_until = |vcx: &mut VisualTestContext,
+                      cond: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = format!("http://{}", listener.local_addr().unwrap());
+    let (logout_hit_tx2, logout_hit_rx2) = std::sync::mpsc::channel::<()>();
+    let (allow_logout_tx2, allow_logout_rx2) = std::sync::mpsc::channel::<()>();
+    let logout_done2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let logout_done_bg = logout_done2.clone();
+    let stop2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop2.clone();
+    listener.set_nonblocking(true).unwrap();
+    let worker2 = std::thread::spawn(move || {
+        let mut first_logout = Some((logout_hit_tx2, allow_logout_rx2));
+        let mut logout_threads = Vec::new();
+        while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+            let (mut s, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = s.set_nonblocking(false);
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.contains("AuthenticateByName") {
+                let body = json!({
+                    "User": {"Id": "u-disc", "Name": "Alex"},
+                    "ServerId": "srv-disc",
+                    "AccessToken": "tok-disc"
+                })
+                .to_string();
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("/System/Info") {
+                let body = json!({"Id": "srv-disc", "ServerName": "srv-disc"}).to_string();
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if first.contains("Sessions/Logout") {
+                if let Some((hit_tx, allow_rx)) = first_logout.take() {
+                    let done_flag = logout_done_bg.clone();
+                    logout_threads.push(std::thread::spawn(move || {
+                        let _ = hit_tx.send(());
+                        let _ = allow_rx.recv();
+                        let _ = std::io::Write::write_all(
+                            &mut s,
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        done_flag.store(true, std::sync::atomic::Ordering::Release);
+                    }));
+                }
+            } else {
+                let body = r#"{"Items":[]}"#;
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        for t in logout_threads {
+            let _ = t.join();
+        }
+    });
+    let disc_srv = Server::login(&addr2, "Alex", "pw").unwrap();
+    let disc_id = disc_srv.id.clone();
+    let (view2, vcx2) = crate::tests::setup(cx);
+    vcx2.background_executor.allow_blocking_threads();
+    vcx2.update(|w, app| {
+        view2.update(app, |v, cx| {
+            v.library.push_account_for_test(disc_srv);
+            v.disconnect_jellyfin_account(&disc_id, w, cx);
+        });
+    });
+    pump_until(vcx2, &mut |_| logout_hit_rx2.try_recv().is_ok());
+    vcx2.update(|_, app| {
+        view2.update(app, |v, cx| {
+            assert!(!v.prepare_quit(cx));
+            assert!(v.waiting_for_auth_quit);
+            assert!(!v.ready_to_quit);
+        });
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    vcx2.run_until_parked();
+    assert!(!logout_done2.load(std::sync::atomic::Ordering::Acquire));
+    vcx2.update(|_, app| {
+        let v = view2.read(app);
+        assert!(v.waiting_for_auth_quit);
+        assert!(!v.ready_to_quit);
+    });
+    allow_logout_tx2.send(()).unwrap();
+    pump_until(vcx2, &mut |vcx| {
+        logout_done2.load(std::sync::atomic::Ordering::Acquire)
+            && view2.read_with(vcx, |v, _| !v.waiting_for_auth_quit && v.ready_to_quit)
+    });
+    stop2.store(true, std::sync::atomic::Ordering::Release);
+    worker2.join().unwrap();
+    vcx2.background_executor.forbid_blocking_threads();
 }

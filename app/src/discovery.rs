@@ -59,6 +59,7 @@ pub struct Discovery {
     requested: HashSet<Art>,
     pending: VecDeque<Art>,
     workers: usize,
+    art_generation: u64,
 }
 impl Discovery {
     pub fn new(
@@ -92,7 +93,7 @@ impl Discovery {
         });
         cx.subscribe_in(&nav, window, |v, _, e: &SegmentedChanged, w, cx| {
             if v.page == PageId::Player && e.id.as_ref() != "player" {
-                v.pause_for_browsing();
+                v.pause_for_browsing(w, cx);
             }
             match (v.page, e.id.as_ref()) {
                 (
@@ -184,10 +185,18 @@ impl Discovery {
         .detach();
         cx.subscribe_in(&seerr, window, |v, _, e: &SelectChanged, w, cx| {
             if v.page == PageId::Discovery
-                && let Ok(idx) = e.0.value.parse::<usize>()
-                && idx < v.catalog.connections.len()
+                && let Some(idx) = v
+                    .catalog
+                    .connections
+                    .iter()
+                    .position(|c| catalog::Catalog::connection_value(c) == e.0.value.as_ref())
+                && idx != v.catalog.active
             {
                 v.catalog.active = idx;
+                v.details.forget_catalog_history(cx);
+                v.requests.invalidate(cx);
+                v.refresh_alerts(cx);
+                v.sync_seerr_accounts(w, cx);
                 v.fetch_discovery(1, false, w, cx);
             }
         })
@@ -254,6 +263,7 @@ impl Discovery {
             requested: HashSet::new(),
             pending: VecDeque::new(),
             workers: 0,
+            art_generation: 0,
         }
     }
     pub(super) fn dismiss_filters(&mut self) {
@@ -310,6 +320,7 @@ impl Discovery {
         self.pending.clear();
         self.requested.clear();
         self.workers = 0;
+        self.art_generation = self.art_generation.wrapping_add(1);
     }
     fn entry(&self, (row, i): Position) -> Option<&Entry> {
         self.rows.get(row)?.entries.get(i)
@@ -347,37 +358,50 @@ impl Session {
         self.discovery.nav.read(cx).selected() == "discovery"
     }
 
-    pub fn return_discovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.go(PageId::Discovery, cx);
+    pub(crate) fn sync_discovery_selectors(&self, w: &mut Window, cx: &mut Context<Self>) {
         let servers = self.library.servers();
-        let scope = servers.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         let mut items = vec![SelectItem::new("all", "All Jellyfin servers")];
         items.extend(
             servers
                 .iter()
-                .enumerate()
-                .map(|(i, s)| SelectItem::new(i.to_string(), s.name.clone())),
+                .map(|s| SelectItem::new(format!("server:{}", s.id), s.name.clone())),
         );
         self.discovery.jelly.update(cx, |s, cx| {
             s.replace_items(items, w, cx)
-                .expect("unique Jellyfin indices");
+                .expect("unique Jellyfin servers");
             if s.selected().is_none() {
                 s.set_by_value("all", cx);
             }
         });
-        let active = self.catalog.active.to_string();
+        let active = self
+            .catalog
+            .connections
+            .get(self.catalog.active)
+            .map(catalog::Catalog::connection_value);
         let catalogs = self
             .catalog
             .connections
             .iter()
-            .enumerate()
-            .map(|(i, c)| SelectItem::new(i.to_string(), c.label.clone()))
+            .map(|c| SelectItem::new(catalog::Catalog::connection_value(c), c.label.clone()))
             .collect();
         self.discovery.seerr.update(cx, |s, cx| {
             s.replace_items(catalogs, w, cx)
-                .expect("unique Seerr indices");
-            s.set_by_value(&active, cx);
+                .expect("unique Seerr accounts");
+            if let Some(active) = active.as_deref() {
+                s.set_by_value(active, cx);
+            }
         });
+    }
+
+    pub fn return_discovery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.go(PageId::Discovery, cx);
+        let scope = self
+            .library
+            .servers()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>();
+        self.sync_discovery_selectors(w, cx);
         if scope != self.discovery.scope {
             self.discovery.invalidate_connections(cx);
             self.discovery.scope = scope;
@@ -800,6 +824,7 @@ impl Session {
             }
         }
         let epoch = self.epoch;
+        let art_gen = self.discovery.art_generation;
         let servers = Arc::new(self.library.servers());
         let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
             return;
@@ -814,12 +839,12 @@ impl Session {
                 loop {
                     let Some(art) = this
                         .update(cx, |v, _| {
-                            if v.epoch != epoch {
+                            if v.epoch != epoch || v.discovery.art_generation != art_gen {
                                 return None;
                             }
                             let art = v.discovery.pending.pop_front();
                             if art.is_none() {
-                                v.discovery.workers -= 1;
+                                v.discovery.workers = v.discovery.workers.saturating_sub(1);
                             }
                             art
                         })
@@ -837,7 +862,7 @@ impl Session {
                         .await
                     {
                         let _ = this.update(cx, |v, cx| {
-                            if v.epoch == epoch {
+                            if v.epoch == epoch && v.discovery.art_generation == art_gen {
                                 v.discovery.images.insert(art, image);
                                 cx.notify();
                             }
@@ -996,5 +1021,91 @@ impl Session {
             move || server.movie_details(&m),
             move |v, info, w, cx| v.play_detail(i, info.movie, image, w, cx),
         );
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod selector_tests {
+    use crate::jellyfin::Server;
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    fn mock_server(srv_id: &'static str, user_id: &'static str, name: &'static str) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let responses = vec![
+            json!({"User":{"Id":user_id,"Name":name}, "ServerId":srv_id, "AccessToken":"tok"})
+                .to_string(),
+            json!({"Id":srv_id,"ServerName":name}).to_string(),
+        ];
+        let worker = std::thread::spawn(move || {
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+        let srv = Server::login(&addr, name, "pw").unwrap();
+        worker.join().unwrap();
+        srv
+    }
+
+    #[gpui::test]
+    fn discovery_jellyfin_selector_preserves_account_identity_across_removals(
+        cx: &mut TestAppContext,
+    ) {
+        let srv_a = mock_server("srv-a", "u-a", "Alpha");
+        let srv_b = mock_server("srv-b", "u-b", "Beta");
+        let srv_c = mock_server("srv-c", "u-c", "Gamma");
+        let id_a = srv_a.id.clone();
+        let id_b = srv_b.id.clone();
+
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.library.push_account_for_test(srv_a);
+                v.library.push_account_for_test(srv_b);
+                v.library.push_account_for_test(srv_c);
+                v.sync_discovery_selectors(w, cx);
+                v.discovery
+                    .jelly
+                    .update(cx, |s, cx| s.set_by_value(&format!("server:{id_b}"), cx));
+
+                // Removing Alpha shifts Beta from index 1 -> 0; selector MUST still stay on Beta.
+                assert!(v.library.remove_account(&id_a, w, cx).is_some());
+                v.sync_discovery_selectors(w, cx);
+                assert_eq!(
+                    v.discovery
+                        .jelly
+                        .read(cx)
+                        .selected()
+                        .map(|item| item.value.to_string())
+                        .as_deref(),
+                    Some(format!("server:{id_b}").as_str())
+                );
+                let scoped = v.discovery_accounts(cx);
+                assert_eq!(scoped.len(), 1);
+                assert_eq!(scoped[0].0, 0);
+                assert_eq!(scoped[0].1.id, id_b);
+
+                // Removing Beta itself falls back cleanly to "all".
+                assert!(v.library.remove_account(&id_b, w, cx).is_some());
+                v.sync_discovery_selectors(w, cx);
+                assert_eq!(
+                    v.discovery
+                        .jelly
+                        .read(cx)
+                        .selected()
+                        .map(|item| item.value.to_string())
+                        .as_deref(),
+                    Some("all")
+                );
+            });
+        });
     }
 }

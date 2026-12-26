@@ -4,8 +4,11 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+
+const MAX_WATCHLIST_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WatchlistEntry {
@@ -67,10 +70,11 @@ struct Store {
     entries: Vec<WatchlistEntry>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Watchlist {
     path: Option<PathBuf>,
     entries: Vec<WatchlistEntry>,
+    corrupt_on_disk: bool,
 }
 
 fn profile_dir() -> Option<PathBuf> {
@@ -90,14 +94,28 @@ impl Watchlist {
     }
 
     pub(crate) fn open(dir: Option<PathBuf>) -> Self {
-        let path = dir.map(|d| d.join("watchlist-v1.json"));
-        let entries = path
-            .as_deref()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
-            .map(|store| store.entries)
-            .unwrap_or_default();
-        Self { path, entries }
+        let Some(dir) = dir else {
+            return Self::default();
+        };
+        let path = dir.join("watchlist-v1.json");
+        match read_store(&path) {
+            Ok(Some(store)) => Self {
+                path: Some(path),
+                entries: store.entries,
+                corrupt_on_disk: false,
+            },
+            Ok(None) => Self {
+                path: Some(path),
+                entries: Vec::new(),
+                corrupt_on_disk: false,
+            },
+            // Preserve unreadable/corrupt watchlists on disk instead of overwriting them on toggle.
+            Err(_) => Self {
+                path: None,
+                entries: Vec::new(),
+                corrupt_on_disk: true,
+            },
+        }
     }
 
     pub(crate) fn key_for_tmdb(tmdb: u64, tv: bool) -> String {
@@ -134,16 +152,25 @@ impl Watchlist {
     }
 
     /// Toggles an entry in the Watchlist and persists immediately.
-    /// Returns `true` if added, `false` if removed.
-    pub(crate) fn toggle(&mut self, entry: WatchlistEntry) -> bool {
+    /// Returns `Ok(true)` if added, `Ok(false)` if removed, or `Err` if persistence failed.
+    pub(crate) fn toggle(&mut self, entry: WatchlistEntry) -> Result<bool, String> {
+        if self.corrupt_on_disk {
+            return Err("Your saved watchlist file couldn’t be read and wasn’t modified.".into());
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.matches_entry(&entry)) {
-            self.entries.remove(pos);
-            self.save();
-            return false;
+            let removed = self.entries.remove(pos);
+            if let Err(err) = self.save() {
+                self.entries.insert(pos, removed);
+                return Err(err);
+            }
+            return Ok(false);
         }
         self.entries.push(entry);
-        self.save();
-        true
+        if let Err(err) = self.save() {
+            self.entries.pop();
+            return Err(err);
+        }
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -151,30 +178,63 @@ impl Watchlist {
         self.entries.len()
     }
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         let Some(path) = self.path.as_deref() else {
-            return;
+            return Ok(());
         };
         let store = Store {
             entries: self.entries.clone(),
         };
-        let Ok(bytes) = serde_json::to_vec(&store) else {
-            return;
-        };
-        let _ = write_atomic(path, &bytes);
+        let bytes = serde_json::to_vec(&store)
+            .map_err(|_| "Could not encode your watchlist.".to_owned())?;
+        if bytes.len() as u64 > MAX_WATCHLIST_BYTES {
+            return Err("Your watchlist has reached its maximum size and couldn’t be saved.".into());
+        }
+        write_atomic(path, &bytes).map_err(|_| "Could not save your watchlist to disk.".into())
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn read_store(path: &Path) -> io::Result<Option<Store>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_WATCHLIST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid watchlist file",
+        ));
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_WATCHLIST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WATCHLIST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Watchlist file exceeds maximum size",
+        ));
     }
-    fs::rename(&tmp, path)
+    let store: Store = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Corrupt watchlist JSON"))?;
+    Ok(Some(store))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing watchlist directory"))?;
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -202,12 +262,19 @@ mod tests {
         let series = sample_movie("jf-2", 1396, true);
 
         assert!(!wl.contains_movie(&movie));
-        assert!(wl.toggle(WatchlistEntry::from_movie(&movie)));
+        assert!(wl.toggle(WatchlistEntry::from_movie(&movie)).unwrap());
         assert!(wl.contains_movie(&movie));
         assert!(wl.contains_tmdb(603, false));
         assert!(!wl.contains_tmdb(603, true));
 
-        assert!(wl.toggle(WatchlistEntry::from_tmdb(1396, true, "Breaking Bad".into())));
+        assert!(
+            wl.toggle(WatchlistEntry::from_tmdb(
+                1396,
+                true,
+                "Breaking Bad".into()
+            ))
+            .unwrap()
+        );
         assert!(wl.contains_movie(&series));
         assert_eq!(wl.len(), 2);
 
@@ -215,8 +282,39 @@ mod tests {
         assert!(reopened.contains_movie(&movie));
         assert!(reopened.contains_movie(&series));
 
-        assert!(!wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into())));
+        assert!(
+            !wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+                .unwrap()
+        );
         assert!(!wl.contains_movie(&movie));
         assert_eq!(wl.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_watchlist_is_not_overwritten_on_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watchlist-v1.json");
+        fs::write(&file, "{not-valid-json").unwrap();
+        let mut wl = Watchlist::open(Some(dir.path().to_owned()));
+        assert_eq!(wl.len(), 0);
+        assert!(
+            wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+                .is_err()
+        );
+        assert_eq!(wl.len(), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{not-valid-json");
+    }
+
+    #[test]
+    fn oversized_watchlist_write_is_rejected_and_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wl = Watchlist::open(Some(dir.path().to_owned()));
+        let huge = WatchlistEntry::from_tmdb(
+            1,
+            false,
+            "x".repeat((MAX_WATCHLIST_BYTES as usize) + 1024),
+        );
+        assert!(wl.toggle(huge).is_err());
+        assert_eq!(wl.len(), 0);
     }
 }

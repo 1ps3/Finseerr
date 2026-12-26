@@ -46,29 +46,101 @@ impl VaultKey {
             Self::Seerr => self.account_id(),
         }
     }
+
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn from_macos_account(account: &str) -> io::Result<Self> {
+        if account == "seerr:sessions:v1" {
+            return Ok(Self::Seerr);
+        }
+        let Some(rest) = account.strip_prefix("jellyfin:") else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unrecognized credential entry",
+            ));
+        };
+        let Some((server_id, user_id)) = rest.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed Jellyfin credential entry",
+            ));
+        };
+        Self::new(server_id, user_id)
+    }
 }
 
 pub(crate) trait Vault: Send + Sync {
     /// Persist session data only, never a password.
     fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()>;
 
-    /// Load a previously stored Jellyfin session token, or `Ok(None)` if absent.
+    /// Load a previously stored session token, or `Ok(None)` if absent.
     fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>>;
 
     /// Delete a stored token if present. Missing entries succeed.
     fn delete_token(&self, key: &VaultKey) -> io::Result<()>;
+
+    /// Enumerate all FinSeerr-owned Jellyfin keys in the OS store so Forget All
+    /// removes any unindexed credentials beyond the metadata cap.
+    fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+        Ok(Vec::new())
+    }
 
     /// Whether this vault can persist session tokens on this platform.
     fn supported(&self) -> bool;
 
     /// Human-readable store name for UI copy.
     fn backend_name(&self) -> &'static str;
-
-    /// Switch between OS Keychain and profile-local file storage on macOS.
-    fn set_local_file(&self, _local: bool) {}
 }
 
-#[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JellyfinVaultEntry {
+    address: String,
+    token: String,
+}
+
+pub(crate) fn encode_jellyfin_secret(address: &str, token: &str) -> io::Result<String> {
+    let address = crate::jellyfin::normalize_address(address).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Jellyfin server address",
+        )
+    })?;
+    if !crate::jellyfin::valid_id(token) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Jellyfin session token",
+        ));
+    }
+    serde_json::to_string(&JellyfinVaultEntry {
+        address,
+        token: token.to_owned(),
+    })
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))
+}
+
+pub(crate) fn decode_jellyfin_secret(raw: &str) -> io::Result<(String, String)> {
+    let entry: JellyfinVaultEntry = serde_json::from_str(raw).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "Invalid Jellyfin session token")
+    })?;
+    if crate::jellyfin::normalize_address(&entry.address).as_ref() != Ok(&entry.address)
+        || !crate::jellyfin::valid_id(&entry.token)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Jellyfin session token",
+        ));
+    }
+    Ok((entry.address, entry.token))
+}
+
 pub(crate) fn platform_vault_name() -> &'static str {
     #[cfg(windows)]
     {
@@ -84,270 +156,27 @@ pub(crate) fn platform_vault_name() -> &'static str {
     }
 }
 
-pub(crate) fn platform_storage_summary() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "macOS Keychain or your local app file"
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        platform_vault_name()
-    }
-}
-
 pub(crate) fn platform_vault_supported() -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
 
-pub(crate) fn default_vault(profile_dir: Option<std::path::PathBuf>) -> Arc<dyn Vault> {
+pub(crate) fn default_vault() -> Arc<dyn Vault> {
     #[cfg(test)]
     {
-        let _ = profile_dir;
         // Never touch the real Windows Credential Manager or macOS Keychain in tests.
         Arc::new(MemoryVault::new())
     }
     #[cfg(all(not(test), windows))]
     {
-        let _ = profile_dir;
         Arc::new(windows_vault::WindowsVault)
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {
-        Arc::new(macos_adaptive::MacAdaptiveVault::new(profile_dir))
+        Arc::new(macos_vault::MacKeychainVault)
     }
     #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
     {
-        let _ = profile_dir;
         Arc::new(UnsupportedVault)
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) mod local_file_vault {
-    use super::{Vault, VaultKey, validate_token};
-    use std::{
-        collections::BTreeMap,
-        fs,
-        io::{self, Write},
-        path::{Path, PathBuf},
-        sync::Mutex,
-    };
-
-    const FILE_NAME: &str = "sessions-v1.json";
-    const MAX_BYTES: u64 = 256 * 1024;
-
-    pub(crate) struct LocalFileVault {
-        dir: Option<PathBuf>,
-        lock: Mutex<()>,
-    }
-
-    impl LocalFileVault {
-        pub(crate) fn new(dir: Option<PathBuf>) -> Self {
-            Self {
-                dir,
-                lock: Mutex::new(()),
-            }
-        }
-
-        fn read_map(&self, dir: &Path) -> io::Result<BTreeMap<String, String>> {
-            let path = dir.join(FILE_NAME);
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-                Err(e) => return Err(e),
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid local session token file",
-                ));
-            }
-            let raw = fs::read_to_string(&path)?;
-            serde_json::from_str(&raw).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Corrupt local session token file",
-                )
-            })
-        }
-
-        fn write_map(&self, dir: &Path, map: &BTreeMap<String, String>) -> io::Result<()> {
-            fs::create_dir_all(dir)?;
-            let dir_meta = fs::symlink_metadata(dir)?;
-            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Invalid FinSeerr profile directory",
-                ));
-            }
-            let path = dir.join(FILE_NAME);
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && meta.file_type().is_symlink()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Refusing to overwrite symlinked session file",
-                ));
-            }
-            if map.is_empty() {
-                return match fs::remove_file(&path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e),
-                };
-            }
-            let bytes = serde_json::to_vec_pretty(map)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encoding error"))?;
-            let tmp = dir.join(format!(
-                ".{FILE_NAME}.{}.tmp",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp)?;
-            if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                drop(file);
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-            drop(file);
-            if let Err(err) = fs::rename(&tmp, &path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-            Ok(())
-        }
-    }
-
-    impl Vault for LocalFileVault {
-        fn save_token(&self, key: &VaultKey, _: &str, token: &str) -> io::Result<()> {
-            validate_token(key, token)?;
-            let Some(dir) = self.dir.as_deref() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "FinSeerr profile folder unavailable",
-                ));
-            };
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut map = self.read_map(dir).unwrap_or_default();
-            map.insert(key.macos_account(), token.to_owned());
-            self.write_map(dir, &map)
-        }
-
-        fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
-            let Some(dir) = self.dir.as_deref() else {
-                return Ok(None);
-            };
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let map = self.read_map(dir)?;
-            let Some(token) = map.get(&key.macos_account()) else {
-                return Ok(None);
-            };
-            validate_token(key, token)?;
-            Ok(Some(token.clone()))
-        }
-
-        fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
-            let Some(dir) = self.dir.as_deref() else {
-                return Ok(());
-            };
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut map = match self.read_map(dir) {
-                Ok(m) => m,
-                Err(_) => return Ok(()),
-            };
-            if map.remove(&key.macos_account()).is_some() {
-                self.write_map(dir, &map)?;
-            }
-            Ok(())
-        }
-
-        fn supported(&self) -> bool {
-            self.dir.is_some()
-        }
-
-        fn backend_name(&self) -> &'static str {
-            "FinSeerr local app file"
-        }
-    }
-}
-
-#[cfg(all(not(test), target_os = "macos"))]
-mod macos_adaptive {
-    use super::{Vault, VaultKey, local_file_vault::LocalFileVault, macos_vault::MacKeychainVault};
-    use std::{
-        io,
-        path::PathBuf,
-        sync::atomic::{AtomicBool, Ordering},
-    };
-
-    pub(super) struct MacAdaptiveVault {
-        use_local_file: AtomicBool,
-        local: LocalFileVault,
-    }
-
-    impl MacAdaptiveVault {
-        pub(super) fn new(profile_dir: Option<PathBuf>) -> Self {
-            Self {
-                use_local_file: AtomicBool::new(false),
-                local: LocalFileVault::new(profile_dir),
-            }
-        }
-
-        fn is_local(&self) -> bool {
-            self.use_local_file.load(Ordering::Acquire)
-        }
-    }
-
-    impl Vault for MacAdaptiveVault {
-        fn save_token(&self, key: &VaultKey, account_label: &str, token: &str) -> io::Result<()> {
-            if self.is_local() {
-                self.local.save_token(key, account_label, token)
-            } else {
-                MacKeychainVault.save_token(key, account_label, token)
-            }
-        }
-
-        fn load_token(&self, key: &VaultKey) -> io::Result<Option<String>> {
-            if self.is_local() {
-                self.local.load_token(key)
-            } else {
-                MacKeychainVault.load_token(key)
-            }
-        }
-
-        fn delete_token(&self, key: &VaultKey) -> io::Result<()> {
-            if self.is_local() {
-                self.local.delete_token(key)
-            } else {
-                MacKeychainVault.delete_token(key)
-            }
-        }
-
-        fn supported(&self) -> bool {
-            if self.is_local() {
-                self.local.supported()
-            } else {
-                MacKeychainVault.supported()
-            }
-        }
-
-        fn backend_name(&self) -> &'static str {
-            if self.is_local() {
-                self.local.backend_name()
-            } else {
-                MacKeychainVault.backend_name()
-            }
-        }
-
-        fn set_local_file(&self, local: bool) {
-            self.use_local_file.store(local, Ordering::Release);
-        }
     }
 }
 
@@ -355,15 +184,10 @@ pub(super) fn validate_token(key: &VaultKey, token: &str) -> io::Result<()> {
     if matches!(key, VaultKey::Seerr) {
         return crate::seerr::saved::validate(token);
     }
-    if !crate::jellyfin::valid_id(token) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid Jellyfin session token",
-        ));
-    }
-    Ok(())
+    decode_jellyfin_secret(token).map(drop)
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(super) fn sanitize_label(label: &str, fallback: &str) -> String {
     let cleaned: String = label
         .trim()
@@ -414,8 +238,8 @@ pub(super) mod windows_vault {
     use windows_sys::Win32::{
         Foundation::{ERROR_NOT_FOUND, GetLastError},
         Security::Credentials::{
-            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
-            CredReadW, CredWriteW,
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW,
+            CredEnumerateW, CredFree, CredReadW, CredWriteW,
         },
     };
 
@@ -426,8 +250,18 @@ pub(super) mod windows_vault {
     impl Drop for CredGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `CredReadW` and is freed once here.
-                unsafe { CredFree(self.0 as *const c_void) };
+                // SAFETY: `self.0` was allocated by `CredReadW` and is uniquely owned here.
+                unsafe {
+                    let cred = &*self.0;
+                    if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+                        let slice = std::slice::from_raw_parts_mut(
+                            cred.CredentialBlob,
+                            cred.CredentialBlobSize as usize,
+                        );
+                        super::zeroize_bytes(slice);
+                    }
+                    CredFree(self.0 as *const c_void);
+                }
             }
         }
     }
@@ -486,7 +320,7 @@ pub(super) mod windows_vault {
             } else {
                 None
             };
-            blob.fill(0);
+            super::zeroize_bytes(&mut blob);
             match error {
                 Some(err) => Err(err),
                 None => Ok(()),
@@ -561,6 +395,95 @@ pub(super) mod windows_vault {
             Ok(())
         }
 
+        fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Windows Credential Manager is disabled in tests",
+                ));
+            }
+            let filter = to_wide_nul(&format!("{}:jellyfin:*", crate::ID.product));
+            let mut count: u32 = 0;
+            let mut creds: *mut *mut CREDENTIALW = ptr::null_mut();
+            // SAFETY: `filter` is NUL-terminated UTF-16; `count` and `creds` are valid out-pointers.
+            let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut creds) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Ok(Vec::new());
+                }
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            struct CredArrayGuard {
+                ptr: *mut *mut CREDENTIALW,
+                count: usize,
+            }
+            impl Drop for CredArrayGuard {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        // SAFETY: `self.ptr` was allocated by `CredEnumerateW` with `self.count` items.
+                        unsafe {
+                            let entries = std::slice::from_raw_parts(self.ptr, self.count);
+                            for &entry in entries {
+                                if !entry.is_null() {
+                                    let cred = &*entry;
+                                    if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0
+                                    {
+                                        let blob = std::slice::from_raw_parts_mut(
+                                            cred.CredentialBlob,
+                                            cred.CredentialBlobSize as usize,
+                                        );
+                                        super::zeroize_bytes(blob);
+                                    }
+                                }
+                            }
+                            CredFree(self.ptr as *const c_void);
+                        }
+                    }
+                }
+            }
+            let guard = CredArrayGuard {
+                ptr: creds,
+                count: count as usize,
+            };
+            if guard.ptr.is_null() || guard.count == 0 {
+                return Ok(Vec::new());
+            }
+            let prefix = format!("{}:", crate::ID.product);
+            let mut keys = Vec::new();
+            // SAFETY: `guard.ptr` points to `guard.count` valid `*mut CREDENTIALW` pointers.
+            let entries = unsafe { std::slice::from_raw_parts(guard.ptr, guard.count) };
+            for &entry in entries {
+                if entry.is_null() {
+                    continue;
+                }
+                // SAFETY: `entry` is non-null and owned by `guard`.
+                let target_ptr = unsafe { (*entry).TargetName };
+                if target_ptr.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                // SAFETY: `TargetName` is a NUL-terminated UTF-16 string.
+                while unsafe { *target_ptr.add(len) } != 0 {
+                    len += 1;
+                }
+                // SAFETY: `len` UTF-16 units precede the NUL terminator.
+                let wide = unsafe { std::slice::from_raw_parts(target_ptr, len) };
+                let Ok(target) = String::from_utf16(wide) else {
+                    continue;
+                };
+                if let Some(account) = target.strip_prefix(&prefix)
+                    && let Ok(key @ VaultKey::Jellyfin { .. }) =
+                        VaultKey::from_macos_account(account)
+                    && !keys.contains(&key)
+                {
+                    keys.push(key);
+                }
+            }
+            Ok(keys)
+        }
+
         fn supported(&self) -> bool {
             true
         }
@@ -580,6 +503,7 @@ pub(super) mod macos_vault {
     type CFAllocatorRef = *const c_void;
     type CFStringRef = *const c_void;
     type CFDataRef = *const c_void;
+    type CFArrayRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFMutableDictionaryRef = *mut c_void;
     type CFIndex = isize;
@@ -597,6 +521,11 @@ pub(super) mod macos_vault {
         static kCFTypeDictionaryValueCallBacks: u8;
         static kCFBooleanTrue: CFTypeRef;
 
+        fn CFArrayGetTypeID() -> CFTypeID;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> CFTypeRef;
         fn CFDictionaryCreateMutable(
             allocator: CFAllocatorRef,
             capacity: CFIndex,
@@ -608,6 +537,15 @@ pub(super) mod macos_vault {
             key: *const c_void,
             value: *const c_void,
         );
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut u8,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -633,9 +571,11 @@ pub(super) mod macos_vault {
         static kSecAttrAccessible: CFStringRef;
         static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFStringRef;
         static kSecValueData: CFStringRef;
+        static kSecReturnAttributes: CFStringRef;
         static kSecReturnData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
+        static kSecMatchLimitAll: CFStringRef;
 
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
@@ -747,6 +687,63 @@ pub(super) mod macos_vault {
 
     fn keychain_error(status: OSStatus) -> io::Error {
         io::Error::other(format!("macOS Keychain error ({status})"))
+    }
+
+    fn extract_cf_string(raw: CFTypeRef) -> Option<String> {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
+            return None;
+        }
+        // SAFETY: Type ID was verified to be CFString.
+        let len = unsafe { CFStringGetLength(raw) };
+        if len < 0 {
+            return None;
+        }
+        // SAFETY: `len >= 0` is a valid CFString length.
+        let max_bytes = unsafe { CFStringGetMaximumSizeForEncoding(len, CF_STRING_ENCODING_UTF8) };
+        if max_bytes < 0 {
+            return None;
+        }
+        let buf_len = usize::try_from(max_bytes.checked_add(1)?).ok()?;
+        if buf_len == 0 || buf_len > 16 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `buf` has capacity `buf_len` for UTF-8 C string output.
+        let ok = unsafe {
+            CFStringGetCString(
+                raw,
+                buf.as_mut_ptr(),
+                CFIndex::try_from(buf_len).ok()?,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
+    }
+
+    fn collect_jellyfin_key_from_dict(dict: CFTypeRef, keys: &mut Vec<VaultKey>) {
+        if dict.is_null() {
+            return;
+        }
+        // SAFETY: `dict` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+            return;
+        }
+        // SAFETY: Type ID was verified to be CFDictionary; `kSecAttrAccount` is a valid key.
+        let account_raw = unsafe { CFDictionaryGetValue(dict, kSecAttrAccount) };
+        if let Some(account) = extract_cf_string(account_raw)
+            && let Ok(key @ VaultKey::Jellyfin { .. }) = VaultKey::from_macos_account(&account)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
     }
 
     impl Vault for MacKeychainVault {
@@ -879,6 +876,50 @@ pub(super) mod macos_vault {
             }
         }
 
+        fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+            if cfg!(test) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS Keychain is disabled in tests",
+                ));
+            }
+            let service = cf_string(crate::ID.product)?;
+            let mut query = CfDict::new(4)?;
+            // SAFETY: CoreFoundation and Security framework globals are valid CFTypeRef constants.
+            unsafe {
+                query.set(kSecClass, kSecClassGenericPassword);
+                query.set(kSecAttrService, service.as_ptr());
+                query.set(kSecReturnAttributes, kCFBooleanTrue);
+                query.set(kSecMatchLimit, kSecMatchLimitAll);
+            }
+            let mut result: CFTypeRef = ptr::null();
+            // SAFETY: `query` is a valid dictionary and `result` receives a retained CFTypeRef.
+            let status = unsafe { SecItemCopyMatching(query.as_ref(), &mut result) };
+            if status == ERR_SEC_ITEM_NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            if status != ERR_SEC_SUCCESS {
+                return Err(keychain_error(status));
+            }
+            let owned = CfOwned::new(result)?;
+            let mut keys = Vec::new();
+            // SAFETY: `owned` is a non-null CoreFoundation object.
+            let type_id = unsafe { CFGetTypeID(owned.as_ptr()) };
+            // SAFETY: Checking against CoreFoundation type IDs.
+            if unsafe { type_id == CFArrayGetTypeID() } {
+                // SAFETY: Type ID was verified to be CFArray.
+                let count = unsafe { CFArrayGetCount(owned.as_ptr()) };
+                for idx in 0..count {
+                    // SAFETY: `idx` is within `0..count`.
+                    let item = unsafe { CFArrayGetValueAtIndex(owned.as_ptr(), idx) };
+                    collect_jellyfin_key_from_dict(item, &mut keys);
+                }
+            } else {
+                collect_jellyfin_key_from_dict(owned.as_ptr(), &mut keys);
+            }
+            Ok(keys)
+        }
+
         fn supported(&self) -> bool {
             true
         }
@@ -969,6 +1010,17 @@ impl Vault for MemoryVault {
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
         Ok(())
+    }
+
+    fn list_jellyfin_keys(&self) -> io::Result<Vec<VaultKey>> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|k| matches!(k, VaultKey::Jellyfin { .. }))
+            .cloned()
+            .collect())
     }
 
     fn supported(&self) -> bool {

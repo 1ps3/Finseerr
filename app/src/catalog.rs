@@ -7,14 +7,20 @@ use hik_gpui::foundation::{
     overlay::{Layer, OverlayKind, Panel},
 };
 use hik_gpui::settings::{SettingsCategory, SettingsControl, SettingsRow};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 mod profiles;
 mod seasons;
 use profiles::ProfileControls;
 use seasons::SeasonPicker;
 
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 pub mod settings;
 pub struct Connection {
+    pub(crate) id: u64,
     pub client: Seerr,
     pub label: String,
     pub username: String,
@@ -35,6 +41,7 @@ impl Connection {
     pub fn new(client: Seerr, username: String, nickname: String) -> Self {
         let label = Self::format_label(&client.name, &username, &nickname);
         Self {
+            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             client,
             label,
             username,
@@ -62,6 +69,7 @@ impl Connection {
         let client = Seerr::login(&url, "tester", "test", false).unwrap();
         worker.join().unwrap();
         Self {
+            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             client,
             label: "Fixture".into(),
             username: "tester".into(),
@@ -113,6 +121,7 @@ pub struct Catalog {
     pending: Option<Request>,
     from_series: bool,
     dialog: std::rc::Weak<ReviewDialog>,
+    dialog_instance: Option<u64>,
     seasons: Option<SeasonPicker>,
     profiles: ProfileControls,
     sent: HashMap<(usize, bool, u64), Vec<u32>>,
@@ -184,6 +193,7 @@ impl Catalog {
             pending: None,
             from_series: false,
             dialog: Default::default(),
+            dialog_instance: None,
             seasons: None,
             profiles: ProfileControls::new(shell, cx),
             sent: HashMap::new(),
@@ -257,6 +267,19 @@ impl Catalog {
         self.password.update(cx, |s, cx| s.set_text("", cx));
         self.jellyfin.erase_password(cx);
     }
+    pub(crate) fn is_busy(&self) -> bool {
+        self.saving || self.restoring
+    }
+    pub(crate) fn clear_jf_rename_for(&mut self, account_id: &str) {
+        if self.jf_rename_id.as_deref() == Some(account_id) {
+            self.jf_rename_id = None;
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn test_mark_sent(&mut self, index: usize, tv: bool, id: u64) {
+        self.sent.entry((index, tv, id)).or_default();
+    }
     pub fn current(&self) -> Option<&Connection> {
         self.connections.get(self.active)
     }
@@ -280,8 +303,16 @@ impl Catalog {
             .collect::<Vec<_>>();
         (!messages.is_empty()).then(|| messages.join("\n"))
     }
+    pub(crate) fn connection_value(c: &Connection) -> String {
+        let (address, user_id) = c.client.account_key();
+        format!("{}:{user_id}:{address}", c.id)
+    }
+
     fn destination_index(&self, cx: &App) -> Option<usize> {
-        self.destination.read(cx).selected()?.value.parse().ok()
+        let selected = self.destination.read(cx).selected()?;
+        self.connections
+            .iter()
+            .position(|c| Self::connection_value(c) == selected.value.as_ref())
     }
     pub fn needs_seasons(&self) -> bool {
         self.pending.as_ref().is_some_and(|r| r.tv) && self.seasons.is_none()
@@ -290,6 +321,7 @@ impl Catalog {
         self.pending = None;
         self.from_series = false;
         self.dialog = Default::default();
+        self.dialog_instance = None;
         self.seasons = None;
         self.profiles.reset();
     }
@@ -298,6 +330,8 @@ impl Catalog {
 impl Session {
     pub fn review_request(&mut self, r: Request, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
+            || self.catalog.is_busy()
+            || self.auth.has_mutation()
             || !(self.page == PageId::Details || (self.page == PageId::Series && r.tv))
             || self.shell.overlays().has_modal(cx)
             || self.catalog.connections.is_empty()
@@ -308,8 +342,7 @@ impl Session {
             .catalog
             .connections
             .iter()
-            .enumerate()
-            .map(|(i, c)| SelectItem::new(i.to_string(), c.label.clone()))
+            .map(|c| SelectItem::new(Catalog::connection_value(c), c.label.clone()))
             .collect();
         let mut selected = self.catalog.active;
         if !r.tv && self.catalog.sent.contains_key(&(selected, false, r.id)) {
@@ -317,12 +350,17 @@ impl Session {
                 .find(|&i| !self.catalog.sent.contains_key(&(i, false, r.id)))
                 .unwrap_or(selected);
         }
-        let selected = selected.to_string();
+        let Some(selected_conn) = self.catalog.connections.get(selected) else {
+            return;
+        };
+        let selected = Catalog::connection_value(selected_conn);
         self.catalog.destination.update(cx, |s, cx| {
+            s.set_disabled(false, w, cx);
             s.replace_items(items, w, cx)
                 .expect("Unique request accounts");
             s.set_by_value(&selected, cx);
         });
+        self.catalog.profiles.set_busy(false, w, cx);
         self.catalog.pending = Some(r);
         self.catalog.from_series = self.page == PageId::Series;
         if self.catalog.from_series {
@@ -353,6 +391,7 @@ impl Session {
             self.catalog.clear_review();
             return;
         }
+        self.catalog.dialog_instance = self.shell.overlays().instance(cx);
         // The parent stays mounted. Invalidate stale work without resetting its scroll.
         self.epoch += 1;
         self.page = PageId::Request;
@@ -375,11 +414,18 @@ impl Session {
     }
 
     pub(crate) fn finish_request_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.catalog.dialog_instance.take() {
+            self.shell.overlays().dismiss_instance(id, w, cx);
+        }
         if self.catalog.dialog.strong_count() > 0
             && self.shell.overlays().is_open(cx.entity_id(), cx)
         {
             self.shell.overlays().dismiss(w, cx);
         }
+        self.catalog.destination.update(cx, |s, cx| {
+            s.set_disabled(false, w, cx);
+        });
+        self.catalog.profiles.set_busy(false, w, cx);
         let series = self.catalog.from_series;
         self.catalog.clear_review();
         if series && self.tv.is_open() {
@@ -391,7 +437,11 @@ impl Session {
     }
 
     pub fn send_request(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.page != PageId::Request {
+        if self.busy
+            || self.catalog.is_busy()
+            || self.auth.has_mutation()
+            || self.page != PageId::Request
+        {
             return;
         }
         let Some(r) = self.catalog.pending.clone() else {
@@ -403,6 +453,7 @@ impl Session {
         let Some(c) = self.catalog.connections.get(i) else {
             return;
         };
+        let target_id = c.id;
         let key = (i, r.tv, r.id);
         let selected = if r.tv {
             let Some(picker) = self.catalog.seasons.as_ref().filter(|p| p.destination == i) else {
@@ -462,9 +513,20 @@ impl Session {
                     v.fail(error, cx);
                     return;
                 }
-                let sent = v.catalog.sent.entry(key).or_default();
-                sent.extend(selected.unwrap_or_default());
-                sent.sort_unstable();
+                if let Some(current_idx) = v
+                    .catalog
+                    .connections
+                    .iter()
+                    .position(|conn| conn.id == target_id)
+                {
+                    let sent = v
+                        .catalog
+                        .sent
+                        .entry((current_idx, r.tv, r.id))
+                        .or_default();
+                    sent.extend(selected.unwrap_or_default());
+                    sent.sort_unstable();
+                }
                 v.finish_request_review(w, cx);
             },
         );
@@ -477,11 +539,12 @@ impl Session {
         } else {
             t.bg_card
         };
-        let r = self
-            .catalog
-            .pending
-            .as_ref()
-            .expect("A request has a title");
+        let Some(r) = self.catalog.pending.as_ref() else {
+            return Panel::new(
+                div().id("review-request-empty").track_focus(&dialog.cancel),
+                FocusTrap::new([dialog.cancel.clone()]),
+            );
+        };
         let sending = self.busy && !self.catalog.needs_seasons();
         let selected = self
             .catalog
@@ -518,6 +581,8 @@ impl Session {
             None
         };
         let blocked = self.busy
+            || self.catalog.is_busy()
+            || self.auth.has_mutation()
             || (r.tv && count == 0)
             || (!r.tv
                 && destination_index
@@ -596,7 +661,11 @@ impl Session {
                 // A submitted POST cannot be cancelled by dismissing its dialog.
                 el.track_focus(&dialog.sending)
                     .capture_key_down(|e, _, cx| {
-                        if e.keystroke.key == "escape" {
+                        let is_cancel = e.keystroke.key == "escape"
+                            || (cfg!(target_os = "macos")
+                                && e.keystroke.key == "."
+                                && e.keystroke.modifiers == gpui::Modifiers::command());
+                        if is_cancel {
                             cx.stop_propagation();
                         }
                     })
@@ -657,5 +726,60 @@ impl Session {
                     ),
             );
         Panel::new(card, FocusTrap::new(order))
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod request_identity_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn removing_selected_seerr_account_never_resolves_shifted_connection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = crate::tests::setup(cx);
+        let first = Connection::sample();
+        let second = Connection::sample();
+        let second_id = second.id;
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.catalog.connections.push(first);
+                v.catalog.connections.push(second);
+                v.catalog.active = 0;
+                // Opening a request dialog while saving is in flight must be blocked.
+                v.page = PageId::Details;
+                v.catalog.saving = true;
+                v.review_request(
+                    Request {
+                        title: "Dune".into(),
+                        id: 42,
+                        tv: false,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(v.page == PageId::Details);
+                v.catalog.saving = false;
+
+                // Open the request dialog for account 0 (first).
+                v.review_request(
+                    Request {
+                        title: "Dune".into(),
+                        id: 42,
+                        tv: false,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(v.page == PageId::Request);
+                assert_eq!(v.catalog.destination_index(cx), Some(0));
+
+                // Removing account 0 shifts `second` into index 0, yet destination_index must
+                // NOT silently resolve to `second`.
+                v.catalog.connections.remove(0);
+                assert_eq!(v.catalog.connections[0].id, second_id);
+                assert_eq!(v.catalog.destination_index(cx), None);
+            });
+        });
     }
 }

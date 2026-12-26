@@ -22,7 +22,10 @@ pub fn toggle_fullscreen(window: &mut Window) {
 }
 
 #[cfg(windows)]
-pub use windows::{cursor_over_window, register_main_window, show_existing};
+pub use windows::{cursor_over_window, harden_dll_search_order, register_main_window, show_existing};
+
+#[cfg(not(windows))]
+pub fn harden_dll_search_order() {}
 
 #[cfg(not(windows))]
 pub fn register_main_window(_: &Window) {}
@@ -93,10 +96,12 @@ pub fn show_existing() -> io::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
+        let expected_bundle = current.bundleURL();
         for index in 0..apps.count() {
             let app = apps.objectAtIndex(index);
             if *app != *current
                 && !app.isTerminated()
+                && (expected_bundle.is_none() || app.bundleURL() == expected_bundle)
                 && app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
             {
                 return Ok(());
@@ -124,11 +129,18 @@ pub fn hide(window: &mut Window, cx: &mut App) -> io::Result<()> {
     }
 
     system::set_resident(true, crate::TITLE, window, cx)?;
-    system::set_tray_show_handler(window, Some(shown), cx)?;
-    system::set_close_to_tray(true, cx)?;
+    if let Err(err) = system::set_tray_show_handler(window, Some(shown), cx) {
+        let _ = system::set_resident(false, crate::TITLE, window, cx);
+        return Err(err);
+    }
+    if let Err(err) = system::set_close_to_tray(true, cx) {
+        let _ = system::set_resident(false, crate::TITLE, window, cx);
+        return Err(err);
+    }
     let close = Lifecycle::should_close(window, cx);
-    system::set_close_to_tray(false, cx)?;
+    let _ = system::set_close_to_tray(false, cx);
     if close || !system::resident(cx) {
+        let _ = system::set_resident(false, crate::TITLE, window, cx);
         return Err(io::Error::other("The system status item is unavailable."));
     }
     Ok(())
@@ -291,34 +303,98 @@ mod windows {
         }
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        fn SetDllDirectoryW(path_name: *const u16) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            process: *mut core::ffi::c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    pub fn harden_dll_search_order() {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        // SAFETY: Process-wide kernel32 configuration with a constant flag / static empty UTF-16 string.
+        unsafe {
+            if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) == 0 {
+                let _ = SetDllDirectoryW(windows_sys::core::w!(""));
+            }
+        }
+    }
+
+    fn matches_current_executable(hwnd: HWND, expected: &std::path::Path) -> bool {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let mut pid = 0u32;
+        // SAFETY: GetWindowThreadProcessId writes a u32 pid for a live HWND; OpenProcess
+        // returns either NULL or a handle closed before returning.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return false;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut buf = vec![0u16; 4096];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(handle);
+            if !ok || len == 0 {
+                return false;
+            }
+            use std::os::windows::ffi::OsStringExt;
+            let actual = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+            actual == expected
+                || actual
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected.to_string_lossy())
+        }
+    }
+
     pub fn show_existing() -> io::Result<()> {
+        struct Search<'a> {
+            expected: &'a std::path::Path,
+            owner: HWND,
+        }
         unsafe extern "system" fn locate(hwnd: HWND, output: isize) -> i32 {
             // SAFETY: EnumWindows visits live window handles synchronously and
-            // output points to the caller's HWND for the duration of the call.
+            // output points to the caller's Search for the duration of the call.
             unsafe {
-                if GetPropW(hwnd, OWNER) == hwnd {
-                    *(output as *mut HWND) = hwnd;
+                let search = &mut *(output as *mut Search<'_>);
+                if GetPropW(hwnd, OWNER) == hwnd && matches_current_executable(hwnd, search.expected)
+                {
+                    search.owner = hwnd;
                     return 0;
                 }
             }
             1
         }
-        let mut owner: HWND = std::ptr::null_mut();
+        let expected = std::env::current_exe()?;
+        let mut search = Search {
+            expected: &expected,
+            owner: std::ptr::null_mut(),
+        };
         // A simultaneous launch may see the lock a moment before window creation.
         for _ in 0..20 {
             // SAFETY: All calls use handles only, never memory from the other process.
             unsafe {
-                EnumWindows(Some(locate), (&mut owner as *mut HWND) as isize);
-                if !owner.is_null() {
+                EnumWindows(Some(locate), (&mut search as *mut Search<'_>) as isize);
+                if !search.owner.is_null() {
                     ShowWindowAsync(
-                        owner,
-                        if IsIconic(owner) != 0 {
+                        search.owner,
+                        if IsIconic(search.owner) != 0 {
                             SW_RESTORE
                         } else {
                             SW_SHOW
                         },
                     );
-                    SetForegroundWindow(owner);
+                    SetForegroundWindow(search.owner);
                     return Ok(());
                 }
             }

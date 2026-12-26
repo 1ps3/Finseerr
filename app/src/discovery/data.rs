@@ -141,7 +141,7 @@ fn library_row(accounts: &Accounts) -> Shelf {
 }
 
 pub(super) fn apply_cached_ownership(row: &mut Shelf, accounts: &Accounts) -> bool {
-    if accounts.is_empty() || row.entries.is_empty() {
+    if accounts.is_empty() || row.entries.is_empty() || row.name == ROWS[7] {
         return false;
     }
     let ids: Vec<_> = row.entries.iter().map(Entry::key).collect();
@@ -164,7 +164,9 @@ pub(super) fn apply_cached_ownership(row: &mut Shelf, accounts: &Accounts) -> bo
     }
     let mut changed = false;
     for entry in &mut row.entries {
-        let next_owned = known.remove(&entry.key());
+        let next_owned = known
+            .remove(&entry.key())
+            .or_else(|| (!complete).then(|| entry.owned.clone()).flatten());
         let next_checked = complete || next_owned.is_some();
         let owned_changed = match (&entry.owned, &next_owned) {
             (Some((ai, am)), Some((bi, bm))) => ai != bi || am.id != bm.id,
@@ -568,5 +570,89 @@ mod tests {
         assert!(candidates(&rows, &filters, Some((4, false))).is_empty());
         filters.availability = "owned".into();
         assert!(candidates(&rows, &filters, None).is_empty());
+    }
+
+    #[test]
+    fn apply_cached_ownership_preserves_direct_library_shelf_and_confirmed_matches() {
+        let (server, worker) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}/base", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                for (status, body) in [
+                    (
+                        200,
+                        r#"{"User":{"Id":"me","Name":"Alex"},"ServerId":"srv","AccessToken":"tok"}"#,
+                    ),
+                    (200, r#"{"Id":"srv","ServerName":"Home"}"#),
+                    (500, r#"{}"#),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                }
+            });
+            let srv = Server::login(&addr, "Alex", "pw").unwrap();
+            (srv, worker)
+        };
+        let index = Arc::new(jellyfin::DiscoveryIndex::default());
+        assert!(server.warm_discovery_index(&index).is_err());
+
+        let movie = Arc::new(
+            Movie::parse(
+                &serde_json::json!({"Id":"m1","Type":"Movie","Name":"Film","ProviderIds":{"Tmdb":"42"}}),
+                &server.id,
+            )
+            .unwrap(),
+        );
+        let make_entry = || Entry {
+            item: Item {
+                credit: Credit {
+                    tmdb: 42,
+                    tv: false,
+                    score: None,
+                    title: "Film".into(),
+                    date: "2025".into(),
+                    poster: String::new(),
+                    overview: String::new(),
+                    acting: false,
+                    crew: false,
+                    role: String::new(),
+                    crew_role: String::new(),
+                },
+                genres: vec![],
+                language: String::new(),
+                popularity: 0.,
+                backdrop: String::new(),
+                votes: 0,
+                status: None,
+                person: false,
+            },
+            owned: Some((0, movie.clone())),
+            checked: true,
+        };
+
+        let accounts: Accounts = vec![(0, server, index)];
+
+        // Direct "Available in Your Library" shelf is untouched and gets no spurious warning note.
+        let mut library_shelf = Shelf::empty(ROWS[7]);
+        library_shelf.entries.push(make_entry());
+        assert!(!apply_cached_ownership(&mut library_shelf, &accounts));
+        assert!(library_shelf.entries[0].owned.is_some());
+        assert!(library_shelf.note.is_none());
+
+        // Even on other shelves, a partial/failed index must preserve already-confirmed ownership.
+        let mut trending = Shelf::empty(ROWS[0]);
+        trending.entries.push(make_entry());
+        apply_cached_ownership(&mut trending, &accounts);
+        assert!(trending.entries[0].owned.is_some());
+        assert!(trending.entries[0].checked);
+        assert!(trending.note.is_some());
+
+        worker.join().unwrap();
     }
 }

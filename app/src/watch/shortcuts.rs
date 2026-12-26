@@ -203,6 +203,10 @@ const APP_AND_WINDOW_MAC: &[ShortcutEntry] = &[
         label: "Undo a Showdown choice",
         keys: &["⌘Z"],
     },
+    ShortcutEntry {
+        label: "Quit FinSeerr",
+        keys: &["⌘Q"],
+    },
 ];
 
 fn shortcut_groups(mac: bool) -> [ShortcutGroup; 4] {
@@ -552,6 +556,14 @@ impl Session {
         let speed = f64::from(percent) / 100.;
         if let Some(engine) = self.watch.active_engine() {
             engine.speed(speed);
+        }
+        if self.watch.screening.preview_engine().is_none() {
+            self.watch.pending_switch_speed =
+                if self.media.switching_quality || !self.watch.state.tracks.loaded {
+                    Some(speed)
+                } else {
+                    None
+                };
         }
         Arc::make_mut(self.watch.active_tracks_mut()).speed = speed;
         self.watch.show();
@@ -1291,12 +1303,13 @@ mod tests {
             .into_iter()
             .flat_map(|g| g.entries.iter().flat_map(|e| e.keys.iter().copied()))
             .collect();
-        for required in ["⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⇧←", "⇧→", "?"] {
+        for required in ["⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⌘Q", "⇧←", "⇧→", "?"] {
             assert!(
                 mac_caps.contains(&required),
                 "missing macOS keycap {required}"
             );
         }
+        assert!(!win_caps.contains(&"⌘Q"));
         assert!(mac_caps.iter().all(|cap| !cap.contains("Ctrl+")));
     }
 

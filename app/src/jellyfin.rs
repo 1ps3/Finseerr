@@ -580,12 +580,23 @@ impl Server {
         self.library_titles(offset, search, "movies")
     }
 
+    #[cfg(test)]
     pub fn library_titles(
         &self,
         offset: usize,
         search: &str,
         kind: &str,
     ) -> Result<Vec<Movie>, String> {
+        self.library_titles_page(offset, search, kind)
+            .map(|(items, _)| items)
+    }
+
+    pub fn library_titles_page(
+        &self,
+        offset: usize,
+        search: &str,
+        kind: &str,
+    ) -> Result<(Vec<Movie>, usize), String> {
         let (item_types, allow_movie, allow_series) =
             match kind.trim().to_ascii_lowercase().as_str() {
                 "all" => ("Movie,Series", true, true),
@@ -599,7 +610,7 @@ impl Server {
         } else {
             request.query(&[("SearchTerm", search)])
         };
-        self.items_page(request, offset, item_types, |item_type| match item_type {
+        self.items_page_with_count(request, offset, item_types, |item_type| match item_type {
             "" | "Movie" => allow_movie,
             "Series" => allow_series,
             _ => false,
@@ -651,6 +662,7 @@ impl Server {
                     ("UserId", self.user.as_str()),
                     ("IncludeItemTypes", "Movie"),
                     ("Recursive", "true"),
+                    ("CollapseBoxSetItems", "false"),
                     ("Fields", "ProviderIds"),
                     ("EnableImages", "false"),
                     ("AnyProviderIdEquals", &format!("Tmdb.{tmdb}")),
@@ -721,22 +733,24 @@ impl Server {
     }
 
     fn movie_page(&self, request: RequestBuilder, offset: usize) -> Result<Vec<Movie>, String> {
-        self.items_page(request, offset, "Movie", |item_type| {
+        self.items_page_with_count(request, offset, "Movie", |item_type| {
             matches!(item_type, "" | "Movie")
         })
+        .map(|(items, _)| items)
     }
 
-    fn items_page(
+    fn items_page_with_count(
         &self,
         request: RequestBuilder,
         offset: usize,
         item_types: &str,
         accept: impl Fn(&str) -> bool,
-    ) -> Result<Vec<Movie>, String> {
+    ) -> Result<(Vec<Movie>, usize), String> {
         let reply = data(request.query(&[
             ("UserId", self.user.as_str()),
             ("IncludeItemTypes", item_types),
             ("Recursive", "true"),
+            ("CollapseBoxSetItems", "false"),
             ("Fields", MOVIE_FIELDS),
             ("EnableUserData", "true"),
             ("EnableTotalRecordCount", "false"),
@@ -748,13 +762,14 @@ impl Server {
             ("StartIndex", &offset.to_string()),
             ("Limit", &PAGE_SIZE.to_string()),
         ]))?;
-        reply["Items"]
-            .as_array()
-            .ok_or(INVALID)?
+        let raw_items = reply["Items"].as_array().ok_or(INVALID)?;
+        let raw_len = raw_items.len();
+        let items: Vec<Movie> = raw_items
             .iter()
             .filter(|v| accept(field(v, "Type")))
             .map(|v| Movie::parse(v, &self.id))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((items, raw_len))
     }
 
     pub fn poster(&self, item_id: &str) -> Result<Vec<u8>, String> {
