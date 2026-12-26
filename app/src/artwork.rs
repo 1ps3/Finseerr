@@ -220,7 +220,7 @@ fn average(bytes: &[u8]) -> Option<Hsla> {
 
 pub(crate) fn progress(position: f64, duration: f64) -> Option<f64> {
     (duration.is_finite() && position > 0. && position < duration)
-        .then(|| 100. * (position / duration))
+        .then_some(100. * (position / duration))
 }
 
 pub(crate) fn blur_caption(choices: &crate::preferences::Choices, art: Option<&Artwork>) -> bool {
