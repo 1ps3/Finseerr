@@ -347,7 +347,12 @@ impl Session {
         )
     }
 
-    pub(in crate::watch) fn preparation_overlay(&self, w: &Window, cx: &Context<Self>) -> Div {
+    pub(in crate::watch) fn preparation_overlay(
+        &self,
+        corner_radius: f32,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let compact = self.shell.is_compact();
         let watch = &self.watch;
         let s = &watch.screening;
@@ -357,6 +362,7 @@ impl Session {
         let mut layer = div()
             .absolute()
             .inset_0()
+            .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
             .bg(black())
             .flex()
             .flex_col()
@@ -658,9 +664,9 @@ mod tests {
             let session = self.session.clone();
             let overlay = self.session.update(cx, |v, cx| {
                 if self.feature_loading {
-                    v.preparation_overlay(w, cx)
+                    v.preparation_overlay(0., w, cx)
                 } else {
-                    v.programme_overlay(w, cx)
+                    v.programme_overlay(0., w, cx)
                 }
             });
             div()

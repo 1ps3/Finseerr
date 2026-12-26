@@ -546,6 +546,7 @@ pub(super) fn lobby_slide_overlay(
     elapsed: f32,
     golden: bool,
     reduced_motion: bool,
+    corner_radius: f32,
 ) -> Div {
     let dur = lobby_slide_duration(reduced_motion);
     let t = if elapsed.is_finite() {
@@ -567,6 +568,7 @@ pub(super) fn lobby_slide_overlay(
         .debug_selector(|| "cinema-lobby-slide".into())
         .absolute()
         .inset_0()
+        .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
         .bg(rgb(if golden { 0x160e03 } else { 0x0b0714 }))
         .flex()
         .items_center()
@@ -624,7 +626,11 @@ pub(super) fn lobby_slide_overlay(
 
 /// Warm auditorium wall-sconce lighting that dims down as the curtains part
 /// and gently warms back up during intermissions or pauses.
-pub(super) fn house_lights_overlay(intensity: f32, golden: bool) -> Option<Div> {
+pub(super) fn house_lights_overlay(
+    intensity: f32,
+    golden: bool,
+    corner_radius: f32,
+) -> Option<Div> {
     if !intensity.is_finite() || intensity <= 0.01 {
         return None;
     }
@@ -644,6 +650,7 @@ pub(super) fn house_lights_overlay(intensity: f32, golden: bool) -> Option<Div> 
                     .top_0()
                     .bottom_0()
                     .w(px(110.))
+                    .when(corner_radius > 0., |el| el.rounded_l(px(corner_radius)))
                     .bg(linear_gradient(
                         90.,
                         linear_color_stop(edge, 0.),
@@ -657,6 +664,7 @@ pub(super) fn house_lights_overlay(intensity: f32, golden: bool) -> Option<Div> 
                     .top_0()
                     .bottom_0()
                     .w(px(110.))
+                    .when(corner_radius > 0., |el| el.rounded_r(px(corner_radius)))
                     .bg(linear_gradient(
                         270.,
                         linear_color_stop(edge, 0.),
@@ -753,16 +761,16 @@ mod tests {
 
     #[test]
     fn house_lights_and_lobby_slides_handle_bounds_cleanly() {
-        assert!(house_lights_overlay(0.0, false).is_none());
-        assert!(house_lights_overlay(-0.2, true).is_none());
-        assert!(house_lights_overlay(f32::NAN, false).is_none());
-        assert!(house_lights_overlay(0.6, false).is_some());
-        assert!(house_lights_overlay(1.0, true).is_some());
+        assert!(house_lights_overlay(0.0, false, 9.).is_none());
+        assert!(house_lights_overlay(-0.2, true, 9.).is_none());
+        assert!(house_lights_overlay(f32::NAN, false, 9.).is_none());
+        assert!(house_lights_overlay(0.6, false, 9.).is_some());
+        assert!(house_lights_overlay(1.0, true, 0.).is_some());
 
         assert!(lobby_slide_duration(false) > lobby_slide_duration(true));
         for i in 0..LOBBY_SLIDES.len() {
-            let _ = lobby_slide_overlay(i, 1.0, i % 2 == 0, false);
-            let _ = lobby_slide_overlay(i, 0.5, i % 2 == 1, true);
+            let _ = lobby_slide_overlay(i, 1.0, i % 2 == 0, false, 9.);
+            let _ = lobby_slide_overlay(i, 0.5, i % 2 == 1, true, 0.);
         }
     }
 }

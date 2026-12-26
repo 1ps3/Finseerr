@@ -2,7 +2,9 @@
 //! hover zoom, bottom-30% tint sampling, focus rings and card sizing.
 mod backdrop;
 
-pub(crate) use backdrop::{Backdrop, Scrim, canvas_inner_radius};
+pub(crate) use backdrop::{
+    Backdrop, Scrim, canvas_inner_radius, rail_scrimmed_image, rounded_subrect_corners,
+};
 
 use super::*;
 use gpui::{DevicePixels, Div, Hsla, ObjectFit, RenderImage, Rgba, Size, SvgRenderer};

@@ -317,6 +317,7 @@ pub struct Playback {
     active_aspect: f32,
     surface: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     corners: Rc<std::cell::RefCell<Option<surround::PlayerCorners>>>,
+    mask_corners: Rc<std::cell::RefCell<Option<surround::PlayerCorners>>>,
     screening: Screening,
     stats: stats::State,
     pub(super) engine: Option<Player>,
@@ -441,6 +442,7 @@ impl Playback {
             active_aspect: 0.,
             surface: Default::default(),
             corners: Default::default(),
+            mask_corners: Default::default(),
             screening: Default::default(),
             stats: Default::default(),
             stream: None,
@@ -702,13 +704,14 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         let (server, mut movie, source) = info;
-        if !seamless_switch
-            && let Some(at) = self.watch.retry.override_resume(&server, &movie)
-        {
+        if !seamless_switch && let Some(at) = self.watch.retry.override_resume(&server, &movie) {
             movie.resume = at;
         }
-        let cinema =
-            !seamless_switch && cinema && movie.resume <= 0. && !movie.series && !movie.is_episode();
+        let cinema = !seamless_switch
+            && cinema
+            && movie.resume <= 0.
+            && !movie.series
+            && !movie.is_episode();
         let title = movie.title.clone();
         let recovering = self.showing_player() && self.watch.retry.is_active();
         let resume = resume_start(
@@ -1617,7 +1620,13 @@ impl Session {
         let controls = watch.controls_visible(self.media.open(), w, cx);
         let fullscreen = crate::platform::fullscreen(w);
         let inset_player = !compact && !fullscreen;
-        let layout = hik_gpui::layout::ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+        let ui = HikUiState::snapshot(cx);
+        let layout = hik_gpui::layout::ShellLayout::for_theme(ui.theme_id);
+        let corner_radius = if inset_player {
+            artwork::canvas_inner_radius(&ui.theme, compact)
+        } else {
+            0.
+        };
         let top_inset = if layout.glass && inset_player {
             layout.toolbar
         } else {
@@ -1682,11 +1691,14 @@ impl Session {
             .items_center()
             .justify_center()
             .overflow_hidden()
+            .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
             .bg(black())
             .text_color(white())
             .when_some(watch.image.clone(), |el, image| {
-                el.child(img(image).size_full().object_fit(ObjectFit::Contain))
-                    .when(watch.glow != Glow::Off, |el| el.child(watch.letterbox()))
+                el.child(surround::contained_video(image, corner_radius, 1.))
+                    .when(watch.glow != Glow::Off, |el| {
+                        el.child(watch.letterbox(corner_radius))
+                    })
             })
             .when(
                 !watch.screening.pre_show() && !watch.screening.in_break() && watch.image.is_some(),
@@ -1725,9 +1737,9 @@ impl Session {
                 )
             });
         if self.watch.screening.pre_show() || self.watch.screening.in_break() {
-            video = video.child(self.programme_overlay(w, cx));
+            video = video.child(self.programme_overlay(corner_radius, w, cx));
         } else if watch.image.is_none() {
-            video = video.child(self.preparation_overlay(w, cx));
+            video = video.child(self.preparation_overlay(corner_radius, w, cx));
         } else if controls {
             // Paint only over the video. The picture stays the same size as the controls hide.
             let gradient = |angle| {
@@ -1743,6 +1755,7 @@ impl Session {
                     div()
                         .absolute()
                         .inset_0()
+                        .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
                         .bg(black().opacity(if watch.state.paused { 0.22 } else { 0.05 })),
                 )
                 .child(
@@ -1752,6 +1765,7 @@ impl Session {
                         .left_0()
                         .right_0()
                         .h(px(if compact { 66. } else { 106. }))
+                        .when(corner_radius > 0., |el| el.rounded_t(px(corner_radius)))
                         .bg(gradient(180.)),
                 )
                 .child(
@@ -1770,6 +1784,7 @@ impl Session {
                         .left_0()
                         .right_0()
                         .h(px(if compact { 66. } else { 118. }))
+                        .when(corner_radius > 0., |el| el.rounded_b(px(corner_radius)))
                         .bg(gradient(0.)),
                 )
                 .child(
@@ -1838,7 +1853,7 @@ impl Session {
         if let Some(skip) = self.segment_button(cx) {
             video = video.child(skip);
         }
-        if let Some(notice) = self.screening_notice(w, cx) {
+        if let Some(notice) = self.screening_notice(corner_radius, w, cx) {
             video = video.child(notice);
         }
         if let Some(message) = self.warning(cx) {
@@ -1852,9 +1867,6 @@ impl Session {
             );
         }
         video
-            .when(inset_player, |el| {
-                el.child(watch.corner_mask(HikUiState::snapshot(cx).theme.bg_canvas))
-            })
             .on_mouse_move(cx.listener(|v, event: &gpui::MouseMoveEvent, _, cx| {
                 if v.watch.pointer.replace(event.position) == Some(event.position) {
                     return;

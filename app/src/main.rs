@@ -1384,7 +1384,15 @@ impl Render for Session {
                     }
                 }))
             })
-            .when(ambient, |el| el.child(self.watch.window_glow()))
+            .when(ambient, |el| {
+                let layout = hik_gpui::layout::ShellLayout::for_theme(t.id);
+                let outer_radius = if layout.glass {
+                    0.
+                } else {
+                    layout.canvas_radius
+                };
+                el.child(self.watch.window_glow(outer_radius))
+            })
             .when(!compact && self.page == PageId::Discovery, |el| {
                 el.on_key_down(cx.listener(Self::discovery_keys))
             })

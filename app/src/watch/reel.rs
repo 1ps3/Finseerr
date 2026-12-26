@@ -1004,12 +1004,21 @@ impl Session {
             context_label.clone()
         };
 
+        let corner_radius = if !compact && !crate::platform::fullscreen(w) {
+            artwork::canvas_inner_radius(t, compact)
+        } else {
+            0.
+        };
         let body = match &self.reel.phase {
             Phase::Idle => unreachable!(),
-            Phase::Playing => self.reel_playing_body(compact, narrow, &context_label, w, cx),
-            Phase::Loading => self.reel_loading_body(t, narrow, &context_label, cx),
-            Phase::Empty => self.reel_empty_body(t, narrow, &context_label, cx),
-            Phase::Error(message) => self.reel_error_body(t, narrow, &context_label, message, cx),
+            Phase::Playing => {
+                self.reel_playing_body(compact, narrow, &context_label, corner_radius, w, cx)
+            }
+            Phase::Loading => self.reel_loading_body(t, narrow, &context_label, corner_radius, cx),
+            Phase::Empty => self.reel_empty_body(t, narrow, &context_label, corner_radius, cx),
+            Phase::Error(message) => {
+                self.reel_error_body(t, narrow, &context_label, message, corner_radius, cx)
+            }
         };
 
         let mut inner = div()
@@ -1024,10 +1033,7 @@ impl Session {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::reel_key))
-            .child(body)
-            .when(!compact && !crate::platform::fullscreen(w), |panel| {
-                panel.child(self.watch.corner_mask(t.bg_canvas))
-            });
+            .child(body);
         if let Some(focus) = &self.reel.focus {
             inner = inner.track_focus(focus);
         }
@@ -1039,6 +1045,7 @@ impl Session {
         t: &HikTheme,
         narrow: bool,
         context_label: &str,
+        corner_radius: f32,
         cx: &Context<Self>,
     ) -> Div {
         let year = self.reel.year;
@@ -1087,7 +1094,7 @@ impl Session {
                     .text_center()
                     .child(detail),
             );
-        self.reel_themed_frame(t, narrow, context_label, center, cx)
+        self.reel_themed_frame(t, narrow, context_label, center, corner_radius, cx)
     }
 
     fn reel_empty_body(
@@ -1095,6 +1102,7 @@ impl Session {
         t: &HikTheme,
         narrow: bool,
         context_label: &str,
+        corner_radius: f32,
         cx: &Context<Self>,
     ) -> Div {
         let year = self.reel.year;
@@ -1138,7 +1146,7 @@ impl Session {
                         .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
                 ),
         );
-        self.reel_themed_frame(t, narrow, context_label, center, cx)
+        self.reel_themed_frame(t, narrow, context_label, center, corner_radius, cx)
     }
 
     fn reel_error_body(
@@ -1147,6 +1155,7 @@ impl Session {
         narrow: bool,
         context_label: &str,
         message: &str,
+        corner_radius: f32,
         cx: &Context<Self>,
     ) -> Div {
         let year = self.reel.year;
@@ -1194,7 +1203,7 @@ impl Session {
                             .on_click(cx.listener(|v, _, w, cx| v.retry_year_reel(w, cx))),
                     ),
             );
-        self.reel_themed_frame(t, narrow, context_label, center, cx)
+        self.reel_themed_frame(t, narrow, context_label, center, corner_radius, cx)
     }
 
     fn reel_themed_frame(
@@ -1203,6 +1212,7 @@ impl Session {
         narrow: bool,
         context_label: &str,
         center: Div,
+        corner_radius: f32,
         cx: &Context<Self>,
     ) -> Div {
         let pad_x = if narrow { 12. } else { 20. };
@@ -1244,6 +1254,7 @@ impl Session {
             .size_full()
             .flex()
             .flex_col()
+            .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
             .bg(t.bg_canvas)
             .text_color(t.text_primary)
             .child(header)
@@ -1273,6 +1284,7 @@ impl Session {
         compact: bool,
         narrow: bool,
         context_label: &str,
+        corner_radius: f32,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -1637,6 +1649,7 @@ impl Session {
             .size_full()
             .flex()
             .flex_col()
+            .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
             .bg(black())
             .text_color(white())
             .child(header)

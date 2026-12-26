@@ -80,30 +80,57 @@ pub(crate) struct Preview<'a> {
     pub width: f32,
 }
 
-impl Preview<'_> {
-    pub(crate) fn render(self, t: &HikTheme) -> Div {
-        let date = release_date(self.date);
-        let subtitle = [date.as_str(), self.runtime]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
+#[derive(IntoElement)]
+struct RailCinemaCard {
+    poster: Option<Poster>,
+    title: String,
+    subtitle: String,
+    media_tag: Option<&'static str>,
+    score: Option<String>,
+    status: Option<String>,
+    action: HikButton,
+    width: f32,
+    theme: HikTheme,
+}
+
+impl RenderOnce for RailCinemaCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let card_h = 128.;
         let has_poster = self.poster.is_some();
-        let media = match self.poster {
-            Some(p) => CardMedia::image(p.image.clone())
-                .fit(gpui::ObjectFit::Cover)
-                .position(0.5, 0.3)
-                .height(px(card_h))
-                .inset(px(0.))
-                .radius(px(10.))
-                .blend_strength(0.)
-                .hover_zoom(artwork::POSTER_HOVER_SCALE),
+        let scale = window.scale_factor();
+        let media = match &self.poster {
+            Some(p) => {
+                let dw = (self.width * scale).round().clamp(1., 2048.) as u32;
+                let dh = (card_h * scale).round().clamp(1., 2048.) as u32;
+                if let Some(scrimmed) =
+                    artwork::rail_scrimmed_image(&p.image, dw, dh, 0.5, 0.3, window, cx)
+                {
+                    CardMedia::image(scrimmed)
+                        .fit(gpui::ObjectFit::Cover)
+                        .position(0.5, 0.5)
+                        .height(px(card_h))
+                        .inset(px(0.))
+                        .radius(px(10.))
+                        .fade(0.)
+                        .blend_strength(0.)
+                        .hover_zoom(artwork::POSTER_HOVER_SCALE)
+                } else {
+                    CardMedia::image(p.image.clone())
+                        .fit(gpui::ObjectFit::Cover)
+                        .position(0.5, 0.3)
+                        .height(px(card_h))
+                        .inset(px(0.))
+                        .radius(px(10.))
+                        .fade(0.)
+                        .blend_strength(0.)
+                        .hover_zoom(artwork::POSTER_HOVER_SCALE)
+                }
+            }
             None => CardMedia::element(
                 div()
                     .size_full()
                     .rounded(px(10.))
-                    .bg(t.bg_well)
+                    .bg(self.theme.bg_well)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -112,17 +139,18 @@ impl Preview<'_> {
             .height(px(card_h))
             .inset(px(0.))
             .radius(px(10.))
+            .fade(0.)
             .blend_strength(0.),
         };
         let title_color = if has_poster {
             gpui::white()
         } else {
-            t.text_primary
+            self.theme.text_primary
         };
         let subtitle_color = if has_poster {
             gpui::white().opacity(0.84)
         } else {
-            t.text_secondary
+            self.theme.text_secondary
         };
         let mut card = HikInteractiveCard::new("rail-cinema-card", px(self.width))
             .height(px(card_h))
@@ -130,19 +158,11 @@ impl Preview<'_> {
             .border(false)
             .media(media)
             .tint(CardTint::Off)
-            .aria_label(self.title.to_owned())
+            .aria_label(self.title.clone())
             .overlay(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(10.))
-                    .when(has_poster, |el| {
-                        el.bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(gpui::black().opacity(0.06), 0.0),
-                            gpui::linear_color_stop(gpui::black().opacity(0.84), 1.0),
-                        ))
-                    })
                     .px(px(10.))
                     .pb(px(9.))
                     .pt(px(34.))
@@ -166,9 +186,9 @@ impl Preview<'_> {
                                     .text_color(title_color)
                                     .line_clamp(2)
                                     .text_ellipsis()
-                                    .child(self.title.to_owned()),
+                                    .child(self.title),
                             )
-                            .when(!subtitle.is_empty(), |el| {
+                            .when(!self.subtitle.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .w_full()
@@ -176,7 +196,7 @@ impl Preview<'_> {
                                         .text_size(px(11.))
                                         .truncate()
                                         .text_color(subtitle_color)
-                                        .child(subtitle),
+                                        .child(self.subtitle),
                                 )
                             }),
                     )
@@ -187,7 +207,7 @@ impl Preview<'_> {
                             .child(self.action),
                     ),
             );
-        if let Some(accent) = self.poster.and_then(|p| p.accent) {
+        if let Some(accent) = self.poster.as_ref().and_then(|p| p.accent) {
             card = card.glow_accent(accent);
         }
         if let Some(label) = self.score {
@@ -210,6 +230,29 @@ impl Preview<'_> {
         } else if let Some(tag) = self.media_tag {
             card = card.top_right_badge(media_tag(tag));
         }
+        card
+    }
+}
+
+impl Preview<'_> {
+    pub(crate) fn render(self, t: &HikTheme) -> Div {
+        let date = release_date(self.date);
+        let subtitle = [date.as_str(), self.runtime]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let card = RailCinemaCard {
+            poster: self.poster.cloned(),
+            title: self.title.to_owned(),
+            subtitle,
+            media_tag: self.media_tag,
+            score: self.score,
+            status: self.status,
+            action: self.action,
+            width: self.width,
+            theme: *t,
+        };
         div()
             .w_full()
             .flex_none()

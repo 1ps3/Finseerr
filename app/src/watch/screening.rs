@@ -894,7 +894,12 @@ impl Playback {
     }
 }
 impl Session {
-    pub(super) fn programme_overlay(&self, w: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn programme_overlay(
+        &self,
+        corner_radius: f32,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let watch = &self.watch;
         let s = &watch.screening;
         let visible = Instant::now() < watch.controls_until
@@ -929,7 +934,13 @@ impl Session {
             let curtain_open = resume_state.map_or(0.0, |st| st.curtain_open);
             let curtain_light = resume_state.map_or(0.0, |st| st.curtain_light);
             if veil_opacity > 0.001 {
-                layer = layer.child(div().absolute().inset_0().bg(black().opacity(veil_opacity)));
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
+                        .bg(black().opacity(veil_opacity)),
+                );
             }
             let shimmer = if ui.reduced_motion { 0. } else { elapsed_secs };
             match s.options.background.as_str() {
@@ -962,6 +973,7 @@ impl Session {
                             img(i.clone())
                                 .absolute()
                                 .size_full()
+                                .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
                                 .object_fit(ObjectFit::Cover)
                                 .opacity(0.55 * veil_opacity),
                         );
@@ -995,7 +1007,9 @@ impl Session {
                 w.request_animation_frame();
             }
             if intro_opacity <= 0.001 {
-                return layer;
+                return layer.when(corner_radius > 0., |el| {
+                    el.child(watch.corner_mask(t.bg_shell, corner_radius))
+                });
             }
             let resume_at = time(self.watch.state.position.max(0.0));
             let title_line = if self.watch.title.is_empty() {
@@ -1016,9 +1030,12 @@ impl Session {
                 ui.reduced_motion,
             );
             if let Some(lights) =
-                flavour::house_lights_overlay(0.80 * veil_opacity, s.golden_curtains)
+                flavour::house_lights_overlay(0.80 * veil_opacity, s.golden_curtains, corner_radius)
             {
                 backdrop_layer = backdrop_layer.child(lights);
+            }
+            if corner_radius > 0. {
+                backdrop_layer = backdrop_layer.child(watch.corner_mask(t.bg_shell, corner_radius));
             }
             let card = div()
                 .w(px(348.))
@@ -1325,6 +1342,7 @@ impl Session {
             let mut prompt = div()
                 .absolute()
                 .inset_0()
+                .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
                 .bg(black())
                 .flex()
                 .flex_col()
@@ -1366,7 +1384,9 @@ impl Session {
                 s.started.map_or(0., |t| t.elapsed().as_secs_f32())
             };
             if s.options.fade {
-                layer = layer.bg(black().opacity(1. - p));
+                layer = layer
+                    .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
+                    .bg(black().opacity(1. - p));
             } else {
                 layer = layer.child(curtains::stage(
                     p,
@@ -1384,8 +1404,13 @@ impl Session {
             }
             // Smooth house-lights dimming curve as the curtains part for the feature.
             let house_level = (1. - p * 1.25).clamp(0., 1.);
-            if let Some(lights) = flavour::house_lights_overlay(house_level, s.golden_curtains) {
+            if let Some(lights) =
+                flavour::house_lights_overlay(house_level, s.golden_curtains, corner_radius)
+            {
                 layer = layer.child(lights);
+            }
+            if !s.options.fade && corner_radius > 0. {
+                layer = layer.child(watch.corner_mask(ui.theme.bg_shell, corner_radius));
             }
             if self.watch.image.is_none() {
                 layer = layer.child(preparation::quiet_preparation_center(
@@ -1401,7 +1426,9 @@ impl Session {
                     .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
             );
         } else {
-            layer = layer.bg(black());
+            layer = layer
+                .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
+                .bg(black());
             if let Some(i) = &s.still {
                 let trailer_controls = visible
                     || self.media.open()
@@ -1409,18 +1436,13 @@ impl Session {
                     || watch.seek.read(cx).dragging()
                     || watch.volume.read(cx).dragging();
                 layer = layer
-                    .child(
-                        img(i.clone())
-                            .absolute()
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .opacity(s.fade),
-                    )
+                    .child(surround::contained_video(i.clone(), corner_radius, s.fade))
                     .when(watch.glow != Glow::Off, |el| {
                         el.child(watch.frame_glow(
                             s.frame_aspect,
                             s.active_aspect,
                             s.preview_light().unwrap(),
+                            corner_radius,
                         ))
                     })
                     .child(
@@ -1476,11 +1498,13 @@ impl Session {
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
                         ));
                     layer = layer
-                        .child(div().absolute().inset_0().bg(black().opacity(if s.paused {
-                            0.22
-                        } else {
-                            0.05
-                        })))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
+                                .bg(black().opacity(if s.paused { 0.22 } else { 0.05 })),
+                        )
                         .child(
                             div()
                                 .absolute()
@@ -1488,6 +1512,7 @@ impl Session {
                                 .left_0()
                                 .right_0()
                                 .h(px(if compact { 66. } else { 106. }))
+                                .when(corner_radius > 0., |el| el.rounded_t(px(corner_radius)))
                                 .bg(gradient(180.)),
                         )
                         .child(
@@ -1497,6 +1522,7 @@ impl Session {
                                 .left_0()
                                 .right_0()
                                 .h(px(if compact { 66. } else { 118. }))
+                                .when(corner_radius > 0., |el| el.rounded_b(px(corner_radius)))
                                 .bg(gradient(0.)),
                         );
                     if !compact {
@@ -1595,8 +1621,11 @@ impl Session {
                     started.elapsed().as_secs_f32(),
                     s.golden_curtains,
                     ui.reduced_motion,
+                    corner_radius,
                 ));
-                if let Some(lights) = flavour::house_lights_overlay(0.55, s.golden_curtains) {
+                if let Some(lights) =
+                    flavour::house_lights_overlay(0.55, s.golden_curtains, corner_radius)
+                {
                     layer = layer.child(lights);
                 }
                 if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
@@ -1612,7 +1641,9 @@ impl Session {
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
                         ));
             } else {
-                if let Some(lights) = flavour::house_lights_overlay(0.45, s.golden_curtains) {
+                if let Some(lights) =
+                    flavour::house_lights_overlay(0.45, s.golden_curtains, corner_radius)
+                {
                     layer = layer.child(lights);
                 }
                 layer = layer.child(preparation::quiet_preparation_center(
@@ -1691,7 +1722,12 @@ impl Session {
         }
         layer
     }
-    pub(super) fn screening_notice(&self, w: &Window, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn screening_notice(
+        &self,
+        corner_radius: f32,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let s = &self.watch.screening;
         if s.pre_show() || s.in_break() {
             return None;
@@ -1721,6 +1757,7 @@ impl Session {
                 div()
                     .absolute()
                     .inset_0()
+                    .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
                     .bg(black().opacity(1. - live_gain as f32))
                     .children(changeover),
             );
@@ -1786,7 +1823,7 @@ mod tests {
                 v.watch.screening = Screening::default();
                 for paused in [false, true] {
                     v.watch.state.paused = paused;
-                    assert!(v.screening_notice(w, cx).is_none());
+                    assert!(v.screening_notice(0., w, cx).is_none());
                 }
             })
         });
@@ -1808,9 +1845,9 @@ mod tests {
                 };
                 v.watch.intermission_tick(&state, cx);
                 v.watch.state = state;
-                assert!(v.screening_notice(w, cx).is_some());
+                assert!(v.screening_notice(0., w, cx).is_some());
                 v.watch.screening.at = None;
-                assert!(v.screening_notice(w, cx).is_none());
+                assert!(v.screening_notice(0., w, cx).is_none());
             })
         });
     }
@@ -1844,9 +1881,9 @@ mod tests {
                 v.watch.screening.at = Some(4000.);
                 v.watch.screening.gain = 1.;
                 v.watch.state.position = 3950.;
-                assert!(v.screening_notice(w, cx).is_some());
+                assert!(v.screening_notice(0., w, cx).is_some());
                 v.watch.screening.options.warning = false;
-                assert!(v.screening_notice(w, cx).is_none());
+                assert!(v.screening_notice(0., w, cx).is_none());
                 let watch = &mut v.watch;
                 let state = Snapshot {
                     position: 4000.,
