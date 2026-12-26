@@ -1053,16 +1053,48 @@ fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(
         #[cfg(not(target_os = "macos"))]
         {
             assert!(app.get_menus().is_none());
-            install_mac_quit_menu(app);
+            install_mac_menus(app);
         }
         assert!(app.is_action_available(&Quit));
         let menus = app.get_menus().expect("native app menu installed");
-        assert_eq!(menus.len(), 1);
-        assert_eq!(menus[0].name.as_ref(), TITLE);
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, [TITLE, "File", "Edit", "View", "Window", "Help"]);
+        let has_action = |menu: &gpui::Menu, label: &str| {
+            menu.items.iter().any(|item| {
+                matches!(
+                    item,
+                    gpui::MenuItem::Action { name, .. } if name.as_ref() == label
+                )
+            })
+        };
+        for label in ["Settings…", "Hide FinSeerr", "Hide Others", "Show All", "Quit FinSeerr"] {
+            assert!(has_action(&menus[0], label), "missing app menu item {label}");
+        }
         assert!(menus[0].items.iter().any(|item| matches!(
             item,
-            gpui::MenuItem::Action { name, .. } if name.as_ref() == "Quit FinSeerr"
+            gpui::MenuItem::SystemMenu(os)
+                if os.name.as_ref() == "Services"
+                    && matches!(os.menu_type, gpui::SystemMenuType::Services)
         )));
+        assert!(has_action(&menus[1], "Close Window"));
+        for label in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+            assert!(has_action(&menus[2], label), "missing Edit item {label}");
+        }
+        for label in [
+            "Quick Search…",
+            "Toggle Sidebar",
+            "Reload Page",
+            "Back",
+            "Forward",
+            "Toggle Compact Mode",
+            "Toggle Full Screen",
+        ] {
+            assert!(has_action(&menus[3], label), "missing View item {label}");
+        }
+        for label in ["Minimize", "Zoom", "Bring All to Front"] {
+            assert!(has_action(&menus[4], label), "missing Window item {label}");
+        }
+        assert!(has_action(&menus[5], "Keyboard Shortcuts"));
     });
     let quits = view.read_with(cx, |v, _| v.quit_requests.clone());
 
@@ -1144,4 +1176,255 @@ fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(
     cx.run_until_parked();
     assert_eq!(quits.get(), 4);
     assert!(view.read_with(cx, |v, _| v.ready_to_quit));
+}
+
+#[gpui::test]
+fn mac_menu_commands_cover_window_view_edit_and_close_policy(cx: &mut TestAppContext) {
+    use hik_gpui::widgets::text_input as text_keys;
+    use preferences::CloseAction;
+
+    let (view, cx) = setup(cx);
+    let draw = |cx: &mut VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    #[cfg(not(target_os = "macos"))]
+    cx.update(|_, app| install_mac_menus(app));
+    let counts = view.read_with(cx, |v, _| v.mac_commands.clone());
+    let quits = view.read_with(cx, |v, _| v.quit_requests.clone());
+    let hides = Rc::new(Cell::new(0usize));
+    let hide_count = hides.clone();
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.hide_override = Some(Rc::new(move |_, _| {
+                hide_count.set(hide_count.get() + 1);
+                Ok(())
+            }));
+            v.form
+                .password
+                .update(cx, |p, cx| p.set_text("secret", cx));
+            let handle = v.form.password.focus_handle(cx);
+            w.focus(&handle, cx);
+        });
+    });
+    draw(cx);
+
+    // 1) Cmd+W respects CloseAction::AskOnce while focused in PasswordField without leaking 'w'.
+    cx.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|w, app| {
+        let tree = w.debug_a11y_tree_json().unwrap();
+        for label in ["Minimise", "Quit", "Cancel"] {
+            assert!(tree.contains(label), "close dialog missing {label}");
+        }
+        assert_eq!(view.read(app).form.password.read(app).text(), "secret");
+    });
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    // CloseWindow honors CloseAction::Minimize and CloseAction::Quit.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_preferences(|s| s.close_action = CloseAction::Minimize, cx);
+        });
+    });
+    cx.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    assert_eq!(hides.get(), 1);
+    assert_eq!(quits.get(), 0);
+
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_preferences(|s| s.close_action = CloseAction::Quit, cx);
+        });
+    });
+    (**cx).update(|app| app.dispatch_action(&CloseWindow));
+    cx.run_until_parked();
+    assert_eq!(quits.get(), 1);
+    assert!(view.read_with(cx, |v, _| v.ready_to_quit));
+
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.ready_to_quit = false;
+            v.quitting = false;
+            v.quitting_flag.set(false);
+            v.edit_preferences(|s| s.close_action = CloseAction::AskOnce, cx);
+            v.form
+                .password
+                .update(cx, |p, cx| p.set_text("secret", cx));
+            let handle = v.form.password.focus_handle(cx);
+            w.focus(&handle, cx);
+        });
+    });
+    draw(cx);
+
+    // 2) App/Window commands work across focused inputs without typing characters.
+    cx.simulate_keystrokes("cmd-h");
+    cx.simulate_keystrokes("cmd-alt-h");
+    cx.simulate_keystrokes("cmd-m");
+    cx.simulate_keystrokes("ctrl-cmd-f");
+    cx.run_until_parked();
+    assert_eq!(counts.get().hide, 1);
+    assert_eq!(counts.get().hide_others, 1);
+    assert_eq!(counts.get().minimize, 1);
+    cx.update(|w, app| {
+        assert!(platform::fullscreen(w));
+        assert_eq!(view.read(app).form.password.read(app).text(), "secret");
+    });
+
+    // Fullscreen blocks Minimize and Zoom cleanly until exiting fullscreen.
+    cx.simulate_keystrokes("cmd-m");
+    (**cx).update(|app| app.dispatch_action(&Zoom));
+    cx.run_until_parked();
+    assert_eq!(counts.get().minimize, 1);
+    assert_eq!(counts.get().zoom, 0);
+
+    cx.simulate_keystrokes("ctrl-cmd-f");
+    cx.run_until_parked();
+    assert!(!cx.update(|w, _| platform::fullscreen(w)));
+
+    (**cx).update(|app| {
+        app.dispatch_action(&Zoom);
+        app.dispatch_action(&ShowAll);
+        app.dispatch_action(&BringAllToFront);
+    });
+    cx.run_until_parked();
+    assert_eq!(counts.get().zoom, 1);
+    assert_eq!(counts.get().show_all, 1);
+    assert_eq!(counts.get().bring_all_to_front, 1);
+
+    // 3) View & Help commands: navigation, sidebar, reload, settings, search, shortcuts, compact.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.go(PageId::Library, cx);
+            v.go(PageId::Tickets, cx);
+            w.focus(&v.shell.focus_handle(cx), cx);
+        });
+    });
+    draw(cx);
+
+    // Outside text inputs, Edit->Undo is unavailable so Showdown's Cmd+Z stays unblocked.
+    cx.update(|w, app| {
+        assert!(!w.is_action_available(&text_keys::Undo, app));
+    });
+
+    cx.simulate_keystrokes("cmd-[");
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Library));
+    cx.simulate_keystrokes("cmd-]");
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Tickets));
+
+    let sidebar_before = view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed);
+    cx.simulate_keystrokes("cmd-b");
+    draw(cx);
+    assert_ne!(
+        view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed),
+        sidebar_before
+    );
+    cx.simulate_keystrokes("cmd-b");
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed),
+        sidebar_before
+    );
+
+    cx.simulate_keystrokes("cmd-[");
+    draw(cx);
+    let epoch_before = view.read_with(cx, |v, _| v.epoch);
+    cx.simulate_keystrokes("cmd-r");
+    assert_eq!(view.read_with(cx, |v, _| v.epoch), epoch_before + 1);
+
+    cx.simulate_keystrokes("cmd-,");
+    draw(cx);
+    assert!(view.read_with(cx, |v, app| v.settings.read(app).is_open()));
+    cx.simulate_keystrokes("cmd-,");
+    draw(cx);
+    assert!(!view.read_with(cx, |v, app| v.settings.read(app).is_open()));
+
+    cx.simulate_keystrokes("cmd-k");
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |v, app| v.shell.overlays().top(app)),
+        Some(hik_gpui::foundation::overlay::OverlayKind::CommandPalette)
+    );
+    cx.simulate_keystrokes("cmd-k");
+    draw(cx);
+    assert!(!view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)));
+
+    (**cx).update(|app| app.dispatch_action(&ShowShortcuts));
+    draw(cx);
+    assert!(view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(!view.read_with(cx, |v, app| v.shell.overlays().has_modal(app)));
+
+    // Compact mode works via Cmd+Shift+C and blocks Zoom & Fullscreen while compact.
+    cx.simulate_keystrokes("cmd-shift-c");
+    cx.simulate_resize(COMPACT_SIZE);
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.shell.is_compact()));
+    (**cx).update(|app| app.dispatch_action(&Zoom));
+    cx.simulate_keystrokes("ctrl-cmd-f");
+    cx.run_until_parked();
+    assert_eq!(counts.get().zoom, 1);
+    assert!(!cx.update(|w, _| platform::fullscreen(w)));
+    cx.simulate_keystrokes("cmd-shift-c");
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    assert!(!view.read_with(cx, |v, _| v.shell.is_compact()));
+
+    // 4) Edit menu actions work in HikTextInput without double-pasting and never leak PasswordField.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.library.search.update(cx, |s, cx| s.set_text("hello", cx));
+            w.focus(&v.library.search.focus_handle(cx), cx);
+        });
+    });
+    draw(cx);
+    cx.update(|w, app| {
+        assert!(w.is_action_available(&text_keys::Undo, app));
+        assert!(w.is_action_available(&text_keys::Copy, app));
+    });
+    cx.simulate_keystrokes("cmd-a cmd-c cmd-v");
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |v, app| v.library.search.read(app).text().to_owned()),
+        "hello"
+    );
+    cx.simulate_input("!");
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |v, app| v.library.search.read(app).text().to_owned()),
+        "hello!"
+    );
+    (**cx).update(|app| app.dispatch_action(&text_keys::Undo));
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |v, app| v.library.search.read(app).text().to_owned()),
+        "hello"
+    );
+    (**cx).update(|app| app.dispatch_action(&text_keys::Redo));
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |v, app| v.library.search.read(app).text().to_owned()),
+        "hello!"
+    );
+
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.go(PageId::Connect, cx);
+            v.form
+                .password
+                .update(cx, |p, cx| p.set_text("top-secret", cx));
+            let handle = v.form.password.focus_handle(cx);
+            w.focus(&handle, cx);
+        });
+    });
+    draw(cx);
+    cx.simulate_keystrokes("cmd-a cmd-c");
+    draw(cx);
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().and_then(|i| i.text())),
+        Some("hello".into())
+    );
 }

@@ -204,6 +204,22 @@ const APP_AND_WINDOW_MAC: &[ShortcutEntry] = &[
         keys: &["⌘Z"],
     },
     ShortcutEntry {
+        label: "Toggle fullscreen",
+        keys: &["⌃⌘F"],
+    },
+    ShortcutEntry {
+        label: "Minimise window",
+        keys: &["⌘M"],
+    },
+    ShortcutEntry {
+        label: "Close window",
+        keys: &["⌘W"],
+    },
+    ShortcutEntry {
+        label: "Hide FinSeerr / others",
+        keys: &["⌘H", "⌥⌘H"],
+    },
+    ShortcutEntry {
         label: "Quit FinSeerr",
         keys: &["⌘Q"],
     },
@@ -235,10 +251,12 @@ fn shortcut_groups(mac: bool) -> [ShortcutGroup; 4] {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppShortcut {
+pub(crate) enum AppShortcut {
     Palette,
     Settings,
     Compact,
+    Sidebar,
+    Fullscreen,
     ShortcutsHelp,
     Back,
     Forward,
@@ -596,7 +614,7 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.quitting {
+        if self.quitting || self.waiting_for_auth_quit {
             return false;
         }
         let Some(action) = classify_app_shortcut(
@@ -607,6 +625,18 @@ impl Session {
         ) else {
             return false;
         };
+        self.run_app_shortcut(action, w, cx)
+    }
+
+    pub(crate) fn run_app_shortcut(
+        &mut self,
+        action: AppShortcut,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.quitting || self.waiting_for_auth_quit {
+            return false;
+        }
         let top = self.shell.overlays().top(cx);
         match action {
             AppShortcut::Palette => {
@@ -654,6 +684,23 @@ impl Session {
                     return false;
                 }
                 self.dispatch_shell_action(ShellAction::Compact, w, cx)
+            }
+            AppShortcut::Sidebar => {
+                if top.is_some() || !self.shell.available(ShellAction::Sidebar, cx) {
+                    return false;
+                }
+                self.dispatch_shell_action(ShellAction::Sidebar, w, cx)
+            }
+            AppShortcut::Fullscreen => {
+                if self.shell.is_compact() || w.has_active_prompt() {
+                    return false;
+                }
+                if self.showing_player() {
+                    self.watch.show();
+                }
+                crate::platform::toggle_fullscreen(w);
+                cx.notify();
+                true
             }
             AppShortcut::ShortcutsHelp => {
                 if top.is_some() {
@@ -1303,13 +1350,21 @@ mod tests {
             .into_iter()
             .flat_map(|g| g.entries.iter().flat_map(|e| e.keys.iter().copied()))
             .collect();
-        for required in ["⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⌘Q", "⇧←", "⇧→", "?"] {
+        for required in [
+            "⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⌃⌘F", "⌘M", "⌘W", "⌘H", "⌥⌘H", "⌘Q", "⇧←", "⇧→",
+            "?",
+        ] {
             assert!(
                 mac_caps.contains(&required),
                 "missing macOS keycap {required}"
             );
         }
-        assert!(!win_caps.contains(&"⌘Q"));
+        for mac_only in ["⌃⌘F", "⌘M", "⌘W", "⌘H", "⌥⌘H", "⌘Q"] {
+            assert!(
+                !win_caps.contains(&mac_only),
+                "unexpected macOS keycap {mac_only} in Windows list"
+            );
+        }
         assert!(mac_caps.iter().all(|cap| !cap.contains("Ctrl+")));
     }
 

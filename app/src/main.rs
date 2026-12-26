@@ -55,25 +55,183 @@ const ID: AppIdentity = AppIdentity::uniform("com.1ps3.finseerr");
 const TITLE: &str = "FinSeerr";
 const COMPACT_SIZE: gpui::Size<gpui::Pixels> = gpui::size(px(480.), px(270.));
 
-gpui::actions!(finseerr, [Quit]);
-
-struct QuitShortcutInstalled;
-impl gpui::Global for QuitShortcutInstalled {}
-
-#[cfg(any(target_os = "macos", test))]
-fn install_mac_quit_menu(cx: &mut App) {
-    cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
-    cx.set_menus([gpui::Menu::new(TITLE).items([gpui::MenuItem::action(
-        format!("Quit {TITLE}"),
+gpui::actions!(
+    finseerr,
+    [
+        Settings,
+        Hide,
+        HideOthers,
+        ShowAll,
         Quit,
-    )])]);
+        CloseWindow,
+        QuickSearch,
+        ToggleSidebar,
+        ReloadPage,
+        NavigateBack,
+        NavigateForward,
+        ToggleCompact,
+        ToggleFullScreen,
+        Minimize,
+        Zoom,
+        BringAllToFront,
+        ShowShortcuts,
+    ]
+);
+
+struct AppCommandsInstalled;
+impl gpui::Global for AppCommandsInstalled {}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct MacCommandCounts {
+    hide: usize,
+    hide_others: usize,
+    show_all: usize,
+    minimize: usize,
+    zoom: usize,
+    bring_all_to_front: usize,
 }
 
-fn install_quit_shortcut(cx: &mut App) {
-    if cx.try_global::<QuitShortcutInstalled>().is_some() {
+#[cfg(test)]
+fn record_mac_command_for_test(cx: &mut App, update: impl FnOnce(&mut MacCommandCounts)) {
+    if let Some(target) = cx.try_global::<QuitTarget>().and_then(|g| g.0.upgrade()) {
+        let counts = target.read(cx).mac_commands.clone();
+        let mut current = counts.get();
+        update(&mut current);
+        counts.set(current);
+    }
+}
+
+fn with_active_session(
+    cx: &mut App,
+    action: impl FnOnce(&mut Session, &mut Window, &mut Context<Session>) + 'static,
+) {
+    cx.defer(move |cx| {
+        let Some(handle) = cx.active_window() else {
+            return;
+        };
+        let Some(target) = cx.try_global::<QuitTarget>().map(|g| g.0.clone()) else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = target.update(cx, |view, cx| {
+                if !view.quitting && !view.waiting_for_auth_quit {
+                    action(view, window, cx);
+                }
+            });
+        });
+    });
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_mac_menus(cx: &mut App) {
+    use hik_gpui::widgets::text_input as text_keys;
+
+    // Bind shortcuts before calling `set_menus` so GPUI attaches key equivalents
+    // to each `NSMenuItem` during menu bar construction.
+    cx.bind_keys([
+        gpui::KeyBinding::new("cmd-,", Settings, None),
+        gpui::KeyBinding::new("cmd-h", Hide, None),
+        gpui::KeyBinding::new("cmd-alt-h", HideOthers, None),
+        gpui::KeyBinding::new("cmd-q", Quit, None),
+        gpui::KeyBinding::new("cmd-w", CloseWindow, None),
+        gpui::KeyBinding::new("cmd-z", text_keys::Undo, None),
+        gpui::KeyBinding::new("cmd-shift-z", text_keys::Redo, None),
+        gpui::KeyBinding::new("cmd-x", text_keys::Cut, None),
+        gpui::KeyBinding::new("cmd-c", text_keys::Copy, None),
+        gpui::KeyBinding::new("cmd-v", text_keys::Paste, None),
+        gpui::KeyBinding::new("cmd-a", text_keys::SelectAll, None),
+        gpui::KeyBinding::new("cmd-k", QuickSearch, None),
+        gpui::KeyBinding::new("cmd-b", ToggleSidebar, None),
+        gpui::KeyBinding::new("cmd-r", ReloadPage, None),
+        gpui::KeyBinding::new("cmd-[", NavigateBack, None),
+        gpui::KeyBinding::new("cmd-]", NavigateForward, None),
+        gpui::KeyBinding::new("cmd-shift-c", ToggleCompact, None),
+        gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        gpui::KeyBinding::new("cmd-m", Minimize, None),
+    ]);
+    cx.set_menus([
+        gpui::Menu::new(TITLE).items([
+            gpui::MenuItem::action("Settings…", Settings),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action(format!("Hide {TITLE}"), Hide),
+            gpui::MenuItem::action("Hide Others", HideOthers),
+            gpui::MenuItem::action("Show All", ShowAll),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action(format!("Quit {TITLE}"), Quit),
+        ]),
+        gpui::Menu::new("File").items([gpui::MenuItem::action("Close Window", CloseWindow)]),
+        gpui::Menu::new("Edit").items([
+            gpui::MenuItem::os_action("Undo", text_keys::Undo, gpui::OsAction::Undo),
+            gpui::MenuItem::os_action("Redo", text_keys::Redo, gpui::OsAction::Redo),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::os_action("Cut", text_keys::Cut, gpui::OsAction::Cut),
+            gpui::MenuItem::os_action("Copy", text_keys::Copy, gpui::OsAction::Copy),
+            gpui::MenuItem::os_action("Paste", text_keys::Paste, gpui::OsAction::Paste),
+            gpui::MenuItem::os_action(
+                "Select All",
+                text_keys::SelectAll,
+                gpui::OsAction::SelectAll,
+            ),
+        ]),
+        gpui::Menu::new("View").items([
+            gpui::MenuItem::action("Quick Search…", QuickSearch),
+            gpui::MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            gpui::MenuItem::action("Reload Page", ReloadPage),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action("Back", NavigateBack),
+            gpui::MenuItem::action("Forward", NavigateForward),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action("Toggle Compact Mode", ToggleCompact),
+            gpui::MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+        ]),
+        gpui::Menu::new("Window").items([
+            gpui::MenuItem::action("Minimize", Minimize),
+            gpui::MenuItem::action("Zoom", Zoom),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action("Bring All to Front", BringAllToFront),
+        ]),
+        gpui::Menu::new("Help").items([gpui::MenuItem::action(
+            "Keyboard Shortcuts",
+            ShowShortcuts,
+        )]),
+    ]);
+}
+
+fn install_app_commands(cx: &mut App) {
+    if cx.try_global::<AppCommandsInstalled>().is_some() {
         return;
     }
-    cx.set_global(QuitShortcutInstalled);
+    cx.set_global(AppCommandsInstalled);
+    cx.on_action(|_: &Settings, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Settings, window, cx);
+        });
+    });
+    cx.on_action(|_: &Hide, cx| {
+        cx.stop_propagation();
+        #[cfg(test)]
+        record_mac_command_for_test(cx, |c| c.hide += 1);
+        #[cfg(all(target_os = "macos", not(test)))]
+        cx.hide();
+    });
+    cx.on_action(|_: &HideOthers, cx| {
+        cx.stop_propagation();
+        #[cfg(test)]
+        record_mac_command_for_test(cx, |c| c.hide_others += 1);
+        #[cfg(target_os = "macos")]
+        cx.hide_other_apps();
+    });
+    cx.on_action(|_: &ShowAll, cx| {
+        cx.stop_propagation();
+        #[cfg(test)]
+        record_mac_command_for_test(cx, |c| c.show_all += 1);
+        #[cfg(target_os = "macos")]
+        cx.unhide_other_apps();
+    });
     cx.on_action(|_: &Quit, cx| {
         cx.stop_propagation();
         cx.defer(|cx| {
@@ -84,8 +242,129 @@ fn install_quit_shortcut(cx: &mut App) {
             }
         });
     });
+    cx.on_action(|_: &CloseWindow, cx| {
+        cx.stop_propagation();
+        cx.defer(|cx| {
+            let Some(handle) = cx.active_window() else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                if window.has_active_prompt() {
+                    return;
+                }
+                let quitting = cx
+                    .try_global::<QuitTarget>()
+                    .and_then(|g| g.0.upgrade())
+                    .is_some_and(|session| {
+                        let view = session.read(cx);
+                        view.quitting || view.waiting_for_auth_quit
+                    });
+                if quitting {
+                    return;
+                }
+                if Lifecycle::should_close(window, cx) {
+                    window.remove_window();
+                }
+            });
+        });
+    });
+    cx.on_action(|_: &QuickSearch, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Palette, window, cx);
+        });
+    });
+    cx.on_action(|_: &ToggleSidebar, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Sidebar, window, cx);
+        });
+    });
+    cx.on_action(|_: &ReloadPage, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Refresh, window, cx);
+        });
+    });
+    cx.on_action(|_: &NavigateBack, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Back, window, cx);
+        });
+    });
+    cx.on_action(|_: &NavigateForward, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Forward, window, cx);
+        });
+    });
+    cx.on_action(|_: &ToggleCompact, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Compact, window, cx);
+        });
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::Fullscreen, window, cx);
+        });
+    });
+    cx.on_action(|_: &Minimize, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, _| {
+            if window.has_active_prompt()
+                || !window.is_minimizable()
+                || platform::fullscreen(window)
+            {
+                return;
+            }
+            #[cfg(test)]
+            {
+                let mut current = view.mac_commands.get();
+                current.minimize += 1;
+                view.mac_commands.set(current);
+            }
+            #[cfg(not(test))]
+            {
+                let _ = view;
+                window.minimize_window();
+            }
+        });
+    });
+    cx.on_action(|_: &Zoom, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, _| {
+            if view.shell.is_compact()
+                || window.has_active_prompt()
+                || platform::fullscreen(window)
+            {
+                return;
+            }
+            #[cfg(test)]
+            {
+                let mut current = view.mac_commands.get();
+                current.zoom += 1;
+                view.mac_commands.set(current);
+            }
+            #[cfg(not(test))]
+            window.zoom_window();
+        });
+    });
+    cx.on_action(|_: &BringAllToFront, cx| {
+        cx.stop_propagation();
+        #[cfg(test)]
+        record_mac_command_for_test(cx, |c| c.bring_all_to_front += 1);
+        cx.activate(true);
+    });
+    cx.on_action(|_: &ShowShortcuts, cx| {
+        cx.stop_propagation();
+        with_active_session(cx, |view, window, cx| {
+            view.run_app_shortcut(watch::shortcuts::AppShortcut::ShortcutsHelp, window, cx);
+        });
+    });
     #[cfg(target_os = "macos")]
-    install_mac_quit_menu(cx);
+    install_mac_menus(cx);
 }
 
 fn main() -> gpui::Result<()> {
@@ -103,7 +382,7 @@ fn main() -> gpui::Result<()> {
 }
 
 fn open(app: &HikApp, cx: &mut App, profile: preferences::Profile) -> gpui::Result<()> {
-    install_quit_shortcut(cx);
+    install_app_commands(cx);
     let mut options = WindowSpec::desktop(TITLE).into_options(cx)?;
     if let Some(placement) = &profile.placement {
         placement.restore(&mut options, cx);
@@ -183,6 +462,8 @@ struct Session {
     #[cfg(test)]
     quit_requests: Rc<Cell<usize>>,
     #[cfg(test)]
+    mac_commands: Rc<Cell<MacCommandCounts>>,
+    #[cfg(test)]
     hide_override: Option<HideOverride>,
     #[cfg(test)]
     fail_quit_flush_for_test: bool,
@@ -232,7 +513,7 @@ impl Session {
             HikUiState::set_custom_theme(cx, custom);
         }
         cx.set_global(QuitTarget(cx.weak_entity()));
-        install_quit_shortcut(cx);
+        install_app_commands(cx);
         let shell = HikAppShell::new(window, cx)
             .app_icon(TitleBarIcon::svg(logo::ART))
             .compact(COMPACT_SIZE)
@@ -491,6 +772,8 @@ impl Session {
             pending_stops: vec![],
             #[cfg(test)]
             quit_requests: Default::default(),
+            #[cfg(test)]
+            mac_commands: Default::default(),
             #[cfg(test)]
             hide_override: None,
             #[cfg(test)]

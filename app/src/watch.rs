@@ -41,7 +41,7 @@ fn deliberate_resume_only_rewinds_once() {
 mod media;
 pub(crate) use media::{MediaControls, SUBTITLE_SIZES, is_valid_subtitle_color};
 mod screening;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod stats;
 mod surround;
 use crate::preferences::Glow;

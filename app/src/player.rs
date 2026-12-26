@@ -771,11 +771,11 @@ fn play(
         (c"cover-art-auto", c"no"),
         (c"load-unsafe-playlists", c"no"),
         (c"cookies", c"no"),
-        // Both bundled libmpv builds use OS-native TLS (Schannel on Windows,
-        // Secure Transport on macOS) and trust system roots automatically.
-        // Do NOT set `tls-ca-file`: FFmpeg Secure Transport opens that path
-        // through `ffio_open_whitelist`, which fails when `protocol_whitelist`
-        // excludes `file` for HTTPS trailer streams.
+        // Rely on the TLS backend's own system trust (Schannel on Windows;
+        // Secure Transport or OpenSSL's OPENSSLDIR roots on macOS).
+        // Do NOT set `tls-ca-file`: FFmpeg's Secure Transport backend opens
+        // that path through `ffio_open_whitelist`, which fails when
+        // `protocol_whitelist` excludes `file` for HTTPS trailer streams.
         (c"tls-verify", c"yes"),
         (c"vo", c"libmpv"),
         (c"hwdec", c"auto-safe"),
