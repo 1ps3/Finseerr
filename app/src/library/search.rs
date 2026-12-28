@@ -87,6 +87,7 @@ impl Results {
             .errors
     }
 
+    #[cfg(test)]
     fn poster_index(&self, previous: &Title) -> Option<usize> {
         let (account, movie, target) = previous
             .copies
@@ -120,17 +121,15 @@ impl Library {
             .iter()
             .filter_map(|&(i, copy)| self.titles.get(i)?.copies.get(copy).cloned())
             .collect();
-        self.continuing = page.feed.merge_resumes(
+        let new_continuing = page.feed.merge_resumes(
             resumes,
             &mut page.titles,
             |copies| Title { copies },
             |title| &mut title.copies,
         );
-        let mut evicted = self.posters.reindex(|i| page.poster_index(&self.titles[i]));
-        evicted.extend(
-            self.rail_backdrops
-                .reindex(|i| page.poster_index(&self.titles[i])),
-        );
+        let evicted = self.remap_artwork(&page.titles);
+        self.remap_continue_focus(&page.titles, &new_continuing);
+        self.continuing = new_continuing;
         if self.query.is_empty() && !query.is_empty() {
             self.lookup.original = Some(Results {
                 feed: std::mem::take(&mut self.feed),
@@ -156,7 +155,6 @@ impl Library {
         self.rail_backdrop_queue.clear();
         self.rail_backdrop_in_flight.clear();
         self.card_focus.clear();
-        self.continue_focus.clear();
         self.last_probe.set(None);
         self.saved_scroll.set(page.offset);
         self.scroll.set_offset(page.offset);
@@ -188,7 +186,7 @@ impl Session {
             && let Some(original) = library.lookup.original.take()
         {
             let evicted = library.replace_results(original, query);
-            drop_posters(evicted, Some(w), cx);
+            library.drop_unused_posters(evicted, Some(w), cx);
             self.sync_after_data_change(w, cx);
             return;
         }
@@ -236,7 +234,7 @@ impl Session {
                     } else {
                         page.selected = page.feed.grid.first().copied().unwrap_or(0);
                         let evicted = view.library.replace_results(page, query);
-                        drop_posters(evicted, Some(window), cx);
+                        view.library.drop_unused_posters(evicted, Some(window), cx);
                         view.sync_after_data_change(window, cx);
                     }
                     if !errors.is_empty() {

@@ -15,6 +15,7 @@ pub(crate) const POSTER_HOVER_SCALE: f32 = 1.022;
 pub(crate) struct Artwork {
     pub image: Arc<RenderImage>,
     pub accent: Option<Hsla>,
+    pub bottom_light: bool,
 }
 
 impl Artwork {
@@ -25,9 +26,15 @@ impl Artwork {
     /// Run only on the existing background artwork workers.
     pub fn decode(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Self> {
         let image = Self::decode_image(bytes, renderer)?;
+        let size = image.size(0);
         let bytes = image.as_bytes(0)?;
         let accent = average(bytes);
-        Some(Self { image, accent })
+        let bottom_light = is_bottom_light(bytes, size.width.0 as usize, size.height.0 as usize);
+        Some(Self {
+            image,
+            accent,
+            bottom_light,
+        })
     }
 
     /// Skip full-frame color averaging for large backdrops that never tint cards.
@@ -35,6 +42,7 @@ impl Artwork {
         Some(Self {
             image: Self::decode_image(bytes, renderer)?,
             accent: None,
+            bottom_light: false,
         })
     }
 
@@ -220,13 +228,79 @@ fn average(bytes: &[u8]) -> Option<Hsla> {
     Some(color)
 }
 
+fn srgb_to_linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// True when the poster's bottom edge is light enough that dark ink provides
+/// much better legibility than white ink over an un-darkened blurred footer.
+fn is_bottom_light(bytes: &[u8], width: usize, height: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let rows = (height / 16).max(1);
+    let start = (height - rows).saturating_mul(width).saturating_mul(4);
+    let Some(strip) = bytes.get(start..) else {
+        return false;
+    };
+    let mut lum_sum = 0.0_f64;
+    let mut alpha_sum = 0.0_f64;
+    for &[b, g, r, a] in strip.as_chunks::<4>().0 {
+        if a == 0 {
+            continue;
+        }
+        let w = f64::from(a) / 255.0;
+        let lum = 0.2126 * f64::from(srgb_to_linear(f32::from(r) / 255.0))
+            + 0.7152 * f64::from(srgb_to_linear(f32::from(g) / 255.0))
+            + 0.0722 * f64::from(srgb_to_linear(f32::from(b) / 255.0));
+        lum_sum += lum * w;
+        alpha_sum += w;
+    }
+    alpha_sum > 0.0 && (lum_sum / alpha_sum) >= 0.34
+}
+
 pub(crate) fn progress(position: f64, duration: f64) -> Option<f64> {
     (duration.is_finite() && position > 0. && position < duration)
         .then_some(100. * (position / duration))
 }
 
-pub(crate) fn blur_caption(choices: &crate::preferences::Choices, art: Option<&Artwork>) -> bool {
-    art.is_some() && !choices.hide_wash
+#[derive(Clone, Copy)]
+pub(crate) struct CaptionColors {
+    pub title: Hsla,
+    pub meta: Hsla,
+    pub light_surface: bool,
+}
+
+pub(crate) fn caption_colors(
+    choices: &crate::preferences::Choices,
+    art: Option<&Artwork>,
+    t: &HikTheme,
+) -> CaptionColors {
+    if let Some(art) = art.filter(|_| !choices.hide_wash) {
+        if art.bottom_light {
+            CaptionColors {
+                title: gpui::rgba(0x111216f0).into(),
+                meta: gpui::rgba(0x111216b8).into(),
+                light_surface: true,
+            }
+        } else {
+            CaptionColors {
+                title: gpui::white(),
+                meta: gpui::white().opacity(0.84),
+                light_surface: false,
+            }
+        }
+    } else {
+        CaptionColors {
+            title: t.text_primary,
+            meta: t.text_secondary,
+            light_surface: t.id.is_light(),
+        }
+    }
 }
 
 /// Finish a full-frame borderless media card with HIK's native weighted colour
@@ -336,6 +410,7 @@ mod tests {
                         image::RgbaImage::new(160, 240)
                     )])),
                     accent: None,
+                    bottom_light: false,
                 },
                 crate::preferences::Choices::default(),
             )
@@ -353,5 +428,47 @@ mod tests {
         let (poster_w, poster_h) =
             contained_size(size(DevicePixels(400), DevicePixels(600)), 162., 232.);
         assert!(poster_w > 150. && (poster_h - 232.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bottom_luminance_picks_dark_ink_on_bright_posters_and_white_on_dark() {
+        let solid = |b: u8, g: u8, r: u8, a: u8| {
+            let mut buf = Vec::with_capacity(16 * 16 * 4);
+            for _ in 0..(16 * 16) {
+                buf.extend_from_slice(&[b, g, r, a]);
+            }
+            buf
+        };
+        assert!(is_bottom_light(&solid(255, 255, 255, 255), 16, 16));
+        assert!(is_bottom_light(&solid(185, 205, 215, 255), 16, 16));
+        assert!(!is_bottom_light(&solid(54, 62, 70, 255), 16, 16));
+        assert!(!is_bottom_light(&solid(0, 0, 0, 255), 16, 16));
+        assert!(!is_bottom_light(&solid(255, 255, 255, 0), 16, 16));
+
+        // Dark top with a pure white bottom strip must still read as light-bottomed.
+        let mut split = solid(10, 10, 10, 255);
+        for px in split[15 * 16 * 4..].as_chunks_mut::<4>().0 {
+            *px = [255, 255, 255, 255];
+        }
+        assert!(is_bottom_light(&split, 16, 16));
+
+        let theme = hik_gpui::tokens::theme_tokens(hik_gpui::tokens::ThemeId::Obsidian);
+        let choices = crate::preferences::Choices::default();
+        let make_art = |bottom_light| Artwork {
+            image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                image::RgbaImage::new(2, 2)
+            )])),
+            accent: None,
+            bottom_light,
+        };
+        let light = caption_colors(&choices, Some(&make_art(true)), &theme);
+        assert!(light.light_surface && light.title.l < 0.2);
+        let dark = caption_colors(&choices, Some(&make_art(false)), &theme);
+        assert!(!dark.light_surface && dark.title.l > 0.9);
+        let mut plain_choices = choices;
+        plain_choices.hide_wash = true;
+        let plain = caption_colors(&plain_choices, Some(&make_art(true)), &theme);
+        assert_eq!(plain.light_surface, theme.id.is_light());
+        assert_eq!(plain.title, theme.text_primary);
     }
 }

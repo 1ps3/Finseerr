@@ -79,10 +79,76 @@ impl Session {
 }
 mod viewport;
 
-fn drop_posters(posters: Vec<Poster>, mut window: Option<&mut Window>, cx: &mut App) {
-    for poster in posters {
-        cx.drop_image(poster.image, window.as_deref_mut());
+fn poster_target_of(title: &Title) -> Option<(usize, String)> {
+    title
+        .copies
+        .iter()
+        .find_map(|(server_idx, m)| Some((*server_idx, poster_target_id(m)?.to_owned())))
+}
+
+fn rail_backdrop_target_in(
+    titles: &[Title],
+    index: usize,
+) -> Option<(usize, String, &'static str)> {
+    let title = titles.get(index)?;
+    if let Some((server_idx, (art_id, kind))) = title
+        .copies
+        .iter()
+        .find_map(|(server_idx, m)| Some((*server_idx, m.landscape_art()?)))
+    {
+        return Some((server_idx, art_id.to_owned(), kind));
     }
+    let (account, movie) = title.copies.first()?;
+    if !movie.is_episode() {
+        return None;
+    }
+    let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
+    titles.iter().find_map(|candidate| {
+        candidate.copies.iter().find_map(|(s, m)| {
+            (*s == *account && m.is_series() && m.id == series_id)
+                .then(|| m.landscape_art())
+                .flatten()
+                .map(|(art_id, kind)| (*s, art_id.to_owned(), kind))
+        })
+    })
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum PosterKey {
+    Exact(usize, String, String),
+    Target(usize, String),
+}
+
+fn poster_keys(title: &Title) -> impl IntoIterator<Item = PosterKey> {
+    let target = poster_target_of(title);
+    let exact = target.as_ref().and_then(|(server, id)| {
+        let (_, first) = title.copies.first()?;
+        Some(PosterKey::Exact(*server, title_key(first), id.clone()))
+    });
+    let shared = target.map(|(server, id)| PosterKey::Target(server, id));
+    [exact, shared].into_iter().flatten()
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum BackdropKey {
+    Exact(usize, String, String, &'static str),
+    Art(usize, String, &'static str),
+    Title(usize, String),
+}
+
+fn rail_backdrop_keys(titles: &[Title], index: usize) -> impl IntoIterator<Item = BackdropKey> {
+    let art_target = rail_backdrop_target_in(titles, index);
+    let title_id = titles
+        .get(index)
+        .and_then(|t| t.copies.first())
+        .map(|(server, movie)| (*server, title_key(movie)));
+    let exact = art_target.as_ref().and_then(|(server, id, kind)| {
+        let (_, key) = title_id.as_ref()?;
+        Some(BackdropKey::Exact(*server, key.clone(), id.clone(), kind))
+    });
+    let art = art_target.map(|(server, id, kind)| BackdropKey::Art(server, id, kind));
+    let title = title_id.map(|(server, key)| BackdropKey::Title(server, key));
+    [exact, art, title].into_iter().flatten()
 }
 
 /// Episodes never request their own `Primary` still frame (spoilers / landscape);
@@ -227,9 +293,12 @@ pub struct Library {
     rail_backdrop_in_flight: HashSet<usize>,
     rail_backdrop_workers: usize,
     generation: u64,
+    load_seq: u64,
     batch_seq: u64,
     initial_offset: usize,
+    initial_refresh_resumes: bool,
     initial_pending: bool,
+    resumes_loaded: Option<Option<usize>>,
     loading_more_epoch: Option<u64>,
     more_interrupted: bool,
     last_rendered_epoch: u64,
@@ -331,9 +400,12 @@ impl Library {
             rail_backdrop_in_flight: HashSet::new(),
             rail_backdrop_workers: 0,
             generation: 0,
+            load_seq: 0,
             batch_seq: 0,
             initial_offset: 0,
+            initial_refresh_resumes: true,
             initial_pending: false,
+            resumes_loaded: None,
             loading_more_epoch: None,
             more_interrupted: false,
             last_rendered_epoch: 0,
@@ -402,7 +474,7 @@ impl Library {
         cx.subscribe_in(
             &self.kind_filter,
             window,
-            |v, _, _: &SegmentedChanged, w, cx| v.load(0, w, cx),
+            |v, _, _: &SegmentedChanged, w, cx| v.load_filtered(w, cx),
         )
         .detach();
         cx.subscribe_in(&self.search, window, |v, _, q: &SearchSubmitted, w, cx| {
@@ -603,8 +675,11 @@ impl Library {
         self.lookup = Default::default();
         self.feed.reset(self.accounts.len(), None, 0);
         self.initial_offset = 0;
+        self.initial_refresh_resumes = true;
         self.initial_pending = !self.accounts.is_empty();
+        self.resumes_loaded = None;
         self.generation += 1;
+        self.load_seq += 1;
         self.batch_seq += 1;
         self.speed_generation += 1;
         self.loading_more_epoch = None;
@@ -617,18 +692,9 @@ impl Library {
         self.rail_backdrop_in_flight.clear();
         self.card_focus.clear();
         self.continue_focus.clear();
-        let evicted = self.posters.clear();
-        let evicted_rail = self.rail_backdrops.clear();
-        match w {
-            Some(w) => {
-                drop_posters(evicted, Some(w), cx);
-                drop_posters(evicted_rail, Some(w), cx);
-            }
-            None => {
-                drop_posters(evicted, None, cx);
-                drop_posters(evicted_rail, None, cx);
-            }
-        }
+        let mut evicted = self.posters.clear();
+        evicted.extend(self.rail_backdrops.clear());
+        self.drop_unused_posters(evicted, w, cx);
         Some((pos, removed))
     }
 
@@ -749,28 +815,62 @@ impl Library {
         self.poster_for(index)
     }
 
+    fn drop_unused_posters(
+        &self,
+        posters: Vec<Poster>,
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        let mut dropped = HashSet::new();
+        for poster in posters {
+            let id = poster.image.id;
+            if !self.posters.any_value(|p| p.image.id == id)
+                && !self.rail_backdrops.any_value(|p| p.image.id == id)
+                && dropped.insert(id)
+            {
+                cx.drop_image(poster.image, window.as_deref_mut());
+            }
+        }
+    }
+
+    fn remap_artwork(&mut self, new_titles: &[Title]) -> Vec<Poster> {
+        let old_titles = &self.titles;
+        let mut evicted = self.posters.remap(
+            old_titles.len(),
+            new_titles.len(),
+            |i| poster_keys(&old_titles[i]),
+            |i| poster_keys(&new_titles[i]),
+            |poster| poster.image.id,
+        );
+        evicted.extend(self.rail_backdrops.remap(
+            old_titles.len(),
+            new_titles.len(),
+            |i| rail_backdrop_keys(old_titles, i),
+            |i| rail_backdrop_keys(new_titles, i),
+            |poster| poster.image.id,
+        ));
+        evicted
+    }
+
+    fn remap_continue_focus(&mut self, new_titles: &[Title], new_continuing: &[(usize, usize)]) {
+        let mut by_key: HashMap<String, FocusHandle> =
+            HashMap::with_capacity(self.continue_focus.len());
+        for (old_idx, handle) in self.continue_focus.drain() {
+            if let Some((_, movie)) = self.titles.get(old_idx).and_then(|t| t.copies.first()) {
+                by_key.insert(title_key(movie), handle);
+            }
+        }
+        for &(new_idx, _) in new_continuing {
+            if let Some((_, movie)) = new_titles.get(new_idx).and_then(|t| t.copies.first())
+                && let Some(handle) = by_key.remove(&title_key(movie))
+            {
+                self.continue_focus.insert(new_idx, handle);
+            }
+        }
+    }
+
     fn rail_backdrop_target(&self, index: usize) -> Option<(usize, String, &'static str)> {
-        let title = self.titles.get(index)?;
-        if let Some((server_idx, (art_id, kind))) = title
-            .copies
-            .iter()
-            .find_map(|(server_idx, m)| Some((*server_idx, m.landscape_art()?)))
-        {
-            return Some((server_idx, art_id.to_owned(), kind));
-        }
-        let (account, movie) = title.copies.first()?;
-        if !movie.is_episode() {
-            return None;
-        }
-        let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
-        self.titles.iter().find_map(|candidate| {
-            candidate.copies.iter().find_map(|(s, m)| {
-                (*s == *account && m.is_series() && m.id == series_id)
-                    .then(|| m.landscape_art())
-                    .flatten()
-                    .map(|(art_id, kind)| (*s, art_id.to_owned(), kind))
-            })
-        })
+        rail_backdrop_target_in(&self.titles, index)
     }
 
     // Discovery can resolve a library ID before it has playback metadata.
@@ -993,6 +1093,7 @@ impl Session {
         }
         library.search.update(cx, |s, cx| s.set_text("", cx));
         library.query.clear();
+        library.resumes_loaded = None;
         library.begin_sign_in_fade(HikUiState::snapshot(cx));
         self.details.clear(cx);
         self.discovery
@@ -1024,15 +1125,25 @@ impl Session {
     }
 
     pub(super) fn load(&mut self, offset: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.load_library(offset, true, w, cx);
+    }
+
+    pub(super) fn load_filtered(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.load_library(0, false, w, cx);
+    }
+
+    fn load_library(
+        &mut self,
+        offset: usize,
+        refresh_resumes: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.page != PageId::Library {
             return;
         }
         self.epoch += 1;
         self.busy = false;
-        let evicted = self.library.posters.clear();
-        drop_posters(evicted, Some(w), cx);
-        let evicted_backdrops = self.library.rail_backdrops.clear();
-        drop_posters(evicted_backdrops, Some(w), cx);
 
         let selected = self
             .library
@@ -1041,52 +1152,39 @@ impl Session {
             .selected()
             .and_then(|s| s.value.parse::<usize>().ok());
         let kind = self.library.selected_kind(cx);
-        let compact = self.shell.is_compact();
-        let sidebar_collapsed = self.preferences.snapshot().sidebar_collapsed;
-        let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+        let query = self.library.search.read(cx).text().trim().to_owned();
+        let filters = self.discovery.local_filters.clone();
+        let watchlist = self.watchlist.clone();
+
+        // Keep existing sidebar titles, Continue Watching, and cached artwork live
+        // while the new filter/page fetches off-screen, then swap atomically on commit.
+        let fetch_resumes = offset == 0
+            && (refresh_resumes
+                || self.library.resumes_loaded != Some(selected)
+                || self.library.account_filter != selected);
 
         let library = &mut self.library;
         library.lookup = search::Lookup::default();
-        library.query = library.search.read(cx).text().trim().to_owned();
-        library.kind = kind;
-        library.source_previous_selected = None;
-        library.generation += 1;
-        library.batch_seq = 0;
-        library.poster_workers = 0;
-        library.poster_queue.clear();
-        library.poster_in_flight.clear();
-        library.rail_backdrop_workers = 0;
-        library.rail_backdrop_queue.clear();
-        library.rail_backdrop_in_flight.clear();
-        library.account_filter = selected;
+        library.load_seq += 1;
+        let load_seq = library.load_seq;
         library.initial_offset = offset;
+        library.initial_refresh_resumes = refresh_resumes;
         library.initial_pending = true;
         library.loading_more_epoch = None;
         library.more_interrupted = false;
         library.last_rendered_epoch = self.epoch;
-        library.feed.reset(library.accounts.len(), selected, offset);
-        library.feed.filters = self.discovery.local_filters.clone();
-        library.feed.kind = kind;
-        library.feed.watchlist = self.watchlist.clone();
-        library.titles.clear();
-        library.continuing.clear();
-        library.selected = 0;
-        library.card_focus.clear();
-        library.continue_focus.clear();
-        library.saved_scroll.set(Point::default());
-        library.last_probe.set(None);
         library.last_return_epoch.set(Some(self.epoch));
-        library.latest_metrics =
-            Library::initial_metrics(w, compact, sidebar_collapsed, shell_layout);
-        library.window = compute_window(0, library.latest_metrics);
+
+        let mut staged_feed = FeedState::default();
+        staged_feed.reset(library.accounts.len(), selected, offset);
+        staged_feed.filters = filters;
+        staged_feed.kind = kind;
+        staged_feed.watchlist = watchlist;
 
         let servers = library.servers();
-        let query = library.query.clone();
+        let requests = staged_feed.next_requests();
+        let request_query = query.clone();
         let kind_str = kind.as_str();
-        let requests = library.feed.next_requests();
-        let generation = library.generation;
-        let fetch_resumes = offset == 0;
-        self.library.scroll.set_offset(Default::default());
 
         self.run(
             w,
@@ -1097,7 +1195,7 @@ impl Session {
                         .into_iter()
                         .filter_map(|(i, start_offset)| {
                             let server = servers.get(i)?;
-                            let query = query.as_str();
+                            let query = request_query.as_str();
                             Some(scope.spawn(move || {
                                 let titles_res =
                                     server.library_titles_page(start_offset, query, kind_str);
@@ -1148,38 +1246,123 @@ impl Session {
                     outcomes.push(outcome);
                     resumes.extend(server_resumes);
                 }
-                Ok((generation, outcomes, resumes))
+                Ok((load_seq, staged_feed, outcomes, resumes))
             },
-            |view, (generation, outcomes, resumes), w, cx| {
-                if view.library.generation != generation {
+            move |view, (load_seq, mut new_feed, outcomes, fetched_resumes), w, cx| {
+                if view.library.load_seq != load_seq {
                     return;
                 }
-                view.library.initial_pending = false;
-                view.library.batch_seq += 1;
-                let summary = view.library.feed.apply_batch_pages(
+                let succeeded: HashSet<usize> = outcomes
+                    .iter()
+                    .filter(|o| o.result.is_ok())
+                    .map(|o| o.server)
+                    .collect();
+                let mut new_titles = Vec::new();
+                let summary = new_feed.apply_batch_pages(
                     outcomes,
-                    &mut view.library.titles,
+                    &mut new_titles,
                     |copies| Title { copies },
                     |title| &mut title.copies,
                 );
-                let continuing = view.library.feed.merge_resumes(
+                let mut resumes = if fetch_resumes {
+                    fetched_resumes
+                } else {
+                    Vec::new()
+                };
+                if !fetch_resumes {
+                    resumes.extend(
+                        view.library
+                            .continuing
+                            .iter()
+                            .filter_map(|&(i, copy)| view.library.titles.get(i)?.copies.get(copy))
+                            .filter(|(s, _)| selected.is_none_or(|id| id == *s))
+                            .cloned(),
+                    );
+                } else if view.library.account_filter == selected {
+                    // Preserve continuing entries for servers whose refresh errored.
+                    resumes.extend(
+                        view.library
+                            .continuing
+                            .iter()
+                            .filter_map(|&(i, copy)| view.library.titles.get(i)?.copies.get(copy))
+                            .filter(|(s, _)| {
+                                selected.is_none_or(|id| id == *s) && !succeeded.contains(s)
+                            })
+                            .cloned(),
+                    );
+                }
+                let new_continuing = new_feed.merge_resumes(
                     resumes,
-                    &mut view.library.titles,
+                    &mut new_titles,
                     |copies| Title { copies },
                     |title| &mut title.copies,
                 );
-                view.library.continuing = continuing;
-                view.library.remember_series_names();
+                let prev_selected =
+                    view.library
+                        .titles
+                        .get(view.library.selected)
+                        .and_then(|title| {
+                            let copies: Vec<MovieCopy> = title
+                                .copies
+                                .iter()
+                                .filter(|(s, _)| selected.is_none_or(|id| id == *s))
+                                .cloned()
+                                .collect();
+                            let (_, first) = copies.first()?;
+                            Some((title_key(first), copies))
+                        });
+                let new_selected = match prev_selected {
+                    Some((key, _)) if new_feed.title_by_key.contains_key(&key) => {
+                        new_feed.title_by_key[&key]
+                    }
+                    Some((key, copies)) if !refresh_resumes => {
+                        let idx = new_titles.len();
+                        new_titles.push(Title { copies });
+                        new_feed.title_by_key.insert(key, idx);
+                        idx
+                    }
+                    _ => new_feed.grid.first().copied().unwrap_or(0),
+                };
+
+                let evicted = view.library.remap_artwork(&new_titles);
+                view.library.remap_continue_focus(&new_titles, &new_continuing);
+
+                let compact = view.shell.is_compact();
+                let sidebar_collapsed = view.preferences.snapshot().sidebar_collapsed;
+                let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+                let library = &mut view.library;
+                library.initial_pending = false;
+                if fetch_resumes && !succeeded.is_empty() {
+                    library.resumes_loaded = Some(selected);
+                }
+                library.account_filter = selected;
+                library.kind = kind;
+                library.query = query;
+                library.source_previous_selected = None;
+                library.generation += 1;
+                library.batch_seq = 1;
+                library.poster_workers = 0;
+                library.poster_queue.clear();
+                library.poster_in_flight.clear();
+                library.rail_backdrop_workers = 0;
+                library.rail_backdrop_queue.clear();
+                library.rail_backdrop_in_flight.clear();
+                library.card_focus.clear();
+                library.feed = new_feed;
+                library.titles = new_titles;
+                library.continuing = new_continuing;
+                library.selected = new_selected;
+                library.remember_series_names();
+                library.saved_scroll.set(Point::default());
+                library.scroll.set_offset(Default::default());
+                library.last_probe.set(None);
+                library.latest_metrics =
+                    Library::initial_metrics(w, compact, sidebar_collapsed, shell_layout);
+                library.window = compute_window(library.feed.grid.len(), library.latest_metrics);
+                library.drop_unused_posters(evicted, Some(w), cx);
+
                 if !summary.errors.is_empty() {
                     view.fail(summary.errors.join("  ·  "), cx);
-                }
-                view.library.selected = view.library.feed.grid.first().copied().unwrap_or(0);
-                if view.library.last_probe.get().is_none() {
-                    let compact = view.shell.is_compact();
-                    let sidebar_collapsed = view.preferences.snapshot().sidebar_collapsed;
-                    let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
-                    view.library.latest_metrics =
-                        Library::initial_metrics(w, compact, sidebar_collapsed, shell_layout);
                 }
                 view.sync_after_data_change(w, cx);
                 // Edits may have arrived while a new account or filter was loading.
@@ -1232,7 +1415,12 @@ impl Session {
         }
         if self.library.initial_pending {
             if !self.busy && !self.library.is_empty() {
-                self.load(self.library.initial_offset, w, cx);
+                self.load_library(
+                    self.library.initial_offset,
+                    self.library.initial_refresh_resumes,
+                    w,
+                    cx,
+                );
             }
             return;
         }
@@ -1241,7 +1429,7 @@ impl Session {
         {
             self.library.feed.watchlist = self.watchlist.clone();
             if !self.busy && !self.library.is_empty() {
-                self.load(0, w, cx);
+                self.load_filtered(w, cx);
                 return;
             }
         }
@@ -1320,7 +1508,10 @@ impl Session {
                         |title| &mut title.copies,
                     );
                     view.library.remember_series_names();
-                    if was_empty && let Some(&idx) = view.library.feed.grid.first() {
+                    if was_empty
+                        && view.library.titles.get(view.library.selected).is_none()
+                        && let Some(&idx) = view.library.feed.grid.first()
+                    {
                         view.library.selected = idx;
                     }
                     if !summary.errors.is_empty() {
@@ -1465,7 +1656,7 @@ impl Session {
     fn sync_posters(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let plan = self.library.poster_plan();
         let evicted = self.library.posters.prune(&plan.retain, &plan.pinned);
-        drop_posters(evicted, Some(w), cx);
+        self.library.drop_unused_posters(evicted, Some(w), cx);
         self.sync_rail_backdrop(w, cx);
 
         self.library.poster_queue.clear();
@@ -1560,7 +1751,7 @@ impl Session {
             .library
             .posters
             .insert(index, image, &plan.retain, &plan.pinned);
-        drop_posters(evicted, Some(w), cx);
+        self.library.drop_unused_posters(evicted, Some(w), cx);
         if self.page == PageId::Library {
             cx.notify();
         }
@@ -1573,7 +1764,7 @@ impl Session {
             .library
             .rail_backdrops
             .prune(&plan.retain, &plan.pinned);
-        drop_posters(evicted, Some(w), cx);
+        self.library.drop_unused_posters(evicted, Some(w), cx);
 
         self.library.rail_backdrop_queue.clear();
         for index in plan.priority_fetch {
@@ -1665,7 +1856,7 @@ impl Session {
             .library
             .rail_backdrops
             .insert(index, image, &plan.retain, &plan.pinned);
-        drop_posters(evicted, Some(w), cx);
+        self.library.drop_unused_posters(evicted, Some(w), cx);
         if self.page == PageId::Library && self.library.selected == index {
             cx.notify();
         }
@@ -1971,7 +2162,7 @@ impl Session {
                 .library
                 .posters
                 .insert(index, image, &plan.retain, &plan.pinned);
-            drop_posters(evicted, Some(w), cx);
+            self.library.drop_unused_posters(evicted, Some(w), cx);
         }
         self.show_sources(index, w, cx);
         self.library.restart_from_beginning = from_start;
@@ -2538,7 +2729,7 @@ impl Session {
         let is_series = movie.is_series();
         let id = format!("movie-{}-{index}", self.library.generation);
         let poster = self.library.poster_for(index);
-        let blurred = artwork::blur_caption(&choices, poster);
+        let caption = artwork::caption_colors(&choices, poster, t);
         let media = match poster {
             Some(p) => p.media(&choices),
             None => CardMedia::element(
@@ -2558,16 +2749,6 @@ impl Session {
             Some(movie),
             None,
         );
-        let title_color = if blurred {
-            gpui::white()
-        } else {
-            t.text_primary
-        };
-        let meta_color = if blurred {
-            gpui::white().opacity(0.84)
-        } else {
-            t.text_secondary
-        };
         let footer = div()
             .w_full()
             .pb(px(6.))
@@ -2577,7 +2758,7 @@ impl Session {
             .child(
                 div()
                     .truncate()
-                    .text_color(title_color)
+                    .text_color(caption.title)
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(13.))
                     .line_height(px(18.))
@@ -2592,12 +2773,12 @@ impl Session {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .line_height(px(16.))
-                    .text_color(meta_color)
+                    .text_color(caption.meta)
                     .child(div().min_w_0().truncate().child(movie.year.clone()))
                     .children(score.map(|score| {
                         div()
                             .flex_none()
-                            .child(ratings::score_text(score, !blurred && t.id.is_light()))
+                            .child(ratings::score_text(score, caption.light_surface))
                     })),
             );
         let card = HikInteractiveCard::new(id.clone(), px(card_width))

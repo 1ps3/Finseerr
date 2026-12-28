@@ -128,8 +128,13 @@ impl<V> PosterCache<V> {
         self.entries.drain().map(|(_, (value, _))| value).collect()
     }
 
+    pub(super) fn any_value(&self, mut pred: impl FnMut(&V) -> bool) -> bool {
+        self.entries.values().any(|(value, _)| pred(value))
+    }
+
     /// A new query renumbers titles. Keep already decoded posters for the
     /// same Jellyfin items, and return only the images the caller must free.
+    #[cfg(test)]
     pub(super) fn reindex(&mut self, mut next: impl FnMut(usize) -> Option<usize>) -> Vec<V> {
         let mut keep = HashMap::new();
         let mut evicted = Vec::new();
@@ -140,6 +145,61 @@ impl<V> PosterCache<V> {
                 }
             } else {
                 evicted.push(entry.0);
+            }
+        }
+        self.entries = keep;
+        self.failed.clear();
+        evicted
+    }
+
+    /// Remap cached artwork from an old title list to a new one by matching
+    /// artwork target keys (e.g. `(account, item_id)`). Returns only values
+    /// whose `asset_id` is no longer present anywhere in the rebuilt cache.
+    pub(super) fn remap<K, Id, OldKeys, NewKeys>(
+        &mut self,
+        old_len: usize,
+        new_len: usize,
+        mut old_keys: impl FnMut(usize) -> OldKeys,
+        mut new_keys: impl FnMut(usize) -> NewKeys,
+        mut asset_id: impl FnMut(&V) -> Id,
+    ) -> Vec<V>
+    where
+        K: Eq + std::hash::Hash,
+        Id: Eq + std::hash::Hash,
+        OldKeys: IntoIterator<Item = K>,
+        NewKeys: IntoIterator<Item = K>,
+        V: Clone,
+    {
+        let old_entries: Vec<(usize, V, u64)> = self
+            .entries
+            .drain()
+            .map(|(i, (v, tick))| (i, v, tick))
+            .collect();
+        let mut by_key: HashMap<K, (V, u64)> = HashMap::with_capacity(old_entries.len());
+        for (i, v, tick) in &old_entries {
+            if *i < old_len {
+                for key in old_keys(*i) {
+                    by_key.entry(key).or_insert_with(|| (v.clone(), *tick));
+                }
+            }
+        }
+        let mut keep = HashMap::new();
+        let mut kept_ids = HashSet::new();
+        for new_idx in 0..new_len {
+            for key in new_keys(new_idx) {
+                if let Some((v, tick)) = by_key.get(&key) {
+                    kept_ids.insert(asset_id(v));
+                    keep.insert(new_idx, (v.clone(), *tick));
+                    break;
+                }
+            }
+        }
+        let mut evicted = Vec::new();
+        let mut dropped_ids = HashSet::new();
+        for (_, v, _) in old_entries {
+            let id = asset_id(&v);
+            if !kept_ids.contains(&id) && dropped_ids.insert(id) {
+                evicted.push(v);
             }
         }
         self.entries = keep;

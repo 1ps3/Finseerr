@@ -10,3 +10,32 @@ diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
      let smooth = |t: f32| t * t * (3. - 2. * t);
      for y in h - transition..total {
          let depth = y.saturating_sub(h) as f32 / (total - h) as f32;
+@@ -732,9 +732,8 @@ fn extend_artwork(pixels: RgbaImage, total: u32, strength: f32) -> RgbaImage {
+         } else {
+             level.fract()
+         };
+-        // Darken RGB directly, never by fading into the theme underneath.
++        // Keep the blurred extension at full brightness so light posters stay true.
+         let fill = smooth(((y + transition - h) as f32 / transition as f32).min(1.));
+-        let brightness = 1. - 0.20 * fill;
+         for x in 0..w {
+             let out = result.get_pixel_mut(x, y);
+             let (a, b) = if y < h {
+@@ -748,7 +747,7 @@ fn extend_artwork(pixels: RgbaImage, total: u32, strength: f32) -> RgbaImage {
+             let alpha = a + gap;
+             let [b, g, r] = [0, 1, 2].map(|c| {
+                 let rgb = blend(c) + gap * mean[c] / mean[3].max(f32::EPSILON);
+-                brightness * rgb / alpha.max(f32::EPSILON)
++                rgb / alpha.max(f32::EPSILON)
+             });
+             out.0 = [b, g, r, alpha].map(|c| (255. * c).round() as u8);
+         }
+@@ -1339,7 +1338,7 @@ mod tests {
+             .0
+         {
+             assert_eq!(p[3], 255);
+-            assert!(p[0] < 24 && p[2].abs_diff(189) <= 2);
++            assert!(p[0].abs_diff(26) <= 2 && p[2].abs_diff(236) <= 2);
+         }
+         fit.extend(800., 1600., 2.);
+         assert_eq!(fit.dst[1], 2048);

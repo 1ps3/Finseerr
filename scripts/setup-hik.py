@@ -15,7 +15,7 @@ LOCAL_PATCHES = [
     ROOT / "scripts/patches/hik-blur-transition.patch",
     ROOT / "scripts/patches/hik-opaque-card-corners.patch",
 ]
-PATCHED_KIT_SHA256 = "a73c72f02cc0ae1f166cd2bbe2c3c2ddfa7026eb20de9f26e8eafad5d210e50a"
+PATCHED_KIT_SHA256 = "37ab1523d96d0b0673818b12aafbfe2e0cf75c0d6b23e754dac05650a79c75fb"
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 

@@ -453,7 +453,7 @@ impl Session {
             }
             self.error = None;
             self.discovery.local_filters = filters;
-            self.load(0, w, cx);
+            self.load_filtered(w, cx);
             return;
         }
         if self.page != PageId::Discovery {
@@ -504,7 +504,7 @@ impl Session {
             };
             self.discovery.local_editing = false;
             self.discovery.local_filters = filters;
-            self.load(0, w, cx);
+            self.load_filtered(w, cx);
             return;
         }
         let mut filters = match self.discovery.controls.read(cx) {

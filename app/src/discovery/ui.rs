@@ -288,7 +288,8 @@ impl Session {
             CardMediaLayout::new(width / poster_h).footer_space(px(CARD_FOOTER_HEIGHT));
         let id = format!("discover-{}-{}", pos.0, pos.1);
         let poster = d.artwork(e.poster());
-        let blurred = !e.item.person && artwork::blur_caption(&choices, poster);
+        let caption =
+            artwork::caption_colors(&choices, (!e.item.person).then_some(poster).flatten(), t);
         let media = match poster {
             Some(p) if e.item.person => p.cast_media(),
             Some(p) => p.media(&choices),
@@ -326,16 +327,6 @@ impl Session {
         } else {
             "MOVIE"
         };
-        let title_color = if blurred {
-            gpui::white()
-        } else {
-            t.text_primary
-        };
-        let meta_color = if blurred {
-            gpui::white().opacity(0.84)
-        } else {
-            t.text_secondary
-        };
         let footer = div()
             .w_full()
             .pb(px(6.))
@@ -345,7 +336,7 @@ impl Session {
             .child(
                 div()
                     .truncate()
-                    .text_color(title_color)
+                    .text_color(caption.title)
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -360,12 +351,12 @@ impl Session {
                     .gap(px(6.))
                     .text_size(px(11.))
                     .line_height(px(16.))
-                    .text_color(meta_color)
+                    .text_color(caption.meta)
                     .child(div().min_w_0().truncate().child(subtitle_left))
                     .children(score.map(|score| {
                         div()
                             .flex_none()
-                            .child(ratings::score_text(score, !blurred && t.id.is_light()))
+                            .child(ratings::score_text(score, caption.light_surface))
                     })),
             );
         let card = HikInteractiveCard::new(id.clone(), px(width))

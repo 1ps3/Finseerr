@@ -1571,3 +1571,530 @@ fn sidebar_section_disclosure_and_continue_rows_toggle_and_open_sources(cx: &mut
     draw(cx);
     assert!(!view.read_with(cx, |v, _| v.preferences.snapshot().sidebar_collapsed));
 }
+
+#[test]
+fn poster_cache_remap_preserves_shared_assets_and_drops_only_unreferenced() {
+    let mut cache: PosterCache<(u64, &'static str)> = PosterCache::new(8);
+    let retain = HashSet::from([0, 1, 2]);
+    let _ = cache.insert(0, (100, "series-art"), &retain, &retain);
+    let _ = cache.insert(1, (200, "movie-art"), &retain, &retain);
+    // Simulate a shared texture ID between a Series (0) and its Episode (2).
+    let _ = cache.insert(2, (100, "series-art"), &retain, &retain);
+
+    // Switching All -> Movies drops Series (0) while keeping Episode (new 0) and Movie (new 1).
+    let old_keys = |i: usize| match i {
+        0 => Some("show-1"),
+        1 => Some("movie-1"),
+        2 => Some("show-1"),
+        _ => None,
+    };
+    let new_keys = |i: usize| match i {
+        0 => Some("show-1"),
+        1 => Some("movie-1"),
+        _ => None,
+    };
+    let evicted = cache.remap(3, 2, old_keys, new_keys, |v| v.0);
+    assert!(
+        evicted.is_empty(),
+        "shared asset must not be evicted while still kept"
+    );
+    assert_eq!(cache.get(0), Some(&(100, "series-art")));
+    assert_eq!(cache.get(1), Some(&(200, "movie-art")));
+
+    // Dropping both entries that reference asset 100 evicts it exactly once.
+    let evicted = cache.remap(
+        2,
+        1,
+        |i| {
+            if i == 0 {
+                Some("show-1")
+            } else {
+                Some("movie-1")
+            }
+        },
+        |_| Some("movie-1"),
+        |v| v.0,
+    );
+    assert_eq!(evicted, vec![(100, "series-art")]);
+    assert_eq!(cache.get(0), Some(&(200, "movie-art")));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_artwork(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    const TINY_JPG: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00,
+        0x60, 0x00, 0x60, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02,
+        0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04,
+        0x05, 0x0a, 0x07, 0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d,
+        0x0e, 0x12, 0x10, 0x0d, 0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14,
+        0x15, 0x15, 0x15, 0x0c, 0x0f, 0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xff,
+        0xdb, 0x00, 0x43, 0x01, 0x03, 0x04, 0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14,
+        0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02,
+        0x00, 0x02, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+        0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05,
+        0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
+        0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+        0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
+        0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
+        0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
+        0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01, 0x02,
+        0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02,
+        0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22,
+        0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+        0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+        0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
+        0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
+        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+        0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+        0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
+        0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf9, 0xb2, 0x8a, 0x28, 0xaf, 0xd2, 0x0f,
+        0x82, 0x3f, 0xff, 0xd9,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let resume_hits = Arc::new(AtomicUsize::new(0));
+    let image_hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hold_items = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let stop_bg = stop.clone();
+    let resume_bg = resume_hits.clone();
+    let image_bg = image_hits.clone();
+    let hold_bg = hold_items.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let movie_a = json!({
+            "Id": "movie-a",
+            "Type": "Movie",
+            "Name": "The Thursday Murder Club",
+            "ProductionYear": 2025,
+            "DateCreated": "2026-12-20",
+            "ProviderIds": { "Tmdb": "101" },
+            "ImageTags": { "Primary": "p-a" },
+            "BackdropImageTags": ["bg-a"],
+            "RunTimeTicks": 600_000_000_000u64,
+            "UserData": {
+                "PlaybackPositionTicks": 120_000_000_000u64,
+                "LastPlayedDate": "2026-12-26T10:00:00Z"
+            }
+        });
+        let movie_b = json!({
+            "Id": "movie-b",
+            "Type": "Movie",
+            "Name": "Harry Potter",
+            "ProductionYear": 2001,
+            "DateCreated": "2026-12-19",
+            "ProviderIds": { "Tmdb": "102" },
+            "ImageTags": { "Primary": "p-b" },
+            "BackdropImageTags": ["bg-b"],
+            "RunTimeTicks": 600_000_000_000u64
+        });
+        let show_1 = json!({
+            "Id": "show-1",
+            "Type": "Series",
+            "Name": "Severance",
+            "ProductionYear": 2022,
+            "DateCreated": "2026-12-18",
+            "ProviderIds": { "Tmdb": "201" },
+            "ImageTags": { "Primary": "p-show" },
+            "BackdropImageTags": ["bg-show"]
+        });
+        let resume_ep = json!({
+            "Id": "ep-1",
+            "Type": "Episode",
+            "Name": "Good News About Hell",
+            "SeriesId": "show-1",
+            "SeriesName": "Severance",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "DateCreated": "2026-12-18",
+            "ImageTags": { "Primary": "still-1" },
+            "RunTimeTicks": 300_000_000_000u64,
+            "UserData": {
+                "PlaybackPositionTicks": 90_000_000_000u64,
+                "LastPlayedDate": "2026-12-26T12:00:00Z"
+            }
+        });
+
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            if path.contains("/Images/") {
+                let key = path.split('?').next().unwrap_or(path).to_owned();
+                *image_bg.lock().unwrap().entry(key).or_insert(0) += 1;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    TINY_JPG.len()
+                );
+                let _ = stream.write_all(TINY_JPG);
+                continue;
+            }
+            let payload = if path.contains("AuthenticateByName") {
+                json!({
+                    "User": { "Id": "user-1" },
+                    "ServerId": "srv-sidebar-stable",
+                    "AccessToken": "tok-test"
+                })
+            } else if path.contains("System/Info/Public") {
+                json!({ "ServerName": "Home" })
+            } else if path.contains("/UserItems/Resume") {
+                resume_bg.fetch_add(1, Ordering::AcqRel);
+                json!({ "Items": [resume_ep.clone(), movie_a.clone()] })
+            } else if path.contains("/Items?") {
+                {
+                    let (lock, cvar) = &*hold_bg;
+                    let mut held = lock.lock().unwrap();
+                    while *held && !stop_bg.load(Ordering::Acquire) {
+                        held = cvar.wait(held).unwrap();
+                    }
+                }
+                if path.contains("IncludeItemTypes=Movie%2CSeries")
+                    || path.contains("IncludeItemTypes=Movie,Series")
+                {
+                    json!({ "Items": [movie_a.clone(), movie_b.clone(), show_1.clone()] })
+                } else if path.contains("IncludeItemTypes=Movie") {
+                    json!({ "Items": [movie_a.clone(), movie_b.clone()] })
+                } else {
+                    json!({ "Items": [show_1.clone()] })
+                }
+            } else {
+                json!({})
+            };
+            let text = payload.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    struct StopGuard(
+        Arc<AtomicBool>,
+        std::net::SocketAddr,
+        Arc<(Mutex<bool>, Condvar)>,
+    );
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            *self.2.0.lock().unwrap() = false;
+            self.2.1.notify_all();
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let _guard = StopGuard(stop.clone(), addr, hold_items.clone());
+
+    let server = Server::login(&format!("http://{addr}"), "viewer", "pass").unwrap();
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.simulate_resize(gpui::size(px(1380.), px(960.)));
+
+    let draw = |vcx: &mut gpui::VisualTestContext| vcx.update(|w, app| w.draw(app).clear(app));
+    let pump_until =
+        |vcx: &mut gpui::VisualTestContext,
+         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for library state"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+    let hits_for = |path: &str| *image_hits.lock().unwrap().get(path).unwrap_or(&0);
+
+    // 1. Initial load on "All": fetches Items + 1 UserItems/Resume + artwork.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.connected(server, w, cx));
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy
+                && !v.library.initial_pending
+                && v.library.feed.grid.len() == 3
+                && v.library.continuing.len() == 2
+                && v.library.posters.len() >= 3
+                && v.library.rail_backdrops.len() >= 3
+        })
+    });
+    assert_eq!(resume_hits.load(Ordering::Acquire), 1);
+
+    // Highlight "Harry Potter" (movie-b) in the sidebar.
+    let hp_idx = view.read_with(vcx, |v, _| {
+        v.library
+            .titles
+            .iter()
+            .position(|t| t.copies[0].1.id == "movie-b")
+            .unwrap()
+    });
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.highlight(hp_idx, w, cx));
+    });
+    draw(vcx);
+
+    let (hp_backdrop_id, continuing_snapshot) = view.read_with(vcx, |v, _| {
+        let hp_bg = v.library.rail_backdrops.get(hp_idx).unwrap().image.id;
+        let cont: Vec<_> = v
+            .library
+            .continuing
+            .iter()
+            .map(|&(idx, _)| {
+                (
+                    v.library.titles[idx].copies[0].1.id.clone(),
+                    v.library.poster_for(idx).unwrap().image.id,
+                    v.library.continue_focus.get(&idx).unwrap().clone(),
+                )
+            })
+            .collect();
+        (hp_bg, cont)
+    });
+    assert_eq!(continuing_snapshot.len(), 2);
+    let hp_bg_hits_baseline = hits_for("/Items/movie-b/Images/Backdrop");
+    let movie_a_poster_hits_baseline = hits_for("/Items/movie-a/Images/Primary");
+    let movie_b_poster_hits_baseline = hits_for("/Items/movie-b/Images/Primary");
+    let show_1_poster_hits_baseline = hits_for("/Items/show-1/Images/Primary");
+    assert_eq!(hp_bg_hits_baseline, 1);
+
+    // 2. Toggle All -> Movies while holding the HTTP response in flight:
+    // sidebar preview + Continue Watching must remain rendered while loading.
+    *hold_items.0.lock().unwrap() = true;
+    let kind_filter = view.read_with(vcx, |v, _| v.library.kind_filter.clone());
+    vcx.update(|_, app| {
+        kind_filter.update(app, |k, cx| {
+            k.set_selected("movies", cx);
+            cx.emit(SegmentedChanged {
+                id: "movies".into(),
+            });
+        });
+    });
+    assert!(view.read_with(vcx, |v, _| v.busy && v.library.initial_pending));
+    draw(vcx);
+    assert!(vcx.debug_bounds("rail-cinema-card").is_some());
+    assert!(vcx.debug_bounds("rail-primary").is_some());
+    assert!(vcx.debug_bounds("rail-synopsis").is_some());
+    assert!(vcx.debug_bounds("rail-continuing").is_some());
+
+    // Release Movies response and verify zero resume fetches, zero artwork re-downloads,
+    // and preserved sidebar preview + Continue Watching.
+    *hold_items.0.lock().unwrap() = false;
+    hold_items.1.notify_all();
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy && !v.library.initial_pending && v.library.kind == LibraryKind::Movies
+        })
+    });
+    draw(vcx);
+    assert_eq!(resume_hits.load(Ordering::Acquire), 1);
+    assert_eq!(
+        hits_for("/Items/movie-b/Images/Backdrop"),
+        hp_bg_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/movie-a/Images/Primary"),
+        movie_a_poster_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/movie-b/Images/Primary"),
+        movie_b_poster_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/show-1/Images/Primary"),
+        show_1_poster_hits_baseline
+    );
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.library.active().unwrap().copies[0].1.id, "movie-b");
+        assert_eq!(
+            v.library
+                .rail_backdrops
+                .get(v.library.selected)
+                .unwrap()
+                .image
+                .id,
+            hp_backdrop_id
+        );
+        for (expected_id, expected_img, expected_focus) in &continuing_snapshot {
+            let &(idx, _) = v
+                .library
+                .continuing
+                .iter()
+                .find(|&&(i, _)| v.library.titles[i].copies[0].1.id == *expected_id)
+                .unwrap();
+            assert_eq!(v.library.poster_for(idx).unwrap().image.id, *expected_img);
+            assert_eq!(v.library.continue_focus.get(&idx), Some(expected_focus));
+        }
+    });
+
+    // 3. Toggle Movies -> TV: movie-b isn't in TV grid, yet sidebar preview stays pinned
+    // without re-fetching resumes or sidebar/Continue Watching artwork.
+    vcx.update(|_, app| {
+        kind_filter.update(app, |k, cx| {
+            k.set_selected("tv", cx);
+            cx.emit(SegmentedChanged { id: "tv".into() });
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy && !v.library.initial_pending && v.library.kind == LibraryKind::Tv
+        })
+    });
+    draw(vcx);
+    assert_eq!(resume_hits.load(Ordering::Acquire), 1);
+    assert_eq!(
+        hits_for("/Items/movie-b/Images/Backdrop"),
+        hp_bg_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/movie-a/Images/Primary"),
+        movie_a_poster_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/show-1/Images/Primary"),
+        show_1_poster_hits_baseline
+    );
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.library.feed.grid.len(), 1);
+        assert_eq!(
+            v.library.titles[v.library.feed.grid[0]].copies[0].1.id,
+            "show-1"
+        );
+        assert_eq!(v.library.active().unwrap().copies[0].1.id, "movie-b");
+        assert_eq!(
+            v.library
+                .rail_backdrops
+                .get(v.library.selected)
+                .unwrap()
+                .image
+                .id,
+            hp_backdrop_id
+        );
+        assert_eq!(v.library.continuing.len(), 2);
+    });
+
+    // 4. Toggle TV -> All: still zero resume fetches and zero sidebar artwork re-downloads.
+    vcx.update(|_, app| {
+        kind_filter.update(app, |k, cx| {
+            k.set_selected("all", cx);
+            cx.emit(SegmentedChanged { id: "all".into() });
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy && !v.library.initial_pending && v.library.kind == LibraryKind::All
+        })
+    });
+    assert_eq!(resume_hits.load(Ordering::Acquire), 1);
+    assert_eq!(
+        hits_for("/Items/movie-b/Images/Backdrop"),
+        hp_bg_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/movie-a/Images/Primary"),
+        movie_a_poster_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/show-1/Images/Primary"),
+        show_1_poster_hits_baseline
+    );
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.library.active().unwrap().copies[0]
+            .1
+            .id
+            .clone()),
+        "movie-b"
+    );
+
+    // 5. Explicit Refresh DOES refresh UserItems/Resume while keeping cached artwork intact.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.refresh_active_page(w, cx));
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy && !v.library.initial_pending && resume_hits.load(Ordering::Acquire) == 2
+        })
+    });
+    assert_eq!(
+        hits_for("/Items/movie-b/Images/Backdrop"),
+        hp_bg_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/movie-a/Images/Primary"),
+        movie_a_poster_hits_baseline
+    );
+    assert_eq!(
+        hits_for("/Items/show-1/Images/Primary"),
+        show_1_poster_hits_baseline
+    );
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.library.active().unwrap().copies[0].1.id, "movie-b");
+        assert_eq!(
+            v.library
+                .rail_backdrops
+                .get(v.library.selected)
+                .unwrap()
+                .image
+                .id,
+            hp_backdrop_id
+        );
+    });
+
+    drop(_guard);
+    let _ = server_thread.join();
+}

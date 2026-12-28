@@ -697,13 +697,7 @@ impl Session {
             );
             let choices = self.preferences.snapshot();
             let photo = scene.image(&tile.image);
-            let blurred = !cast && artwork::blur_caption(&choices, photo);
-            let title_color = if blurred { white() } else { t.text_primary };
-            let meta_color = if blurred {
-                white().opacity(0.84)
-            } else {
-                t.text_secondary
-            };
+            let caption = artwork::caption_colors(&choices, (!cast).then_some(photo).flatten(), t);
             let footer = div()
                 .w_full()
                 .pb(px(6.))
@@ -713,7 +707,7 @@ impl Session {
                 .child(
                     div()
                         .truncate()
-                        .text_color(title_color)
+                        .text_color(caption.title)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.))
                         .line_height(px(18.))
@@ -724,7 +718,7 @@ impl Session {
                         div()
                             .text_size(px(13.))
                             .line_height(px(19.))
-                            .text_color(meta_color)
+                            .text_color(caption.meta)
                             .truncate()
                             .child(
                                 if role.is_empty() {
@@ -740,12 +734,12 @@ impl Session {
                     div()
                         .text_size(px(13.))
                         .line_height(px(19.))
-                        .text_color(meta_color)
+                        .text_color(caption.meta)
                         .truncate()
                         .child(ratings::highlighted(
                             info.clone(),
                             score_len,
-                            !blurred && t.id.is_light(),
+                            caption.light_surface,
                         )),
                 );
             let target = tile.to.clone();

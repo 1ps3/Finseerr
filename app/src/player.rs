@@ -824,10 +824,14 @@ fn play(
                 headers,
             } => {
                 option(c"network-timeout", "20")?;
+                // Omit `reconnect_streamed=1`: FFmpeg 9.1 loops with zlib
+                // `inflate: -3` when reconnecting mid-stream on gzip-compressed
+                // HLS playlists (e.g. Apple TV previews). `reconnect=1` plus
+                // `reconnect_on_network_error=1` still recovers transient drops.
                 if url.starts_with("https://") {
                     option(
                         c"stream-lavf-o",
-                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
+                        "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
                     )?;
                     option(
                         c"demuxer-lavf-o",
@@ -836,7 +840,7 @@ fn play(
                 } else {
                     option(
                         c"stream-lavf-o",
-                        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4",
+                        "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4",
                     )?;
                 }
                 let mut header_fields = Vec::new();
@@ -1687,7 +1691,7 @@ mod tests {
         assert!(
             set_str(
                 c"stream-lavf-o",
-                c"reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
+                c"reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
             ) >= 0
         );
         assert!(set_str(c"demuxer-lavf-o", c"protocol_whitelist=\"https,tls,tcp,crypto\"") >= 0);

@@ -29,8 +29,9 @@ jobs:
     runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
-      IINA_VERSION: "v1.5.2"
-      IINA_SHA256: "59f72c0ce3d70f929ced4e4343124705db55fb2aa1acf46d7c8dd1e5b7134b17"
+      IINA_DYLIBS_VERSION: "1.5.3"
+      IINA_DYLIBS_URL: "https://iina.io/dylibs/1.5.3/arm64"
+      IINA_DYLIBS_MANIFEST: "scripts/distribution/macos-iina-dylibs.sha256"
       YTDLP_VERSION: "2026.12.12"
       YTDLP_SHA256: "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619"
       DENO_VERSION: "v2.9.9"
@@ -78,11 +79,29 @@ jobs:
       - name: Fetch and verify pinned macOS runtime helpers
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/mac-runtime/libs" "$RUNNER_TEMP/mac-runtime/iina-mnt"
+          mkdir -p "$RUNNER_TEMP/mac-runtime/libs"
+          MANIFEST="$RUNNER_TEMP/mac-runtime/iina-dylibs.sha256"
+          tr -d '\r' < "$IINA_DYLIBS_MANIFEST" > "$MANIFEST"
 
-          curl -fsSL "https://github.com/iina/iina/releases/download/${IINA_VERSION}/IINA.${IINA_VERSION}.dmg" \
-            -o "$RUNNER_TEMP/mac-runtime/IINA.dmg"
-          echo "${IINA_SHA256}  $RUNNER_TEMP/mac-runtime/IINA.dmg" | shasum -a 256 -c -
+          while read -r expected_sha filename; do
+            [[ -n "$expected_sha" && -n "$filename" ]] || continue
+            [[ "$filename" =~ ^[A-Za-z0-9._-]+\.dylib$ ]] || {
+              echo "::error::Invalid dylib entry in $IINA_DYLIBS_MANIFEST: $filename"
+              exit 1
+            }
+            curl -fsSL --retry 3 --retry-delay 2 "${IINA_DYLIBS_URL}/${filename}" \
+              -o "$RUNNER_TEMP/mac-runtime/libs/${filename}"
+          done < "$MANIFEST"
+          (cd "$RUNNER_TEMP/mac-runtime/libs" && shasum -a 256 -c "$MANIFEST")
+
+          for dylib in "$RUNNER_TEMP/mac-runtime/libs/"*.dylib; do
+            archs="$(lipo -archs "$dylib")"
+            if [[ "$archs" != "arm64" ]]; then
+              echo "::error::Expected arm64-only dylib, got '$archs' for $(basename "$dylib")"
+              exit 1
+            fi
+          done
+          test -f "$RUNNER_TEMP/mac-runtime/libs/libmpv.2.dylib"
 
           curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_macos" \
             -o "$RUNNER_TEMP/mac-runtime/yt-dlp_macos"
@@ -95,22 +114,8 @@ jobs:
           unzip -q -o "$RUNNER_TEMP/mac-runtime/deno.zip" -d "$RUNNER_TEMP/mac-runtime"
           chmod 0755 "$RUNNER_TEMP/mac-runtime/deno"
 
-          hdiutil attach -nobrowse -readonly -quiet -mountpoint "$RUNNER_TEMP/mac-runtime/iina-mnt" "$RUNNER_TEMP/mac-runtime/IINA.dmg"
-          trap 'hdiutil detach -quiet -force "$RUNNER_TEMP/mac-runtime/iina-mnt" || true' EXIT
-
-          for dylib in "$RUNNER_TEMP/mac-runtime/iina-mnt/IINA.app/Contents/Frameworks/"*.dylib; do
-            base="$(basename "$dylib")"
-            archs="$(lipo -archs "$dylib")"
-            if [[ "$archs" == *"arm64"* && "$archs" == *"x86_64"* ]]; then
-              lipo -thin arm64 "$dylib" -output "$RUNNER_TEMP/mac-runtime/libs/$base"
-            elif [[ "$archs" == *"arm64"* ]]; then
-              cp -L "$dylib" "$RUNNER_TEMP/mac-runtime/libs/$base"
-            fi
-          done
-          test -f "$RUNNER_TEMP/mac-runtime/libs/libmpv.2.dylib"
-
           cat > "$RUNNER_TEMP/mac-runtime/mpv-notice" <<EOF
-          libmpv and media dependencies extracted from https://github.com/iina/iina/releases/tag/${IINA_VERSION} (arm64 slices).
+          libmpv 0.42.0, FFmpeg 9.1, and media dependencies fetched from ${IINA_DYLIBS_URL} (IINA ${IINA_DYLIBS_VERSION} arm64 dylibs, built by https://github.com/iina/deps-buildscripts).
           Distributed under their respective GPL/LGPL and upstream open-source licenses.
           EOF
           cat > "$RUNNER_TEMP/mac-runtime/yt-notice" <<EOF
