@@ -14,7 +14,7 @@ fn live_preview_stream() {
         opening: day("2026-01-01"),
         until: day("2026-05-01"),
         region: "AU",
-        deadline: Instant::now() + Duration::from_secs(30),
+        deadline: Deadline::after(Duration::from_secs(30)),
         cancel: &cancel,
     };
     let key = "YoHD9XEInc0";
@@ -28,6 +28,7 @@ fn live_preview_stream() {
         tmdb: 27205,
         release: day("2010-07-22"),
         title: "Inception".into(),
+        poster: None,
         cuts: vec![cut],
     };
     let (_, video) = resolver::resolve(
@@ -54,7 +55,7 @@ fn live_trailer_with_youtube_blocked() {
         opening: day("1998-12-31"),
         until: day("1999-12-31"),
         region: "AU",
-        deadline: Instant::now() + Duration::from_secs(30),
+        deadline: Deadline::after(Duration::from_secs(30)),
         cancel: &AtomicBool::new(false),
     };
     let mut raw = meta(603, "1999-04-08");
@@ -110,6 +111,7 @@ fn live_pre_show_after_youtube_challenge() {
         500,
         "AU",
         1,
+        None,
         &AtomicBool::new(false),
         |screen, film| {
             screen.verification_required.store(true, Ordering::Release);
@@ -183,7 +185,7 @@ fn candidate_checks_dates_key_and_cut_before_probing() {
         region: "AU",
         opening: day("20240215"),
         until: day("20240615"),
-        deadline: Instant::now() + Duration::from_secs(4),
+        deadline: Deadline::after(Duration::from_secs(4)),
         cancel: &AtomicBool::new(false),
     };
     for bad in ["2024-02-15", "2024-02-10", "2024-06-16"] {
@@ -232,10 +234,15 @@ fn resolver_checks_upload_source_audio_and_rejects_late_recuts() {
         tmdb: 2,
         title: "Film 2".into(),
         release: day("20240331"),
+        poster: Some("/film2.jpg".into()),
         cuts: vec![],
     };
     let check = |raw: &Value| selection::resolve(raw, &film, &cut, day("20240215"), || None);
     let (quality, trailer) = check(&sample()).unwrap();
+    assert_eq!(
+        (trailer.tmdb, trailer.year, trailer.poster.as_deref()),
+        (Some(2), Some(2024), Some("/film2.jpg"))
+    );
     let Media::Public { audio, headers, .. } = trailer.media else {
         panic!()
     };
@@ -317,6 +324,7 @@ fn only_regional_candidates_reach_the_resolver() {
         1,
         "AU",
         3,
+        None,
         &cancel,
         |screen, film| selection::resolve(&sample(), film, &film.cuts[0], screen.opening, || None),
         &mut |clip| result.push(clip),
@@ -364,7 +372,7 @@ fn only_regional_candidates_reach_the_resolver() {
 #[test]
 fn fresh_films_precede_repeats_even_with_a_small_pool() {
     let mut ids = [1, 2, 3, 4, 5];
-    rotate(&mut ids, &[1, 3, 5]);
+    rotate(&mut ids, &[1, 3, 5], None);
     assert!(ids[..2].iter().all(|id| [2, 4].contains(id)));
     ids.sort();
     assert_eq!(ids, [1, 2, 3, 4, 5]);
@@ -399,6 +407,7 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
         40,
         "AU",
         1,
+        None,
         &AtomicBool::new(false),
         |screen, film| {
             if !screen.verification_required.swap(true, Ordering::Relaxed) {
@@ -422,7 +431,7 @@ fn vimeo_precedes_youtube_and_local_files_do_not_require_a_remote_cdn() {
         region: "AU",
         opening: day("20240215"),
         until: day("20240615"),
-        deadline: Instant::now() + Duration::from_secs(5),
+        deadline: Deadline::after(Duration::from_secs(5)),
         cancel: &AtomicBool::new(false),
     };
     let mut raw = meta(2, "2024-02-29");
@@ -480,17 +489,17 @@ fn blocked_youtube_allows_late_alternatives_without_expanding_normal_budget() {
         }
         let (address, worker) = crate::seerr::tests::mock(replies);
         let seerr = Seerr::login(&address, "test", "test", false).unwrap();
-        let mut screen = Screening {
+        let screen = Screening {
             verification_required: Arc::default(),
             opening: day("2024-02-01"),
             until: day("2024-06-01"),
             region: "AU",
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Deadline::after(Duration::from_secs(10)),
             cancel: &AtomicBool::new(false),
         };
         let (results, tried) = fill(
             &seerr,
-            &mut screen,
+            &screen,
             1..=6,
             1,
             false,
@@ -552,6 +561,7 @@ fn select_scans_multiple_discover_pages_to_fill_requested_trailer_count() {
         100,
         "AU",
         5,
+        None,
         &AtomicBool::new(false),
         |_screen, film| Some(((3, 1080), Trailer::fixture(&film.title))),
         &mut |clip| clips.push(clip),
@@ -600,4 +610,160 @@ fn movie_trailer_cancels_cleanly_and_rejects_blank_title() {
     )
     .unwrap_err();
     assert!(err.contains("No trailer details"));
+}
+
+fn festival(feature: u64, films: std::ops::RangeInclusive<u64>) -> reel::tests::MockSeerr {
+    use reel::tests::{MockSeerr, movie_meta};
+    let mut movies = std::collections::HashMap::from([(
+        feature,
+        movie_meta(feature, "2024-02-15", "2024-02-15", "Official Trailer"),
+    )]);
+    for id in films {
+        movies.insert(
+            id,
+            movie_meta(id, "2024-03-20", "2024-03-20", "Official Trailer"),
+        );
+    }
+    MockSeerr::start(movies)
+}
+
+fn clip(film: &Film) -> Option<((u8, u64), Trailer)> {
+    let media = Trailer::fixture("").media;
+    Some(((3, 1080), film.trailer(media)))
+}
+
+#[test]
+fn seeded_programmes_match_and_ignore_personal_history() {
+    let mock = festival(900, 901..=912);
+    let run = |seed, offset: u64| {
+        let mut ids = vec![];
+        select(
+            &mock.seerr,
+            900,
+            "AU",
+            5,
+            Some(seed),
+            &AtomicBool::new(false),
+            // Finish in a different order for each viewer.
+            |_, film| {
+                std::thread::sleep(Duration::from_millis((film.tmdb * offset) % 13));
+                clip(film)
+            },
+            &mut |clip| {
+                assert_eq!(clip.year, Some(2024));
+                ids.push(clip.tmdb.unwrap());
+            },
+        )
+        .unwrap();
+        ids
+    };
+    let history = |ids: Vec<u64>| {
+        let mut recent = RECENT.lock().unwrap();
+        recent.retain(|(feature, _)| *feature != 900);
+        recent.push_back((900, ids));
+    };
+    let first = run(7, 5);
+    assert_eq!(first.len(), 5);
+    assert!(!RECENT.lock().unwrap().iter().any(|(id, _)| *id == 900));
+    history(first.clone());
+    assert_eq!(run(7, 11), first);
+    let (_, kept) = RECENT
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| *id == 900)
+        .cloned()
+        .unwrap();
+    assert_eq!(kept, first);
+    assert_ne!(run(8, 5), first);
+}
+
+#[test]
+fn seeded_order_is_fixed_across_versions_and_input_order() {
+    // SplitMix64 published reference: the first output for seed zero.
+    assert_eq!(shuffle_key(0, 1), 0xe220_a839_7b1d_cdaf);
+    let mut a = [1, 2, 3, 4, 5, 6];
+    let mut b = [6, 4, 2, 5, 3, 1];
+    rotate(&mut a, &[1, 2], Some(42));
+    rotate(&mut b, &[5], Some(42));
+    assert_eq!(a, b);
+    rotate(&mut b, &[], Some(43));
+    assert_ne!(a, b);
+}
+
+#[test]
+fn clips_resolve_in_parallel_but_play_in_candidate_order() {
+    use std::sync::atomic::AtomicUsize;
+    let mock = festival(920, 921..=930);
+    let screen = Screening {
+        verification_required: Arc::default(),
+        region: "AU",
+        opening: day("2024-02-15"),
+        until: day("2024-06-14"),
+        deadline: Deadline::after(Duration::from_secs(20)),
+        cancel: &AtomicBool::new(false),
+    };
+    let (running, peak, second) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicBool::new(false),
+    );
+    let mut order = vec![];
+    let (results, tried) = fill(
+        &mock.seerr,
+        &screen,
+        921..=930,
+        5,
+        false,
+        |screen, film| {
+            peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // The first cannot finish until the second already has.
+            while film.tmdb == 921 && !second.load(Ordering::SeqCst) {
+                assert!(!screen.stopped(), "the second film never started");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            running.fetch_sub(1, Ordering::SeqCst);
+            second.fetch_or(film.tmdb == 922, Ordering::SeqCst);
+            (film.tmdb != 923).then(|| clip(film)).flatten()
+        },
+        &mut |clip| order.push(clip.tmdb.unwrap()),
+    );
+    assert_eq!(order, [921, 922, 924, 925, 926]);
+    assert_eq!(results, order);
+    // Nothing beyond the requested trailers is downloaded.
+    assert_eq!(tried, 6);
+    assert!((2..=MAX_WORKERS).contains(&peak.load(Ordering::SeqCst)));
+}
+
+#[test]
+fn cancelling_stops_every_worker_and_emits_nothing_more() {
+    use std::sync::atomic::AtomicUsize;
+    let mock = festival(940, 941..=950);
+    let cancel = AtomicBool::new(false);
+    let (started, stopped) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let begun = Instant::now();
+    select(
+        &mock.seerr,
+        940,
+        "AU",
+        8,
+        Some(1),
+        &cancel,
+        |screen, film| {
+            if started.fetch_add(1, Ordering::SeqCst) + 1 == MAX_WORKERS {
+                screen.cancel.store(true, Ordering::Release);
+            }
+            while !screen.stopped() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            stopped.fetch_add(1, Ordering::SeqCst);
+            clip(film)
+        },
+        &mut |_| panic!("emitted after cancellation"),
+    )
+    .unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), MAX_WORKERS);
+    assert_eq!(stopped.load(Ordering::SeqCst), MAX_WORKERS);
+    assert!(begun.elapsed() < Duration::from_secs(10));
 }

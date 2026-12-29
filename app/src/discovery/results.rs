@@ -188,7 +188,11 @@ impl Session {
             body = body.child(error.clone());
         }
         if d.results.fetching {
-            body = body.child(HikSpinner::new("append", "Loading more titles"));
+            body = body.child(crate::browse::loading_bar_compact(
+                "append",
+                "Loading more titles",
+                t,
+            ));
         } else if paused && row.more {
             body = body.child(
                 Page::row().child(

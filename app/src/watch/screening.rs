@@ -51,6 +51,233 @@ enum Phase {
     Feature,
 }
 
+const END_CARD_SECS: f32 = 4.0;
+const INITIAL_PREFETCH_CAP: Duration = Duration::from_secs(12);
+
+#[derive(Clone)]
+struct TrailerEndCard {
+    title: String,
+    tmdb: Option<u64>,
+    year: Option<i32>,
+    poster_path: Option<String>,
+    poster: Option<Arc<RenderImage>>,
+    elapsed: f32,
+    last_tick: Instant,
+    hovered: bool,
+    dismissed: bool,
+}
+
+pub(super) struct TrailerEndCardView {
+    pub id: &'static str,
+    pub watchlist_id: &'static str,
+    pub next_id: &'static str,
+    pub next_label: &'static str,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster: Option<Arc<RenderImage>>,
+    pub saved: bool,
+    pub hovered: bool,
+    pub remaining: f32,
+    pub golden: bool,
+    pub compact: bool,
+    pub single_movie: bool,
+}
+
+pub(super) fn render_trailer_end_card(
+    view: TrailerEndCardView,
+    t: &HikTheme,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_watchlist: impl Fn(&hik_gpui::widgets::ButtonClick, &mut Window, &mut App) + 'static,
+    on_next: impl Fn(&hik_gpui::widgets::ButtonClick, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let (card_w, pad, gap) = if view.compact {
+        (420., 16., 16.)
+    } else {
+        (540., 22., 22.)
+    };
+    let (poster_w, poster_h) = if view.compact {
+        (92., 138.)
+    } else {
+        (128., 192.)
+    };
+    let poster_box = div()
+        .flex_none()
+        .w(px(poster_w))
+        .h(px(poster_h))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(gpui::rgba(0x1d1c27ff))
+        .border_1()
+        .border_color(white().opacity(0.14))
+        .shadow(t.float_shadows())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if let Some(image) = view.poster {
+            gpui::img(image)
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            crate::logo::mark(if view.compact { 28. } else { 36. }).into_any_element()
+        });
+
+    let mut eyebrow = div().flex().items_center().gap(px(8.)).child(
+        div()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(gpui::rgb(0xf6c453))
+            .child("THEATRICAL TRAILER"),
+    );
+    if let Some(year) = view.year {
+        eyebrow = eyebrow
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(white().opacity(0.35))
+                    .child("·"),
+            )
+            .child(
+                div()
+                    .font_family("Geist Mono")
+                    .text_size(px(11.5))
+                    .text_color(white().opacity(0.68))
+                    .child(year.to_string()),
+            );
+    }
+
+    let status_note = if view.hovered {
+        "Paused while hovering"
+    } else if view.single_movie {
+        "Finishing up…"
+    } else {
+        "Up next…"
+    };
+
+    let bar_fill = if view.golden {
+        gpui::Hsla::from(gpui::rgb(0xf6c453)).opacity(0.85)
+    } else {
+        white().opacity(0.55)
+    };
+    let remaining = view.remaining.clamp(0., 1.);
+
+    let right_col = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(14.))
+        .py(px(2.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(eyebrow)
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(if view.compact { 17. } else { 21. }))
+                        .line_height(px(if view.compact { 22. } else { 27. }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white())
+                        .child(view.title),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(2.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(white().opacity(0.56))
+                                .child(status_note),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(white().opacity(0.10))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(gpui::relative(remaining))
+                                        .bg(bar_fill),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        HikButton::new(
+                            view.watchlist_id,
+                            if view.saved {
+                                "✓  In watchlist"
+                            } else {
+                                "+  Add to watchlist"
+                            },
+                        )
+                        .small(view.compact)
+                        .when(view.saved, |b| b.variant(ButtonVariant::Active))
+                        .full_width(true)
+                        .on_click(on_watchlist),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(if view.compact { 92. } else { 116. }))
+                        .flex_none()
+                        .child(
+                            HikButton::new(view.next_id, view.next_label)
+                                .small(view.compact)
+                                .variant(ButtonVariant::PrimaryCta)
+                                .full_width(true)
+                                .on_click(on_next),
+                        ),
+                ),
+        );
+
+    let selector = view.id;
+    div()
+        .id(view.id)
+        .debug_selector(move || selector.into())
+        .on_hover(on_hover)
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(px(card_w))
+        .max_w(gpui::relative(0.92))
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .gap(px(gap))
+        .rounded(px(20.))
+        .bg(gpui::rgba(0x14131cf0))
+        .border_1()
+        .border_color(if view.golden {
+            gpui::Hsla::from(gpui::rgb(0xf6c453)).opacity(0.45)
+        } else {
+            white().opacity(0.14)
+        })
+        .shadow(t.float_shadows())
+        .p(px(pad))
+        .child(poster_box)
+        .child(right_col)
+}
+
 struct BreakResume {
     started: Instant,
     elapsed_secs: f32,
@@ -162,6 +389,15 @@ pub(super) struct Screening {
     ticket_rip_started: Option<Instant>,
     lobby_slide: Option<(Instant, usize)>,
     lobby_slide_count: usize,
+    end_card: Option<TrailerEndCard>,
+    seerr: Option<crate::seerr::Seerr>,
+    trailer_poster: Option<Arc<RenderImage>>,
+    poster_gen: u64,
+    finding_started: Option<Instant>,
+    last_loaded_count: usize,
+    initial_prefetch_done: bool,
+    intermission_entered_at: Option<f64>,
+    trailers_finished_notify: bool,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
 }
@@ -174,6 +410,32 @@ impl Drop for Screening {
 impl Screening {
     pub(super) fn clear_sleep_pause(&mut self) {
         self.sleep_paused = false;
+    }
+
+    pub(super) fn intermission_mark(&self) -> Option<f64> {
+        self.at
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_metadata_intermission_for_test(&mut self, duration: f64, at: Option<f64>) {
+        self.movie_duration = duration;
+        self.at = at;
+    }
+
+    pub(super) fn take_intermission_entered(&mut self) -> Option<f64> {
+        self.intermission_entered_at.take()
+    }
+
+    pub(super) fn take_trailers_finished(&mut self) -> bool {
+        std::mem::take(&mut self.trailers_finished_notify)
+    }
+
+    pub(super) fn dismiss_end_card_if_open(&mut self) -> bool {
+        if let Some(card) = &mut self.end_card {
+            card.dismissed = true;
+            return true;
+        }
+        false
     }
 
     pub(super) fn set_glow(&mut self, mode: Glow) {
@@ -243,8 +505,25 @@ impl Screening {
         self.break_resume.is_some()
     }
     pub(super) fn drop_images(&mut self, w: &mut Window, cx: &mut App) {
-        for image in [self.art.take(), self.still.take()].into_iter().flatten() {
+        let end_poster = self.end_card.as_mut().and_then(|c| c.poster.take());
+        for image in [
+            self.art.take(),
+            self.still.take(),
+            self.trailer_poster.take(),
+            end_poster,
+        ]
+        .into_iter()
+        .flatten()
+        {
             cx.drop_image(image, Some(w));
+        }
+    }
+
+    fn clear_end_card(&mut self, w: Option<&mut Window>, cx: &mut App) {
+        if let Some(mut card) = self.end_card.take()
+            && let Some(image) = card.poster.take()
+        {
+            cx.drop_image(image, w);
         }
     }
     pub(super) fn toggle_preview(&mut self) {
@@ -272,7 +551,7 @@ impl Screening {
         &mut self,
         video: trailers::Trailer,
         w: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Session>,
         volume: f64,
     ) {
         self.started = None;
@@ -286,9 +565,50 @@ impl Screening {
             self.light = Default::default();
             cx.drop_image(i, Some(w));
         }
+        if let Some(i) = self.trailer_poster.take() {
+            cx.drop_image(i, Some(w));
+        }
+        self.poster_gen = self.poster_gen.wrapping_add(1);
+        let poster_gen = self.poster_gen;
+        if let (Some(client), Some(path)) = (self.seerr.clone(), video.poster.clone()) {
+            let renderer = cx.svg_renderer();
+            let worker = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let decoded = worker
+                    .spawn(async move {
+                        let bytes = client.art(&path, 342).ok()?;
+                        artwork::Artwork::decode(bytes, renderer).map(|a| a.image)
+                    })
+                    .await;
+                if let Some(image) = decoded {
+                    let _ = this.update(cx, |v, cx| {
+                        let s = &mut v.watch.screening;
+                        if s.poster_gen != poster_gen {
+                            cx.drop_image(image, None);
+                            return;
+                        }
+                        if let Some(card) = &mut s.end_card {
+                            if let Some(old) = card.poster.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                        } else if s.trailer.is_some() {
+                            if let Some(old) = s.trailer_poster.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                        } else {
+                            cx.drop_image(image, None);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         self.prep.clear_hover();
         self.name = video.title.clone();
         self.current_trailer = Some(video.clone());
+        self.clear_end_card(Some(w), cx);
+        self.initial_prefetch_done = true;
         self.phase = Phase::Preview;
         let p = Player::trailer(video);
         self.buffering = true;
@@ -300,7 +620,7 @@ impl Screening {
         p.volume(volume);
         self.trailer = Some(p);
     }
-    fn next(&mut self, w: &mut Window, cx: &mut App, volume: f64) {
+    fn next(&mut self, w: &mut Window, cx: &mut Context<Session>, volume: f64) {
         self.started = None;
         self.fade = 0.;
         self.gain = 1.;
@@ -313,11 +633,28 @@ impl Screening {
             self.light = Default::default();
             cx.drop_image(i, Some(w));
         }
+        if let Some(i) = self.trailer_poster.take() {
+            cx.drop_image(i, Some(w));
+        }
+        self.poster_gen = self.poster_gen.wrapping_add(1);
         self.prep.clear_hover();
+        self.clear_end_card(Some(w), cx);
         self.phase = Phase::Finding;
         self.load_next(w, cx, volume);
     }
-    fn load_next(&mut self, w: &mut Window, cx: &mut App, volume: f64) {
+    fn load_next(&mut self, w: &mut Window, cx: &mut Context<Session>, volume: f64) {
+        if !self.initial_prefetch_done {
+            let requested = self.prep.requested_trailers;
+            let cap_reached = self
+                .finding_started
+                .is_some_and(|t| t.elapsed() >= INITIAL_PREFETCH_CAP);
+            let ready = self.queue.ready_for_playback(requested)
+                || self.queue.is_finished()
+                || (self.queue.has_first() && cap_reached);
+            if !ready {
+                return;
+            }
+        }
         match self.queue.next() {
             trailers::Next::Waiting => {}
             trailers::Next::Play(video, retry) => {
@@ -330,6 +667,7 @@ impl Screening {
                 if let Some(message) = message {
                     self.notice = Some((message, Instant::now()));
                 }
+                self.trailers_finished_notify = true;
                 self.phase = Phase::Opening;
             }
         }
@@ -376,7 +714,17 @@ impl Session {
             })
             .detach();
         }
-        let at = cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options);
+        let wt_seed = self
+            .watch_together
+            .room
+            .as_ref()
+            .map(|room| room.trailer_seed(movie.tmdb().unwrap_or(0)));
+        let at = if self.watch_together_active() {
+            options.minutes = 0;
+            syncplay::group_intermission_at(&movie.chapters, movie.duration, movie.resume)
+        } else {
+            cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options)
+        };
         self.watch
             .seek
             .update(cx, |s, cx| s.set_intermission(at, cx));
@@ -446,6 +794,7 @@ impl Session {
         };
         if find {
             screening.prep.begin_finding(options.count.min(8));
+            screening.finding_started = Some(Instant::now());
         }
         let golden = curtains::roll_golden();
         let play_rip = cinema
@@ -468,8 +817,12 @@ impl Session {
         screening.trivia = trivia::TriviaSession::new(uuid::Uuid::new_v4().as_u128());
         self.watch.screening = screening;
         if find {
+            if let Some(room) = self.watch_together.room.as_mut() {
+                room.begin_trailer_hold();
+            }
             let client = self.catalog.current().unwrap().client.clone();
             let s = &mut self.watch.screening;
+            s.seerr = Some(client.clone());
             s.diagnostics = self.tools.trailers.clone();
             let sources = trailers::Sources {
                 servers: self.library.servers(),
@@ -479,8 +832,12 @@ impl Session {
             let region = s.options.region.clone();
             let count = s.options.count.min(8);
             s.queue = trailers::Queue::start(cancel.clone(), move |emit| {
-                trailers::programme(&client, &movie, &region, count, &cancel, &sources, emit)
+                trailers::programme_seeded(
+                    &client, &movie, &region, count, wt_seed, &cancel, &sources, emit,
+                )
             });
+        } else if let Some(room) = self.watch_together.room.as_mut() {
+            room.clear_trailer_hold();
         }
     }
 }
@@ -516,6 +873,11 @@ impl Playback {
         s.current_trailer = None;
         s.ticket_rip_started = None;
         s.lobby_slide = None;
+        s.clear_end_card(None, cx);
+        if let Some(i) = s.trailer_poster.take() {
+            cx.drop_image(i, None);
+        }
+        s.poster_gen = s.poster_gen.wrapping_add(1);
         s.preview_state = Snapshot::default();
         self.seek_hud = None;
         self.toggle_pulse = None;
@@ -526,7 +888,7 @@ impl Playback {
         });
         if let Some(p) = &self.engine {
             p.volume(self.volume.read(cx).value());
-            if !s.hidden {
+            if !s.hidden && !self.hold_playback {
                 p.resume();
             }
         }
@@ -545,14 +907,37 @@ impl Playback {
         s.tick_preparation(image_ready, now, cx);
         match s.phase {
             Phase::Finding => {
+                let loaded = s.queue.loaded();
+                let count_changed = loaded != s.last_loaded_count;
+                s.last_loaded_count = loaded;
                 s.load_next(w, cx, volume);
                 if s.phase != Phase::Finding {
                     self.show();
+                    cx.notify();
+                } else if count_changed {
                     cx.notify();
                 }
             }
             Phase::Preview => {
                 if s.failed_trailer.is_some() {
+                    return;
+                }
+                if let Some(card) = &mut s.end_card {
+                    let dur = if HikUiState::snapshot(cx).reduced_motion {
+                        END_CARD_SECS + 0.5
+                    } else {
+                        END_CARD_SECS
+                    };
+                    if !card.hovered {
+                        card.elapsed += now.saturating_duration_since(card.last_tick).as_secs_f32();
+                    }
+                    card.last_tick = now;
+                    if card.dismissed || (!card.hovered && card.elapsed >= dur) {
+                        s.clear_end_card(Some(w), cx);
+                        s.next(w, cx, volume);
+                        self.show();
+                    }
+                    cx.notify();
                     return;
                 }
                 if let Some((started, _)) = s.lobby_slide {
@@ -600,15 +985,35 @@ impl Playback {
                     return;
                 }
                 if state.ended {
-                    if s.options.count > 0 {
-                        s.trailer = None;
-                        s.paused = false;
-                        s.buffering = false;
-                        s.current_trailer = None;
-                        if let Some(i) = s.still.take() {
-                            s.light = Default::default();
-                            cx.drop_image(i, Some(w));
-                        }
+                    let finished = s.current_trailer.take();
+                    let finished_title = finished
+                        .as_ref()
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| s.name.clone());
+                    let finished_tmdb = finished.as_ref().and_then(|t| t.tmdb);
+                    let finished_year = finished.as_ref().and_then(|t| t.year);
+                    let finished_poster_path = finished.as_ref().and_then(|t| t.poster.clone());
+                    s.trailer = None;
+                    s.paused = false;
+                    s.buffering = false;
+                    if let Some(i) = s.still.take() {
+                        s.light = Default::default();
+                        cx.drop_image(i, Some(w));
+                    }
+                    if !finished_title.trim().is_empty() {
+                        let poster = s.trailer_poster.take();
+                        s.end_card = Some(TrailerEndCard {
+                            title: finished_title,
+                            tmdb: finished_tmdb,
+                            year: finished_year,
+                            poster_path: finished_poster_path,
+                            poster,
+                            elapsed: 0.,
+                            last_tick: now,
+                            hovered: false,
+                            dismissed: false,
+                        });
+                    } else if s.options.count > 0 {
                         let slide_idx = s.lobby_slide_count;
                         s.lobby_slide_count = s.lobby_slide_count.saturating_add(1);
                         s.lobby_slide = Some((now, slide_idx));
@@ -714,12 +1119,13 @@ impl Playback {
         self.show();
         cx.notify();
     }
-    fn skip_programme(&mut self, all: bool, w: &mut Window, cx: &mut Context<Session>) {
+    pub(super) fn skip_programme(&mut self, all: bool, w: &mut Window, cx: &mut Context<Session>) {
         let image_ready = self.image.is_some();
         let s = &mut self.screening;
         s.sleep_paused = false;
         s.prep.clear_hover();
         s.lobby_slide = None;
+        s.clear_end_card(Some(w), cx);
         if s.phase == Phase::Opening {
             if !image_ready {
                 s.prep.reveal(Instant::now());
@@ -732,6 +1138,7 @@ impl Playback {
             s.queue = Default::default();
             s.ticket_rip_started = None;
             s.ticket_rip_sound = None;
+            s.trailers_finished_notify = true;
         }
         let volume = self.volume.read(cx).value();
         s.next(w, cx, volume);
@@ -769,13 +1176,85 @@ impl Playback {
         s.fade = 0.;
         if let Some(player) = &self.engine {
             player.volume(self.volume.read(cx).value());
-            if !s.hidden {
+            if !s.hidden && !self.hold_playback {
                 player.resume();
             }
         }
         self.show();
         cx.notify();
     }
+    pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
+        s.options.minutes = 0;
+        let duration = if self.state.duration.is_finite() && self.state.duration > 0. {
+            self.state.duration
+        } else {
+            s.movie_duration
+        };
+        if !duration.is_finite() || duration <= 0. {
+            // Keep any valid mark computed from metadata until playback reports a duration.
+            return;
+        }
+        let at =
+            syncplay::group_intermission_at(&self.chapters, duration, self.state.position.max(0.));
+        s.at = at;
+        self.seek
+            .update(cx, |slider, cx| slider.set_intermission(at, cx));
+    }
+    pub(super) fn cancel_screening_for_group_stop(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Session>,
+    ) {
+        let s = &mut self.screening;
+        s.cancel.store(true, Ordering::Release);
+        s.queue = Default::default();
+        s.trailer = None;
+        s.current_trailer = None;
+        s.failed_trailer = None;
+        s.clear_end_card(Some(w), cx);
+        if let Some(i) = s.trailer_poster.take() {
+            cx.drop_image(i, Some(w));
+        }
+        s.poster_gen = s.poster_gen.wrapping_add(1);
+        s.lobby_slide = None;
+        s.break_start = None;
+        s.break_resume = None;
+        s.sound = None;
+        s.ticket_rip_sound = None;
+        s.audience_sound = None;
+        if let Some(i) = s.still.take() {
+            s.light = Default::default();
+            cx.drop_image(i, Some(w));
+        }
+        s.phase = Phase::Feature;
+        cx.notify();
+    }
+    pub(super) fn enter_group_intermission(&mut self, at: f64, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
+        if s.in_break() || s.pre_show() {
+            return;
+        }
+        s.at = None;
+        s.break_start = Some(Instant::now());
+        s.break_resume = None;
+        s.audience_sound = None;
+        s.gain = 1.;
+        self.seek
+            .update(cx, |slider, cx| slider.set_intermission(None, cx));
+        if let Some(p) = &self.engine {
+            p.pause();
+            if at.is_finite()
+                && at >= 0.
+                && (self.state.position - at).abs() > 1.0
+                && self.can_seek()
+            {
+                p.seek(at.clamp(0., self.state.duration.max(at)));
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn intermission_tick(&mut self, state: &Snapshot, cx: &mut Context<Session>) {
         let image_ready = self.image.is_some();
         let s = &mut self.screening;
@@ -829,6 +1308,7 @@ impl Playback {
                         .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
                 {
                     s.break_start = Some(Instant::now());
+                    s.intermission_entered_at = Some(at);
                     s.audience_sound = None;
                     if let Some(p) = &self.engine {
                         p.pause();
@@ -1017,10 +1497,16 @@ impl Session {
             } else {
                 format!("{}  ·  Resumes at {resume_at}", self.watch.title)
             };
-            let hint_line = if s.options.minutes == 0 {
-                "Resume whenever you’re ready".into()
-            } else {
-                format!("Auto-resumes after {} min", s.options.minutes)
+            let wt_intermission = self.watch_together.room.as_ref().map(|r| r.intermission);
+            let hint_line = match wt_intermission {
+                Some(syncplay::IntermissionReady::ReadyWaitingForGroup { .. }) => {
+                    "You’re ready — waiting for the rest of the group…".into()
+                }
+                Some(_) => {
+                    "Click I’m ready when you’re back — resumes once everyone is ready".into()
+                }
+                None if s.options.minutes == 0 => "Resume whenever you’re ready".into(),
+                None => format!("Auto-resumes after {} min", s.options.minutes),
             };
             let mut backdrop_layer = flavour::paint_break_layer(
                 layer,
@@ -1029,11 +1515,6 @@ impl Session {
                 intro_opacity,
                 ui.reduced_motion,
             );
-            if let Some(lights) =
-                flavour::house_lights_overlay(0.80 * veil_opacity, s.golden_curtains, corner_radius)
-            {
-                backdrop_layer = backdrop_layer.child(lights);
-            }
             if corner_radius > 0. {
                 backdrop_layer = backdrop_layer.child(watch.corner_mask(t.bg_shell, corner_radius));
             }
@@ -1131,23 +1612,82 @@ impl Session {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(
-                            div().flex_1().child(
-                                HikButton::new("leave-break", "Back")
-                                    .full_width(true)
-                                    .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
-                            ),
-                        )
-                        .child(
-                            div().flex_1().child(
-                                HikButton::new("resume-feature", "Resume now")
-                                    .variant(ButtonVariant::PrimaryCta)
-                                    .full_width(true)
-                                    .on_click(
-                                        cx.listener(|v, _, _, cx| v.watch.resume_feature(cx)),
+                        .map(|row| match wt_intermission {
+                            Some(syncplay::IntermissionReady::ReadyWaitingForGroup { .. }) => row
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("leave-group-break-ready", "Leave group")
+                                            .full_width(true)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.leave_watch_together_group(cx);
+                                            })),
                                     ),
-                            ),
-                        ),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("resume-anyway", "Resume anyway")
+                                            .full_width(true)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(room) = &v.watch_together.room {
+                                                    room.unpause();
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("intermission-ready-done", "Ready ✓")
+                                            .variant(ButtonVariant::Active)
+                                            .disabled(true)
+                                            .full_width(true),
+                                    ),
+                                ),
+                            Some(_) => row
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("leave-group-break", "Leave group")
+                                            .full_width(true)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.leave_watch_together_group(cx);
+                                            })),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("intermission-ready", "I’m ready")
+                                            .variant(ButtonVariant::PrimaryCta)
+                                            .full_width(true)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                let pos = v.watch.state.position;
+                                                if let Some(room) = v.watch_together.room.as_mut() {
+                                                    room.ensure_intermission_ready(pos);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                                ),
+                            None => row
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("leave-break", "Back")
+                                            .full_width(true)
+                                            .on_click(
+                                                cx.listener(|v, _, w, cx| v.back_to_library(w, cx)),
+                                            ),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("resume-feature", "Resume now")
+                                            .variant(ButtonVariant::PrimaryCta)
+                                            .full_width(true)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.watch.resume_feature(cx)
+                                            })),
+                                    ),
+                                ),
+                        }),
                 );
             let q = s.trivia.current();
             let slots = s.trivia.choice_order();
@@ -1289,6 +1829,7 @@ impl Session {
             || (s.phase == Phase::Preview
                 && s.still.is_none()
                 && s.lobby_slide.is_none()
+                && s.end_card.is_none()
                 && s.failed_trailer.is_none())
             || (s.phase == Phase::Opening && self.watch.image.is_none());
         let trailer_hud =
@@ -1357,8 +1898,8 @@ impl Session {
                 );
             if !compact {
                 prompt = prompt.child(
-                    div().absolute().left(px(16.)).top(px(8.)).child(
-                        HikButton::new("exit-screening", "Back")
+                    div().absolute().left(px(18.)).top(px(15.)).child(
+                        Transport::pill("exit-screening", "Back")
                             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
                     ),
                 );
@@ -1401,13 +1942,6 @@ impl Session {
                 {
                     w.request_animation_frame();
                 }
-            }
-            // Smooth house-lights dimming curve as the curtains part for the feature.
-            let house_level = (1. - p * 1.25).clamp(0., 1.);
-            if let Some(lights) =
-                flavour::house_lights_overlay(house_level, s.golden_curtains, corner_radius)
-            {
-                layer = layer.child(lights);
             }
             if !s.options.fade && corner_radius > 0. {
                 layer = layer.child(watch.corner_mask(ui.theme.bg_shell, corner_radius));
@@ -1486,11 +2020,22 @@ impl Session {
                         )
                     };
                     let inset = if compact { 10. } else { 18. };
-                    let skip_pills = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .flex_none()
+                    let trailer_entry = s.current_trailer.as_ref().map(|tr| {
+                        crate::watchlist::WatchlistEntry::from_trailer(tr.title.clone(), tr.tmdb)
+                            .with_meta(tr.year, tr.poster.clone())
+                    });
+                    let mut skip_pills = div().flex().items_center().gap(px(8.)).flex_none();
+                    if let Some(entry) = trailer_entry {
+                        let saved = self.watchlist.contains_entry(&entry);
+                        let label = if saved { "In watchlist" } else { "+ Watchlist" };
+                        skip_pills =
+                            skip_pills.child(Transport::pill("trailer-watchlist", label).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.toggle_watchlist_entry(entry.clone(), cx);
+                                }),
+                            ));
+                    }
+                    let skip_pills = skip_pills
                         .child(Transport::pill("skip-trailer", "Skip trailer").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
                         ))
@@ -1614,6 +2159,53 @@ impl Session {
                             .child(self.player_footer(compact, w, cx)),
                     );
                 }
+            } else if let Some(ref card) = s.end_card {
+                let ui = HikUiState::snapshot(cx);
+                let t = &ui.theme;
+                let dur = if ui.reduced_motion {
+                    END_CARD_SECS + 0.5
+                } else {
+                    END_CARD_SECS
+                };
+                let entry =
+                    crate::watchlist::WatchlistEntry::from_trailer(card.title.clone(), card.tmdb)
+                        .with_meta(card.year, card.poster_path.clone());
+                let saved = self.watchlist.contains_entry(&entry);
+                let end_box = render_trailer_end_card(
+                    TrailerEndCardView {
+                        id: "trailer-end-card",
+                        watchlist_id: "end-card-watchlist",
+                        next_id: "end-card-next",
+                        next_label: "Next",
+                        title: card.title.clone(),
+                        year: card.year,
+                        poster: card.poster.clone(),
+                        saved,
+                        hovered: card.hovered,
+                        remaining: 1. - (card.elapsed / dur),
+                        golden: s.golden_curtains,
+                        compact,
+                        single_movie: false,
+                    },
+                    t,
+                    cx.listener(|v, over: &bool, _, _| {
+                        if let Some(c) = &mut v.watch.screening.end_card {
+                            c.hovered = *over;
+                            c.last_tick = Instant::now();
+                        }
+                    }),
+                    cx.listener(move |v, _, _, cx| {
+                        v.toggle_watchlist_entry(entry.clone(), cx);
+                    }),
+                    cx.listener(|v, _, w, cx| {
+                        v.watch.skip_programme(false, w, cx);
+                    }),
+                );
+                layer = layer.child(end_box);
+                controls = controls.child(
+                    Transport::pill("skip-feature", "Skip to feature")
+                        .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
+                );
             } else if let Some((started, slide_idx)) = s.lobby_slide {
                 let ui = HikUiState::snapshot(cx);
                 layer = layer.child(flavour::lobby_slide_overlay(
@@ -1623,11 +2215,6 @@ impl Session {
                     ui.reduced_motion,
                     corner_radius,
                 ));
-                if let Some(lights) =
-                    flavour::house_lights_overlay(0.55, s.golden_curtains, corner_radius)
-                {
-                    layer = layer.child(lights);
-                }
                 if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
                 {
                     w.request_animation_frame();
@@ -1641,11 +2228,6 @@ impl Session {
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
                         ));
             } else {
-                if let Some(lights) =
-                    flavour::house_lights_overlay(0.45, s.golden_curtains, corner_radius)
-                {
-                    layer = layer.child(lights);
-                }
                 layer = layer.child(preparation::quiet_preparation_center(
                     prep_revealed.then(|| s.preparation_status(watch)),
                     compact,
@@ -1676,8 +2258,8 @@ impl Session {
             if !compact {
                 layer = layer.child(preparation::hover_guard(
                     1,
-                    div().absolute().left(px(16.)).top(px(8.)).child(
-                        HikButton::new("exit-screening", "Back")
+                    div().absolute().left(px(18.)).top(px(15.)).child(
+                        Transport::pill("exit-screening", "Back")
                             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
                     ),
                     cx,

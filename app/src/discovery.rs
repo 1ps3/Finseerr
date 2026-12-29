@@ -208,27 +208,31 @@ impl Discovery {
             cx.subscribe_in(
                 selector,
                 window,
-                move |v, _, event: &SelectChanged, w, cx| {
-                    if idx == 0 && event.0.value != "tv" {
-                        v.discovery.controls.network = None;
+                move |v, _, event: &SelectChanged, _, cx| {
+                    if idx == 0 {
+                        if event.0.value != "tv" {
+                            v.discovery.controls.network = None;
+                        }
+                        v.discovery.menu.sync_media_control(&event.0.value, cx);
                     }
-                    v.schedule_filter_auto_apply(w, cx);
+                    v.error = None;
                     cx.notify();
                 },
             )
             .detach();
         }
         for (_, selector) in &local_controls.selectors {
-            cx.subscribe_in(selector, window, |v, _, _: &SelectChanged, w, cx| {
-                v.schedule_filter_auto_apply(w, cx);
+            cx.subscribe_in(selector, window, |v, _, _: &SelectChanged, _, cx| {
+                v.error = None;
                 cx.notify();
             })
             .detach();
         }
+        let menu = dropdown::FilterMenu::new(window, cx);
         Self {
             scroll: gpui::ScrollHandle::new(),
             height: 630.,
-            menu: dropdown::FilterMenu::new(cx),
+            menu,
             deck: deck::Deck::default(),
             showdown: None,
             machine: time_machine::TimeMachine::new(window, cx),
@@ -299,7 +303,9 @@ impl Discovery {
         }
     }
     pub fn invalidate(&mut self, cx: &mut App) {
-        self.showdown = None;
+        if let Some(mut game) = self.showdown.take() {
+            game.release_cache(cx);
+        }
         self.results = Default::default();
         self.deck = deck::Deck::default();
         self.scroll.set_offset(Default::default());
@@ -344,10 +350,10 @@ impl Discovery {
         self.images.get(&art?)
     }
     fn sidebar_artwork(&self, entry: &Entry) -> Option<&artwork::Artwork> {
-        if let Some(banner) = entry.banner() {
-            return self.images.get(&banner);
-        }
-        self.artwork(entry.poster())
+        entry
+            .banner()
+            .and_then(|banner| self.images.get(&banner))
+            .or_else(|| self.artwork(entry.poster()))
     }
     fn image(&self, art: Option<Art>) -> Option<Arc<gpui::RenderImage>> {
         self.artwork(art).map(|a| a.image.clone())
@@ -431,69 +437,57 @@ impl Session {
         }
     }
 
-    pub(super) fn apply_filters_in_place(
+    fn remove_applied_filter_chip(
         &mut self,
-        report_errors: bool,
+        library: bool,
+        chip: filters::FilterChipKind,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.discovery.menu.cancel_auto_apply();
-        if self.page == PageId::Library {
-            let filters = match self.discovery.local_controls.read(cx) {
-                Ok(f) => f,
-                Err(e) => {
-                    if report_errors {
-                        self.fail(e, cx);
-                    }
-                    return;
-                }
-            };
-            if self.discovery.local_filters == filters {
-                return;
-            }
-            self.error = None;
-            self.discovery.local_filters = filters;
+        if library {
+            let mut next = self.discovery.local_filters.clone();
+            next.remove_chip(&chip);
+            self.discovery.local_filters = next.clone();
+            self.discovery.local_controls.sync_from(&next, cx);
             self.load_filtered(w, cx);
             return;
         }
-        if self.page != PageId::Discovery {
-            return;
-        }
-        let mut filters = match self.discovery.controls.read(cx) {
-            Ok(f) => f,
-            Err(e) => {
-                if report_errors {
-                    self.fail(e, cx);
-                }
-                return;
-            }
-        };
-        self.discovery.machine.constrain(&mut filters);
-        if self.discovery.applied == filters {
-            return;
-        }
-        self.error = None;
-        self.discovery.applied = filters;
+        let mut next = self.discovery.applied.clone();
+        next.remove_chip(&chip);
+        self.discovery.machine.constrain(&mut next);
+        self.discovery.applied = next.clone();
+        self.discovery.controls.sync_from(&next, cx);
+        self.discovery.menu.sync_media_control(
+            if next.kind.is_empty() {
+                "any"
+            } else {
+                &next.kind
+            },
+            cx,
+        );
         self.fetch_discovery(1, false, w, cx);
     }
 
-    pub(super) fn schedule_filter_auto_apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.filters_open() {
+    fn clear_applied_filters(&mut self, library: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if library {
+            self.discovery.local_filters = Filters::default();
+            self.discovery.local_controls.reset(cx);
+            self.load_filtered(w, cx);
             return;
         }
-        let seq = self.discovery.menu.bump_auto_apply();
-        let delay = cx.background_executor().timer(Duration::from_millis(400));
-        cx.spawn_in(w, async move |this, cx| {
-            delay.await;
-            let _ = cx.update(|w, cx| {
-                let _ = this.update(cx, |v, cx| {
-                    if v.discovery.menu.auto_apply_seq() == seq {
-                        v.apply_filters_in_place(false, w, cx);
-                    }
-                });
-            });
-        })
-        .detach();
+        let mut next = Filters::default();
+        self.discovery.machine.constrain(&mut next);
+        self.discovery.applied = next.clone();
+        self.discovery.controls.sync_from(&next, cx);
+        self.discovery.menu.sync_media_control(
+            if next.kind.is_empty() {
+                "any"
+            } else {
+                &next.kind
+            },
+            cx,
+        );
+        self.fetch_discovery(1, false, w, cx);
     }
 
     fn apply_filters(&mut self, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -504,6 +498,7 @@ impl Session {
             };
             self.discovery.local_editing = false;
             self.discovery.local_filters = filters;
+            self.dismiss_filter_modal(true, w, cx);
             self.load_filtered(w, cx);
             return;
         }
@@ -512,13 +507,23 @@ impl Session {
             Err(e) => return self.fail(e, cx),
         };
         self.discovery.machine.constrain(&mut filters);
+        if let Some(warning) = filters.contradiction(false) {
+            return self.fail(warning, cx);
+        }
         if spin && filters.kind == "tv" {
             return self.fail(
                 "Surprise Me picks movies. Choose Movies or Movies & TV.",
                 cx,
             );
         }
+        if spin && filters.kind == "person" {
+            return self.fail(
+                "Surprise Me picks movies. Choose Movies or Movies & TV.",
+                cx,
+            );
+        }
         self.discovery.editing = false;
+        self.dismiss_filter_modal(true, w, cx);
         if spin
             && self.discovery.applied == filters
             && self.discovery.loading.is_empty()
@@ -726,6 +731,10 @@ impl Session {
     pub(crate) fn discovery_art(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.discovery;
         let mut artwork = Vec::new();
+        if let Some(entry) = d.focused.and_then(|pos| d.entry(pos)) {
+            artwork.extend(entry.banner());
+            artwork.extend(entry.poster());
+        }
         if d.editing && !d.machine.active() {
             let tint = gpui::Rgba::from(HikUiState::snapshot(cx).theme.ctrl_text);
             artwork.extend(
@@ -736,7 +745,7 @@ impl Session {
         }
         if let Some(game) = &d.showdown {
             artwork.extend(
-                game.visible()
+                game.artwork_positions()
                     .into_iter()
                     .filter_map(|pos| d.entry(pos)?.poster()),
             );
@@ -823,7 +832,6 @@ impl Session {
                 d.pending.push_back(art);
             }
         }
-        let epoch = self.epoch;
         let art_gen = self.discovery.art_generation;
         let servers = Arc::new(self.library.servers());
         let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
@@ -839,7 +847,11 @@ impl Session {
                 loop {
                     let Some(art) = this
                         .update(cx, |v, _| {
-                            if v.epoch != epoch || v.discovery.art_generation != art_gen {
+                            if v.discovery.art_generation != art_gen {
+                                return None;
+                            }
+                            if !matches!(v.page, PageId::Discovery | PageId::Details) {
+                                v.discovery.workers = v.discovery.workers.saturating_sub(1);
                                 return None;
                             }
                             let art = v.discovery.pending.pop_front();
@@ -862,9 +874,12 @@ impl Session {
                         .await
                     {
                         let _ = this.update(cx, |v, cx| {
-                            if v.epoch == epoch && v.discovery.art_generation == art_gen {
+                            if v.discovery.art_generation == art_gen {
                                 v.discovery.images.insert(art, image);
+                                v.ensure_defeated_monochrome(cx);
                                 cx.notify();
+                            } else {
+                                image.release(cx);
                             }
                         });
                     }
@@ -979,6 +994,7 @@ impl Session {
         } else {
             self.open_pick(id, tv, local, w, cx);
         }
+        self.discovery_art(cx);
     }
     pub fn can_spin_again(&self) -> bool {
         !data::candidates(

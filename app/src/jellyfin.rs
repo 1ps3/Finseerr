@@ -20,8 +20,11 @@ mod details;
 mod discovery;
 mod quality;
 mod recovery;
+pub(crate) mod socket;
 mod subtitles;
+pub(crate) mod syncplay;
 mod tv;
+mod watchlist;
 pub(crate) use discovery::DiscoveryIndex;
 pub use quality::{
     ProbeError, ProbeState, QualityMode, SourceAdvice, StreamRequest, ThroughputSample,

@@ -1,6 +1,8 @@
 //! Standalone period trailer reel for movies from an exact theatrical release year.
 //! Shares the pre-show source order and progressive queue.
-use super::{Cut, Day, Film, Screening, Seerr, Sources, Trailer, resolver};
+use super::{
+    CLIP_TIMEOUT, Cut, Day, Film, MAX_CLIPS, Screening, Seerr, Sources, Trailer, resolver,
+};
 use serde_json::Value;
 use std::{
     collections::{HashSet, VecDeque},
@@ -9,11 +11,8 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-const MAX_REEL: usize = 8;
-const DEADLINE: Duration = Duration::from_secs(75);
 
 // Retain only the last reel's public TMDB IDs per year in this process so
 // repeated reels favour fresh films and avoid a fixed first trailer.
@@ -37,10 +36,10 @@ pub(crate) fn year_reel(
         year,
         ids,
         region,
-        count.min(MAX_REEL),
-        Instant::now() + DEADLINE,
+        count.min(MAX_CLIPS),
+        Instant::now() + CLIP_TIMEOUT,
         cancel,
-        |screening, film| resolver::resolve(sources, screening, film, true),
+        |screening, film| resolver::prefetch(sources, screening, film, true),
         emit,
     )
 }
@@ -217,10 +216,10 @@ fn select_reel(
     count: usize,
     deadline: Instant,
     cancel: &AtomicBool,
-    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
     emit: &mut dyn FnMut(Trailer),
 ) -> Result<(), String> {
-    let count = count.min(MAX_REEL);
+    let count = count.min(MAX_CLIPS);
     if count == 0 || cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -234,12 +233,12 @@ fn select_reel(
             "No matching {year} movies are available for a trailer reel."
         ));
     }
-    let mut screening = Screening {
+    let screening = Screening {
         verification_required: Arc::default(),
         region,
         opening,
         until,
-        deadline,
+        deadline: deadline.into(),
         cancel,
     };
     if screening.stopped() {
@@ -265,7 +264,7 @@ fn select_reel(
     let max_lookups = (count * 4).clamp(16, 32);
     let (results, tried) = super::fill(
         client,
-        &mut screening,
+        &screening,
         pool.into_iter().take(max_lookups),
         count,
         true,
@@ -295,9 +294,10 @@ fn select_reel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::trailers::selection;
+    use crate::trailers::{Deadline, selection};
+    use std::time::Duration;
 
     #[allow(clippy::too_many_arguments)]
     fn select_reel(
@@ -308,7 +308,7 @@ mod tests {
         count: usize,
         deadline: Instant,
         cancel: &AtomicBool,
-        resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+        resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
     ) -> Result<Vec<Trailer>, String> {
         let mut clips = Vec::new();
         super::select_reel(
@@ -333,8 +333,9 @@ mod tests {
         thread,
     };
 
-    struct MockSeerr {
-        seerr: Seerr,
+    /// Routes by path. Discovery lists every film, in ID order.
+    pub(in crate::trailers) struct MockSeerr {
+        pub(in crate::trailers) seerr: Seerr,
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
         movie_calls: Arc<Mutex<Vec<u64>>>,
@@ -342,7 +343,7 @@ mod tests {
     }
 
     impl MockSeerr {
-        fn start(movies: HashMap<u64, Value>) -> Self {
+        pub(in crate::trailers) fn start(movies: HashMap<u64, Value>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -410,6 +411,19 @@ mod tests {
                                 None => (404, "", json!({"message": "not found"})),
                             }
                         }
+                        path if path.starts_with("/seerr/api/v1/discover/movies?") => {
+                            let mut ids: Vec<_> = movies.keys().collect();
+                            ids.sort();
+                            let items: Vec<_> = ids
+                                .iter()
+                                .map(|id| json!({"id": id, "title": format!("Film {id}")}))
+                                .collect();
+                            (
+                                200,
+                                "",
+                                json!({"page": 1, "totalPages": 1, "results": items}),
+                            )
+                        }
                         _ => (404, "", json!({"message": "unknown"})),
                     };
                     let data = payload.to_string();
@@ -451,7 +465,12 @@ mod tests {
         format!("vid_{id:07}")
     }
 
-    fn movie_meta(id: u64, release_date: &str, regional_date: &str, cut_name: &str) -> Value {
+    pub(in crate::trailers) fn movie_meta(
+        id: u64,
+        release_date: &str,
+        regional_date: &str,
+        cut_name: &str,
+    ) -> Value {
         json!({
             "id": id,
             "title": format!("Film {id}"),
@@ -564,7 +583,7 @@ mod tests {
             region: "AU",
             opening,
             until,
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Deadline::after(Duration::from_secs(10)),
             cancel: &cancel,
         };
 
@@ -651,7 +670,7 @@ mod tests {
             region: "AU",
             opening: o68,
             until: u68,
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Deadline::after(Duration::from_secs(10)),
             cancel: &cancel,
         };
         let mut space = movie_meta(
@@ -910,9 +929,9 @@ mod tests {
             fake_resolve,
         )
         .unwrap();
-        assert_eq!(capped.len(), MAX_REEL);
+        assert_eq!(capped.len(), MAX_CLIPS);
         let titles: HashSet<_> = capped.iter().map(|t| t.title.as_str()).collect();
-        assert_eq!(titles.len(), MAX_REEL);
+        assert_eq!(titles.len(), MAX_CLIPS);
 
         let deduped_key = select_reel(
             &mock.seerr,

@@ -94,7 +94,21 @@ pub(super) fn cached(media: &Media) -> bool {
     matches!(media, Media::Files{video, audio} if complete(video) && audio.as_deref().is_none_or(complete))
 }
 
-pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
+/// Mark a reused clip as recent, so pruning after a later download in the same
+/// programme keeps it.
+pub(super) fn touch(media: &Media) {
+    if let Media::Files { video, audio } = media {
+        for path in std::iter::once(video).chain(audio) {
+            if let Ok(file) = std::fs::File::options().write(true).open(path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        }
+    }
+}
+
+/// `keep` clips from the last hour survive even over budget. A whole programme
+/// is downloaded before its first trailer ends, so they may still be queued.
+pub(super) fn prune_cache(dir: &Path, max_bytes: u64, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -136,9 +150,11 @@ pub(super) fn prune_cache(dir: &Path, max_bytes: u64) {
     let mut files: Vec<_> = files.into_values().collect();
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut total = 0u64;
-    for (_, size, paths) in files {
+    for (index, (modified, size, paths)) in files.into_iter().enumerate() {
         total = total.saturating_add(size);
-        if total > max_bytes {
+        let queued = index < keep
+            && now.duration_since(modified).unwrap_or_default() < Duration::from_secs(3600);
+        if total > max_bytes && !queued {
             for path in paths {
                 let _ = std::fs::remove_file(path);
             }
@@ -279,7 +295,7 @@ fn publish(dir: &Path, stage: &Path, cut: &Cut, data: &Value) -> Option<Media> {
     } else {
         None
     };
-    prune_cache(dir, MAX_CACHE_BYTES);
+    prune_cache(dir, MAX_CACHE_BYTES, super::MAX_CLIPS);
     let media = Media::Files {
         video: video.1,
         audio,
@@ -527,7 +543,11 @@ mod containment {
 
         pub(super) fn terminate(&mut self, child: &mut Child) {
             const SIGKILL: i32 = 9;
-            if let Some(pgid) = self.pgid.take().or_else(|| i32::try_from(child.id()).ok().filter(|&p| p > 0)) {
+            if let Some(pgid) = self
+                .pgid
+                .take()
+                .or_else(|| i32::try_from(child.id()).ok().filter(|&p| p > 0))
+            {
                 // SAFETY: child leads its own process group created via process_group(0).
                 unsafe {
                     kill(-pgid, SIGKILL);
@@ -741,7 +761,9 @@ fn cache_lookup_and_lru_pruning_enforce_budget() {
     std::fs::write(&newer, vec![2u8; 20_000]).unwrap();
     assert!(complete(&old));
     assert!(selection::site(Some("Vimeo"), "../escape").is_none());
-    prune_cache(&dir, 25_000);
+    prune_cache(&dir, 25_000, 2);
+    assert!(old.exists() && newer.exists(), "queued clips must survive");
+    prune_cache(&dir, 25_000, 0);
     assert!(!old.exists());
     assert!(newer.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -806,7 +828,7 @@ fn challenge_blocks_further_youtube_jobs_but_allows_vimeo() {
         region: "AU",
         opening: day,
         until: day.offset(10),
-        deadline: Instant::now() + Duration::from_secs(6),
+        deadline: super::Deadline::after(Duration::from_secs(6)),
         cancel: &std::sync::atomic::AtomicBool::new(false),
     };
     let diagnostics = Diagnostics::default();

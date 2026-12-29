@@ -270,26 +270,33 @@ impl Popup {
         let tracks = v.watch.active_tracks();
         match self.menu {
             Menu::Speed => {
-                order.push(m.speed.focus_handle(cx));
-                body = body.child(m.speed.clone());
-                let speed = format!("{:.0}", m.speed.read(cx).value() * 100.);
-                body = body.child(choices(
-                    "speed",
-                    [50, 100, 150, 200]
-                        .iter()
-                        .map(|n| SelectItem::new(n.to_string(), rate(*n)))
-                        .collect(),
-                    &speed,
-                    &mut order,
-                    |v, value, _, cx| {
-                        if let Ok(percent) = value.parse::<u16>() {
-                            v.media
-                                .speed
-                                .update(cx, |s, cx| s.set_value(f64::from(percent) / 100., cx));
-                            v.apply_speed(percent, cx);
-                        }
-                    },
-                ));
+                if v.watch_together_active() {
+                    body =
+                        body.child(div().text_size(px(12.)).text_color(t.text_secondary).child(
+                            "Playback speed is controlled automatically by Watch Together.",
+                        ));
+                } else {
+                    order.push(m.speed.focus_handle(cx));
+                    body = body.child(m.speed.clone());
+                    let speed = format!("{:.0}", m.speed.read(cx).value() * 100.);
+                    body = body.child(choices(
+                        "speed",
+                        [50, 100, 150, 200]
+                            .iter()
+                            .map(|n| SelectItem::new(n.to_string(), rate(*n)))
+                            .collect(),
+                        &speed,
+                        &mut order,
+                        |v, value, _, cx| {
+                            if let Ok(percent) = value.parse::<u16>() {
+                                v.media
+                                    .speed
+                                    .update(cx, |s, cx| s.set_value(f64::from(percent) / 100., cx));
+                                v.apply_speed(percent, cx);
+                            }
+                        },
+                    ));
+                }
             }
             Menu::Timer => {
                 if let Some(label) = v.sleep_timer_remaining_label() {

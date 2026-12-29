@@ -34,16 +34,34 @@ pub(crate) fn loading_bar(
     label: impl Into<SharedString>,
     t: &HikTheme,
 ) -> Div {
+    loading_bar_sized(id, label, t, 160., 32.)
+}
+
+pub(crate) fn loading_bar_compact(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &HikTheme,
+) -> Div {
+    loading_bar_sized(id, label, t, 64., 14.)
+}
+
+fn loading_bar_sized(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &HikTheme,
+    min_h: f32,
+    pad_y: f32,
+) -> Div {
     let label = label.into();
     div()
         .w_full()
-        .min_h(px(160.))
+        .min_h(px(min_h))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap(px(10.))
-        .py(px(32.))
+        .py(px(pad_y))
         .child(
             div()
                 .w(px(240.))

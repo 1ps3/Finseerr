@@ -193,10 +193,8 @@ fn install_mac_menus(cx: &mut App) {
             gpui::MenuItem::separator(),
             gpui::MenuItem::action("Bring All to Front", BringAllToFront),
         ]),
-        gpui::Menu::new("Help").items([gpui::MenuItem::action(
-            "Keyboard Shortcuts",
-            ShowShortcuts,
-        )]),
+        gpui::Menu::new("Help")
+            .items([gpui::MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),
     ]);
 }
 
@@ -335,9 +333,7 @@ fn install_app_commands(cx: &mut App) {
     cx.on_action(|_: &Zoom, cx| {
         cx.stop_propagation();
         with_active_session(cx, |view, window, _| {
-            if view.shell.is_compact()
-                || window.has_active_prompt()
-                || platform::fullscreen(window)
+            if view.shell.is_compact() || window.has_active_prompt() || platform::fullscreen(window)
             {
                 return;
             }
@@ -441,6 +437,7 @@ struct Session {
     tv: tv::Tv,
     catalog: catalog::Catalog,
     watch: watch::Playback,
+    watch_together: watch::together_ui::WatchTogetherUi,
     pub(crate) reel: watch::reel::Reel,
     media: watch::MediaControls,
     tickets: tickets::Book,
@@ -725,6 +722,7 @@ impl Session {
         let details = details::Details::new(&shell, cx);
         let discovery = discovery::Discovery::new(&shell, window, cx);
         let watch = watch::Playback::new(preferences.snapshot().glow, cx);
+        let watch_together = watch::together_ui::WatchTogetherUi::new(cx);
         let spotlight = Self::make_spotlight(&shell, window, cx);
         let mut tickets = tickets::Book::new();
         tickets.init_controls(window, cx);
@@ -751,6 +749,7 @@ impl Session {
             tv: Default::default(),
             catalog,
             watch,
+            watch_together,
             reel: Default::default(),
             media,
             tickets,
@@ -858,9 +857,11 @@ impl Session {
                 let mut active_series_removed = false;
                 for id in &unsaved_ids {
                     if let Some((pos, removed)) =
-                        self.library.remove_account_opt(id, window.as_deref_mut(), cx)
+                        self.library
+                            .remove_account_opt(id, window.as_deref_mut(), cx)
                     {
                         self.catalog.clear_jf_rename_for(id);
+                        self.watch_together.on_server_removed(&removed.id);
                         active_detail_removed |= self.details.on_jellyfin_account_removed(pos, cx);
                         self.history.on_jellyfin_account_removed(pos, &removed.id);
                         if self.tv.active_account() == Some(removed.id.as_str()) {
@@ -1033,6 +1034,7 @@ impl Session {
         }
         self.cursor.set_hidden(None, false);
         self.reel.clear(cx);
+        self.watch_together.leave_for_quit();
         self.auth.cancel_pending();
         let tickets = self.tickets.finish_writes();
         let mut stops = std::mem::take(&mut self.pending_stops);
@@ -1150,24 +1152,24 @@ impl Session {
     fn warning_banner(&self, cx: &Context<Self>) -> Option<HikBanner> {
         let msg = self.error.clone()?;
         Some(
-            HikBanner::new("notice", msg)
-                .tone(BannerTone::Warn)
-                .action(
-                    HikButton::new("dismiss", "Dismiss")
-                        .small(true)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.error = None;
-                            cx.notify();
-                        })),
-                ),
+            HikBanner::new("notice", msg).tone(BannerTone::Warn).action(
+                HikButton::new("dismiss", "Dismiss")
+                    .small(true)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.error = None;
+                        cx.notify();
+                    })),
+            ),
         )
     }
 
-    pub(crate) fn finish_ended_playback(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn finish_ended_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.watch_together_controls_playback() {
+            if let Some(room) = &self.watch_together.room {
+                room.next_item();
+            }
+            return;
+        }
         if self.page == PageId::Player {
             self.back_to_library(window, cx);
         } else {
@@ -1184,6 +1186,9 @@ impl Session {
         self.form.erase_password(cx);
         self.form.pair = None;
         if self.page == PageId::Player {
+            if self.watch_together_controls_playback() {
+                self.leave_watch_together_group(cx);
+            }
             let series = self.came_from_series();
             self.restore_player_origin(cx);
             self.stop_playback(window, cx);
@@ -1229,6 +1234,7 @@ impl Render for Session {
             }
         } else if !self.quitting
             && !self.showing_player()
+            && !self.watch_together_active()
             && self.watch.needs_browse_pause()
         {
             self.pause_for_browsing(window, cx);
@@ -1240,6 +1246,8 @@ impl Render for Session {
             self.finish_request_review(window, cx);
         }
         let displayed = self.displayed_page();
+        self.sync_filter_modal_dismissal(cx);
+        self.refresh_watchlist_view_if_stale(displayed, window, cx);
         self.refresh_ratings(displayed, window, cx);
         self.sync_video_cursor(window, cx);
         if displayed == PageId::Player
@@ -1278,9 +1286,16 @@ impl Render for Session {
         }
         let content = if self.quitting {
             ShellContent::new(
-                Page::row()
-                    .child(HikSpinner::new("quitting", "Signing out"))
-                    .child("Saving progress and signing out…"),
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(browse::loading_bar(
+                        "quitting",
+                        "Saving progress and signing out…",
+                        &t,
+                    )),
             )
         } else if compact {
             // Compact mode is always the dedicated mini-player, even when nothing

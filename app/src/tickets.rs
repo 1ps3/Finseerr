@@ -308,7 +308,14 @@ pub(crate) struct RipPreview {
 }
 
 impl Screening {
-    fn advance(&mut self, at: Instant, position: f64, duration: f64, paused: bool, speed: f64) -> bool {
+    fn advance(
+        &mut self,
+        at: Instant,
+        position: f64,
+        duration: f64,
+        paused: bool,
+        speed: f64,
+    ) -> bool {
         if self.progress.awarded {
             return false;
         }
@@ -371,18 +378,26 @@ struct InspectState {
     star_focus: [FocusHandle; 5],
 }
 
+// The same ticket can be on screen at three different sizes at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PlateView {
+    Sidebar,
+    Book,
+    Detail,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct PlateKey {
-    pub(super) serial: usize,
-    pub(super) torn: bool,
-    pub(super) stamps_mask: u8,
-    pub(super) has_file: bool,
+struct PlateKey {
+    serial: usize,
+    view: PlateView,
+    stamps_mask: u8,
+    has_file: bool,
 }
 
 #[derive(Default)]
-pub(super) struct PlateCache {
-    pub(super) images: std::collections::HashMap<PlateKey, Arc<gpui::RenderImage>>,
-    pub(super) in_flight: std::collections::HashSet<PlateKey>,
+struct PlateCache {
+    images: std::collections::HashMap<PlateKey, Arc<gpui::RenderImage>>,
+    in_flight: std::collections::HashSet<PlateKey>,
 }
 
 pub(crate) struct Book {
@@ -401,8 +416,7 @@ pub(crate) struct Book {
     inspect: Option<InspectState>,
     plates: Rc<std::cell::RefCell<PlateCache>>,
     hovered_serial: Option<usize>,
-    hover_t: std::collections::HashMap<usize, f32>,
-    hover_last: Instant,
+    hover_motion: std::collections::HashMap<usize, CardTiltMotion>,
 }
 
 fn profile() -> Option<PathBuf> {
@@ -491,8 +505,7 @@ impl Book {
             inspect: None,
             plates: Rc::default(),
             hovered_serial: None,
-            hover_t: Default::default(),
-            hover_last: Instant::now(),
+            hover_motion: Default::default(),
         }
     }
     pub(crate) fn init_controls(&mut self, window: &mut Window, cx: &mut Context<Session>) {

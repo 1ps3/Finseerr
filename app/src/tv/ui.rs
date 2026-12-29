@@ -726,10 +726,9 @@ impl Session {
             left = left.child(pill);
         }
         if scene.refreshing_season {
-            left = left.child(
-                HikSpinner::new("season-refreshing", "Refreshing episodes")
-                    .size(SpinnerSize::Small),
-            );
+            left = left.child(div().w(px(110.)).child(
+                HikProgressBar::new("season-refreshing", "Refreshing episodes").indeterminate(true),
+            ));
         }
 
         let selector: Option<AnyElement> = if scene.seasons.len() == 1 {

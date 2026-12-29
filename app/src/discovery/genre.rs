@@ -17,6 +17,7 @@ macro_rules! icon {
     };
 }
 
+const SVG_CHECK: &[u8] = icon!("check-circle");
 const SVG_STAR: &[u8] = icon!("star");
 const SVG_X: &[u8] = icon!("x");
 
@@ -38,6 +39,10 @@ impl Choice {
         }
     }
 
+    pub fn assign(self, mode: Self) -> Self {
+        if self == mode { Self::Off } else { mode }
+    }
+
     fn toggle_exclude(self) -> Self {
         match self {
             Self::Exclude => Self::Off,
@@ -48,7 +53,7 @@ impl Choice {
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::Can => "Can have",
+            Self::Can => "Any of",
             Self::Must => "Must have",
             Self::Exclude => "Excluded",
         }
@@ -224,8 +229,11 @@ fn palette(choice: Choice, t: &HikTheme) -> Palette {
 struct GenreChip {
     id: SharedString,
     label: &'static str,
+    tag: Option<&'static str>,
     icon: &'static [u8],
     choice: Choice,
+    mode: Option<Choice>,
+    focus: Option<FocusHandle>,
     theme: HikTheme,
     on_change: ChangeHandler,
 }
@@ -234,11 +242,14 @@ impl RenderOnce for GenreChip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ui = HikUiState::snapshot(cx);
         let t = self.theme;
+        let supplied_focus = self.focus;
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| State {
             motion: InteractionMotion::new(ui.motion.control_hover, ui.motion),
-            focus: cx.focus_handle().tab_stop(true),
+            focus: supplied_focus
+                .clone()
+                .unwrap_or_else(|| cx.focus_handle().tab_stop(true)),
         });
-        let focus = state.read(cx).focus.clone();
+        let focus = supplied_focus.unwrap_or_else(|| state.read(cx).focus.clone());
         let focused = ui.shows_focus_ring(&focus, window);
         let colors = palette(self.choice, &t);
         let (sample, pressed) = state.update(cx, |s, _| {
@@ -262,9 +273,10 @@ impl RenderOnce for GenreChip {
         let radius = px(14.);
         let icon_color = colors.icon.unwrap_or(sample.fg);
         let badge = match self.choice {
+            Choice::Can => Some(SVG_CHECK),
             Choice::Must => Some(SVG_STAR),
             Choice::Exclude => Some(SVG_X),
-            Choice::Off | Choice::Can => None,
+            Choice::Off => None,
         };
         let face = div()
             .relative()
@@ -294,6 +306,15 @@ impl RenderOnce for GenreChip {
                     .text_color(icon_color),
             )
             .child(self.label)
+            .when_some(self.tag, |el, tag| {
+                el.child(
+                    div()
+                        .font_family("Geist Mono")
+                        .text_size(px(9.5))
+                        .text_color(sample.fg.opacity(0.62))
+                        .child(tag),
+                )
+            })
             .when_some(badge, |el, glyph| {
                 el.child(
                     svg()
@@ -310,7 +331,11 @@ impl RenderOnce for GenreChip {
             .accessibility_id(self.id)
             .role(Role::Button)
             .aria_label(format!("{}, {}", self.label, self.choice.label()))
-            .aria_description("Click to cycle Off, Can have, and Must have. Right-click, Shift+Space, or Delete to toggle Exclude.")
+            .aria_description(if self.mode.is_some() {
+                "Click to assign the selected genre role, or click again to clear. Right-click, Shift+Space, or Delete to toggle Exclude."
+            } else {
+                "Click to cycle Off, Any of, and Must have. Right-click, Shift+Space, or Delete to toggle Exclude."
+            })
             .aria_keyshortcuts("Shift+Space Delete")
             .aria_toggled(self.choice.toggled())
             .track_focus(&focus)
@@ -351,6 +376,9 @@ impl RenderOnce for GenreChip {
         let on_key = self.on_change.clone();
         let on_a11y = self.on_change;
         let choice = self.choice;
+        let next_on_activate = self
+            .mode
+            .map_or_else(|| choice.cycle(), |m| choice.assign(m));
 
         root.on_hover(move |inside, _, cx| {
             hover.update(cx, |s, cx| {
@@ -387,17 +415,22 @@ impl RenderOnce for GenreChip {
         .on_key_up(move |_, _, cx| key_up.update(cx, State::release))
         .on_click(move |_, window, cx| {
             click_state.update(cx, State::release);
-            on_click(&choice.cycle(), window, cx);
+            on_click(&next_on_activate, window, cx);
         })
         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-            on_a11y(&choice.cycle(), window, cx);
+            on_a11y(&next_on_activate, window, cx);
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn button(
     index: usize,
     choice: Choice,
+    mode: Choice,
+    display_label: Option<&'static str>,
+    tag: Option<&'static str>,
+    focus: Option<FocusHandle>,
     t: &HikTheme,
     cx: &Context<crate::Session>,
 ) -> impl IntoElement + use<> {
@@ -406,9 +439,14 @@ pub fn button(
     }));
     GenreChip {
         id: SharedString::from(format!("genre-{index}")),
-        label: GENRES.get(index).copied().unwrap_or("Genre"),
+        label: display_label
+            .or_else(|| GENRES.get(index).copied())
+            .unwrap_or("Genre"),
+        tag,
         icon: ICONS.get(index).copied().unwrap_or(SVG_STAR),
         choice,
+        mode: Some(mode),
+        focus,
         theme: *t,
         on_change,
     }
@@ -440,7 +478,7 @@ mod tests {
         assert_eq!(ICONS.len(), 24);
         assert_eq!(GENRES[0], "Action");
         assert_eq!(GENRES[23], "Talk");
-        for glyph in ICONS.iter().copied().chain([SVG_STAR, SVG_X]) {
+        for glyph in ICONS.iter().copied().chain([SVG_CHECK, SVG_STAR, SVG_X]) {
             assert!(glyph.starts_with(b"<svg "));
             assert!(glyph.ends_with(b"</svg>"));
         }
@@ -491,8 +529,11 @@ mod tests {
             div().flex().items_start().child(GenreChip {
                 id: "genre-0".into(),
                 label: GENRES[0],
+                tag: None,
                 icon: ICONS[0],
                 choice: self.choice,
+                mode: None,
+                focus: None,
                 theme: t,
                 on_change,
             })

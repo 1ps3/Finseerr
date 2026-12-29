@@ -407,5 +407,5 @@ pub(super) fn resolve(
             headers: headers(&[video, audio, data]),
         }
     };
-    Some(((source, height), Trailer::new(film.title.clone(), media)))
+    Some(((source, height), film.trailer(media)))
 }

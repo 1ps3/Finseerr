@@ -1,0 +1,1351 @@
+//! Watch Together (Jellyfin SyncPlay) dialog UI, session lifecycle, and directive dispatcher.
+use super::{
+    syncplay::{IntermissionReady, SyncDirective, TrailerHold, WatchTogether},
+    *,
+};
+use crate::jellyfin::syncplay::{GroupState, SyncPlayGroup};
+use gpui::{KeyDownEvent, Role, ScrollHandle};
+use hik_gpui::{
+    foundation::{
+        focus::FocusTrap,
+        overlay::{Layer, OverlayKind, Panel},
+    },
+    widgets::{BannerTone, ButtonVariant, HikBanner, HikButton, HikScrollArea, HikTextInput},
+};
+use std::rc::Rc;
+
+const USERS_THREE: &[u8] = include_bytes!("../../../artwork/phosphor/users-three.svg");
+
+pub(crate) struct WatchTogetherUi {
+    pub(crate) room: Option<WatchTogether>,
+    pub(crate) loading_item: Option<(String, String)>,
+    pub(crate) pending_room_load: bool,
+    pending_server_id: Option<String>,
+    layer: std::rc::Weak<()>,
+    selected_server: usize,
+    groups: Vec<SyncPlayGroup>,
+    loading_groups: bool,
+    busy: bool,
+    error: Option<String>,
+    group_name: Entity<HikTextInput>,
+    close_focus: FocusHandle,
+    settings_focus: FocusHandle,
+    create_focus: FocusHandle,
+    refresh_focus: FocusHandle,
+    share_focus: FocusHandle,
+    leave_focus: FocusHandle,
+    server_focuses: Vec<FocusHandle>,
+    join_focuses: Vec<FocusHandle>,
+    poll_task: Option<gpui::Task<()>>,
+    session_gen: u64,
+    load_gen: u64,
+}
+
+impl WatchTogetherUi {
+    pub(crate) fn new(cx: &mut Context<Session>) -> Self {
+        let group_name = cx.new(|cx| {
+            HikTextInput::new(
+                "watch-together-group-name",
+                "Group name",
+                "",
+                "Movie Night",
+                cx,
+            )
+        });
+        Self {
+            room: None,
+            loading_item: None,
+            pending_room_load: false,
+            pending_server_id: None,
+            layer: std::rc::Weak::new(),
+            selected_server: 0,
+            groups: Vec::new(),
+            loading_groups: false,
+            busy: false,
+            error: None,
+            group_name,
+            close_focus: cx.focus_handle().tab_stop(true),
+            settings_focus: cx.focus_handle().tab_stop(true),
+            create_focus: cx.focus_handle().tab_stop(true),
+            refresh_focus: cx.focus_handle().tab_stop(true),
+            share_focus: cx.focus_handle().tab_stop(true),
+            leave_focus: cx.focus_handle().tab_stop(true),
+            server_focuses: Vec::new(),
+            join_focuses: Vec::new(),
+            poll_task: None,
+            session_gen: 0,
+            load_gen: 0,
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.room.is_some()
+    }
+
+    fn cancel_in_flight(&mut self) {
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.loading_item = None;
+        self.pending_server_id = None;
+        self.busy = false;
+    }
+
+    fn ensure_focus_handles(&mut self, servers: usize, groups: usize, cx: &mut Context<Session>) {
+        while self.server_focuses.len() < servers {
+            self.server_focuses.push(cx.focus_handle().tab_stop(true));
+        }
+        while self.join_focuses.len() < groups {
+            self.join_focuses.push(cx.focus_handle().tab_stop(true));
+        }
+    }
+
+    pub(crate) fn leave_for_quit(&mut self) {
+        self.poll_task = None;
+        self.cancel_in_flight();
+        if let Some(mut room) = self.room.take() {
+            room.leave();
+        }
+    }
+
+    pub(crate) fn on_server_removed(&mut self, server_id: &str) -> bool {
+        if self
+            .room
+            .as_ref()
+            .is_some_and(|room| room.server.id == server_id)
+        {
+            self.leave_for_quit();
+            return true;
+        }
+        // Only cancel in-flight create/join work if it targeted the removed server.
+        if self.pending_server_id.as_deref() == Some(server_id) {
+            self.cancel_in_flight();
+        }
+        false
+    }
+}
+
+fn group_state_label(state: GroupState) -> &'static str {
+    match state {
+        GroupState::Idle => "Idle",
+        GroupState::Waiting => "Waiting",
+        GroupState::Paused => "Paused",
+        GroupState::Playing => "Playing",
+    }
+}
+
+impl Session {
+    pub(crate) fn watch_together_active(&self) -> bool {
+        self.watch_together.active()
+    }
+
+    /// True only when an active Watch Together group matches the current player's
+    /// Jellyfin server (and active playlist item when one is assigned).
+    pub(crate) fn watch_together_controls_playback(&self) -> bool {
+        let Some(room) = self.watch_together.room.as_ref() else {
+            return false;
+        };
+        if self.watch.engine.is_none() && self.watch_together.loading_item.is_none() {
+            return false;
+        }
+        let Some((server_id, item_id)) = self.watch.identity.as_ref() else {
+            return self.watch_together.loading_item.is_some();
+        };
+        if server_id != &room.server.id {
+            return false;
+        }
+        room.playing_item_id
+            .as_deref()
+            .is_none_or(|queued| syncplay::same_id(queued, item_id))
+    }
+
+    pub(crate) fn watch_together_holding_playback(&self) -> bool {
+        self.watch_together
+            .room
+            .as_ref()
+            .is_some_and(WatchTogether::is_holding_playback)
+    }
+
+    pub(crate) fn watch_together_toolbar_label(&self) -> String {
+        if let Some(room) = &self.watch_together.room {
+            let count = room.group.participants.len().max(1);
+            format!("Watch Together ({count})")
+        } else {
+            "Watch Together".into()
+        }
+    }
+
+    pub(crate) fn watch_together_hud_badge(&self) -> Option<gpui::Div> {
+        let room = self.watch_together.room.as_ref()?;
+        if !self.watch_together_controls_playback() {
+            return None;
+        }
+        let count = room.group.participants.len().max(1);
+        let status = room.status_label();
+        let label = format!("{} · {count} · {status}", room.group.group_name);
+        Some(
+            div()
+                .debug_selector(|| "watch-together-hud-badge".into())
+                .px(px(10.))
+                .py(px(5.))
+                .rounded_full()
+                .bg(gpui::rgba(0x0d0e14cc))
+                .border_1()
+                .border_color(white().opacity(0.2))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(white().opacity(0.92))
+                .child(
+                    gpui::svg()
+                        .data(USERS_THREE)
+                        .size(px(13.))
+                        .text_color(gpui::rgb(0xf6c453)),
+                )
+                .child(label),
+        )
+    }
+
+    pub(crate) fn open_watch_together_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.watch_together.layer.strong_count() > 0 {
+            self.close_watch_together_dialog(w, cx);
+            return;
+        }
+        let servers = self.library.servers();
+        if servers.is_empty() {
+            self.fail("Connect a Jellyfin server first to use Watch Together.", cx);
+            return;
+        }
+        if self.watch_together.selected_server >= servers.len() {
+            self.watch_together.selected_server = 0;
+        }
+        self.watch_together.ensure_focus_handles(
+            servers.len(),
+            self.watch_together.groups.len(),
+            cx,
+        );
+        if self
+            .watch_together
+            .group_name
+            .read(cx)
+            .text()
+            .trim()
+            .is_empty()
+            && let Some(server) = servers.get(self.watch_together.selected_server)
+        {
+            let default_name = if !server.username().trim().is_empty() {
+                format!("{}’s Watch Party", server.username().trim())
+            } else {
+                "Movie Night".into()
+            };
+            self.watch_together
+                .group_name
+                .update(cx, |input, cx| input.set_text(default_name, cx));
+        }
+        self.watch_together.error = None;
+        if self.watch_together.room.is_none() {
+            self.refresh_watch_together_groups(cx);
+        }
+
+        let close = self.watch_together.close_focus.clone();
+        let scroll = ScrollHandle::new();
+        let token = Rc::new(());
+        self.watch_together.layer = Rc::downgrade(&token);
+        self.shell.overlays().clone().present(
+            Layer::new(OverlayKind::Dialog, close.clone(), w.focused(cx)),
+            w,
+            cx,
+            move |v, _, w, cx| {
+                let _keep_alive = &token;
+                v.watch_together_panel(w, &scroll, cx)
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn close_watch_together_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.watch_together.layer.strong_count() > 0
+            && self.shell.overlays().is_open(cx.entity_id(), cx)
+        {
+            self.shell.overlays().dismiss(w, cx);
+        }
+        self.watch_together.layer = std::rc::Weak::new();
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_watch_together_groups(&mut self, cx: &mut Context<Self>) {
+        let servers = self.library.servers();
+        let Some(server) = servers
+            .get(self.watch_together.selected_server)
+            .or_else(|| servers.first())
+            .cloned()
+        else {
+            return;
+        };
+        let server_id = server.id.clone();
+        self.watch_together.loading_groups = true;
+        self.watch_together.error = None;
+        let worker = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = worker.spawn(async move { server.syncplay_list() }).await;
+            let _ = this.update(cx, |v, cx| {
+                let current_id = v
+                    .library
+                    .servers()
+                    .get(v.watch_together.selected_server)
+                    .map(|s| s.id.clone());
+                if current_id.as_deref() != Some(server_id.as_str()) {
+                    return;
+                }
+                v.watch_together.loading_groups = false;
+                match result {
+                    Ok(groups) => {
+                        v.watch_together.ensure_focus_handles(
+                            v.library.servers().len(),
+                            groups.len(),
+                            cx,
+                        );
+                        v.watch_together.groups = groups;
+                        v.watch_together.error = None;
+                    }
+                    Err(err) => {
+                        v.watch_together.groups.clear();
+                        v.watch_together.error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn create_watch_together_group(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.watch_together.busy {
+            return;
+        }
+        let servers = self.library.servers();
+        let Some(server) = servers
+            .get(self.watch_together.selected_server)
+            .or_else(|| servers.first())
+            .cloned()
+        else {
+            return;
+        };
+        let server_id = server.id.clone();
+        let mut name = self
+            .watch_together
+            .group_name
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            name = "Movie Night".into();
+        }
+        let active_play = self
+            .watch
+            .identity
+            .as_ref()
+            .filter(|(sid, _)| sid == &server.id && self.watch.engine.is_some())
+            .map(|(_, item_id)| (item_id.clone(), self.watch.state.position.max(0.)));
+
+        self.watch_together.session_gen = self.watch_together.session_gen.wrapping_add(1);
+        let session_gen = self.watch_together.session_gen;
+        self.watch_together.pending_server_id = Some(server_id.clone());
+        self.watch_together.busy = true;
+        self.watch_together.error = None;
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let result: Result<
+                (Server, SyncPlayGroup, crate::jellyfin::socket::SyncSocket),
+                String,
+            > = worker
+                .spawn(async move {
+                    let _ = server.syncplay_report_capabilities();
+                    // syncplay_socket() awaits the authenticated WebSocket handshake before returning.
+                    let socket = server.syncplay_socket()?;
+                    let group = match server.syncplay_new(&name) {
+                        Ok(group) => group,
+                        Err(err) => {
+                            socket.close();
+                            return Err(err);
+                        }
+                    };
+                    Ok((server, group, socket))
+                })
+                .await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if v.quitting || v.watch_together.session_gen != session_gen {
+                        if let Ok((_, _, socket)) = result {
+                            socket.close();
+                        }
+                        return;
+                    }
+                    v.watch_together.busy = false;
+                    v.watch_together.pending_server_id = None;
+                    let still_connected = v.library.servers().iter().any(|s| s.id == server_id);
+                    match result {
+                        Ok((server, group, socket)) if still_connected => {
+                            let group_name = group.group_name.clone();
+                            let room = WatchTogether::connect(server, group, socket);
+                            if let Some((item_id, pos)) = active_play {
+                                // Align any already-running local player to Watch Together break rules.
+                                v.watch.align_screening_for_watch_together(cx);
+                                room.set_new_queue(vec![item_id], 0, pos);
+                            }
+                            v.watch_together.room = Some(room);
+                            v.watch_together.error = None;
+                            v.start_watch_together_poll(w, cx);
+                            v.close_watch_together_dialog(w, cx);
+                            v.push_watch_together_toast(
+                                format!("Created Watch Together group “{group_name}”"),
+                                ToastTone::Ok,
+                                cx,
+                            );
+                        }
+                        Ok((_, _, socket)) => {
+                            socket.close();
+                        }
+                        Err(err) => {
+                            v.watch_together.error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn join_watch_together_group(
+        &mut self,
+        group: SyncPlayGroup,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.watch_together.busy {
+            return;
+        }
+        let servers = self.library.servers();
+        let Some(server) = servers
+            .get(self.watch_together.selected_server)
+            .or_else(|| servers.first())
+            .cloned()
+        else {
+            return;
+        };
+        let server_id = server.id.clone();
+        let group_id = group.group_id.clone();
+        let group_name = group.group_name.clone();
+        self.watch_together.session_gen = self.watch_together.session_gen.wrapping_add(1);
+        let session_gen = self.watch_together.session_gen;
+        self.watch_together.pending_server_id = Some(server_id.clone());
+        self.watch_together.busy = true;
+        self.watch_together.error = None;
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let result: Result<
+                (Server, SyncPlayGroup, crate::jellyfin::socket::SyncSocket),
+                String,
+            > = worker
+                .spawn(async move {
+                    let _ = server.syncplay_report_capabilities();
+                    // syncplay_socket() awaits the authenticated WebSocket handshake before returning.
+                    let socket = server.syncplay_socket()?;
+                    if let Err(err) = server.syncplay_join(&group_id) {
+                        socket.close();
+                        return Err(err);
+                    }
+                    Ok((server, group, socket))
+                })
+                .await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if v.quitting || v.watch_together.session_gen != session_gen {
+                        if let Ok((_, _, socket)) = result {
+                            socket.close();
+                        }
+                        return;
+                    }
+                    v.watch_together.busy = false;
+                    v.watch_together.pending_server_id = None;
+                    let still_connected = v.library.servers().iter().any(|s| s.id == server_id);
+                    match result {
+                        Ok((server, group, socket)) if still_connected => {
+                            v.watch_together.room =
+                                Some(WatchTogether::connect(server, group, socket));
+                            v.watch_together.error = None;
+                            v.start_watch_together_poll(w, cx);
+                            v.close_watch_together_dialog(w, cx);
+                            v.push_watch_together_toast(
+                                format!("Joined Watch Together group “{group_name}”"),
+                                ToastTone::Ok,
+                                cx,
+                            );
+                        }
+                        Ok((_, _, socket)) => {
+                            socket.close();
+                        }
+                        Err(err) => {
+                            v.watch_together.error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn leave_watch_together_group(&mut self, cx: &mut Context<Self>) {
+        self.watch_together.poll_task = None;
+        self.watch_together.cancel_in_flight();
+        if let Some(mut room) = self.watch_together.room.take() {
+            let name = room.group.group_name.clone();
+            room.leave();
+            if let Some(engine) = &self.watch.engine {
+                engine.speed(1.0);
+            }
+            self.push_watch_together_toast(
+                format!("Left Watch Together group “{name}”"),
+                ToastTone::Neutral,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn queue_current_playback_in_group(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = &self.watch_together.room else {
+            return;
+        };
+        let Some((server_id, item_id)) = self.watch.identity.as_ref() else {
+            return;
+        };
+        if server_id != &room.server.id {
+            self.push_watch_together_toast(
+                "Current playback is on a different Jellyfin server than your Watch Together group."
+                    .into(),
+                ToastTone::Warn,
+                cx,
+            );
+            return;
+        }
+        let pos = self.watch.state.position.max(0.);
+        room.set_new_queue(vec![item_id.clone()], 0, pos);
+        self.watch.align_screening_for_watch_together(cx);
+        self.push_watch_together_toast(
+            "Shared current title with the group.".into(),
+            ToastTone::Ok,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn push_watch_together_toast(
+        &mut self,
+        msg: String,
+        tone: ToastTone,
+        cx: &mut Context<Self>,
+    ) {
+        self.alerts.host.update(cx, |h, cx| {
+            h.push_with_options(Some("watch-together".into()), msg, tone, 3600, cx)
+        });
+    }
+
+    pub(crate) fn start_watch_together_poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(room) = &mut self.watch_together.room {
+            room.set_settings(self.preferences.snapshot().syncplay);
+        }
+        let timer = cx.background_executor().clone();
+        self.watch_together.poll_task = Some(cx.spawn_in(w, async move |this, cx| {
+            loop {
+                timer.timer(Duration::from_millis(80)).await;
+                let keep = cx
+                    .update(|w, cx| {
+                        this.update(cx, |v, cx| {
+                            if v.quitting || !v.watch_together.active() {
+                                return false;
+                            }
+                            v.poll_watch_together_once(w, cx);
+                            v.watch_together.active()
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn poll_watch_together_once(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let matched = self.watch_together_controls_playback();
+        let current_pos = if matched {
+            self.watch.state.position
+        } else {
+            0.
+        };
+        let current_paused = !matched
+            || self.watch.state.paused
+            || self.watch.state.ended
+            || self.watch.screening.in_break();
+        let current_buffering = self.watch_together.loading_item.is_some()
+            || (matched
+                && !self.watch.state.ended
+                && (self.watch.engine.is_none()
+                    || self.watch.state.buffering
+                    || self.watch.state.seeking
+                    || self.media.switching_quality
+                    || self.watch.pending_transcode_seek.is_some()
+                    || self.watch.screening.pre_show()));
+        let is_direct_play = self.watch.active_direct_play;
+        let intermission_at = if matched {
+            self.watch.screening.intermission_mark()
+        } else {
+            None
+        };
+
+        let (directives, state_changed) = {
+            let Some(room) = self.watch_together.room.as_mut() else {
+                return;
+            };
+            let directives = room.poll_events(
+                current_pos,
+                current_paused,
+                current_buffering,
+                is_direct_play,
+                intermission_at,
+            );
+            let changed = room.take_state_changed();
+            (directives, changed)
+        };
+        for directive in &directives {
+            self.apply_sync_directive(directive.clone(), w, cx);
+        }
+        if !directives.is_empty() || state_changed {
+            cx.notify();
+        }
+    }
+
+    fn apply_sync_directive(
+        &mut self,
+        directive: SyncDirective,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match directive {
+            SyncDirective::PlayAt { position_secs, .. } => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
+                if self.watch.screening.pre_show() {
+                    self.watch.skip_programme(true, w, cx);
+                }
+                if self.watch.screening.in_break() {
+                    self.watch.resume_feature(cx);
+                }
+                if let Some(engine) = &self.watch.engine {
+                    let target = if self.watch.state.duration > 0. {
+                        position_secs.clamp(0., self.watch.state.duration)
+                    } else {
+                        position_secs.max(0.)
+                    };
+                    if (self.watch.state.position - target).abs() > 0.5 && self.watch.can_seek() {
+                        engine.seek(target);
+                    }
+                    engine.resume();
+                    self.watch.pending_switch_paused = Some(false);
+                }
+            }
+            SyncDirective::PauseAt(position_secs) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
+                if let Some(engine) = &self.watch.engine {
+                    engine.pause();
+                    self.watch.pending_switch_paused = Some(true);
+                    if (self.watch.state.position - position_secs).abs() > 0.5
+                        && self.watch.can_seek()
+                    {
+                        engine.seek(
+                            position_secs.clamp(0., self.watch.state.duration.max(position_secs)),
+                        );
+                    }
+                }
+            }
+            SyncDirective::Seek(position_secs) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
+                self.apply_local_seek_from_sync(position_secs);
+            }
+            SyncDirective::SetSpeed(speed) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
+                if let Some(engine) = &self.watch.engine {
+                    engine.speed(speed);
+                }
+            }
+            SyncDirective::Stop => {
+                self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
+                self.watch_together.loading_item = None;
+                if self.watch_together_controls_playback() {
+                    self.watch.cancel_screening_for_group_stop(w, cx);
+                    if let Some(engine) = &self.watch.engine {
+                        engine.pause();
+                    }
+                }
+            }
+            SyncDirective::LoadItem {
+                item_id,
+                start_position_secs,
+                autoplay,
+            } => {
+                let already_loaded = self.watch.identity.as_ref().is_some_and(|(sid, id)| {
+                    self.watch_together
+                        .room
+                        .as_ref()
+                        .is_some_and(|r| &r.server.id == sid)
+                        && syncplay::same_id(id, &item_id)
+                }) && self.watch.engine.is_some()
+                    && !self.watch.state.ended
+                    && self.watch.state.error.is_none();
+                if already_loaded {
+                    // Cancel any superseded in-flight negotiation.
+                    self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
+                    self.watch_together.loading_item = None;
+                    if self.watch.screening.pre_show()
+                        && let Some(room) = self.watch_together.room.as_mut()
+                    {
+                        room.begin_trailer_hold();
+                    }
+                    self.watch.align_screening_for_watch_together(cx);
+                    if (self.watch.state.position - start_position_secs).abs() > 1.0 {
+                        self.apply_local_seek_from_sync(start_position_secs);
+                    }
+                    if let Some(engine) = &self.watch.engine {
+                        if autoplay && !self.watch_together_holding_playback() {
+                            engine.resume();
+                        } else {
+                            engine.pause();
+                        }
+                    }
+                } else {
+                    self.load_watch_together_item(item_id, start_position_secs, autoplay, w, cx);
+                }
+            }
+            SyncDirective::EnterIntermission(at) => {
+                if self.watch_together_controls_playback() {
+                    self.watch.enter_group_intermission(at, cx);
+                }
+            }
+            SyncDirective::ResumeFromIntermission => {
+                if self.watch_together_controls_playback() && self.watch.screening.in_break() {
+                    self.watch.resume_feature(cx);
+                }
+            }
+            SyncDirective::Toast(message) => {
+                self.push_watch_together_toast(message, ToastTone::Neutral, cx);
+            }
+            SyncDirective::GroupEnded(reason) => {
+                self.watch_together.poll_task = None;
+                self.watch_together.cancel_in_flight();
+                self.watch_together.room = None;
+                if let Some(engine) = &self.watch.engine {
+                    engine.speed(1.0);
+                }
+                self.push_watch_together_toast(reason, ToastTone::Warn, cx);
+            }
+        }
+    }
+
+    fn apply_local_seek_from_sync(&mut self, seconds: f64) {
+        if !seconds.is_finite() || seconds < 0. {
+            return;
+        }
+        if !self.watch.screening.pre_show() && !self.watch.screening.in_break() {
+            self.seek_feature_locally(seconds);
+        }
+    }
+
+    fn load_watch_together_item(
+        &mut self,
+        item_id: String,
+        start_position_secs: f64,
+        autoplay: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((server, group_id, playlist_item_id)) =
+            self.watch_together.room.as_ref().map(|r| {
+                (
+                    r.server.clone(),
+                    r.group.group_id.clone(),
+                    r.playlist_item_id.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if self.watch_together.loading_item.as_ref()
+            == Some(&(item_id.clone(), playlist_item_id.clone()))
+        {
+            return;
+        }
+        let server_id = server.id.clone();
+        self.watch_together.loading_item = Some((item_id.clone(), playlist_item_id.clone()));
+        self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
+        let load_gen = self.watch_together.load_gen;
+        let mode = self.active_quality_mode();
+        let estimate = self.library.throughput.estimate(&server.id, Instant::now());
+        let request = jellyfin::StreamRequest {
+            mode,
+            max_bitrate_bps: jellyfin::max_bitrate_for_mode(mode, estimate),
+            allow_conversion: mode != jellyfin::QualityMode::Original,
+        };
+        let expected_item = item_id.clone();
+        let worker = cx.background_executor().clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let loaded: Result<
+                (
+                    Server,
+                    Movie,
+                    jellyfin::Source,
+                    jellyfin::Stream,
+                    Option<String>,
+                ),
+                String,
+            > = worker
+                .spawn(async move {
+                    let mut movie = server.item_by_id(&item_id)?;
+                    movie.resume = start_position_secs.max(0.);
+                    let source =
+                        movie.sources.first().cloned().ok_or_else(|| {
+                            "No playable copy found for this group title.".to_owned()
+                        })?;
+                    let (stream, note) = match server.negotiate_stream(&movie, &source, request)? {
+                        jellyfin::StreamOffer::Ready(s) => (s, None),
+                        jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => (
+                            s,
+                            Some("Converted stream to stay in sync with Watch Together.".into()),
+                        ),
+                    };
+                    Ok((server, movie, source, stream, note))
+                })
+                .await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if v.quitting || v.watch_together.load_gen != load_gen {
+                        return;
+                    }
+                    let room_matches = v.watch_together.room.as_ref().is_some_and(|r| {
+                        r.server.id == server_id
+                            && r.group.group_id == group_id
+                            && (playlist_item_id.is_empty()
+                                || r.playlist_item_id == playlist_item_id)
+                            && r.playing_item_id
+                                .as_deref()
+                                .is_none_or(|id| syncplay::same_id(id, &expected_item))
+                    });
+                    let server_exists = v.library.servers().iter().any(|s| s.id == server_id);
+                    if !room_matches || !server_exists {
+                        v.watch_together.loading_item = None;
+                        return;
+                    }
+                    v.watch_together.loading_item = None;
+                    match loaded {
+                        Ok((server, movie, source, stream, conversion_note)) => {
+                            let cinema = v.preferences.snapshot().cinema.enabled
+                                && start_position_secs <= 0.
+                                && !movie.series
+                                && !movie.is_episode();
+                            v.watch_together.pending_room_load = true;
+                            v.launch_feature_with_options(
+                                stream,
+                                (server, movie, source),
+                                cinema,
+                                None,
+                                false,
+                                w,
+                                cx,
+                            );
+                            v.watch_together.pending_room_load = false;
+                            if let Some(note) = conversion_note {
+                                v.push_watch_together_toast(note, ToastTone::Neutral, cx);
+                            }
+                            if let Some(room) = &v.watch_together.room {
+                                room.set_ignore_wait(false);
+                            }
+                            let should_pause = !autoplay
+                                || v.watch.screening.pre_show()
+                                || v.watch_together_holding_playback();
+                            if should_pause && let Some(engine) = &v.watch.engine {
+                                engine.pause();
+                            }
+                        }
+                        Err(err) => {
+                            // Clear any stale mismatched player and tell Jellyfin not to wait
+                            // on this client so the rest of the group is never blocked.
+                            if let Some(room) = v.watch_together.room.as_mut() {
+                                room.clear_trailer_hold();
+                                room.set_ignore_wait(true);
+                            }
+                            v.stop_playback(w, cx);
+                            v.push_watch_together_toast(
+                                format!("Watch Together couldn’t load title: {err}"),
+                                ToastTone::Warn,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn watch_together_panel(&self, w: &Window, scroll: &ScrollHandle, cx: &Context<Self>) -> Panel {
+        let t = &HikUiState::snapshot(cx).theme;
+        let bg = if t.id.is_glass() {
+            t.bg_canvas
+        } else {
+            t.bg_card
+        };
+        let mut order = vec![
+            self.watch_together.settings_focus.clone(),
+            self.watch_together.close_focus.clone(),
+        ];
+
+        let mut body = div().flex().flex_col().gap(px(14.));
+        if let Some(err) = &self.watch_together.error {
+            body = body.child(HikBanner::new("wt-error", err.clone()).tone(BannerTone::Warn));
+        }
+
+        if let Some(room) = &self.watch_together.room {
+            let status = room.status_label();
+            let rtt = room.clock.rtt_ms();
+            let subtitle = if rtt > 0 {
+                format!("{} · {status} · {rtt} ms", room.server.name)
+            } else {
+                format!("{} · {status}", room.server.name)
+            };
+            let participants = if room.group.participants.is_empty() {
+                "Just you so far".to_owned()
+            } else {
+                room.group.participants.join(", ")
+            };
+            let can_share_current = self
+                .watch
+                .identity
+                .as_ref()
+                .is_some_and(|(sid, _)| sid == &room.server.id && self.watch.engine.is_some());
+            let mut info_card = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(14.))
+                .rounded(px(10.))
+                .bg(t.bg_panel)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(room.group.group_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.text_secondary)
+                        .child(subtitle),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.text_secondary)
+                        .child(format!("Participants: {participants}")),
+                );
+            if let IntermissionReady::WaitingForMe { .. } = room.intermission {
+                info_card = info_card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.accent_warn)
+                        .child("Intermission active — click I’m ready when back."),
+                );
+            } else if let IntermissionReady::ReadyWaitingForGroup { .. } = room.intermission {
+                info_card = info_card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.accent_ok)
+                        .child("You’re ready — waiting for everyone else…"),
+                );
+            } else if room.trailer_hold == TrailerHold::ReadyWaitingForGroup {
+                info_card = info_card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.accent_ok)
+                        .child("Trailers finished — waiting for the group…"),
+                );
+            }
+            body = body.child(info_card);
+            let mut actions = div().flex().items_center().justify_end().gap(px(8.));
+            if can_share_current {
+                order.push(self.watch_together.share_focus.clone());
+                actions = actions.child(
+                    HikButton::new("wt-share-current", "Play current title for group")
+                        .track_focus(&self.watch_together.share_focus)
+                        .on_click(cx.listener(|v, _, _, cx| v.queue_current_playback_in_group(cx))),
+                );
+            }
+            order.push(self.watch_together.leave_focus.clone());
+            actions = actions.child(
+                HikButton::new("wt-leave", "Leave group")
+                    .variant(ButtonVariant::DangerSoft)
+                    .track_focus(&self.watch_together.leave_focus)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.leave_watch_together_group(cx);
+                        v.close_watch_together_dialog(w, cx);
+                    })),
+            );
+            body = body.child(actions);
+        } else {
+            let servers = self.library.servers();
+            if servers.len() > 1 {
+                let mut row = div().flex().flex_wrap().gap(px(6.));
+                for (i, server) in servers.iter().enumerate() {
+                    let active = i == self.watch_together.selected_server;
+                    let mut btn = HikButton::new(format!("wt-server-{i}"), server.name.clone())
+                        .small(true)
+                        .when(active, |b| b.variant(ButtonVariant::Active))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.watch_together.selected_server = i;
+                            v.refresh_watch_together_groups(cx);
+                        }));
+                    if let Some(handle) = self.watch_together.server_focuses.get(i) {
+                        order.push(handle.clone());
+                        btn = btn.track_focus(handle);
+                    }
+                    row = row.child(btn);
+                }
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child("Jellyfin server"),
+                        )
+                        .child(row),
+                );
+            }
+
+            order.push(self.watch_together.group_name.focus_handle(cx));
+            if !self.watch_together.busy {
+                order.push(self.watch_together.create_focus.clone());
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Start a new group"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_key_down(cx.listener(|v, event: &KeyDownEvent, w, cx| {
+                                if event.keystroke.key == "enter"
+                                    && v.watch_together.group_name.focus_handle(cx).is_focused(w)
+                                {
+                                    v.create_watch_together_group(w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(div().flex_1().child(self.watch_together.group_name.clone()))
+                            .child(
+                                HikButton::new("wt-create", "Create group")
+                                    .variant(ButtonVariant::PrimaryCta)
+                                    .track_focus(&self.watch_together.create_focus)
+                                    .disabled(self.watch_together.busy)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.create_watch_together_group(w, cx)
+                                    })),
+                            ),
+                    ),
+            );
+
+            if !self.watch_together.loading_groups {
+                order.push(self.watch_together.refresh_focus.clone());
+            }
+            let mut list_section = div().flex().flex_col().gap(px(8.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Active groups"),
+                    )
+                    .child(
+                        HikButton::new("wt-refresh", "Refresh")
+                            .small(true)
+                            .track_focus(&self.watch_together.refresh_focus)
+                            .disabled(self.watch_together.loading_groups)
+                            .on_click(
+                                cx.listener(|v, _, _, cx| v.refresh_watch_together_groups(cx)),
+                            ),
+                    ),
+            );
+
+            if self.watch_together.loading_groups {
+                list_section = list_section.child(crate::browse::loading_bar_compact(
+                    "wt-loading",
+                    "Checking Jellyfin SyncPlay groups…",
+                    t,
+                ));
+            } else if self.watch_together.groups.is_empty() {
+                list_section = list_section.child(
+                    div()
+                        .py(px(8.))
+                        .text_size(px(12.5))
+                        .text_color(t.text_secondary)
+                        .child("No active SyncPlay groups on this server yet."),
+                );
+            } else {
+                for (i, group) in self.watch_together.groups.iter().enumerate() {
+                    let join_group = group.clone();
+                    let members = if group.participants.is_empty() {
+                        "No participants".to_owned()
+                    } else {
+                        group.participants.join(", ")
+                    };
+                    let mut join_btn = HikButton::new(format!("wt-join-{i}"), "Join")
+                        .small(true)
+                        .variant(ButtonVariant::PrimaryCta)
+                        .disabled(self.watch_together.busy)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.join_watch_together_group(join_group.clone(), w, cx);
+                        }));
+                    if let Some(handle) = self.watch_together.join_focuses.get(i) {
+                        if !self.watch_together.busy {
+                            order.push(handle.clone());
+                        }
+                        join_btn = join_btn.track_focus(handle);
+                    }
+                    list_section = list_section.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(t.bg_panel)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(group.group_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(t.text_secondary)
+                                            .child(format!(
+                                                "{} · {members}",
+                                                group_state_label(group.state)
+                                            )),
+                                    ),
+                            )
+                            .child(join_btn),
+                    );
+                }
+            }
+            body = body.child(list_section);
+        }
+
+        let height = (f32::from(w.viewport_size().height) - 180.).clamp(200., 460.);
+        let card = div()
+            .id("watch-together-dialog")
+            .debug_selector(|| "watch-together-dialog".into())
+            .role(Role::Dialog)
+            .aria_label("Watch Together")
+            .w(px(460.))
+            .max_w(gpui::relative(0.92))
+            .bg(bg)
+            .text_color(t.text_primary)
+            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow(t.float_shadows())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_none()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                gpui::svg()
+                                    .data(USERS_THREE)
+                                    .size(px(16.))
+                                    .text_color(t.accent_ok),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Watch Together"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                HikButton::new("wt-settings", "SyncPlay settings")
+                                    .track_focus(&self.watch_together.settings_focus)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.close_watch_together_dialog(w, cx);
+                                        if v.dispatch_shell_action(ShellAction::Settings, w, cx) {
+                                            v.settings.update(cx, |sheet, cx| {
+                                                sheet.select("syncplay", w, cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                            .child(
+                                HikButton::new("close-watch-together", "Close")
+                                    .track_focus(&self.watch_together.close_focus)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.close_watch_together_dialog(w, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                HikScrollArea::new("watch-together-scroll", scroll)
+                    .max_height(px(height))
+                    .corner_radius(px(10.))
+                    .fade_bg(bg)
+                    .consume_boundary_scroll(true)
+                    .padding_trbl(px(14.), px(18.), px(18.), px(18.))
+                    .content(body),
+            );
+        Panel::new(card, FocusTrap::new(order))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::socket::SyncSocket;
+    use crate::jellyfin::syncplay::mock_room_server;
+
+    #[gpui::test]
+    fn leave_and_server_removal_cancel_in_flight_generations(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Idle,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let before_load = v.watch_together.load_gen;
+                let before_sess = v.watch_together.session_gen;
+                v.watch_together.room = Some(WatchTogether::connect(server, group, socket));
+                v.watch_together.loading_item = Some(("movie-1".into(), "pl-1".into()));
+                assert!(v.watch_together_active());
+                assert!(v.watch_together_controls_playback());
+                // Removing an unrelated server must not cancel an active room's load.
+                let before_unrelated = v.watch_together.load_gen;
+                v.watch_together.on_server_removed("other-server");
+                assert_eq!(v.watch_together.load_gen, before_unrelated);
+                assert!(v.watch_together.loading_item.is_some());
+                v.leave_watch_together_group(cx);
+                assert!(!v.watch_together_active());
+                assert!(v.watch_together.loading_item.is_none());
+                assert_ne!(v.watch_together.load_gen, before_load);
+                assert_ne!(v.watch_together.session_gen, before_sess);
+                // Removing the target server cancels pending work cleanly.
+                v.watch_together.pending_server_id = Some(server_id.clone());
+                let after_leave = v.watch_together.load_gen;
+                v.watch_together.on_server_removed(&server_id);
+                assert_ne!(v.watch_together.load_gen, after_leave);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn align_screening_keeps_intermission_when_player_duration_is_zero(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.state.duration = 0.;
+                v.watch.state.position = 0.;
+                v.watch.chapters = vec![(4500., "Intermission".into())];
+                v.watch
+                    .screening
+                    .set_metadata_intermission_for_test(9000., Some(4500.));
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(4500.));
+            });
+        });
+    }
+}

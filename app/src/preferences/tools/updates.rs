@@ -32,36 +32,51 @@ pub(crate) fn update_controller(
             .auto_check(auto_updates)
             .last_checked_unix(last_update_check)
             .on_auto_check_changed(move |on, cx| {
-                let _ = owner_auto.update(cx, |v, cx| {
-                    v.edit_preferences(|s| s.auto_updates = on, cx);
-                    cx.notify();
+                let owner_auto = owner_auto.clone();
+                cx.defer(move |cx| {
+                    let _ = owner_auto.update(cx, |v, cx| {
+                        v.edit_preferences(|s| s.auto_updates = on, cx);
+                        cx.notify();
+                    });
                 });
             })
             .on_checked_at(move |ts, cx| {
-                let _ = owner_checked.update(cx, |v, cx| {
-                    v.edit_preferences(|s| s.last_update_check = ts, cx);
+                let owner_checked = owner_checked.clone();
+                cx.defer(move |cx| {
+                    let _ = owner_checked.update(cx, |v, cx| {
+                        v.edit_preferences(|s| s.last_update_check = ts, cx);
+                    });
                 });
             })
             .on_update_available(move |avail, cx| {
                 let version = avail.version().to_owned();
-                let _ = owner_avail.update(cx, |v, cx| {
-                    if v.preferences.snapshot().auto_updates && !v.settings.read(cx).is_open() {
-                        v.alerts.host.update(cx, |host, cx| {
-                            host.push_with_options(
-                                Some("update-available".into()),
-                                format!(
-                                    "FinSeerr {version} is available. Open Settings → General to review."
-                                ),
-                                ToastTone::Neutral,
-                                6000,
-                                cx,
-                            );
-                        });
-                    }
+                let owner_avail = owner_avail.clone();
+                cx.defer(move |cx| {
+                    let _ = owner_avail.update(cx, |v, cx| {
+                        if v.quitting || v.waiting_for_auth_quit || v.ready_to_quit {
+                            return;
+                        }
+                        if v.preferences.snapshot().auto_updates && !v.settings.read(cx).is_open() {
+                            v.alerts.host.update(cx, |host, cx| {
+                                host.push_with_options(
+                                    Some("update-available".into()),
+                                    format!(
+                                        "FinSeerr {version} is available. Open Settings → General to review."
+                                    ),
+                                    ToastTone::Neutral,
+                                    6000,
+                                    cx,
+                                );
+                            });
+                        }
+                    });
                 });
             })
             .on_restart_requested(move |cx| {
-                Session::finish_quit_request(owner_restart.clone(), cx);
+                let owner_restart = owner_restart.clone();
+                cx.defer(move |cx| {
+                    Session::finish_quit_request(owner_restart, cx);
+                });
             })
     };
     cx.new(|_| match update_config() {
@@ -77,8 +92,19 @@ impl Session {
         if self.quitting {
             return;
         }
-        self.tools.updates.update(cx, |controller, cx| {
-            controller.maybe_auto_check(cx);
+        // Defer past Session::with_settings (and any active Session update) so
+        // UpdateController::maybe_auto_check cannot synchronously re-enter Session
+        // through its callbacks.
+        let owner = cx.weak_entity();
+        let updates = self.tools.updates.clone();
+        gpui::App::defer(cx, move |cx| {
+            let quitting = owner.read_with(cx, |v, _| v.quitting).unwrap_or(true);
+            if quitting {
+                return;
+            }
+            updates.update(cx, |controller, cx| {
+                controller.maybe_auto_check(cx);
+            });
         });
     }
 }
@@ -167,5 +193,59 @@ mod tests {
             cx.opened_url().as_deref(),
             Some("https://github.com/1ps3/Finseerr/releases")
         );
+    }
+
+    #[gpui::test]
+    fn startup_auto_update_check_does_not_reenter_session(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            hik_gpui::init(
+                cx,
+                hik_gpui::HikConfig {
+                    reduced_motion: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let profile = preferences::Profile::temporary();
+        let mut choices = profile.store.snapshot();
+        choices.auto_updates = true;
+        choices.last_update_check = 1;
+        profile.store.save(choices).unwrap();
+        let store = profile.store;
+
+        // Regression test: Session::with_settings runs inside cx.new(...) while
+        // Session is being created. When auto_updates is enabled and >=24h have
+        // elapsed, maybe_auto_check invokes on_checked_at synchronously; deferring
+        // avoids panicking with "cannot update finseerr::Session while it is
+        // already being updated".
+        let handle = cx.add_window(|w, cx| Session::with_settings(w, store, cx));
+        let view = handle.entity(cx).unwrap();
+        view.read_with(cx, |v, cx| {
+            assert!(v.preferences.snapshot().auto_updates);
+            assert!(v.preferences.snapshot().last_update_check > 1);
+            assert!(v.tools.updates.read(cx).is_busy());
+        });
+        // Drop queued background work before #[gpui::test]'s teardown runs
+        // `run_until_parked()`, so the spawned SystemCurl task never hits GitHub.
+        cx.dispatcher.drain_tasks();
+    }
+
+    #[gpui::test]
+    fn direct_maybe_auto_check_inside_session_update_does_not_reenter(cx: &mut TestAppContext) {
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.tools.updates.update(cx, |controller, cx| {
+                    controller.set_auto_check(true, cx);
+                    controller.maybe_auto_check_at(1_700_000_000, cx);
+                });
+            });
+        });
+        view.read_with(vcx, |v, cx| {
+            assert!(v.preferences.snapshot().auto_updates);
+            assert_eq!(v.preferences.snapshot().last_update_check, 1_700_000_000);
+            assert!(v.tools.updates.read(cx).is_busy());
+        });
+        vcx.dispatcher.drain_tasks();
     }
 }

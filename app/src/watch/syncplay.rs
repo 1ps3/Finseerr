@@ -1,0 +1,2134 @@
+//! SyncPlay room state. Only poll_events and the command senders run on GPUI.
+//! All blocking HTTP requests for the active room share one FIFO worker.
+use crate::jellyfin::{
+    Server,
+    socket::{SocketEvent, SyncSocket},
+    syncplay::{
+        CommandKind, GroupState, GroupUpdate, PlayQueueUpdate, SyncPlayCommand, SyncPlayGroup,
+        format_utc_millis, utc_now_ms,
+    },
+};
+use crate::preferences::SyncPlaySettings;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(crate) struct ClockSync {
+    samples: VecDeque<(u64, i64)>,
+    pub(crate) server_offset_ms: i64,
+    extra_offset_ms: i32,
+    rtt: u64,
+}
+
+impl ClockSync {
+    /// local_utc_ms is sampled at receipt, server_utc_ms at transmission.
+    pub(crate) fn observe_ping(&mut self, rtt_ms: u64, server_utc_ms: i64, local_utc_ms: i64) {
+        let offset = server_utc_ms
+            .saturating_sub(local_utc_ms)
+            .saturating_add((rtt_ms / 2) as i64);
+        if self.samples.len() == 5 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((rtt_ms, offset));
+        let (mut rtts, mut offsets): (Vec<_>, Vec<_>) = self.samples.iter().copied().unzip();
+        rtts.sort_unstable();
+        offsets.sort_unstable();
+        let lo = (rtts.len() - 1) / 2;
+        let hi = rtts.len() / 2;
+        self.rtt = rtts[lo].midpoint(rtts[hi]);
+        self.server_offset_ms = offsets[lo].midpoint(offsets[hi]);
+    }
+    pub(crate) fn server_now_ms(&self) -> i64 {
+        utc_now_ms()
+            .saturating_add(self.server_offset_ms)
+            .saturating_add(i64::from(self.extra_offset_ms))
+    }
+    pub(crate) fn rtt_ms(&self) -> u64 {
+        self.rtt
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum DriftAction {
+    Hold,
+    SetSpeed(f64),
+    Seek(f64),
+}
+
+#[derive(Default)]
+pub(crate) struct DriftController {
+    speed_until: Option<Instant>,
+    last_seek: Option<Instant>,
+}
+
+impl DriftController {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub(crate) fn update(
+        &mut self,
+        now: Instant,
+        expected_secs: f64,
+        current_secs: f64,
+        is_direct_play: bool,
+        settings: SyncPlaySettings,
+    ) -> DriftAction {
+        if let Some(until) = self.speed_until {
+            if now < until && settings.correction && settings.speed_to_sync {
+                return DriftAction::Hold;
+            }
+            self.speed_until = None;
+            return DriftAction::SetSpeed(1.);
+        }
+        let drift = (expected_secs - current_secs) * 1000.;
+        if !settings.correction || !drift.is_finite() || expected_secs < 0. || current_secs < 0. {
+            return DriftAction::Hold;
+        }
+        let delay = drift.abs().round();
+        let cooldown = Duration::from_millis(if is_direct_play { 2500 } else { 8000 });
+        if delay == 0.
+            || self
+                .last_seek
+                .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+        {
+            return DriftAction::Hold;
+        }
+        if settings.speed_to_sync
+            && delay >= f64::from(settings.speed_min_ms)
+            && delay < f64::from(settings.speed_max_ms)
+        {
+            // Use one timed correction. Recomputing the rate on every UI poll
+            // stretches the correction indefinitely, especially on a paused frame.
+            let duration = settings.speed_duration_ms.max(1);
+            let speed = (1. + drift / f64::from(duration)).clamp(0.25, 3.);
+            self.speed_until = Some(now + Duration::from_millis(duration as u64));
+            return DriftAction::SetSpeed(speed);
+        }
+        if settings.skip_to_sync && delay >= f64::from(settings.skip_min_ms) {
+            self.last_seek = Some(now);
+            return DriftAction::Seek(expected_secs);
+        }
+        DriftAction::Hold
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub(crate) enum IntermissionReady {
+    #[default]
+    Inactive,
+    WaitingForMe {
+        at: f64,
+    },
+    ReadyWaitingForGroup {
+        at: f64,
+    },
+}
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub(crate) enum TrailerHold {
+    #[default]
+    Inactive,
+    PlayingTrailers,
+    ReadyWaitingForGroup,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub(crate) struct PlaybackStatus {
+    pub position_secs: f64,
+    pub is_playing: bool,
+    pub playlist_item_id: String,
+    pub when_utc: String,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub(crate) enum SyncDirective {
+    PlayAt {
+        position_secs: f64,
+        delay: Duration,
+    },
+    PauseAt(f64),
+    Seek(f64),
+    SetSpeed(f64),
+    Stop,
+    LoadItem {
+        item_id: String,
+        start_position_secs: f64,
+        autoplay: bool,
+    },
+    EnterIntermission(f64),
+    ResumeFromIntermission,
+    Toast(String),
+    GroupEnded(String),
+}
+
+pub(crate) fn group_intermission_at(
+    chapters: &[(f64, String)],
+    duration: f64,
+    resume: f64,
+) -> Option<f64> {
+    if !duration.is_finite() || duration <= 0. || !resume.is_finite() || resume < 0. {
+        return None;
+    }
+    let named = chapters
+        .iter()
+        .filter(|(at, name)| {
+            *at > 0. && *at < duration && name.trim().eq_ignore_ascii_case("Intermission")
+        })
+        .map(|(at, _)| *at)
+        .min_by(f64::total_cmp);
+    let mid = duration / 2.;
+    match named {
+        Some(at) => (resume < at).then_some(at),
+        None => (duration >= 7200. && resume < mid - 300.).then_some(mid),
+    }
+}
+
+pub(super) fn same_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || matches!((Uuid::parse_str(a),Uuid::parse_str(b)),(Ok(x),Ok(y)) if x==y)
+}
+
+type Job = Box<dyn FnOnce(&Server) -> Result<(), String> + Send>;
+enum Request {
+    Run(Job),
+    SampleTime,
+    Rejoin(String),
+    Leave,
+}
+enum Reply {
+    Failed(String),
+    RejoinFailed(String),
+    Sample { rtt: u64, server: i64, local: i64 },
+}
+
+#[derive(Default)]
+struct WorkerFlags {
+    cancelled: AtomicBool,
+    ping_in_flight: AtomicBool,
+}
+
+fn worker(
+    server: Server,
+    requests: mpsc::Receiver<Request>,
+    replies: mpsc::Sender<Reply>,
+    flags: Arc<WorkerFlags>,
+) {
+    for request in requests {
+        if flags.cancelled.load(Ordering::Acquire) && !matches!(request, Request::Leave) {
+            continue;
+        }
+        match request {
+            Request::Leave => {
+                let _ = server.syncplay_leave();
+                break;
+            }
+            Request::Rejoin(id) => {
+                if let Err(message) = server.syncplay_join(&id) {
+                    let _ = replies.send(Reply::RejoinFailed(message));
+                }
+            }
+            Request::Run(job) => {
+                if let Err(message) = job(&server) {
+                    let _ = replies.send(Reply::Failed(message));
+                }
+            }
+            Request::SampleTime => {
+                let start = Instant::now();
+                if let Ok(server) = server.syncplay_server_time() {
+                    let local = utc_now_ms();
+                    let rtt = start.elapsed().as_millis() as u64;
+                    let _ = replies.send(Reply::Sample { rtt, server, local });
+                }
+                flags.ping_in_flight.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SeekWait {
+    Player {
+        target: f64,
+        since: Instant,
+    },
+    Group {
+        position: f64,
+        retry_at: Option<Instant>,
+    },
+}
+
+pub(crate) struct WatchTogether {
+    pub(crate) server: Server,
+    pub(crate) group: SyncPlayGroup,
+    socket: SyncSocket,
+    pub(crate) connected: bool,
+    pub(crate) playlist_item_id: String,
+    pub(crate) playing_item_id: Option<String>,
+    expected_anchor: Option<(Instant, f64)>,
+    scheduled_play: Option<(Instant, f64)>,
+    seek_wait: Option<SeekWait>,
+    pub(crate) clock: ClockSync,
+    settings: SyncPlaySettings,
+    drift: DriftController,
+    pub(crate) intermission: IntermissionReady,
+    pub(crate) trailer_hold: TrailerHold,
+    pub(crate) local_buffering: bool,
+    last_ping: Instant,
+    requests: mpsc::Sender<Request>,
+    replies: mpsc::Receiver<Reply>,
+    worker_flags: Arc<WorkerFlags>,
+    ended: bool,
+    reconnecting: bool,
+    rejoining: bool,
+    force_queue_reconcile: bool,
+    state_changed: bool,
+    intermission_done: bool,
+    start_position: f64,
+    last_command_ms: Option<i64>,
+}
+
+impl WatchTogether {
+    pub(crate) fn connect(server: Server, group: SyncPlayGroup, socket: SyncSocket) -> Self {
+        let (requests, rx) = mpsc::channel();
+        let (tx, replies) = mpsc::channel();
+        let room = Self {
+            server,
+            group,
+            socket,
+            connected: false,
+            playlist_item_id: String::new(),
+            playing_item_id: None,
+            expected_anchor: None,
+            scheduled_play: None,
+            seek_wait: None,
+            clock: ClockSync::default(),
+            settings: SyncPlaySettings::default(),
+            drift: DriftController::default(),
+            intermission: IntermissionReady::Inactive,
+            trailer_hold: TrailerHold::Inactive,
+            local_buffering: false,
+            last_ping: Instant::now(),
+            requests,
+            replies,
+            worker_flags: Arc::default(),
+            ended: false,
+            reconnecting: false,
+            rejoining: false,
+            force_queue_reconcile: false,
+            state_changed: false,
+            intermission_done: false,
+            start_position: 0.,
+            last_command_ms: None,
+        };
+        let client = room.server.clone();
+        let flags = room.worker_flags.clone();
+        thread::spawn(move || worker(client, rx, tx, flags));
+        room
+    }
+
+    pub(crate) fn set_settings(&mut self, settings: SyncPlaySettings) {
+        let shift_ms = i64::from(settings.extra_offset_ms) - i64::from(self.clock.extra_offset_ms);
+        if let Some((_, start)) = &mut self.expected_anchor {
+            *start += shift_ms as f64 / 1000.;
+        }
+        if let Some((at, _)) = &mut self.scheduled_play {
+            let shift = Duration::from_millis(shift_ms.unsigned_abs());
+            *at = if shift_ms < 0 {
+                *at + shift
+            } else {
+                *at - shift
+            };
+        }
+        self.clock.extra_offset_ms = settings.extra_offset_ms;
+        self.settings = settings;
+        if self.drift.speed_until.is_some() {
+            self.drift.speed_until = Some(Instant::now());
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "Consumed by the room poller"))]
+    pub(crate) fn take_state_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state_changed)
+    }
+
+    pub(crate) fn is_holding_playback(&self) -> bool {
+        !self.connected
+            || self.trailer_hold != TrailerHold::Inactive
+            || self.intermission != IntermissionReady::Inactive
+            || self.seek_wait.is_some()
+            || self.scheduled_play.is_some()
+            || self.group.state != GroupState::Playing
+    }
+
+    pub(crate) fn trailer_seed(&self, tmdb: u64) -> u64 {
+        let id = &self.group.group_id;
+        let canonical = Uuid::parse_str(id)
+            .map(|u| u.simple().to_string())
+            .unwrap_or_else(|_| id.clone());
+        canonical
+            .bytes()
+            .chain(tmdb.to_le_bytes())
+            .fold(0xcbf29ce484222325, |hash, b| {
+                (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+    }
+
+    pub(super) fn sync_status(&self) -> Option<&'static str> {
+        if !self.connected || self.playlist_item_id.is_empty() {
+            None
+        } else if matches!(self.seek_wait, Some(SeekWait::Player { .. })) {
+            Some("Seeking…")
+        } else if self.scheduled_play.is_some() {
+            Some("Syncing…")
+        } else if self.group.state == GroupState::Waiting || self.seek_wait.is_some() {
+            Some("Waiting for group…")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn status_label(&self) -> String {
+        if self.ended {
+            "Group ended"
+        } else if !self.connected {
+            "Reconnecting…"
+        } else if self.intermission != IntermissionReady::Inactive
+            || self.trailer_hold != TrailerHold::Inactive
+            || self.local_buffering
+            || self.group.state == GroupState::Waiting
+            || self.scheduled_play.is_some()
+        {
+            "Waiting for group…"
+        } else {
+            match self.group.state {
+                GroupState::Idle => "In group",
+                GroupState::Paused => "Paused",
+                _ => "In sync",
+            }
+        }
+        .into()
+    }
+
+    fn send(&self, job: impl FnOnce(&Server) -> Result<(), String> + Send + 'static) {
+        if !self.ended {
+            let _ = self.requests.send(Request::Run(Box::new(job)));
+        }
+    }
+    pub(crate) fn pause(&self) {
+        self.send(Server::syncplay_pause);
+    }
+    pub(crate) fn unpause(&self) {
+        self.send(Server::syncplay_unpause);
+    }
+    pub(crate) fn seek(&self, position_secs: f64) {
+        self.send(move |s| s.syncplay_seek(position_secs));
+    }
+    #[cfg_attr(not(test), allow(dead_code, reason = "No group stop control yet"))]
+    pub(crate) fn stop(&self) {
+        self.send(Server::syncplay_stop);
+    }
+    #[cfg_attr(not(test), allow(dead_code, reason = "No group queue controls yet"))]
+    pub(crate) fn next_item(&self) {
+        let id = self.playlist_item_id.clone();
+        self.send(move |s| s.syncplay_next_item(&id));
+    }
+    #[cfg_attr(not(test), allow(dead_code, reason = "No group queue controls yet"))]
+    pub(crate) fn previous_item(&self) {
+        let id = self.playlist_item_id.clone();
+        self.send(move |s| s.syncplay_previous_item(&id));
+    }
+    pub(crate) fn set_new_queue(&self, items: Vec<String>, index: usize, start: f64) {
+        self.send(move |s| s.syncplay_set_new_queue(&items, index, start));
+    }
+    pub(crate) fn leave(&mut self) {
+        self.end();
+    }
+    fn end(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.worker_flags.cancelled.store(true, Ordering::Release);
+        let _ = self.requests.send(Request::Leave);
+        self.socket.close();
+        self.ended = true;
+        self.connected = false;
+        self.state_changed = true;
+        self.clear_item();
+    }
+
+    fn status(&self, buffering: bool, pos: f64, playing: bool) -> Option<PlaybackStatus> {
+        if self.playlist_item_id.is_empty() {
+            return None;
+        }
+        let status = PlaybackStatus {
+            position_secs: pos,
+            is_playing: playing,
+            playlist_item_id: self.playlist_item_id.clone(),
+            when_utc: format_utc_millis(self.clock.server_now_ms()),
+        };
+        let payload = status.clone();
+        self.send(move |s| {
+            let report = if buffering {
+                Server::syncplay_buffering
+            } else {
+                Server::syncplay_ready
+            };
+            report(
+                s,
+                payload.position_secs,
+                payload.is_playing,
+                &payload.playlist_item_id,
+                &payload.when_utc,
+            )
+        });
+        Some(status)
+    }
+
+    /// Returns the Buffering payload already queued on the room worker.
+    pub(crate) fn enter_intermission(&mut self, at: f64) -> Option<PlaybackStatus> {
+        if self.ended
+            || self.intermission_done
+            || !at.is_finite()
+            || at < 0.
+            || self.trailer_hold != TrailerHold::Inactive
+        {
+            return None;
+        }
+        self.intermission = IntermissionReady::WaitingForMe { at };
+        self.state_changed = true;
+        self.intermission_done = true;
+        self.scheduled_play = None;
+        self.expected_anchor = None;
+        self.local_buffering = true;
+        self.status(true, at, true)
+    }
+    /// Returns the Ready payload already queued on the room worker.
+    #[cfg(test)]
+    pub(crate) fn mark_intermission_ready(&mut self) -> Option<PlaybackStatus> {
+        let IntermissionReady::WaitingForMe { at } = self.intermission else {
+            return None;
+        };
+        self.ensure_intermission_ready(at)
+    }
+
+    /// A locally opened break card may precede the group's Waiting update.
+    pub(crate) fn ensure_intermission_ready(&mut self, pos: f64) -> Option<PlaybackStatus> {
+        if self.ended
+            || self.trailer_hold != TrailerHold::Inactive
+            || self.playlist_item_id.is_empty()
+        {
+            return None;
+        }
+        let at = match self.intermission {
+            IntermissionReady::WaitingForMe { at } => at,
+            IntermissionReady::Inactive if pos.is_finite() && pos >= 0. => pos,
+            _ => return None,
+        };
+        self.intermission = IntermissionReady::ReadyWaitingForGroup { at };
+        self.intermission_done = true;
+        self.expected_anchor = None;
+        self.scheduled_play = None;
+        self.seek_wait = None;
+        self.local_buffering = false;
+        self.state_changed = true;
+        self.status(false, at, false)
+    }
+    pub(crate) fn begin_trailer_hold(&mut self) {
+        if self.ended
+            || self.trailer_hold != TrailerHold::Inactive
+            || self.intermission != IntermissionReady::Inactive
+        {
+            return;
+        }
+        self.trailer_hold = TrailerHold::PlayingTrailers;
+        self.state_changed = true;
+        if !self.local_buffering {
+            self.status(true, self.start_position, false);
+        }
+        self.local_buffering = true;
+        self.expected_anchor = None;
+        self.scheduled_play = None;
+    }
+    pub(crate) fn mark_trailers_ready(&mut self) {
+        if self.trailer_hold == TrailerHold::PlayingTrailers {
+            self.trailer_hold = TrailerHold::ReadyWaitingForGroup;
+            self.state_changed = true;
+            self.seek_wait = None;
+            self.local_buffering = false;
+            self.status(false, self.start_position, false);
+        }
+    }
+    pub(crate) fn clear_trailer_hold(&mut self) {
+        if self.trailer_hold != TrailerHold::Inactive {
+            self.trailer_hold = TrailerHold::Inactive;
+            self.state_changed = true;
+            self.local_buffering = true;
+        }
+    }
+    pub(crate) fn set_ignore_wait(&self, ignore: bool) {
+        self.send(move |s| s.syncplay_set_ignore_wait(ignore));
+    }
+
+    fn clear_item(&mut self) {
+        self.playlist_item_id.clear();
+        self.playing_item_id = None;
+        self.expected_anchor = None;
+        self.scheduled_play = None;
+        self.seek_wait = None;
+        self.intermission = IntermissionReady::Inactive;
+        self.trailer_hold = TrailerHold::Inactive;
+        self.intermission_done = false;
+        self.local_buffering = false;
+        self.start_position = 0.;
+        self.last_command_ms = None;
+        self.drift.reset();
+    }
+
+    fn reset_playback(&mut self, out: &mut Vec<SyncDirective>) {
+        self.expected_anchor = None;
+        self.scheduled_play = None;
+        if self.drift.speed_until.is_some() {
+            out.push(SyncDirective::SetSpeed(1.));
+        }
+        self.drift.reset();
+    }
+
+    fn queue(&mut self, queue: PlayQueueUpdate, out: &mut Vec<SyncDirective>) {
+        let reconcile = std::mem::take(&mut self.force_queue_reconcile);
+        let Some(item) = queue.playing_item_index.and_then(|i| queue.playlist.get(i)) else {
+            self.reset_playback(out);
+            self.clear_item();
+            self.group.state = GroupState::Idle;
+            out.push(SyncDirective::Stop);
+            return;
+        };
+        let unchanged = same_id(&self.playlist_item_id, &item.playlist_item_id)
+            && self
+                .playing_item_id
+                .as_deref()
+                .is_some_and(|id| same_id(id, &item.item_id));
+        let restart = !reconcile
+            && (matches!(
+                queue.reason.as_str(),
+                "SetCurrentItem" | "NextItem" | "PreviousItem"
+            ) || (queue.reason == "NewPlaylist"
+                && (queue.start_position_secs - self.start_position).abs() > 0.5));
+        if unchanged && !reconcile && !restart {
+            return;
+        }
+        self.seek_wait = None;
+        self.reset_playback(out);
+        if !unchanged {
+            // Do not carry a prior item's trailer hold onto a different item;
+            // prepare_screening will assert PlayingTrailers only if trailers actually run.
+            self.clear_item();
+            self.playlist_item_id = item.playlist_item_id.clone();
+            self.playing_item_id = Some(item.item_id.clone());
+        }
+        self.start_position = queue.start_position_secs;
+        if unchanged && !restart {
+            // Reassert a local hold without restarting the break or trailers.
+            let held = match (self.intermission, self.trailer_hold) {
+                (IntermissionReady::WaitingForMe { at }, _) => self.status(true, at, true),
+                (IntermissionReady::ReadyWaitingForGroup { at }, _) => {
+                    self.status(false, at, false)
+                }
+                (_, TrailerHold::PlayingTrailers) => self.status(true, self.start_position, false),
+                (_, TrailerHold::ReadyWaitingForGroup) => {
+                    self.status(false, self.start_position, false)
+                }
+                _ => None,
+            };
+            if held.is_some() {
+                return;
+            }
+        } else {
+            self.status(true, self.start_position, false);
+        }
+        // LoadItem also reconciles an existing player. Its first unbuffered tick sends Ready.
+        self.local_buffering = true;
+        out.push(SyncDirective::LoadItem {
+            item_id: item.item_id.clone(),
+            start_position_secs: self.start_position,
+            autoplay: queue.is_playing && self.trailer_hold != TrailerHold::PlayingTrailers,
+        });
+    }
+
+    fn joined(&mut self) {
+        if self.rejoining {
+            self.connected = true;
+            self.rejoining = false;
+        }
+    }
+
+    fn update_group(&mut self, update: GroupUpdate, out: &mut Vec<SyncDirective>) {
+        self.state_changed = true;
+        match update {
+            GroupUpdate::GroupJoined(group) => {
+                if same_id(&group.group_id, &self.group.group_id) {
+                    self.joined();
+                    self.group = group;
+                }
+            }
+            GroupUpdate::UserJoined(user) => {
+                if !self.group.participants.contains(&user) {
+                    self.group.participants.push(user);
+                }
+            }
+            GroupUpdate::UserLeft(user) => self.group.participants.retain(|u| u != &user),
+            GroupUpdate::StateUpdate { state, .. } => {
+                self.group.state = state;
+                if matches!(state, GroupState::Idle | GroupState::Paused) {
+                    self.seek_wait = None;
+                }
+                if matches!(
+                    state,
+                    GroupState::Idle | GroupState::Paused | GroupState::Waiting
+                ) {
+                    self.reset_playback(out);
+                }
+            }
+            GroupUpdate::PlayQueue(q) => {
+                self.joined();
+                self.queue(q, out);
+            }
+            GroupUpdate::GroupDoesNotExist
+            | GroupUpdate::GroupLeft
+            | GroupUpdate::NotInGroup
+            | GroupUpdate::LibraryAccessDenied => {
+                let message = if matches!(update, GroupUpdate::LibraryAccessDenied) {
+                    "Jellyfin denied access to this library."
+                } else {
+                    "You’re no longer in the group."
+                };
+                self.reset_playback(out);
+                self.end();
+                out.push(SyncDirective::GroupEnded(message.into()));
+            }
+        }
+    }
+
+    fn command(&mut self, c: SyncPlayCommand, current: f64, out: &mut Vec<SyncDirective>) {
+        if !same_id(&self.group.group_id, &c.group_id)
+            || (!self.playlist_item_id.is_empty()
+                && c.playlist_item_id
+                    .as_deref()
+                    .is_some_and(|id| !same_id(id, &self.playlist_item_id)))
+        {
+            return;
+        }
+        if let Some(stamp) = c.emitted_at_ms {
+            if self
+                .last_command_ms
+                .is_some_and(|previous| stamp < previous)
+            {
+                return;
+            }
+            self.last_command_ms = Some(stamp);
+        }
+        let pos = c.position_secs.unwrap_or(current);
+        self.state_changed = true;
+        self.reset_playback(out);
+        match c.command {
+            CommandKind::Stop => {
+                self.clear_item();
+                self.group.state = GroupState::Idle;
+                out.push(SyncDirective::Stop);
+            }
+            CommandKind::Pause => {
+                if self.group.state != GroupState::Waiting {
+                    self.group.state = GroupState::Paused;
+                    self.seek_wait = None;
+                } else if let Some(SeekWait::Group { retry_at, .. }) = &mut self.seek_wait {
+                    // Jellyfin acknowledged Ready and is waiting for another member.
+                    *retry_at = None;
+                }
+                out.push(SyncDirective::PauseAt(pos));
+            }
+            CommandKind::Seek => {
+                self.seek_wait = None;
+                if let IntermissionReady::WaitingForMe { at }
+                | IntermissionReady::ReadyWaitingForGroup { at } = self.intermission
+                    && (pos - at).abs() > 5.
+                {
+                    self.intermission = IntermissionReady::Inactive;
+                    out.push(SyncDirective::ResumeFromIntermission);
+                }
+                // Handle Seek received during an active intermission or trailer hold
+                // without stranding the group waiting for an unreachable Ready.
+                match self.intermission {
+                    IntermissionReady::WaitingForMe { .. } => {
+                        self.intermission = IntermissionReady::WaitingForMe { at: pos };
+                        self.group.state = GroupState::Waiting;
+                        return;
+                    }
+                    IntermissionReady::ReadyWaitingForGroup { .. } => {
+                        self.intermission = IntermissionReady::ReadyWaitingForGroup { at: pos };
+                        self.group.state = GroupState::Waiting;
+                        self.status(false, pos, false);
+                        return;
+                    }
+                    IntermissionReady::Inactive => {}
+                }
+                match self.trailer_hold {
+                    TrailerHold::PlayingTrailers => {
+                        self.start_position = pos;
+                        self.group.state = GroupState::Waiting;
+                        self.status(true, pos, false);
+                        return;
+                    }
+                    TrailerHold::ReadyWaitingForGroup => {
+                        self.start_position = pos;
+                        self.group.state = GroupState::Waiting;
+                        self.status(false, pos, false);
+                        out.push(SyncDirective::Seek(pos));
+                        return;
+                    }
+                    TrailerHold::Inactive => {}
+                }
+                self.seek_wait = Some(SeekWait::Player {
+                    target: pos,
+                    since: Instant::now(),
+                });
+                self.local_buffering = true;
+                self.group.state = GroupState::Waiting;
+                // Pause without seeking twice. Seek handles transcode restarts too.
+                out.push(SyncDirective::PauseAt(current));
+                out.push(SyncDirective::Seek(pos));
+            }
+            CommandKind::Unpause => {
+                // A start may already be in flight when the pre-show begins.
+                // Reassert the hold until the feature is actually ready.
+                if self.trailer_hold == TrailerHold::PlayingTrailers {
+                    self.status(true, self.start_position, false);
+                    return;
+                }
+                // A server unpause is authoritative, including a host override
+                // while this member is still on the intermission screen.
+                if self.intermission != IntermissionReady::Inactive {
+                    self.intermission = IntermissionReady::Inactive;
+                    out.push(SyncDirective::ResumeFromIntermission);
+                }
+                self.trailer_hold = TrailerHold::Inactive;
+                self.seek_wait = None;
+                self.local_buffering = false;
+                self.group.state = GroupState::Playing;
+                let now = self.clock.server_now_ms();
+                // Do not artificially clamp lateness to 10 minutes: Jellyfin resends its
+                // original Play command timestamp when resuming mid-film.
+                let delta = c
+                    .when_utc_ms
+                    .unwrap_or(now)
+                    .saturating_sub(now)
+                    .clamp(-86_400_000, 300_000);
+                let at = Instant::now() + Duration::from_millis(delta.max(0) as u64);
+                let position = (pos + (-delta).max(0) as f64 / 1000.).max(0.);
+                self.scheduled_play = Some((at, position));
+            }
+        }
+    }
+
+    fn event(&mut self, event: SocketEvent, current: f64, out: &mut Vec<SyncDirective>) {
+        match event {
+            SocketEvent::Connected => {
+                self.state_changed = true;
+                if self.reconnecting {
+                    self.force_queue_reconcile = true;
+                    self.rejoining = true;
+                    let _ = self
+                        .requests
+                        .send(Request::Rejoin(self.group.group_id.clone()));
+                    self.reconnecting = false;
+                }
+                self.connected = !self.rejoining;
+                self.sample_time();
+            }
+            SocketEvent::Disconnected(message) => {
+                self.state_changed = true;
+                if !self.reconnecting {
+                    out.push(SyncDirective::Toast(message));
+                }
+                self.connected = false;
+                self.rejoining = false;
+                self.reconnecting = true;
+                self.reset_playback(out);
+            }
+            SocketEvent::Command(c) => self.command(c, current, out),
+            SocketEvent::GroupUpdate { group_id, update } => {
+                if group_id
+                    .as_ref()
+                    .is_none_or(|id| same_id(id, &self.group.group_id))
+                    || matches!(
+                        update,
+                        GroupUpdate::NotInGroup | GroupUpdate::GroupDoesNotExist
+                    )
+                {
+                    self.update_group(update, out);
+                }
+            }
+        }
+    }
+
+    fn sample_time(&mut self) {
+        if self.ended
+            || self
+                .worker_flags
+                .ping_in_flight
+                .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.last_ping = Instant::now();
+        if self.requests.send(Request::SampleTime).is_err() {
+            self.worker_flags
+                .ping_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// While a LoadItem directive is being resolved, pass current_buffering=true
+    /// until the new player has loaded and can report its own buffering state.
+    pub(crate) fn poll_events(
+        &mut self,
+        current_pos: f64,
+        current_paused: bool,
+        current_buffering: bool,
+        is_direct_play: bool,
+        intermission_at: Option<f64>,
+    ) -> Vec<SyncDirective> {
+        let mut out = Vec::new();
+        if self.ended {
+            return out;
+        }
+        let pos = if current_pos.is_finite() {
+            current_pos.max(0.)
+        } else {
+            0.
+        };
+        while let Ok(reply) = self.replies.try_recv() {
+            match reply {
+                Reply::Failed(message) => out.push(SyncDirective::Toast(message)),
+                Reply::RejoinFailed(message) => {
+                    if self.rejoining {
+                        self.end();
+                        out.push(SyncDirective::GroupEnded(message));
+                        return out;
+                    }
+                }
+                Reply::Sample { rtt, server, local } => {
+                    self.state_changed = true;
+                    self.clock.observe_ping(rtt, server, local);
+                    let median = self.clock.rtt_ms();
+                    self.send(move |s| s.syncplay_ping(median));
+                }
+            }
+        }
+        // Limit work per GPUI tick even if the server floods the socket.
+        for _ in 0..32 {
+            let Some(event) = self.socket.try_recv() else {
+                break;
+            };
+            self.event(event, pos, &mut out);
+            if self.ended {
+                return out;
+            }
+        }
+        if !self.connected {
+            return out;
+        }
+        if self.last_ping.elapsed() >= Duration::from_secs(10) {
+            self.sample_time();
+        }
+        self.tick(
+            pos,
+            current_paused,
+            current_buffering,
+            is_direct_play,
+            intermission_at,
+            &mut out,
+        );
+        out
+    }
+
+    fn tick(
+        &mut self,
+        pos: f64,
+        paused: bool,
+        buffering: bool,
+        direct: bool,
+        intermission_at: Option<f64>,
+        out: &mut Vec<SyncDirective>,
+    ) {
+        let now = Instant::now();
+        // This snapshot belongs to the old stream or seek position.
+        if out.iter().any(|d| {
+            matches!(
+                d,
+                SyncDirective::LoadItem { .. } | SyncDirective::Seek(_) | SyncDirective::Stop
+            )
+        }) {
+            return;
+        }
+        // Keep the timer here so a later pause, stop or queue change cancels it.
+        if let Some((at, start)) = self.scheduled_play {
+            // A replacement stream can still be starting when the server
+            // unpauses. Keep the command until the matching player can use it.
+            if now >= at && !buffering {
+                self.state_changed = true;
+                self.scheduled_play = None;
+                self.expected_anchor = Some((at, start));
+                out.push(SyncDirective::PlayAt {
+                    position_secs: start + now.duration_since(at).as_secs_f64(),
+                    delay: Duration::ZERO,
+                });
+            }
+            return;
+        }
+        if self.intermission != IntermissionReady::Inactive
+            || self.trailer_hold != TrailerHold::Inactive
+        {
+            if self.drift.speed_until.is_some() {
+                self.reset_playback(out);
+            }
+            return;
+        }
+        if self.playlist_item_id.is_empty() {
+            return;
+        }
+        if let Some(SeekWait::Player { target, since }) = self.seek_wait {
+            if !paused || buffering {
+                return;
+            }
+            // Allow a keyframe mismatch only after the player has settled.
+            let landed = (pos - target).abs() <= 0.5;
+            if !landed && since.elapsed() < Duration::from_secs(6) {
+                return;
+            }
+            let ready = if landed { pos } else { target };
+            self.local_buffering = false;
+            self.state_changed = true;
+            self.seek_wait = Some(SeekWait::Group {
+                position: ready,
+                retry_at: Some(now + Duration::from_secs(3)),
+            });
+            self.status(false, ready, false);
+            return;
+        }
+        if let Some(SeekWait::Group { position, retry_at }) = self.seek_wait {
+            if buffering {
+                return;
+            }
+            if self.group.state == GroupState::Playing {
+                // Recover if Playing reached us without the timed Unpause.
+                self.seek_wait = None;
+                self.expected_anchor = Some((now, position));
+                self.state_changed = true;
+                out.push(SyncDirective::PlayAt {
+                    position_secs: position,
+                    delay: Duration::ZERO,
+                });
+            } else if retry_at.is_some_and(|at| now >= at) {
+                // Ask for the current command again if the Ready or its reply
+                // was lost. Unpause would force other members out of their wait.
+                self.seek_wait = Some(SeekWait::Group {
+                    position,
+                    retry_at: None,
+                });
+                self.status(false, position, false);
+            }
+            return;
+        }
+        if !self.intermission_done
+            && let Some(at) = intermission_at
+            && at > 0.
+            && ((!paused && !buffering && pos >= at && pos - at < 2.)
+                || out
+                    .iter()
+                    .any(|d| matches!(d,SyncDirective::PauseAt(p) if (p-at).abs()<0.5)))
+        {
+            self.reset_playback(out);
+            self.enter_intermission(at);
+            out.push(SyncDirective::EnterIntermission(at));
+            return;
+        }
+        if buffering != self.local_buffering {
+            self.state_changed = true;
+            self.local_buffering = buffering;
+            self.status(buffering, pos, !paused);
+            if buffering {
+                self.reset_playback(out);
+            }
+            return;
+        }
+        if paused || buffering || self.is_holding_playback() {
+            return;
+        }
+        if let Some((at, start)) = self.expected_anchor {
+            let expected = start + now.saturating_duration_since(at).as_secs_f64();
+            match self.drift.update(now, expected, pos, direct, self.settings) {
+                DriftAction::Hold => {}
+                DriftAction::SetSpeed(speed) => out.push(SyncDirective::SetSpeed(speed)),
+                DriftAction::Seek(target) => out.push(SyncDirective::Seek(target)),
+            }
+        }
+    }
+}
+
+impl Drop for WatchTogether {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.leave();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::syncplay::{PlayQueueItem, mock_room_server, parse_utc_millis};
+    use serde_json::Value;
+
+    #[test]
+    fn rolling_median_rejects_spikes_and_expires_samples() {
+        let mut clock = ClockSync::default();
+        for (rtt, offset) in [(10, 20), (20, 30), (30, 40), (40, 50), (5000, 9999)] {
+            clock.observe_ping(rtt, 10000 + offset - rtt as i64 / 2, 10000);
+        }
+        assert_eq!(clock.rtt_ms(), 30);
+        assert_eq!(clock.server_offset_ms, 40);
+        clock.observe_ping(50, 10035, 10000);
+        assert_eq!(clock.rtt_ms(), 40);
+        assert_eq!(clock.server_offset_ms, 50);
+        let mut negative = ClockSync::default();
+        negative.observe_ping(100, 900, 1000);
+        negative.observe_ping(200, 800, 1000);
+        assert_eq!(negative.server_offset_ms, -75);
+    }
+
+    #[test]
+    fn drift_deadband_bounded_speed_and_seek_cooldowns() {
+        let now = Instant::now();
+        let settings = SyncPlaySettings::default();
+        for (direct, ms) in [(true, 2500), (false, 8000)] {
+            let mut d = DriftController::default();
+            assert_eq!(
+                d.update(now, 0.059, 0., direct, settings),
+                DriftAction::Hold
+            );
+            assert_eq!(
+                d.update(now, 0.06, 0., direct, settings),
+                DriftAction::SetSpeed(1.06)
+            );
+            assert_eq!(
+                d.update(now + Duration::from_millis(999), 1., 1., direct, settings),
+                DriftAction::Hold
+            );
+            let now = now + Duration::from_secs(1);
+            assert_eq!(
+                d.update(now, 1., 1., direct, settings),
+                DriftAction::SetSpeed(1.)
+            );
+            assert_eq!(
+                d.update(now, 1., 3., direct, settings),
+                DriftAction::SetSpeed(0.25)
+            );
+            d.reset();
+            assert_eq!(
+                d.update(now, 2.9, 0., direct, settings),
+                DriftAction::SetSpeed(3.)
+            );
+            d.reset();
+            assert_eq!(
+                d.update(now, 4., 1., direct, settings),
+                DriftAction::Seek(4.)
+            );
+            assert_eq!(
+                d.update(
+                    now + Duration::from_millis(ms - 1),
+                    4.,
+                    1.,
+                    direct,
+                    settings
+                ),
+                DriftAction::Hold
+            );
+            assert_eq!(
+                d.update(now + Duration::from_millis(ms), 4., 1., direct, settings),
+                DriftAction::Seek(4.)
+            );
+            d.reset();
+            assert_eq!(
+                d.update(now, 4., 1., direct, settings),
+                DriftAction::Seek(4.)
+            );
+            assert_eq!(
+                d.update(now, f64::NAN, 0., direct, settings),
+                DriftAction::Hold
+            );
+        }
+    }
+
+    #[test]
+    fn correction_switches_thresholds_and_duration_apply_independently() {
+        let now = Instant::now();
+        let mut d = DriftController::default();
+        let mut prefs = SyncPlaySettings {
+            speed_duration_ms: 2000,
+            speed_min_ms: 100,
+            speed_max_ms: 700,
+            skip_min_ms: 500,
+            ..Default::default()
+        };
+        assert_eq!(d.update(now, 0.09, 0., true, prefs), DriftAction::Hold);
+        assert_eq!(
+            d.update(now, 0.5, 0., true, prefs),
+            DriftAction::SetSpeed(1.25)
+        );
+        assert_eq!(
+            d.update(now + Duration::from_secs(1), 0.4, 0., true, prefs),
+            DriftAction::Hold
+        );
+        prefs.correction = false;
+        assert_eq!(
+            d.update(now, 1., 0., true, prefs),
+            DriftAction::SetSpeed(1.)
+        );
+        assert_eq!(d.update(now, 1., 0., true, prefs), DriftAction::Hold);
+        prefs.correction = true;
+        prefs.skip_to_sync = false;
+        assert_eq!(d.update(now, 0.7, 0., true, prefs), DriftAction::Hold);
+        prefs.speed_to_sync = false;
+        prefs.skip_to_sync = true;
+        assert_eq!(d.update(now, 0.499, 0., true, prefs), DriftAction::Hold);
+        assert_eq!(d.update(now, 0.5, 0., true, prefs), DriftAction::Seek(0.5));
+    }
+
+    #[test]
+    fn break_selection_is_consistent_and_skips_passed_chapters() {
+        let chapters = [(3000., " Intermission ".into()), (1500., "Scene".into())];
+        assert_eq!(group_intermission_at(&chapters, 6000., 0.), Some(3000.));
+        assert_eq!(group_intermission_at(&chapters, 8000., 3100.), None);
+        assert_eq!(group_intermission_at(&[], 7199., 0.), None);
+        assert_eq!(group_intermission_at(&[], 7200., 3299.), Some(3600.));
+        assert_eq!(group_intermission_at(&[], 7200., 3300.), None);
+        assert_eq!(group_intermission_at(&[], f64::INFINITY, 0.), None);
+    }
+
+    type Requests = thread::JoinHandle<Vec<(String, Value)>>;
+    fn room(count: usize) -> (WatchTogether, mpsc::SyncSender<SocketEvent>, Requests) {
+        let (server, requests) = mock_room_server(count);
+        let (socket, tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "room".into(),
+            group_name: "Movie night".into(),
+            state: GroupState::Playing,
+            participants: vec![],
+            last_updated_at: None,
+        };
+        let mut room = WatchTogether::connect(server, group, socket);
+        room.connected = true;
+        room.playlist_item_id = "playlist".into();
+        room.playing_item_id = Some("item".into());
+        (room, tx, requests)
+    }
+
+    fn cmd(command: CommandKind, when_utc_ms: Option<i64>) -> SocketEvent {
+        SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: None,
+            command,
+            position_secs: Some(3600.),
+            when_utc_ms,
+            emitted_at_ms: None,
+        })
+    }
+
+    // Wait for jobs whose effects we want to assert before cancelling the room.
+    fn flush(room: &WatchTogether) {
+        let (done, rx) = mpsc::channel();
+        room.send(move |_| {
+            done.send(()).unwrap();
+            Ok(())
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    fn group_event(update: GroupUpdate) -> SocketEvent {
+        SocketEvent::GroupUpdate {
+            group_id: Some("room".into()),
+            update,
+        }
+    }
+
+    fn queue_event(item: &str, playlist_id: &str) -> SocketEvent {
+        group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "NewPlaylist".into(),
+            playlist: vec![PlayQueueItem {
+                item_id: item.into(),
+                playlist_item_id: playlist_id.into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: 15.,
+            is_playing: false,
+        }))
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn syncplay_settings_open_from_watch_together_and_apply_to_the_active_room(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = crate::tests::setup(cx);
+        let (room, _tx, requests) = room(1);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        cx.simulate_resize(crate::WindowSpec::DESKTOP_SIZE);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.library.push_account_for_test(room.server.clone());
+                v.watch_together.room = Some(room);
+                v.open_watch_together_dialog(w, cx);
+            });
+        });
+        draw(cx);
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("Missing {id}"));
+            cx.simulate_click(
+                gpui::point(bounds.left() + gpui::px(10.), bounds.center().y),
+                Default::default(),
+            );
+            draw(cx);
+        };
+        click(cx, "wt-settings");
+        assert!(cx.debug_bounds("watch-together-dialog").is_none());
+        click(cx, "sync-correction");
+        click(cx, "sync-speed");
+        click(cx, "sync-speed-min");
+        cx.simulate_keystrokes("up");
+        draw(cx);
+        view.read_with(cx, |v, app| {
+            assert_eq!(v.settings.read(app).selected(), Some("syncplay"));
+            let prefs = v.preferences.snapshot().syncplay;
+            assert!(!prefs.correction && !prefs.speed_to_sync);
+            assert_eq!(prefs.speed_min_ms, 70);
+            assert_eq!(v.watch_together.room.as_ref().unwrap().settings, prefs);
+        });
+        cx.simulate_keystrokes("pageup");
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.preferences.snapshot().syncplay.speed_min_ms),
+            70
+        );
+        cx.simulate_resize(gpui::size(gpui::px(676.), gpui::px(620.)));
+        draw(cx);
+        cx.update(|w, app| {
+            let tree = w.debug_a11y_tree_json().unwrap();
+            for label in [
+                "Sync correction",
+                "SpeedToSync minimum delay (ms)",
+                "Enable SkipToSync",
+                "Extra time offset (ms)",
+            ] {
+                assert!(tree.contains(label), "Missing accessible name {label}");
+            }
+            view.update(app, |v, cx| v.leave_watch_together_group(cx));
+        });
+        check(requests, &["Leave"]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_syncplay_seek_bar_click_and_drag_resume_playback(cx: &mut gpui::TestAppContext) {
+        use crate::{
+            PageId,
+            player::Player,
+            trailers::{Media, Trailer},
+        };
+        use gpui::{MouseButton::Left, VisualTestContext};
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("seek.y4m");
+        let mut frames = b"YUV4MPEG2 W160 H90 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+        for i in 0..288 {
+            frames.extend(b"FRAME\n");
+            frames.extend([16 + (i % 200) as u8; 160 * 90]);
+            frames.extend([128; 160 * 90 / 2]);
+        }
+        std::fs::write(&video, frames).unwrap();
+        let (view, cx) = crate::tests::setup(cx);
+        let (mut room, tx, requests) = room(5);
+        let item = Uuid::new_v4();
+        room.playing_item_id = Some(item.hyphenated().to_string());
+        cx.simulate_resize(crate::WindowSpec::DESKTOP_SIZE);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.page = PageId::Player;
+                v.watch.identity = Some((room.server.id.clone(), item.simple().to_string()));
+                v.watch_together.room = Some(room);
+                // Use a synthetic file as the feature, with real libmpv decoding.
+                v.watch.engine = Some(Player::trailer(Trailer::new(
+                    "Test".into(),
+                    Media::Files { video, audio: None },
+                )));
+                v.watch.active_direct_play = true;
+                v.watch.show();
+                cx.notify();
+            })
+        });
+        let wait = |cx: &mut VisualTestContext, ready: &dyn Fn(&crate::Session) -> bool| {
+            let start = Instant::now();
+            loop {
+                let done = cx.update(|w, app| {
+                    view.update(app, |v, cx| {
+                        assert!(v.watch.tick(w, cx), "{:?}", v.watch.state.error);
+                        v.poll_watch_together_once(w, cx);
+                        assert!(
+                            start.elapsed() < Duration::from_secs(6),
+                            "Player at {}, paused {}, buffering {}, seeking {}",
+                            v.watch.state.position,
+                            v.watch.state.paused,
+                            v.watch.state.buffering,
+                            v.watch.state.seeking
+                        );
+                        ready(v)
+                    })
+                });
+                if done {
+                    cx.update(|w, app| w.draw(app).clear(app));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+        // Only start polling the room after the initial frame is ready.
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let start = Instant::now();
+                while v.watch.image.is_none()
+                    || v.watch.state.buffering
+                    || v.watch.state.position <= 0.
+                {
+                    assert!(v.watch.tick(w, cx), "{:?}", v.watch.state.error);
+                    assert!(start.elapsed() < Duration::from_secs(6));
+                    thread::sleep(Duration::from_millis(10));
+                }
+            })
+        });
+        wait(cx, &|v| v.watch.state.position > 0.);
+        for drag in [false, true] {
+            let bounds = cx.debug_bounds("timeline").unwrap();
+            let mut point = bounds.center();
+            cx.simulate_mouse_down(point, Left, Default::default());
+            if drag {
+                point.x += bounds.size.width * 0.2;
+                cx.simulate_mouse_move(point, Left, Default::default());
+            }
+            cx.simulate_mouse_up(point, Left, Default::default());
+            let target = view.read_with(cx, |v, app| v.watch.seek.read(app).value());
+            assert!((target - if drag { 8.4 } else { 6. }).abs() < 0.2);
+            let command = |kind| {
+                SocketEvent::Command(SyncPlayCommand {
+                    group_id: "room".into(),
+                    playlist_item_id: Some("playlist".into()),
+                    command: kind,
+                    position_secs: Some(target),
+                    when_utc_ms: Some(utc_now_ms()),
+                    emitted_at_ms: None,
+                })
+            };
+            tx.send(command(CommandKind::Seek)).unwrap();
+            wait(cx, &|v| {
+                matches!(
+                    v.watch_together.room.as_ref().unwrap().seek_wait,
+                    Some(SeekWait::Group { .. })
+                )
+            });
+            assert!(cx.debug_bounds("buffer").is_some());
+            tx.send(command(CommandKind::Unpause)).unwrap();
+            wait(cx, &|v| {
+                !v.watch.state.paused && v.watch.state.position > target + 0.15
+            });
+            assert!(cx.debug_bounds("buffer").is_none());
+        }
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                flush(v.watch_together.room.as_ref().unwrap());
+                v.leave_watch_together_group(cx);
+            })
+        });
+        check(requests, &["Seek", "Ready", "Seek", "Ready", "Leave"]);
+    }
+
+    fn check(requests: Requests, paths: &[&str]) {
+        let r = requests.join().unwrap();
+        assert_eq!(r.len(), paths.len() + 2);
+        let actual: Vec<_> = r[2..]
+            .iter()
+            .map(|(head, _)| head.split_whitespace().nth(1).unwrap())
+            .collect();
+        for ((head, body), path) in r[2..].iter().zip(paths) {
+            if *path == "GetUtcTime" {
+                assert!(head.starts_with("GET /base/GetUtcTime "));
+                continue;
+            }
+            assert!(
+                head.starts_with(&format!("POST /base/SyncPlay/{path} ")),
+                "expected {paths:?}, got {actual:?}"
+            );
+            if matches!(*path, "Buffering" | "Ready") {
+                assert!(parse_utc_millis(body["When"].as_str().unwrap()).is_some());
+                assert_eq!(body["PlaylistItemId"], "playlist");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_playlist_command_cannot_stop_or_supersede_the_current_item() {
+        let (mut room, tx, requests) = room(1);
+        let SocketEvent::Command(mut stale) = cmd(CommandKind::Stop, None) else {
+            unreachable!()
+        };
+        stale.playlist_item_id = Some("previous".into());
+        stale.emitted_at_ms = Some(100);
+        tx.send(SocketEvent::Command(stale)).unwrap();
+        assert!(room.poll_events(2., false, false, true, None).is_empty());
+        assert_eq!(room.playlist_item_id, "playlist");
+        assert_eq!(room.last_command_ms, None);
+        assert!(!room.take_state_changed());
+        let SocketEvent::Command(mut current) = cmd(CommandKind::Pause, None) else {
+            unreachable!()
+        };
+        current.playlist_item_id = Some("PLAYLIST".into());
+        current.emitted_at_ms = Some(99);
+        tx.send(SocketEvent::Command(current)).unwrap();
+        assert_eq!(
+            room.poll_events(2., false, false, true, None),
+            [SyncDirective::PauseAt(3600.)]
+        );
+        room.leave();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn seek_pauses_then_reports_ready_once_after_buffering_or_keyframe_fallback() {
+        for settled in [3600.5, 3595.] {
+            let (mut room, tx, requests) = room(2);
+            tx.send(cmd(CommandKind::Seek, None)).unwrap();
+            assert_eq!(
+                room.poll_events(10., false, false, true, None),
+                [SyncDirective::PauseAt(10.), SyncDirective::Seek(3600.)]
+            );
+            assert_eq!(room.group.state, GroupState::Waiting);
+            assert!(room.local_buffering && room.is_holding_playback());
+            room.poll_events(10., true, false, true, None);
+            let Some(SeekWait::Player { since, .. }) = &mut room.seek_wait else {
+                panic!("Released the group before seeking");
+            };
+            if settled == 3595. {
+                *since -= Duration::from_secs(6);
+            }
+            room.poll_events(settled, true, true, true, None);
+            assert!(matches!(room.seek_wait, Some(SeekWait::Player { .. })));
+            room.poll_events(settled, true, false, true, None);
+            assert!(matches!(room.seek_wait, Some(SeekWait::Group { .. })));
+            assert!(!room.local_buffering);
+            assert!(room.is_holding_playback());
+            room.poll_events(settled, true, false, true, None);
+            flush(&room);
+            room.leave();
+            let r = requests.join().unwrap();
+            assert!(r[2].0.starts_with("POST /base/SyncPlay/Ready "));
+            assert_eq!(r[2].1["IsPlaying"], false);
+            let expected_pos = if settled == 3595. { 3600. } else { settled };
+            assert_eq!(r[2].1["PositionTicks"], (expected_pos * 10_000_000.) as i64);
+            assert!(r[3].0.starts_with("POST /base/SyncPlay/Leave "));
+        }
+    }
+
+    #[test]
+    fn seek_resumes_on_playing_update_but_respects_a_paused_group() {
+        for state in [GroupState::Playing, GroupState::Paused] {
+            let (mut room, tx, requests) = room(2);
+            room.set_settings(SyncPlaySettings {
+                correction: false,
+                ..Default::default()
+            });
+            tx.send(cmd(CommandKind::Seek, None)).unwrap();
+            room.poll_events(10., false, false, true, None);
+            // Old position and pause snapshots must not release the group.
+            room.poll_events(3600., false, false, true, None);
+            assert!(matches!(room.seek_wait, Some(SeekWait::Player { .. })));
+            room.poll_events(3600., true, false, true, None);
+            assert!(room.is_holding_playback());
+            tx.send(group_event(GroupUpdate::StateUpdate {
+                state,
+                reason: "Ready".into(),
+            }))
+            .unwrap();
+            let result = room.poll_events(3600., true, false, true, None);
+            if state == GroupState::Playing {
+                assert_eq!(
+                    result,
+                    [SyncDirective::PlayAt {
+                        position_secs: 3600.,
+                        delay: Duration::ZERO
+                    }]
+                );
+            } else {
+                assert!(result.is_empty());
+            }
+            assert!(room.poll_events(3600., true, false, true, None).is_empty());
+            flush(&room);
+            room.leave();
+            check(requests, &["Ready", "Leave"]);
+        }
+    }
+
+    #[test]
+    fn retry_ready_once_without_forcing_the_group_to_play() {
+        for acknowledged in [false, true] {
+            let (mut room, tx, requests) = room(if acknowledged { 2 } else { 3 });
+            tx.send(cmd(CommandKind::Seek, None)).unwrap();
+            room.poll_events(5., false, false, true, None);
+            room.poll_events(3600., true, false, true, None);
+            let Some(SeekWait::Group { retry_at, .. }) = &mut room.seek_wait else {
+                panic!("Expected to wait for the other viewer");
+            };
+            *retry_at = Some(Instant::now());
+            if acknowledged {
+                tx.send(cmd(CommandKind::Pause, None)).unwrap();
+            }
+            room.poll_events(3600., true, false, true, None);
+            assert!(room.poll_events(3600., true, false, true, None).is_empty());
+            assert!(room.is_holding_playback());
+            tx.send(cmd(CommandKind::Unpause, Some(utc_now_ms() + 5000)))
+                .unwrap();
+            assert!(room.poll_events(3600., true, false, true, None).is_empty());
+            assert!(room.scheduled_play.is_some());
+            room.set_settings(SyncPlaySettings {
+                extra_offset_ms: 5100,
+                ..Default::default()
+            });
+            assert!(matches!(
+                room.poll_events(3600., true, false, true, None).as_slice(),
+                [SyncDirective::PlayAt { .. }]
+            ));
+            flush(&room);
+            room.leave();
+            check(
+                requests,
+                if acknowledged {
+                    &["Ready", "Leave"]
+                } else {
+                    &["Ready", "Ready", "Leave"]
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn unpause_during_transcode_waits_for_the_replacement_and_applies_offset() {
+        let (mut room, tx, requests) = room(1);
+        room.set_settings(SyncPlaySettings {
+            extra_offset_ms: 2000,
+            ..Default::default()
+        });
+        tx.send(cmd(CommandKind::Seek, None)).unwrap();
+        room.poll_events(30., false, false, false, None);
+        tx.send(cmd(CommandKind::Unpause, Some(utc_now_ms())))
+            .unwrap();
+        assert!(room.poll_events(30., true, true, false, None).is_empty());
+        assert!(room.is_holding_playback());
+        let out = room.poll_events(3600., true, false, false, None);
+        assert!(
+            matches!(out.as_slice(), [SyncDirective::PlayAt { position_secs, .. }] if *position_secs >= 3602.)
+        );
+        assert!(!room.is_holding_playback());
+        room.leave();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn reconnect_waits_for_membership_and_reconciles_the_same_queue_once() {
+        for joined_first in [true, false] {
+            let (mut room, tx, requests) = room(4);
+            tx.send(SocketEvent::Disconnected("lost".into())).unwrap();
+            tx.send(SocketEvent::Connected).unwrap();
+            room.poll_events(2., true, false, true, None);
+            assert!(!room.connected && room.rejoining && room.take_state_changed());
+            if joined_first {
+                tx.send(group_event(GroupUpdate::GroupJoined(room.group.clone())))
+                    .unwrap();
+                room.poll_events(2., true, false, true, None);
+                assert!(room.connected && room.take_state_changed());
+            }
+            tx.send(queue_event("item", "playlist")).unwrap();
+            assert_eq!(
+                room.poll_events(2., true, false, true, None),
+                [SyncDirective::LoadItem {
+                    item_id: "item".into(),
+                    start_position_secs: 15.,
+                    autoplay: false
+                }]
+            );
+            assert!(room.connected && !room.rejoining && room.local_buffering);
+            tx.send(queue_event("item", "playlist")).unwrap();
+            assert!(room.poll_events(15., true, false, true, None).is_empty());
+            assert!(!room.local_buffering);
+            flush(&room);
+            room.leave();
+            check(requests, &["Join", "GetUtcTime", "Ready", "Leave"]);
+        }
+    }
+
+    #[test]
+    fn failed_rejoin_ends_the_room() {
+        let (mut room, tx, requests) = room(2);
+        // Force the real worker's Join to fail validation without an HTTP request.
+        room.group.group_id = "../invalid".into();
+        tx.send(SocketEvent::Disconnected("lost".into())).unwrap();
+        tx.send(SocketEvent::Connected).unwrap();
+        room.poll_events(2., true, false, true, None);
+        flush(&room);
+        assert!(matches!(
+            room.poll_events(2., true, false, true, None).as_slice(),
+            [SyncDirective::GroupEnded(_)]
+        ));
+        assert!(room.ended && !room.connected);
+        check(requests, &["GetUtcTime", "Leave"]);
+    }
+
+    fn block_worker(room: &WatchTogether) -> mpsc::Sender<()> {
+        let (started, wait) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        room.send(move |_| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        release
+    }
+
+    #[test]
+    fn leave_skips_queued_jobs_even_if_the_worker_is_busy() {
+        let (mut room, _, requests) = room(1);
+        let release = block_worker(&room);
+        room.seek(30.);
+        room.sample_time();
+        room.status(true, 30., false);
+        room.send(|s| s.syncplay_ping(100));
+        room.leave();
+        room.leave();
+        release.send(()).unwrap();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn clock_samples_coalesce_and_can_retry_after_a_bad_response() {
+        let (mut room, _, requests) = room(3);
+        let release = block_worker(&room);
+        room.sample_time();
+        room.sample_time();
+        release.send(()).unwrap();
+        flush(&room);
+        room.sample_time();
+        flush(&room);
+        room.leave();
+        check(requests, &["GetUtcTime", "GetUtcTime", "Leave"]);
+    }
+
+    #[test]
+    fn participant_and_clock_changes_are_observable_without_directives() {
+        let (mut room, tx, requests) = room(2);
+        for update in [
+            GroupUpdate::UserJoined("Sam".into()),
+            GroupUpdate::UserLeft("Sam".into()),
+        ] {
+            tx.send(group_event(update)).unwrap();
+            assert!(room.poll_events(0., true, false, true, None).is_empty());
+            assert!(room.take_state_changed());
+            assert!(!room.take_state_changed());
+        }
+        let (replies, rx) = mpsc::channel();
+        room.replies = rx;
+        replies
+            .send(Reply::Sample {
+                rtt: 72,
+                server: 100,
+                local: 136,
+            })
+            .unwrap();
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert_eq!(room.clock.rtt_ms(), 72);
+        assert!(room.take_state_changed());
+        assert!(!room.take_state_changed());
+        flush(&room);
+        room.leave();
+        check(requests, &["Ping", "Leave"]);
+    }
+
+    #[test]
+    fn intermission_wait_ready_and_server_override() {
+        for override_wait in [false, true] {
+            let (mut room, tx, requests) = room(if override_wait { 2 } else { 3 });
+            let at = 3600.;
+            assert_eq!(
+                room.poll_events(at, false, false, true, Some(at)),
+                [SyncDirective::EnterIntermission(at)]
+            );
+            assert_eq!(room.intermission, IntermissionReady::WaitingForMe { at });
+            assert!(room.poll_events(at, true, false, true, Some(at)).is_empty());
+            if !override_wait {
+                let ready = room.mark_intermission_ready().unwrap();
+                assert_eq!(ready.position_secs, at);
+                assert!(!ready.is_playing);
+                assert_eq!(ready.playlist_item_id, "playlist");
+                assert!(room.mark_intermission_ready().is_none());
+                assert_eq!(
+                    room.intermission,
+                    IntermissionReady::ReadyWaitingForGroup { at }
+                );
+                assert_eq!(room.status_label(), "Waiting for group…");
+            }
+            tx.send(cmd(CommandKind::Unpause, None)).unwrap();
+            let out = room.poll_events(at, true, false, true, Some(at));
+            assert!(matches!(
+                out.as_slice(),
+                [
+                    SyncDirective::ResumeFromIntermission,
+                    SyncDirective::PlayAt { .. }
+                ]
+            ));
+            assert_eq!(room.intermission, IntermissionReady::Inactive);
+            assert!(
+                room.poll_events(at, false, false, true, Some(at))
+                    .is_empty()
+            );
+            flush(&room);
+            room.leave();
+            check(
+                requests,
+                if override_wait {
+                    &["Buffering", "Leave"]
+                } else {
+                    &["Buffering", "Ready", "Leave"]
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn second_movie_keeps_its_trailer_hold_and_catches_up_to_a_late_start() {
+        let (mut room, tx, requests) = room(3);
+        assert!(!room.is_holding_playback());
+        tx.send(queue_event("second", "next-playlist")).unwrap();
+        assert!(matches!(
+            room.poll_events(10., true, false, true, None).as_slice(),
+            [SyncDirective::LoadItem { .. }]
+        ));
+        room.begin_trailer_hold();
+        assert!(room.take_state_changed());
+        assert_eq!(room.trailer_hold, TrailerHold::PlayingTrailers);
+        room.mark_trailers_ready();
+        assert!(room.take_state_changed() && room.is_holding_playback());
+        tx.send(cmd(CommandKind::Unpause, Some(utc_now_ms() - 125_000)))
+            .unwrap();
+        assert!(matches!(
+            room.poll_events(15., true, false, true, None).as_slice(),
+            [SyncDirective::PlayAt { position_secs, .. }] if *position_secs >= 3725.
+        ));
+        assert!(!room.is_holding_playback());
+        flush(&room);
+        room.leave();
+        let r = requests.join().unwrap();
+        assert!(r[2].0.starts_with("POST /base/SyncPlay/Buffering "));
+        assert!(r[3].0.starts_with("POST /base/SyncPlay/Ready "));
+        assert_eq!(r[3].1["PlaylistItemId"], "next-playlist");
+        assert_eq!(r[3].1["PositionTicks"], 150_000_000);
+    }
+
+    #[test]
+    fn a_local_break_can_report_ready_and_a_distant_seek_dismisses_it() {
+        let (mut room, tx, requests) = room(3);
+        assert!(room.ensure_intermission_ready(f64::NAN).is_none());
+        assert_eq!(
+            room.ensure_intermission_ready(120.).unwrap().position_secs,
+            120.
+        );
+        assert!(room.ensure_intermission_ready(120.).is_none());
+        assert!(room.take_state_changed() && room.is_holding_playback());
+        tx.send(cmd(CommandKind::Seek, None)).unwrap();
+        assert_eq!(
+            room.poll_events(120., true, false, true, None),
+            [
+                SyncDirective::ResumeFromIntermission,
+                SyncDirective::PauseAt(120.),
+                SyncDirective::Seek(3600.)
+            ]
+        );
+        assert_eq!(room.intermission, IntermissionReady::Inactive);
+        room.poll_events(3600., true, false, true, None);
+        flush(&room);
+        room.leave();
+        check(requests, &["Ready", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn a_seek_near_the_intermission_still_waits_for_the_viewer() {
+        let (mut room, tx, requests) = room(3);
+        room.enter_intermission(3599.).unwrap();
+        assert!(room.take_state_changed());
+        tx.send(cmd(CommandKind::Seek, None)).unwrap();
+        let out = room.poll_events(3599., true, false, true, None);
+        assert!(!out.contains(&SyncDirective::ResumeFromIntermission));
+        assert_eq!(
+            room.intermission,
+            IntermissionReady::WaitingForMe { at: 3600. }
+        );
+        room.poll_events(3600., true, false, true, None);
+        assert_eq!(room.mark_intermission_ready().unwrap().position_secs, 3600.);
+        flush(&room);
+        room.leave();
+        check(requests, &["Buffering", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn trailer_hold_and_ordered_commands() {
+        let (mut room, tx, requests) = room(11);
+        assert_eq!(room.server.id, "main:me");
+        room.set_new_queue(vec!["item".into()], 0, 0.);
+        room.begin_trailer_hold();
+        room.begin_trailer_hold();
+        assert_eq!(room.trailer_hold, TrailerHold::PlayingTrailers);
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        room.mark_trailers_ready();
+        room.mark_trailers_ready();
+        assert_eq!(room.trailer_hold, TrailerHold::ReadyWaitingForGroup);
+        tx.send(cmd(CommandKind::Unpause, None)).unwrap();
+        assert!(matches!(
+            room.poll_events(0., true, false, true, None).as_slice(),
+            [SyncDirective::PlayAt { .. }]
+        ));
+        assert_eq!(room.trailer_hold, TrailerHold::Inactive);
+        room.pause();
+        room.seek(1.);
+        room.unpause();
+        room.next_item();
+        room.previous_item();
+        room.stop();
+        room.pause();
+        flush(&room);
+        drop(room);
+        check(
+            requests,
+            &[
+                "SetNewQueue",
+                "Buffering",
+                "Ready",
+                "Pause",
+                "Seek",
+                "Unpause",
+                "NextItem",
+                "PreviousItem",
+                "Stop",
+                "Pause",
+                "Leave",
+            ],
+        );
+    }
+
+    #[test]
+    fn deterministic_trailer_seed_and_cancel_scheduled_start() {
+        let (mut room, tx, requests) = room(1);
+        let seed = room.trailer_seed(12);
+        assert_eq!(seed, room.trailer_seed(12));
+        assert_ne!(seed, room.trailer_seed(13));
+        room.group.group_id = "another".into();
+        assert_ne!(seed, room.trailer_seed(12));
+        tx.send(cmd(CommandKind::Stop, None)).unwrap();
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        room.group.group_id = "room".into();
+        tx.send(cmd(CommandKind::Unpause, Some(utc_now_ms() + 5000)))
+            .unwrap();
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert!(room.scheduled_play.is_some());
+        tx.send(cmd(CommandKind::Pause, None)).unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::PauseAt(3600.)]
+        );
+        assert!(room.scheduled_play.is_none());
+        assert_eq!(room.status_label(), "Paused");
+        room.leave();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn queue_change_reports_buffering_and_ready_once_then_ends() {
+        let (mut room, tx, requests) = room(3);
+        room.playlist_item_id.clear();
+        tx.send(queue_event("new", "playlist")).unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "new".into(),
+                start_position_secs: 15.,
+                autoplay: false
+            }]
+        );
+        tx.send(queue_event("new", "playlist")).unwrap();
+        assert!(room.poll_events(15., true, true, true, None).is_empty());
+        assert!(room.poll_events(15., true, false, true, None).is_empty());
+        flush(&room);
+        tx.send(group_event(GroupUpdate::GroupLeft)).unwrap();
+        assert!(matches!(
+            room.poll_events(15., true, false, true, None).as_slice(),
+            [SyncDirective::GroupEnded(_)]
+        ));
+        drop(room);
+        check(requests, &["Buffering", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn late_unpause_does_not_clamp_at_ten_minutes() {
+        let (mut room, tx, requests) = room(1);
+        // Server started 45 minutes (2700 s) ago at position 3600 s -> should target ~6300 s.
+        tx.send(cmd(CommandKind::Unpause, Some(utc_now_ms() - 2_700_000)))
+            .unwrap();
+        let out = room.poll_events(0., true, false, true, None);
+        let [SyncDirective::PlayAt { position_secs, .. }] = out.as_slice() else {
+            panic!("expected PlayAt, got {out:?}");
+        };
+        assert!(
+            (*position_secs - 6300.).abs() < 5.,
+            "expected ~6300s, got {position_secs}"
+        );
+        room.leave();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn seek_during_intermission_and_trailer_ready_reanswers_ready() {
+        let (mut room, tx, requests) = room(7);
+        assert!(room.enter_intermission(4500.).is_some());
+        assert!(room.mark_intermission_ready().is_some());
+        // Corrective server Seek within 5s of intermission mark while ReadyWaitingForGroup.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(4498.5),
+        }))
+        .unwrap();
+        assert!(room.poll_events(4500., true, false, true, None).is_empty());
+        assert_eq!(
+            room.intermission,
+            IntermissionReady::ReadyWaitingForGroup { at: 4498.5 }
+        );
+        // Now test Seek during TrailerHold::ReadyWaitingForGroup.
+        room.intermission = IntermissionReady::Inactive;
+        room.begin_trailer_hold();
+        room.mark_trailers_ready();
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(30.),
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::Seek(30.)]
+        );
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        let ready_count = sent
+            .iter()
+            .filter(|(req, _)| req.contains("/SyncPlay/Ready"))
+            .count();
+        assert_eq!(ready_count, 4, "expected 4 Ready reports, got {sent:?}");
+    }
+
+    #[test]
+    fn switching_item_during_trailers_clears_trailer_hold() {
+        let (mut room, tx, requests) = room(3);
+        room.begin_trailer_hold();
+        assert_eq!(room.trailer_hold, TrailerHold::PlayingTrailers);
+        tx.send(queue_event("episode-2", "pl-2")).unwrap();
+        let out = room.poll_events(0., true, false, true, None);
+        assert_eq!(room.trailer_hold, TrailerHold::Inactive);
+        assert!(matches!(
+            out.as_slice(),
+            [SyncDirective::LoadItem {
+                item_id,
+                ..
+            }] if item_id == "episode-2"
+        ));
+        flush(&room);
+        room.leave();
+        let _ = requests.join();
+    }
+
+    #[test]
+    fn seek_waits_for_500ms_accuracy_and_restart_reason_reconciles_same_item() {
+        let (mut room, tx, requests) = room(3);
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(120.),
+        }))
+        .unwrap();
+        let out = room.poll_events(10., false, false, true, None);
+        assert_eq!(
+            out,
+            [SyncDirective::PauseAt(10.), SyncDirective::Seek(120.)]
+        );
+        // Stale position (10s) must NOT send Ready while target is 120s.
+        assert!(room.poll_events(10., true, false, true, None).is_empty());
+        assert!(matches!(room.seek_wait, Some(SeekWait::Player { .. })));
+        // Once position lands within 500ms of 120s, Ready is sent.
+        assert!(room.poll_events(119.7, true, false, true, None).is_empty());
+        assert!(matches!(room.seek_wait, Some(SeekWait::Group { .. })));
+        // M3: SetCurrentItem restart of the exact same item/playlist ID emits LoadItem.
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "SetCurrentItem".into(),
+            playlist: vec![crate::jellyfin::syncplay::PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: 0.,
+            is_playing: true,
+        })))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(120., true, false, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "item".into(),
+                start_position_secs: 0.,
+                autoplay: true,
+            }]
+        );
+        flush(&room);
+        room.leave();
+        let _ = requests.join();
+    }
+}

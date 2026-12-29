@@ -207,7 +207,7 @@ impl RenderOnce for Transport {
             .h(px(diameter))
             .w(px(match self.position {
                 Position::Skip(text) if text.chars().count() > 3 => {
-                    26. + text.chars().count() as f32 * 7.
+                    (26. + text.chars().count() as f32 * 7.).max(72.)
                 }
                 _ => diameter,
             }))

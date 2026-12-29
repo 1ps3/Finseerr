@@ -1,5 +1,5 @@
-//! One cached background per issued ticket. Text remains native GPUI text
-//! so that it stays sharp as the book is resized.
+//! One full-resolution background per issued ticket on disk. Fit the artwork
+//! to the display on a worker thread and keep the lettering native.
 use super::*;
 use image::{Rgba, RgbaImage};
 use std::sync::OnceLock;
@@ -401,10 +401,14 @@ pub(super) fn apply_stub_stamps(raw: &mut RgbaImage, stamps: &[StampKind], stamp
 const INK: [u8; 3] = [9, 30, 32];
 const GOLD: [u8; 3] = [225, 189, 120];
 const STRENGTH: f32 = 0.40;
-const SCALE: f32 = 2.;
+pub(super) const SCALE: f32 = 2.;
 pub(super) const TICKET_W: f32 = 720.;
 pub(super) const TICKET_H: f32 = 240.;
 pub(super) const TEAR_X: f32 = 540.;
+pub(super) const CORNER_RADIUS: f32 = 12.;
+pub(super) const SIDE_NOTCH: f32 = 13.;
+pub(super) const TEAR_NOTCH: f32 = 11.;
+pub(super) const TEAR_PITCH: usize = 8;
 pub(super) const TORN_W: f32 = 780.;
 pub(super) const TORN_H: f32 = 304.;
 pub(super) const RIP_PAD: f32 = 12.;
@@ -521,11 +525,10 @@ impl TearPose {
 /// at vertical coordinate `y`, shared by both the main body and torn stub so the
 /// two halves interlock like real torn cardstock.
 pub(super) fn tear_x(serial: usize, y: f32) -> f32 {
-    const PITCH: f32 = 8.0;
     let clamped_y = y.clamp(0., TICKET_H);
-    let seg = (clamped_y / PITCH).floor();
+    let seg = (clamped_y / TEAR_PITCH as f32).floor();
     let k = seg as u32;
-    let frac = (clamped_y / PITCH) - seg;
+    let frac = (clamped_y / TEAR_PITCH as f32) - seg;
     let seed = (serial as u32).wrapping_mul(0x9e37_79b9) ^ 0x3c6e_f372;
     let tooth = |idx: u32| -> f32 {
         let sign = if (idx & 1) == 0 { 1. } else { -1. };
@@ -773,11 +776,12 @@ fn render(serial: usize, cinema: bool, art: Option<&artwork::Artwork>) -> RgbaIm
     let mut image = Plate(RgbaImage::from_fn(1440, 480, |i, j| {
         let x = i as f32 / SCALE;
         let y = j as f32 / SCALE;
-        let dx = x.min(720. - x);
-        let dy = y.min(240. - y);
-        let hole = dx * dx + (y - 120.).powi(2) < 169.
-            || (x - 540.).powi(2) + dy * dy < 121.
-            || (12. - dx).max(0.).powi(2) + (12. - dy).max(0.).powi(2) > 144.;
+        let dx = x.min(TICKET_W - x);
+        let dy = y.min(TICKET_H - y);
+        let hole = dx * dx + (y - TICKET_H * 0.5).powi(2) < SIDE_NOTCH.powi(2)
+            || (x - TEAR_X).powi(2) + dy * dy < TEAR_NOTCH.powi(2)
+            || (CORNER_RADIUS - dx).max(0.).powi(2) + (CORNER_RADIUS - dy).max(0.).powi(2)
+                > CORNER_RADIUS.powi(2);
         if hole {
             return Rgba([0; 4]);
         }
@@ -1014,10 +1018,14 @@ pub(super) fn compose_torn(raw: &RgbaImage, serial: usize, cinema: bool) -> Rgba
 fn load_raw(path: Option<&Path>, serial: usize, cinema: bool) -> RgbaImage {
     let mut pixels = path
         .filter(|p| {
-            fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file() && m.len() <= 8 * 1024 * 1024)
+            fs::symlink_metadata(p)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= 8 * 1024 * 1024)
         })
         .and_then(|p| {
-            let mut reader = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?;
+            let mut reader = image::ImageReader::open(p)
+                .ok()?
+                .with_guessed_format()
+                .ok()?;
             let mut limits = image::Limits::default();
             limits.max_image_width = Some(1440);
             limits.max_image_height = Some(480);
@@ -1048,6 +1056,7 @@ pub(super) fn render_rip_halves(
     art: Option<&artwork::Artwork>,
     stamps: &[StampKind],
     stamp_seed: u64,
+    display_scale: f32,
 ) -> RipHalves {
     let mut raw = render(serial, cinema, art);
     apply_stub_stamps(&mut raw, stamps, stamp_seed);
@@ -1131,11 +1140,10 @@ pub(super) fn render_rip_halves(
                     }
                 }
                 let k = sa / out_a;
-                // Output directly in BGRA for GPUI RenderImage.
                 Rgba([
-                    (rgb[2] * k).round().clamp(0., 255.) as u8,
-                    (rgb[1] * k).round().clamp(0., 255.) as u8,
                     (rgb[0] * k).round().clamp(0., 255.) as u8,
+                    (rgb[1] * k).round().clamp(0., 255.) as u8,
+                    (rgb[2] * k).round().clamp(0., 255.) as u8,
                     (out_a * 255.).round().clamp(0., 255.) as u8,
                 ])
             };
@@ -1150,17 +1158,42 @@ pub(super) fn render_rip_halves(
     }
 
     RipHalves {
-        main: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-            image::Frame::new(main_img)
-        ])),
-        stub: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-            image::Frame::new(stub_img)
-        ])),
+        main: display_image(main_img, (RIP_MAIN_W * display_scale).round() as u32),
+        stub: display_image(stub_img, (RIP_STUB_W * display_scale).round() as u32),
     }
 }
 
-pub(super) fn load(path: &Path, serial: usize, cinema: bool) -> Arc<gpui::RenderImage> {
-    let mut pixels = load_raw(Some(path), serial, cinema);
+// A single GPU sample can miss an entire engraved line at book size. Filter
+// the finished plate (including stamps and torn edges) in premultiplied alpha
+// so transparent pixels don't leave dark fringes on light paper.
+fn display_image(mut pixels: RgbaImage, width: u32) -> Arc<gpui::RenderImage> {
+    let width = width.clamp(1, pixels.width());
+    if width < pixels.width() {
+        let height = (pixels.height() as f32 * width as f32 / pixels.width() as f32)
+            .round()
+            .max(1.) as u32;
+        for Rgba([r, g, b, a]) in pixels.pixels_mut() {
+            if *a < 255 {
+                for channel in [r, g, b] {
+                    *channel = ((u16::from(*channel) * u16::from(*a) + 127) / 255) as u8;
+                }
+            }
+        }
+        pixels = image::imageops::resize(
+            &pixels,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        );
+        for Rgba([r, g, b, a]) in pixels.pixels_mut() {
+            if (1..255).contains(a) {
+                let alpha = u16::from(*a);
+                for channel in [r, g, b] {
+                    *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+    }
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
@@ -1169,22 +1202,19 @@ pub(super) fn load(path: &Path, serial: usize, cinema: bool) -> Arc<gpui::Render
     ]))
 }
 
-pub(super) fn load_torn(
+pub(super) fn load(
     path: Option<&Path>,
     serial: usize,
     cinema: bool,
-    stamps: &[StampKind],
-    stamp_seed: u64,
+    torn: Option<(&[StampKind], u64)>,
+    width: u32,
 ) -> Arc<gpui::RenderImage> {
     let mut raw = load_raw(path, serial, cinema);
-    apply_stub_stamps(&mut raw, stamps, stamp_seed);
-    let mut pixels = compose_torn(&raw, serial, cinema);
-    for pixel in pixels.pixels_mut() {
-        pixel.0.swap(0, 2);
+    if let Some((stamps, seed)) = torn {
+        apply_stub_stamps(&mut raw, stamps, seed);
+        raw = compose_torn(&raw, serial, cinema);
     }
-    Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-        image::Frame::new(pixels)
-    ]))
+    display_image(raw, width)
 }
 
 pub(super) fn path(dir: &Path, serial: usize) -> PathBuf {
@@ -1203,6 +1233,28 @@ pub(super) fn save(
     temp.as_file().sync_all()?;
     temp.persist(path(dir, serial)).map_err(|err| err.error)?;
     Ok(())
+}
+
+#[test]
+fn thumbnail_filters_fine_ink_without_transparent_fringes() {
+    // A one-pixel line every four pixels should survive even when no
+    // destination pixel lands directly on the ink.
+    let lines = RgbaImage::from_fn(128, 32, |x, _| {
+        if x % 4 == 0 {
+            Rgba([220, 180, 100, 255])
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let image = display_image(lines, 32);
+    assert_eq!(image.size(0).width.0, 32);
+    assert_eq!(image.size(0).height.0, 8);
+    let row = &image.as_bytes(0).unwrap()[4 * 32 * 4..5 * 32 * 4];
+    for pixel in row.as_chunks::<4>().0.iter().skip(4).take(24) {
+        for (&actual, expected) in pixel.iter().zip([100, 180, 220, 64]) {
+            assert!(actual.abs_diff(expected) <= 4, "{pixel:?}");
+        }
+    }
 }
 
 #[test]

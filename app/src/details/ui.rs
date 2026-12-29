@@ -168,16 +168,10 @@ impl Scene {
 }
 
 impl Session {
-    fn align_canvas<E: Styled>(&self, el: E, _t: &HikTheme, cx: &Context<Self>) -> E {
+    fn align_canvas<E: Styled>(&self, el: E, _t: &HikTheme, _cx: &Context<Self>) -> E {
         let compact = self.shell.is_compact();
         let inset = layout::detail_inset(compact, self.discovery.width);
-        let top_pad = if compact {
-            4.
-        } else if self.spin_again_button(cx).is_some() {
-            15.
-        } else {
-            inset
-        };
+        let top_pad = if compact { 4. } else { inset };
         let (top, right, left) = if compact {
             (top_pad - 6., inset - 16., inset - 16.)
         } else {
@@ -231,7 +225,7 @@ impl Session {
     fn details_navigation(&self, cx: &Context<Self>) -> Option<Div> {
         let compact = self.shell.is_compact();
         let spin = self.spin_again_button(cx);
-        if !compact && spin.is_none() {
+        if !compact {
             return None;
         }
         Some(
@@ -240,12 +234,18 @@ impl Session {
                 .min_h(px(32.))
                 .flex()
                 .items_center()
-                .when(compact, |el| {
-                    el.justify_between().child(self.details_nav_left(cx))
-                })
-                .when(!compact, |el| el.justify_end())
+                .justify_between()
+                .child(self.details_nav_left(cx))
                 .children(spin),
         )
+    }
+
+    fn floating_spin_again(&self, inset: f32, cx: &Context<Self>) -> Option<Div> {
+        if self.shell.is_compact() {
+            return None;
+        }
+        let spin = self.spin_again_button(cx)?;
+        Some(div().absolute().top(px(19. - inset)).right_0().child(spin))
     }
 
     fn movie_trailer_button(
@@ -298,7 +298,17 @@ impl Session {
         let entry = match &scene.target {
             Target::Film(_, movie) => crate::watchlist::WatchlistEntry::from_movie(movie),
             Target::Title(id, tv) => {
+                let year = view
+                    .subtitle
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<i32>().ok());
+                let poster = match &view.photo {
+                    Some(Art::Seerr(path, _)) => Some(path.clone()),
+                    _ => None,
+                };
                 crate::watchlist::WatchlistEntry::from_tmdb(*id, *tv, view.title.clone())
+                    .with_meta(year, poster)
             }
             _ => return None,
         };
@@ -311,34 +321,10 @@ impl Session {
                 } else {
                     WATCHLIST_ADD
                 })
+                .tooltip(HikTooltip::new(label))
                 .when(saved, |b| b.variant(ButtonVariant::Active))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    let added = match v.watchlist.toggle(entry.clone()) {
-                        Ok(added) => added,
-                        Err(msg) => {
-                            v.fail(msg, cx);
-                            return;
-                        }
-                    };
-                    let msg = if added {
-                        format!("Added {} to Watchlist", entry.title)
-                    } else {
-                        format!("Removed {} from Watchlist", entry.title)
-                    };
-                    v.alerts.host.update(cx, |h, cx| {
-                        h.push_with_options(
-                            Some("watchlist".into()),
-                            msg,
-                            if added {
-                                ToastTone::Ok
-                            } else {
-                                ToastTone::Neutral
-                            },
-                            3200,
-                            cx,
-                        )
-                    });
-                    cx.notify();
+                    v.toggle_watchlist_entry(entry.clone(), cx);
                 })),
         )
     }
@@ -455,21 +441,14 @@ impl Session {
             .flex_col()
             .gap(px(if narrow { 16. } else { 24. }))
             .pb(px(if profile { 10. } else { 32. }));
+        let compact = self.shell.is_compact();
+        let inset = layout::detail_inset(compact, self.discovery.width);
         if !profile {
             let background = scene.image(&view.background).map(|p| p.image.clone());
             // Align the hero backdrop to the exact shell canvas origin and size
             // so Details matches Discovery's backdrop framing without overscan jumps.
-            let compact = self.shell.is_compact();
             let layout = ShellLayout::for_theme(t.id);
-            let inset = layout::detail_inset(compact, self.discovery.width);
-            let has_nav = compact || self.spin_again_button(cx).is_some();
-            let top_pad = if compact {
-                4.
-            } else if has_nav {
-                15.
-            } else {
-                inset
-            };
+            let top_pad = if compact { 4. } else { inset };
             let top_bleed = if compact {
                 top_pad
             } else if layout.glass {
@@ -478,7 +457,7 @@ impl Session {
                 top_pad
             };
             let poster_top = top_bleed
-                + if has_nav {
+                + if compact {
                     32. + if narrow { 16. } else { 24. }
                 } else {
                     0.
@@ -538,13 +517,14 @@ impl Session {
             40.
         };
         let rating = self.ratings.details(scene.rating_id(), &view.rating);
-        let name_right_pad = if profile && !self.shell.is_compact() && self.discovery.width >= 640.
-        {
+        let name_right_pad = if profile && !compact && self.discovery.width >= 640. {
             if self.discovery.width < 805. {
                 230.
             } else {
                 280.
             }
+        } else if !profile && !compact && self.spin_again_button(cx).is_some() {
+            44.
         } else {
             0.
         };
@@ -639,6 +619,9 @@ impl Session {
                     .child(poster)
                     .child(copy),
             )
+            .when(!profile, |el| {
+                el.children(self.floating_spin_again(inset, cx))
+            })
     }
 
     fn card_grid(
@@ -947,9 +930,12 @@ impl Session {
             .gap(px(16.))
             .text_color(t.text_primary);
         let Some(view) = &scene.view else {
+            let compact = self.shell.is_compact();
+            let inset = layout::detail_inset(compact, self.discovery.width);
             body = self
                 .align_canvas(body, t, cx)
                 .children(self.details_navigation(cx))
+                .children(self.floating_spin_again(inset, cx))
                 .children(self.warning(cx));
             if self.busy {
                 return body

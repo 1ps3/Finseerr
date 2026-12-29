@@ -292,6 +292,9 @@ pub struct Library {
     rail_backdrop_queue: VecDeque<usize>,
     rail_backdrop_in_flight: HashSet<usize>,
     rail_backdrop_workers: usize,
+    watchlist_posters: HashMap<String, artwork::Artwork>,
+    watchlist_meta: HashMap<String, (Option<i32>, Option<String>)>,
+    watchlist_pending: HashSet<String>,
     generation: u64,
     load_seq: u64,
     batch_seq: u64,
@@ -399,6 +402,9 @@ impl Library {
             rail_backdrop_queue: VecDeque::new(),
             rail_backdrop_in_flight: HashSet::new(),
             rail_backdrop_workers: 0,
+            watchlist_posters: HashMap::new(),
+            watchlist_meta: HashMap::new(),
+            watchlist_pending: HashSet::new(),
             generation: 0,
             load_seq: 0,
             batch_seq: 0,
@@ -695,6 +701,11 @@ impl Library {
         let mut evicted = self.posters.clear();
         evicted.extend(self.rail_backdrops.clear());
         self.drop_unused_posters(evicted, w, cx);
+        for (_, art) in self.watchlist_posters.drain() {
+            art.release(cx);
+        }
+        self.watchlist_meta.clear();
+        self.watchlist_pending.clear();
         Some((pos, removed))
     }
 
@@ -1155,6 +1166,12 @@ impl Session {
         let query = self.library.search.read(cx).text().trim().to_owned();
         let filters = self.discovery.local_filters.clone();
         let watchlist = self.watchlist.clone();
+        let watchlist_gen = self.watchlist.generation();
+        let watchlist_entries = if kind == LibraryKind::Watchlist {
+            self.watchlist.entries().to_vec()
+        } else {
+            Vec::new()
+        };
 
         // Keep existing sidebar titles, Continue Watching, and cached artwork live
         // while the new filter/page fetches off-screen, then swap atomically on commit.
@@ -1196,9 +1213,86 @@ impl Session {
                         .filter_map(|(i, start_offset)| {
                             let server = servers.get(i)?;
                             let query = request_query.as_str();
+                            let wl_entries = watchlist_entries.as_slice();
                             Some(scope.spawn(move || {
-                                let titles_res =
-                                    server.library_titles_page(start_offset, query, kind_str);
+                                let (titles_res, server_favorites) = if kind
+                                    == LibraryKind::Watchlist
+                                {
+                                    let query_lower = query.trim().to_ascii_lowercase();
+                                    let mut seen = HashSet::new();
+                                    let mut items = Vec::new();
+                                    let mut favs = Vec::new();
+                                    match server.favorite_items() {
+                                        Ok(list) => {
+                                            for movie in list {
+                                                if seen.insert(movie.id.clone()) {
+                                                    favs.push(movie.clone());
+                                                    items.push(movie);
+                                                }
+                                            }
+                                            // Also resolve local-only watchlist entries that may not be
+                                            // favorited on Jellyfin yet.
+                                            for entry in wl_entries {
+                                                let mut resolved = false;
+                                                for (sid, item_id) in &entry.jellyfin_ids {
+                                                    if sid == &server.id
+                                                        && !seen.contains(item_id)
+                                                        && let Ok(movie) =
+                                                            server.item_by_id(item_id)
+                                                    {
+                                                        if seen.insert(movie.id.clone()) {
+                                                            items.push(movie);
+                                                        }
+                                                        resolved = true;
+                                                    }
+                                                }
+                                                if resolved {
+                                                    continue;
+                                                }
+                                                if let Some(tmdb) = entry.tmdb.filter(|&id| id > 0)
+                                                {
+                                                    if !entry.tv {
+                                                        if let Ok(movies) =
+                                                            server.by_tmdb(tmdb, &entry.title)
+                                                        {
+                                                            for movie in movies {
+                                                                if seen.insert(movie.id.clone()) {
+                                                                    items.push(movie);
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if let Ok(ids) = server
+                                                        .series_ids_by_tmdb(tmdb, &entry.title)
+                                                    {
+                                                        for id in ids {
+                                                            if !seen.contains(&id)
+                                                                && let Ok(movie) =
+                                                                    server.item_by_id(&id)
+                                                                && seen.insert(movie.id.clone())
+                                                            {
+                                                                items.push(movie);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !query_lower.is_empty() {
+                                                items.retain(|m| {
+                                                    m.title
+                                                        .to_ascii_lowercase()
+                                                        .contains(&query_lower)
+                                                });
+                                            }
+                                            (Ok((items, 0)), favs)
+                                        }
+                                        Err(err) => (Err(err), Vec::new()),
+                                    }
+                                } else {
+                                    (
+                                        server.library_titles_page(start_offset, query, kind_str),
+                                        Vec::new(),
+                                    )
+                                };
                                 match titles_res {
                                     Ok((list, raw_len)) => {
                                         let in_progress = if fetch_resumes {
@@ -1225,6 +1319,7 @@ impl Session {
                                                 result: Ok((list, raw_len)),
                                             },
                                             in_progress,
+                                            server_favorites,
                                         )
                                     }
                                     Err(err) => (
@@ -1232,6 +1327,7 @@ impl Session {
                                             server: i,
                                             result: Err(format!("{} · {err}", server.name)),
                                         },
+                                        Vec::new(),
                                         Vec::new(),
                                     ),
                                 }
@@ -1242,15 +1338,24 @@ impl Session {
                 });
                 let mut outcomes = Vec::with_capacity(per_server.len());
                 let mut resumes = Vec::new();
-                for (outcome, server_resumes) in per_server {
+                let mut favorites = Vec::new();
+                for (outcome, server_resumes, server_favs) in per_server {
                     outcomes.push(outcome);
                     resumes.extend(server_resumes);
+                    favorites.extend(server_favs);
                 }
-                Ok((load_seq, staged_feed, outcomes, resumes))
+                Ok((load_seq, staged_feed, outcomes, resumes, favorites))
             },
-            move |view, (load_seq, mut new_feed, outcomes, fetched_resumes), w, cx| {
+            move |view,
+                  (load_seq, mut new_feed, outcomes, fetched_resumes, fetched_favorites),
+                  w,
+                  cx| {
                 if view.library.load_seq != load_seq {
                     return;
+                }
+                if !fetched_favorites.is_empty() && view.watchlist.generation() == watchlist_gen {
+                    view.watchlist.merge_jellyfin_favorites(&fetched_favorites);
+                    new_feed.watchlist = view.watchlist.clone();
                 }
                 let succeeded: HashSet<usize> = outcomes
                     .iter()
@@ -1264,6 +1369,10 @@ impl Session {
                     |copies| Title { copies },
                     |title| &mut title.copies,
                 );
+                if kind == LibraryKind::Watchlist {
+                    // Direct favorite + watchlist lookup already fetched every matching title.
+                    new_feed.mark_all_exhausted();
+                }
                 let mut resumes = if fetch_resumes {
                     fetched_resumes
                 } else {
@@ -1325,7 +1434,8 @@ impl Session {
                 };
 
                 let evicted = view.library.remap_artwork(&new_titles);
-                view.library.remap_continue_focus(&new_titles, &new_continuing);
+                view.library
+                    .remap_continue_focus(&new_titles, &new_continuing);
 
                 let compact = view.shell.is_compact();
                 let sidebar_collapsed = view.preferences.snapshot().sidebar_collapsed;
@@ -1364,6 +1474,12 @@ impl Session {
                 if !summary.errors.is_empty() {
                     view.fail(summary.errors.join("  ·  "), cx);
                 }
+                if !cfg!(test) && fetch_resumes && !succeeded.is_empty() {
+                    view.sync_watchlist_from_servers(cx);
+                }
+                if kind == LibraryKind::Watchlist {
+                    view.fetch_watchlist_posters(cx);
+                }
                 view.sync_after_data_change(w, cx);
                 // Edits may have arrived while a new account or filter was loading.
                 let text = view.library.search.read(cx).text().to_owned();
@@ -1372,6 +1488,24 @@ impl Session {
                 }
             },
         );
+    }
+
+    pub(crate) fn refresh_watchlist_view_if_stale(
+        &mut self,
+        displayed: PageId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if displayed == PageId::Library
+            && self.library.kind == LibraryKind::Watchlist
+            && !self.library.initial_pending
+            && !self.busy
+            && !self.library.is_empty()
+            && self.library.feed.watchlist != self.watchlist
+        {
+            self.library.feed.watchlist = self.watchlist.clone();
+            self.load_filtered(w, cx);
+        }
     }
 
     pub(crate) fn restore_episode_selection(&mut self) {
@@ -1424,14 +1558,15 @@ impl Session {
             }
             return;
         }
-        if self.library.kind == LibraryKind::Watchlist
-            && self.library.feed.watchlist != self.watchlist
-        {
-            self.library.feed.watchlist = self.watchlist.clone();
-            if !self.busy && !self.library.is_empty() {
-                self.load_filtered(w, cx);
-                return;
+        if self.library.kind == LibraryKind::Watchlist {
+            if self.library.feed.watchlist != self.watchlist {
+                self.library.feed.watchlist = self.watchlist.clone();
+                if !self.busy && !self.library.is_empty() {
+                    self.load_filtered(w, cx);
+                    return;
+                }
             }
+            self.fetch_watchlist_posters(cx);
         }
         if self.library.lookup.interrupted(self.epoch) {
             let text = self.library.search.read(cx).text().to_owned();
@@ -2913,15 +3048,268 @@ impl Session {
         )
     }
 
+    fn unmatched_watchlist_entries(&self) -> Vec<crate::watchlist::WatchlistEntry> {
+        let query = self.library.query.trim().to_ascii_lowercase();
+        let filters = &self.discovery.local_filters;
+        self.watchlist
+            .entries()
+            .iter()
+            .filter(|entry| {
+                let in_library = self.library.titles.iter().any(|title| {
+                    title
+                        .copies
+                        .iter()
+                        .any(|(_, movie)| entry.matches_movie(movie))
+                });
+                if in_library {
+                    return false;
+                }
+                if !query.is_empty() && !entry.title.to_ascii_lowercase().contains(&query) {
+                    return false;
+                }
+                let year = entry.year.or_else(|| {
+                    self.library
+                        .watchlist_meta
+                        .get(&entry.id)
+                        .and_then(|(y, _)| *y)
+                });
+                if let Some(y) = year.and_then(|y| u32::try_from(y).ok()) {
+                    if filters.from > 0 && y < filters.from {
+                        return false;
+                    }
+                    if filters.until > 0 && y > filters.until {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn fetch_watchlist_posters(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
+            return;
+        };
+        let unmatched = self.unmatched_watchlist_entries();
+        let renderer = cx.svg_renderer();
+        let worker = cx.background_executor().clone();
+        for entry in unmatched {
+            if self.library.watchlist_posters.contains_key(&entry.id)
+                || self.library.watchlist_pending.contains(&entry.id)
+            {
+                continue;
+            }
+            let cached_path = self
+                .library
+                .watchlist_meta
+                .get(&entry.id)
+                .and_then(|(_, p)| p.clone());
+            if entry.poster.is_none() && cached_path.is_none() && entry.tmdb.is_none() {
+                continue;
+            }
+            self.library.watchlist_pending.insert(entry.id.clone());
+            let client = client.clone();
+            let renderer = renderer.clone();
+            let worker = worker.clone();
+            let id = entry.id.clone();
+            let tmdb = entry.tmdb.filter(|&n| n > 0);
+            let tv = entry.tv;
+            let initial_year = entry.year;
+            let initial_poster = entry.poster.clone().or(cached_path);
+            cx.spawn(async move |this, cx| {
+                let (year, poster_path, art) = worker
+                    .spawn(async move {
+                        let mut year = initial_year;
+                        let mut poster_path = initial_poster;
+                        if (poster_path.is_none() || year.is_none())
+                            && let Some(tmdb) = tmdb
+                        {
+                            let detail = if tv {
+                                client.series(tmdb)
+                            } else {
+                                client.movie(tmdb)
+                            };
+                            if let Ok(cat) = detail {
+                                if poster_path.is_none() && !cat.movie.poster.is_empty() {
+                                    poster_path = Some(cat.movie.poster);
+                                }
+                                if year.is_none() {
+                                    year =
+                                        cat.movie.date.get(..4).and_then(|s| s.parse::<i32>().ok());
+                                }
+                            }
+                        }
+                        let art = poster_path
+                            .as_deref()
+                            .and_then(|path| client.art(path, 342).ok())
+                            .and_then(|bytes| artwork::Artwork::decode(bytes, renderer));
+                        (year, poster_path, art)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.library.watchlist_pending.remove(&id);
+                    if year.is_some() || poster_path.is_some() {
+                        view.library
+                            .watchlist_meta
+                            .insert(id.clone(), (year, poster_path));
+                    }
+                    if let Some(art) = art
+                        && let Some(old) = view.library.watchlist_posters.insert(id, art)
+                    {
+                        old.release(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn saved_watchlist_grid(
+        &self,
+        entries: &[crate::watchlist::WatchlistEntry],
+        has_library_items: bool,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let choices = self.preferences.snapshot();
+        let layout = if !self.library.feed.grid.is_empty() && self.library.window.layout.cols > 0 {
+            self.library.window.layout
+        } else {
+            compute_window(entries.len(), self.library.latest_metrics).layout
+        };
+        let card_width = layout.card_width.max(MIN_CARD_WIDTH);
+        let poster_h = (card_width * 1.5).round();
+        let media_layout =
+            CardMediaLayout::new(card_width / poster_h).footer_space(px(CARD_FOOTER_HEIGHT));
+
+        let cards = entries.iter().enumerate().map(|(idx, entry)| {
+            let id = format!("watchlist-saved-{idx}");
+            let poster = self.library.watchlist_posters.get(&entry.id);
+            let caption = artwork::caption_colors(&choices, poster, t);
+            let media = match poster {
+                Some(p) => p.media(&choices),
+                None => CardMedia::element(
+                    div()
+                        .size_full()
+                        .rounded_t(px(10.))
+                        .bg(t.bg_well)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(logo::mark(62.)),
+                )
+                .blend_strength(0.),
+            };
+            let year_text = entry
+                .year
+                .or_else(|| {
+                    self.library
+                        .watchlist_meta
+                        .get(&entry.id)
+                        .and_then(|(y, _)| *y)
+                })
+                .map(|y| y.to_string())
+                .unwrap_or_default();
+            let footer = div()
+                .w_full()
+                .pb(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(caption.title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .child(entry.title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(caption.meta)
+                        .child(div().min_w_0().truncate().child(year_text.clone()))
+                        .child(div().flex_none().child("Watchlist")),
+                );
+            let tmdb = entry.tmdb.filter(|&n| n > 0);
+            let tv = entry.tv;
+            let title = entry.title.clone();
+            let card = HikInteractiveCard::new(id.clone(), px(card_width))
+                .media_with_layout(media, media_layout)
+                .top_right_badge(rail::media_tag(if tv { "TV" } else { "MOVIE" }))
+                .footer(footer)
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    if let Some(tmdb) = tmdb {
+                        v.open_pick(tmdb, tv, None, w, cx);
+                    } else {
+                        v.go(PageId::Discovery, cx);
+                        v.discovery
+                            .search
+                            .update(cx, |s, cx| s.set_text(title.clone(), cx));
+                        v.search_discovery(&title, true, w, cx);
+                    }
+                }));
+            let label = if year_text.is_empty() {
+                format!("{} · Saved to watchlist", entry.title)
+            } else {
+                format!("{} {} · Saved to watchlist", entry.title, year_text)
+            };
+            div()
+                .id(("watchlist-tile", idx))
+                .debug_selector(move || format!("watchlist-saved-{idx}"))
+                .flex_none()
+                .child(artwork::finish_card(
+                    &choices, card, poster, &id, label, None,
+                ))
+        });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(hik_eyebrow(
+                if has_library_items {
+                    "NOT YET IN LIBRARY"
+                } else {
+                    "SAVED TO WATCHLIST"
+                },
+                t,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(CARD_GAP))
+                    .children(cards),
+            )
+    }
+
     fn library_body(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
         let library = &self.library;
         let kind = library.selected_kind(cx);
+        let unmatched_watchlist = if kind == LibraryKind::Watchlist {
+            self.unmatched_watchlist_entries()
+        } else {
+            Vec::new()
+        };
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(16.))
             .when(
-                !library.query.is_empty() && !library.feed.grid.is_empty(),
+                !library.query.is_empty()
+                    && (!library.feed.grid.is_empty() || !unmatched_watchlist.is_empty()),
                 |el| el.child(hik_eyebrow("SEARCH RESULTS", t)),
             )
             .children(self.warning(cx));
@@ -2930,26 +3318,44 @@ impl Session {
         }
         if !library.feed.grid.is_empty() {
             body = body.child(self.movie_grid(t, cx));
-        } else {
+        }
+        if !library.initial_pending && !unmatched_watchlist.is_empty() {
+            body = body.child(self.saved_watchlist_grid(
+                &unmatched_watchlist,
+                !library.feed.grid.is_empty(),
+                t,
+                cx,
+            ));
+        }
+        if library.feed.grid.is_empty()
+            && (library.initial_pending || unmatched_watchlist.is_empty())
+        {
             if library.last_rendered_epoch != self.epoch {
                 body = body.child(self.return_probe(cx));
             }
             if library.initial_pending {
                 body = body.child(browse::loading_bar("loading", kind.loading_label(), t));
             } else if self.error.is_none() && !library.is_loading_more(self.epoch) {
-                body = body.child(
-                    HikEmptyState::new("empty", kind.empty_title())
-                        .description("Check the media or server filter, or try another search."),
-                );
+                let empty_desc = if kind == LibraryKind::Watchlist {
+                    if self.watchlist.entries().is_empty() {
+                        "Add movies or shows from Details or Trailers, or favorite them in Jellyfin."
+                    } else {
+                        "No saved watchlist titles match your current search or filters."
+                    }
+                } else {
+                    "Check the media or server filter, or try another search."
+                };
+                body = body
+                    .child(HikEmptyState::new("empty", kind.empty_title()).description(empty_desc));
             }
         }
         body.when(library.is_loading_more(self.epoch), |el| {
             let more = kind.loading_more_label();
-            el.child(
-                Page::row()
-                    .child(HikSpinner::new("loading-more", more))
-                    .child(format!("{more}…")),
-            )
+            if library.feed.grid.is_empty() {
+                el.child(browse::loading_bar("loading-more", more, t))
+            } else {
+                el.child(browse::loading_bar_compact("loading-more", more, t))
+            }
         })
     }
 
@@ -3245,7 +3651,13 @@ impl Session {
                                     if v.library.restart_from_beginning {
                                         movie.resume = 0.;
                                     }
-                                    v.begin_playback(*stream, (server, movie, source), cinema, w, cx);
+                                    v.begin_playback(
+                                        *stream,
+                                        (server, movie, source),
+                                        cinema,
+                                        w,
+                                        cx,
+                                    );
                                 }
                             })),
                         );
@@ -3497,21 +3909,22 @@ impl Session {
                     body = body.child(card);
                 }
                 if self.library.checking > 0 {
-                    body = body.child(
-                        Page::row()
-                            .child(HikSpinner::new("other-copies", "Searching servers"))
-                            .child("Checking other servers…"),
-                    );
+                    body = body.child(browse::loading_bar_compact(
+                        "other-copies",
+                        "Checking other servers…",
+                        t,
+                    ));
                 }
             }
             if self.busy {
-                body = body.child(HikSpinner::new(
+                body = body.child(browse::loading_bar_compact(
                     "starting",
                     if m.is_episode() {
-                        "Opening episode"
+                        "Opening episode…"
                     } else {
-                        "Opening movie"
+                        "Opening movie…"
                     },
+                    t,
                 ));
             }
         }

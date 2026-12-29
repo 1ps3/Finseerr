@@ -8,6 +8,7 @@ const MAX_ENTRIES: usize = 50;
 const ARROW_LEFT: &[u8] = include_bytes!("../../artwork/phosphor/arrow-left.svg");
 const ARROW_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor"><path d="M221.66,133.66l-72,72a8,8,0,0,1-11.32-11.32L196.69,136H40a8,8,0,0,1,0-16H196.69L138.34,61.66a8,8,0,0,1,11.32-11.32l72,72A8,8,0,0,1,221.66,133.66Z"/></svg>"#;
 const RELOAD: &[u8] = include_bytes!("../../artwork/phosphor/arrow-clockwise.svg");
+const WATCH_TOGETHER: &[u8] = include_bytes!("../../artwork/phosphor/users-three.svg");
 
 // macOS Glass fallback stroke icons (when native AppKit glass overlays yield to a modal sheet).
 const GLASS_BACK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 4.5L7 10l5.5 5.5"/></svg>"#;
@@ -447,11 +448,24 @@ impl Session {
             .sf_symbol("arrow.clockwise")
             .keyshortcuts(ref_aria);
 
+        let weak_wt = cx.weak_entity();
+        let wt_active = self.watch_together_active();
+        let wt_label = self.watch_together_toolbar_label();
+        let watch_together_item =
+            hik_gpui::app::ToolbarItem::new("toolbar-watch-together", wt_label, WATCH_TOGETHER)
+                .sf_symbol("person.3.fill")
+                .active(wt_active)
+                .disabled(self.library.servers().is_empty())
+                .on_click(move |w, cx| {
+                    let _ = weak_wt.update(cx, |v, cx| v.open_watch_together_dialog(w, cx));
+                });
+
         content
             .mouse_navigation(&back, &forward)
             .reload_command(&refresh)
             .leading_group(history_group)
             .leading_action(refresh_item)
+            .trailing_action(watch_together_item)
     }
 }
 

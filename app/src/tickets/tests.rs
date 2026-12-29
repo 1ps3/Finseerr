@@ -122,9 +122,11 @@ fn quitting_immediately_after_an_award_flushes_and_restores_the_stub() {
     // Test mode skips artwork generation. A missing cache file still renders
     // a complete background from the ticket without rewriting the collection.
     let image = plate::load(
-        &plate::path(dir.path(), ticket.serial),
+        Some(&plate::path(dir.path(), ticket.serial)),
         ticket.serial,
         ticket.cinema,
+        None,
+        1440,
     );
     assert_eq!(image.size(0).width.0, 1440);
 }
@@ -185,15 +187,158 @@ fn golden_screening_persists_across_resume_and_reads_legacy_tickets() {
 }
 
 #[cfg(debug_assertions)]
+fn ticket_book_with_film(
+    cx: &mut gpui::TestAppContext,
+) -> (Entity<Session>, &mut gpui::VisualTestContext) {
+    let (server, worker) = crate::jellyfin::syncplay::mock_room_server(0);
+    worker.join().unwrap();
+    let (view, cx) = crate::tests::setup(cx);
+    view.update(cx, |session, cx| {
+        session
+            .tickets
+            .start(&server.id, &film(), true, "2160p".into(), None);
+        assert_eq!(watch(&mut session.tickets, 0, 90), 1);
+        session.library.push_account_for_test(server);
+        session.go(PageId::Tickets, cx);
+    });
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    (view, cx)
+}
+
+#[cfg(debug_assertions)]
+fn draw(cx: &mut gpui::VisualTestContext) {
+    cx.update(|w, app| w.draw(app).clear(app));
+    cx.run_until_parked();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn ticket_hover_lifts_only_the_artwork_and_respects_reduced_motion(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = ticket_book_with_film(cx);
+    draw(cx);
+    draw(cx);
+    let slot = cx.debug_bounds("ticket-card-1").unwrap();
+    cx.simulate_mouse_move(slot.center(), None, Default::default());
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.tickets.hover_motion[&1].hovered));
+    assert_eq!(cx.debug_bounds("ticket-art-1"), Some(slot));
+
+    // Reduced motion settled the hover immediately. Re-enable motion to
+    // check the lifted position without sleeping through an animation.
+    cx.update(|w, app| {
+        HikUiState::set_reduced_motion(app, false);
+        app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = false);
+        w.refresh();
+    });
+    draw(cx);
+    let lifted = cx.debug_bounds("ticket-art-1").unwrap();
+    assert!(lifted.top() < slot.top());
+    assert_eq!(lifted.left(), slot.left());
+    assert_eq!(lifted.size, slot.size);
+    assert_eq!(cx.debug_bounds("ticket-card-1"), Some(slot));
+
+    cx.update(|_, app| HikUiState::set_reduced_motion(app, true));
+    let outside = gpui::point(px(1.), px(1.));
+    cx.simulate_mouse_down(slot.center(), gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(outside, Some(gpui::MouseButton::Left), Default::default());
+    cx.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
+    draw(cx);
+    assert_eq!(cx.debug_bounds("ticket-art-1"), Some(slot));
+    assert!(view.read_with(cx, |v, _| v.tickets.hover_motion.is_empty()));
+    assert!(cx.debug_bounds("ticket-inspect-modal").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn small_stubs_wrap_titles_and_keep_the_detail_image_separate(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = ticket_book_with_film(cx);
+    let title = "The Only Living Pickpocket in New York";
+    view.update(cx, |session, _| {
+        session.tickets.ledger.issued[0].title = title.into();
+    });
+    draw(cx);
+    draw(cx);
+    let card = cx.debug_bounds("ticket-card-1").unwrap();
+    cx.update(|w, app| {
+        let book = &view.read(app).tickets;
+        let mut ticket = book.ledger.issued[0].clone();
+        for width in [344., 352., 584.] {
+            let line = ticket.title_layout(width / plate::TORN_W, w).unwrap();
+            assert_eq!(line.text.as_ref(), title.to_uppercase());
+            assert_eq!(line.row_count(), 2);
+            assert!(line.font_size() >= px(12.));
+            assert!(line.content_width() <= line.wrap_width.unwrap());
+        }
+        ticket.title = "Sunshine".into();
+        let short = ticket.title_layout(352. / plate::TORN_W, w).unwrap();
+        assert_eq!(short.row_count(), 1);
+        assert!(short.font_size() >= px(19.));
+        ticket.title = "Été\n夜の映画 ".repeat(20);
+        let long = ticket.title_layout(352. / plate::TORN_W, w).unwrap();
+        assert!(long.text.ends_with('…') && long.row_count() <= 2);
+        assert!(w.debug_a11y_tree_json().unwrap().contains(title));
+    });
+
+    cx.simulate_click(card.center(), Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("ticket-back-face").is_some());
+    let flip = cx.debug_bounds("ticket-flip-btn").unwrap();
+    cx.simulate_click(flip.center(), Default::default());
+    draw(cx);
+    draw(cx);
+    let front = cx.debug_bounds("ticket-front-face").unwrap();
+    cx.update(|w, app| {
+        let cache = view.read(app).tickets.plates.borrow();
+        for (target, bounds) in [(PlateView::Book, card), (PlateView::Detail, front)] {
+            let (_, image) = cache
+                .images
+                .iter()
+                .find(|(key, _)| key.view == target)
+                .unwrap();
+            let width = (bounds.size.width.as_f32() * w.scale_factor()).round() as i32;
+            assert_eq!(image.size(0).width.0, width);
+        }
+    });
+
+    let close = cx.debug_bounds("ticket-modal-close").unwrap();
+    cx.simulate_click(close.center(), Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("ticket-inspect-modal").is_none());
+    cx.update(|w, app| {
+        HikUiState::set_theme(app, hik_gpui::tokens::ThemeId::Daylight);
+        w.set_scale_factor(2.);
+    });
+    draw(cx);
+    draw(cx);
+    let resized = cx.debug_bounds("ticket-card-1").unwrap();
+    assert_eq!(resized.size.width, card.size.width);
+    cx.update(|_, app| {
+        let cache = view.read(app).tickets.plates.borrow();
+        let mut fits = cache
+            .images
+            .iter()
+            .filter(|(key, _)| key.view == PlateView::Book);
+        let (_, image) = fits.next().unwrap();
+        assert_eq!(
+            image.size(0).width.0,
+            (card.size.width.as_f32() * 2.) as i32
+        );
+        assert!(fits.next().is_none());
+    });
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn golden_ticket_paints_sparkles_in_ticket_book(cx: &mut gpui::TestAppContext) {
     struct StubView(Ticket, Instant, Rc<std::cell::RefCell<PlateCache>>);
     impl gpui::Render for StubView {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
             let stamps: Vec<StampKind> = self.0.stamps(1).into_iter().map(|s| s.kind).collect();
-            div().w(px(420.)).h(px(164.)).child(self.0.torn_element(
+            div().w(px(420.)).h(px(164.)).child(self.0.render_ticket(
                 None,
                 self.1,
+                PlateView::Book,
+                None,
                 stamps,
                 self.2.clone(),
             ))
@@ -316,12 +461,12 @@ fn torn_pose_tilts_pieces_cleanly_within_bounds_and_varies_cinema_numbers() {
     assert!(cinema_nums.len() >= 8);
 
     // Torn plate rasterizer produces the exact 2x torn canvas with multiple stamps.
-    let img = plate::load_torn(
+    let img = plate::load(
         None,
         7,
         true,
-        &[StampKind::Holiday, StampKind::LateShow],
-        99,
+        Some((&[StampKind::Holiday, StampKind::LateShow], 99)),
+        1560,
     );
     assert_eq!(img.size(0).width.0, 1560);
     assert_eq!(img.size(0).height.0, 608);
@@ -333,6 +478,7 @@ fn torn_pose_tilts_pieces_cleanly_within_bounds_and_varies_cinema_numbers() {
         None,
         &[StampKind::Halloween, StampKind::Marathon],
         77,
+        2.,
     );
     assert_eq!(halves.main.size(0).width.0, 1124);
     assert_eq!(halves.main.size(0).height.0, 528);

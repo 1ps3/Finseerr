@@ -94,10 +94,11 @@ impl Preparation {
         let (buffering, paused) = (state.buffering, state.paused);
         match phase {
             Phase::Finding => {
-                let base = match self.requested_trailers {
-                    0 => "Finding theatrical trailers".to_string(),
-                    1 => "Finding 1 theatrical trailer".to_string(),
-                    n => format!("Finding up to {n} theatrical trailers"),
+                let base = match (self.requested_trailers, queued_trailers) {
+                    (0, _) => "Finding theatrical trailers".to_string(),
+                    (1, 0) => "Finding 1 theatrical trailer".to_string(),
+                    (n, 0) => format!("Finding up to {n} theatrical trailers"),
+                    (n, loaded) => format!("Pre-loading trailers ({loaded} of {n} ready)"),
                 };
                 if feature_ready {
                     format!("{base} · Movie ready")

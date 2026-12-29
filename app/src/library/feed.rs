@@ -239,6 +239,12 @@ impl FeedState {
             && self.cursors.iter().any(ServerCursor::can_fetch)
     }
 
+    pub(super) fn mark_all_exhausted(&mut self) {
+        for cursor in &mut self.cursors {
+            cursor.exhausted = true;
+        }
+    }
+
     /// Explicit downward scrolling clears an empty-batch auto-fetch pause so a
     /// viewer can still reach unique titles past overlapping multi-server pages.
     pub(super) fn resume_on_scroll(&mut self) -> bool {

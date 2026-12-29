@@ -480,7 +480,11 @@ mod tests {
         let index = DiscoveryIndex::default();
 
         // Pending before any warm attempt.
-        assert!(server.discovery_matches_if_ready(&index, &[(99, false)]).is_none());
+        assert!(
+            server
+                .discovery_matches_if_ready(&index, &[(99, false)])
+                .is_none()
+        );
 
         // Failed warm marks the index Failed (Some(Err)) instead of staying Pending (None).
         assert!(server.warm_discovery_index(&index).is_err());

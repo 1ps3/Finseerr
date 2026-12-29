@@ -62,8 +62,8 @@ impl Art {
             Self::Jellyfin(i, id, kind, width) => servers.get(*i)?.art(id, kind, *width).ok()?,
             Self::Seerr(path, width) => catalog?.art(path, *width).ok()?,
             Self::Network(path, tint) => {
-                let image = artwork::Artwork::decode(catalog?.art(path, 185).ok()?, renderer)?;
-                return image.tinted_mark(*tint);
+                let image = artwork::Artwork::decode(catalog?.art(path, 500).ok()?, renderer)?;
+                return image.tinted_mark(*tint, 112, 36);
             }
         };
         let backdrop = match self {

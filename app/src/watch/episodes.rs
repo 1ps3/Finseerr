@@ -204,6 +204,9 @@ impl Session {
         )
     }
     pub(super) fn start_countdown(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.watch_together_active() {
+            return false;
+        }
         if self.watch.episodes.counting_down() {
             return true;
         }
@@ -339,8 +342,9 @@ impl Session {
                         .flex()
                         .gap(px(10.))
                         .child(
-                            HikButton::new("cancel-next", "Cancel")
-                                .on_click(cx.listener(|v, _, w, cx| v.finish_ended_playback(w, cx))),
+                            HikButton::new("cancel-next", "Cancel").on_click(
+                                cx.listener(|v, _, w, cx| v.finish_ended_playback(w, cx)),
+                            ),
                         )
                         .child(
                             HikButton::new("play-next", "Play now")

@@ -66,6 +66,35 @@ impl Artwork {
         ])))
     }
 
+    /// Generate a subtle gallery monochrome print (88% desaturated, gently toned)
+    /// for recessed defeated cards behind the Showdown champion.
+    pub fn monochrome(&self) -> Option<Arc<RenderImage>> {
+        let size = self.image.size(0);
+        let w = u32::try_from(size.width.0).ok()?;
+        let h = u32::try_from(size.height.0).ok()?;
+        let raw = self.image.as_bytes(0)?;
+        if w == 0 || h == 0 || raw.len() != (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for &[b, g, r, a] in raw.as_chunks::<4>().0 {
+            let luma =
+                (29_u32 * u32::from(b) + 150_u32 * u32::from(g) + 77_u32 * u32::from(r)) >> 8;
+            let tone = |c: u8| -> u8 {
+                let desat = (u32::from(c) * 12 + luma * 88) / 100;
+                ((desat * 78) / 100).min(255) as u8
+            };
+            out.push(tone(b));
+            out.push(tone(g));
+            out.push(tone(r));
+            out.push(a);
+        }
+        let pic = image::RgbaImage::from_raw(w, h, out)?;
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(pic)
+        ])))
+    }
+
     fn decode_image(bytes: Vec<u8>, _renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
         // Decode a single static frame with strict dimension and allocation limits so
         // untrusted artwork endpoints cannot trigger animated-WebP or decompression OOMs.
@@ -100,22 +129,60 @@ impl Artwork {
     }
 
     /// Use the transparent network wordmark as a mask in HIK's button ink.
-    pub(crate) fn tinted_mark(mut self, color: u32) -> Option<Self> {
+    /// Trims outer padding and Lanczos3-resamples the high-res alpha mask to
+    /// 2x HiDPI target pixels so thin strokes stay crisp without GPU mipmaps.
+    pub(crate) fn tinted_mark(mut self, color: u32, max_w: u32, max_h: u32) -> Option<Self> {
         let [r, g, b, a] = color.to_be_bytes();
         let size = self.image.size(0);
-        let mut pixels = image::RgbaImage::from_raw(
-            size.width.0 as u32,
-            size.height.0 as u32,
-            self.image.as_bytes(0)?.to_vec(),
-        )?;
-        for pixel in pixels.pixels_mut() {
+        let src_w = u32::try_from(size.width.0).ok()?;
+        let src_h = u32::try_from(size.height.0).ok()?;
+        let raw = self.image.as_bytes(0)?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        // Extract alpha mask and trim transparent margins so optical sizing reflects real ink.
+        let mut min_x = src_w;
+        let mut min_y = src_h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let alpha = raw[((y * src_w + x) * 4 + 3) as usize];
+                if alpha > 2 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let (crop_x, crop_y, crop_w, crop_h) = if min_x <= max_x && min_y <= max_y {
+            (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+        } else {
+            (0, 0, src_w, src_h)
+        };
+        let mut mask = image::GrayImage::new(crop_w, crop_h);
+        for y in 0..crop_h {
+            for x in 0..crop_w {
+                let alpha = raw[(((crop_y + y) * src_w + (crop_x + x)) * 4 + 3) as usize];
+                mask.put_pixel(x, y, image::Luma([alpha]));
+            }
+        }
+        let scale = (max_w as f32 / crop_w as f32)
+            .min(max_h as f32 / crop_h as f32)
+            .min(1.0);
+        let out_w = ((crop_w as f32 * scale).round() as u32).max(1);
+        let out_h = ((crop_h as f32 * scale).round() as u32).max(1);
+        let sampled = if out_w != crop_w || out_h != crop_h {
+            image::imageops::resize(&mask, out_w, out_h, image::imageops::FilterType::Lanczos3)
+        } else {
+            mask
+        };
+        let mut pixels = image::RgbaImage::new(out_w, out_h);
+        for (x, y, luma) in sampled.enumerate_pixels() {
             // GPUI stores decoded image channels in BGRA order.
-            pixel.0 = [
-                b,
-                g,
-                r,
-                ((u16::from(pixel.0[3]) * u16::from(a)) / 255) as u8,
-            ];
+            let alpha = ((u16::from(luma.0[0]) * u16::from(a)) / 255) as u8;
+            pixels.put_pixel(x, y, image::Rgba([b, g, r, alpha]));
         }
         self.image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
             pixels
@@ -470,5 +537,26 @@ mod tests {
         let plain = caption_colors(&plain_choices, Some(&make_art(true)), &theme);
         assert_eq!(plain.light_surface, theme.id.is_light());
         assert_eq!(plain.title, theme.text_primary);
+    }
+
+    #[test]
+    fn monochrome_desaturates_and_preserves_bgra_layout() {
+        // Pure red in BGRA is [0, 0, 255, 255].
+        let raw = image::RgbaImage::from_raw(2, 2, [0, 0, 255, 255].repeat(4)).unwrap();
+        let art = Artwork {
+            image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                raw
+            )])),
+            accent: None,
+            bottom_light: false,
+        };
+        let mono = art.monochrome().unwrap();
+        let px = mono.as_bytes(0).unwrap();
+        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+        assert_eq!(a, 255);
+        // Almost neutral gray (small red tint remaining from 12% color preservation) and toned down.
+        assert!(r > b && (r - b) <= 28);
+        assert_eq!(b, g);
+        assert!(r < 90);
     }
 }

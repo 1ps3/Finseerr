@@ -67,10 +67,18 @@ pub(super) fn pool(rows: &[Shelf], filters: &Filters, playable_only: bool) -> Ve
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Bracket {
+struct Snapshot {
     queue: VecDeque<Position>,
+    defeated: Vec<Position>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Bracket {
+    contenders: Vec<Position>,
+    queue: VecDeque<Position>,
+    defeated: Vec<Position>,
     total: usize,
-    history: VecDeque<VecDeque<Position>>,
+    history: VecDeque<Snapshot>,
 }
 
 impl Bracket {
@@ -91,10 +99,20 @@ impl Bracket {
         }
         contenders.truncate(count);
         Some(Self {
-            queue: VecDeque::from(contenders),
+            queue: VecDeque::from(contenders.clone()),
+            contenders,
+            defeated: Vec::with_capacity(count - 1),
             total: count - 1,
             history: VecDeque::new(),
         })
+    }
+
+    pub(super) fn contenders(&self) -> &[Position] {
+        &self.contenders
+    }
+
+    pub(super) fn defeated(&self) -> &[Position] {
+        &self.defeated
     }
 
     pub(super) fn pair(&self) -> Option<[Position; 2]> {
@@ -114,7 +132,12 @@ impl Bracket {
         if self.history.len() == UNDO_CAP {
             self.history.pop_front();
         }
-        self.history.push_back(self.queue.clone());
+        self.history.push_back(Snapshot {
+            queue: self.queue.clone(),
+            defeated: self.defeated.clone(),
+        });
+        let loser = if position == left { right } else { left };
+        self.defeated.push(loser);
         self.queue.pop_front();
         self.queue.pop_front();
         self.queue.push_back(position);
@@ -126,7 +149,8 @@ impl Bracket {
 
     pub(super) fn undo(&mut self) {
         if let Some(previous) = self.history.pop_back() {
-            self.queue = previous;
+            self.queue = previous.queue;
+            self.defeated = previous.defeated;
         }
     }
 
@@ -140,6 +164,23 @@ impl Bracket {
 
     pub(super) fn total(&self) -> usize {
         self.total
+    }
+
+    pub(super) fn completed(&self) -> usize {
+        self.total.saturating_sub(self.remaining())
+    }
+
+    pub(super) fn round_label(&self) -> &'static str {
+        let remaining = self.remaining();
+        if remaining <= 1 {
+            "FINAL SHOWDOWN"
+        } else if remaining <= 3 && self.total >= 3 {
+            "SEMIFINAL"
+        } else if self.total >= 5 {
+            "QUARTERFINAL"
+        } else {
+            "ROUND 1"
+        }
     }
 }
 
@@ -533,5 +574,45 @@ mod tests {
             pool_for_scope(&rows, &filters, ShowdownScope::Library, &wl),
             vec![(0, 1)]
         );
+    }
+
+    #[test]
+    fn bracket_tracks_contenders_defeated_and_round_labels_across_undo() {
+        let positions: Vec<Position> = (0..8).map(|j| (0, j)).collect();
+        let mut bracket = Bracket::new(positions, 8).unwrap();
+        assert_eq!(bracket.contenders().len(), 8);
+        assert!(bracket.defeated().is_empty());
+        assert_eq!(bracket.completed(), 0);
+        assert_eq!(bracket.round_label(), "QUARTERFINAL");
+
+        let [first_l, first_r] = bracket.pair().unwrap();
+        assert_eq!(bracket.contenders()[0], first_l);
+        assert_eq!(bracket.contenders()[1], first_r);
+
+        let mut expected_defeated = Vec::new();
+        for step in 0..7 {
+            let [left, right] = bracket.pair().unwrap();
+            let expected_label = match step {
+                0..=3 => "QUARTERFINAL",
+                4..=5 => "SEMIFINAL",
+                _ => "FINAL SHOWDOWN",
+            };
+            assert_eq!(bracket.round_label(), expected_label);
+            assert_eq!(bracket.completed(), step);
+            bracket.pick(left);
+            expected_defeated.push(right);
+            assert_eq!(bracket.defeated(), expected_defeated.as_slice());
+        }
+
+        let winner = bracket.winner().unwrap();
+        assert_eq!(bracket.completed(), 7);
+        assert!(!bracket.defeated().contains(&winner));
+        assert_eq!(bracket.defeated().len(), 7);
+
+        bracket.undo();
+        assert!(bracket.winner().is_none());
+        assert_eq!(bracket.round_label(), "FINAL SHOWDOWN");
+        assert_eq!(bracket.defeated().len(), 6);
+        assert_eq!(bracket.defeated(), &expected_defeated[..6]);
     }
 }

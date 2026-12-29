@@ -1,8 +1,6 @@
 //! Cinema Mode theatre flavour: varied Ice Cream Break animations, opening
 //! perforated ticket rip, seat stub assignment, and 35mm reel changeover cue.
-use gpui::{
-    Div, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, white,
-};
+use gpui::{Div, Hsla, div, prelude::*, px, relative, rgb, rgba, white};
 use hik_gpui::motion::Curve;
 use std::f32::consts::TAU;
 
@@ -624,56 +622,6 @@ pub(super) fn lobby_slide_overlay(
         )
 }
 
-/// Warm auditorium wall-sconce lighting that dims down as the curtains part
-/// and gently warms back up during intermissions or pauses.
-pub(super) fn house_lights_overlay(
-    intensity: f32,
-    golden: bool,
-    corner_radius: f32,
-) -> Option<Div> {
-    if !intensity.is_finite() || intensity <= 0.01 {
-        return None;
-    }
-    let level = intensity.clamp(0., 1.);
-    let sconce = Hsla::from(rgb(if golden { 0xffd56b } else { 0xffb152 }));
-    let edge = sconce.opacity(0.22 * level);
-    let clear = sconce.opacity(0.);
-    Some(
-        div()
-            .debug_selector(|| "cinema-house-lights".into())
-            .absolute()
-            .inset_0()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(110.))
-                    .when(corner_radius > 0., |el| el.rounded_l(px(corner_radius)))
-                    .bg(linear_gradient(
-                        90.,
-                        linear_color_stop(edge, 0.),
-                        linear_color_stop(clear, 1.),
-                    )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(110.))
-                    .when(corner_radius > 0., |el| el.rounded_r(px(corner_radius)))
-                    .bg(linear_gradient(
-                        270.,
-                        linear_color_stop(edge, 0.),
-                        linear_color_stop(clear, 1.),
-                    )),
-            ),
-    )
-}
-
 /// Classic 35mm cinema reel changeover cue mark ("cigarette burn") flashing
 /// briefly in the top-right corner right before an Ice Cream Break begins.
 pub(super) fn reel_changeover_mark(seconds_to_break: f64) -> Option<Div> {
@@ -760,13 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn house_lights_and_lobby_slides_handle_bounds_cleanly() {
-        assert!(house_lights_overlay(0.0, false, 9.).is_none());
-        assert!(house_lights_overlay(-0.2, true, 9.).is_none());
-        assert!(house_lights_overlay(f32::NAN, false, 9.).is_none());
-        assert!(house_lights_overlay(0.6, false, 9.).is_some());
-        assert!(house_lights_overlay(1.0, true, 0.).is_some());
-
+    fn lobby_slides_handle_bounds_cleanly() {
         assert!(lobby_slide_duration(false) > lobby_slide_duration(true));
         for i in 0..LOBBY_SLIDES.len() {
             let _ = lobby_slide_overlay(i, 1.0, i % 2 == 0, false, 9.);

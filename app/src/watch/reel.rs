@@ -12,12 +12,17 @@ const PLAY_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg
 const SPEAKER_HIGH: &[u8] = include_bytes!("../../../artwork/phosphor/speaker-high.svg");
 const SPEAKER_SLASH: &[u8] = include_bytes!("../../../artwork/phosphor/speaker-slash.svg");
 const VIDEO_CAMERA: &[u8] = include_bytes!("../../../artwork/phosphor/video-camera.svg");
+const WATCHLIST_ADD: &[u8] = include_bytes!("../../../artwork/phosphor/plus.svg");
+const WATCHLIST_SAVED: &[u8] = include_bytes!("../../../artwork/phosphor/check-circle.svg");
+
+const END_CARD_SECS: f32 = 4.0;
 
 const DEFAULT_REEL_COUNT: usize = 3;
 const MAX_REEL_COUNT: usize = 8;
 const MAX_ERROR_CHARS: usize = 240;
 const POLL_ACTIVE: Duration = Duration::from_millis(16);
 const POLL_HIDDEN: Duration = Duration::from_millis(120);
+const POLL_END_CARD: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 enum Phase {
@@ -27,6 +32,48 @@ enum Phase {
     Playing,
     Empty,
     Error(String),
+}
+
+#[derive(Clone)]
+struct ReelEndCard {
+    title: String,
+    tmdb: Option<u64>,
+    year: Option<i32>,
+    poster_path: Option<String>,
+    poster: Option<Arc<RenderImage>>,
+    /// Seconds shown while neither hovered nor hidden.
+    elapsed: f32,
+    last_tick: Instant,
+    hovered: bool,
+}
+
+impl ReelEndCard {
+    fn new(
+        title: String,
+        tmdb: Option<u64>,
+        year: Option<i32>,
+        poster_path: Option<String>,
+        poster: Option<Arc<RenderImage>>,
+    ) -> Self {
+        Self {
+            title,
+            tmdb,
+            year,
+            poster_path,
+            poster,
+            elapsed: 0.,
+            last_tick: Instant::now(),
+            hovered: false,
+        }
+    }
+
+    /// Counts the time since the last tick, unless the card is on hold.
+    fn tick(&mut self, now: Instant, hidden: bool) {
+        if !self.hovered && !hidden {
+            self.elapsed += now.saturating_duration_since(self.last_tick).as_secs_f32();
+        }
+        self.last_tick = now;
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +89,9 @@ pub(crate) struct Reel {
     levelling: bool,
     queue: trailers::Queue,
     current_trailer: Option<trailers::Trailer>,
+    trailer_poster: Option<Arc<RenderImage>>,
+    poster_gen: u64,
+    end_card: Option<ReelEndCard>,
     failed_trailer: Option<(trailers::Trailer, String)>,
     consecutive_failures: u32,
     total: usize,
@@ -143,10 +193,23 @@ impl Reel {
         let _ = self.visibility_sub.take();
     }
 
-    fn reset(&mut self, window: Option<&mut Window>, cx: &mut gpui::App) {
+    fn clear_end_card(&mut self, window: Option<&mut Window>, cx: &mut gpui::App) {
+        if let Some(mut card) = self.end_card.take()
+            && let Some(image) = card.poster.take()
+        {
+            cx.drop_image(image, window);
+        }
+    }
+
+    fn reset(&mut self, mut window: Option<&mut Window>, cx: &mut gpui::App) {
         self.cancel.store(true, Ordering::Release);
         self.generation = self.generation.wrapping_add(1);
+        self.poster_gen = self.poster_gen.wrapping_add(1);
         self.clear_tasks();
+        if let Some(image) = self.trailer_poster.take() {
+            cx.drop_image(image, window.as_deref_mut());
+        }
+        self.clear_end_card(window.as_deref_mut(), cx);
         self.clear_media(window, cx);
         self.queue = Default::default();
         self.current_trailer = None;
@@ -171,8 +234,18 @@ impl Reel {
         self.phase = Phase::Idle;
     }
 
-    fn enter_error(&mut self, message: String, window: Option<&mut Window>, cx: &mut gpui::App) {
+    fn enter_error(
+        &mut self,
+        message: String,
+        mut window: Option<&mut Window>,
+        cx: &mut gpui::App,
+    ) {
+        self.poster_gen = self.poster_gen.wrapping_add(1);
         self.clear_tasks();
+        if let Some(image) = self.trailer_poster.take() {
+            cx.drop_image(image, window.as_deref_mut());
+        }
+        self.clear_end_card(window.as_deref_mut(), cx);
         self.clear_media(window, cx);
         self.queue = Default::default();
         self.title.clear();
@@ -532,6 +605,48 @@ impl Session {
             1.0
         };
         self.reel.speed = speed;
+        if let Some(image) = self.reel.trailer_poster.take() {
+            cx.drop_image(image, Some(w));
+        }
+        self.reel.poster_gen = self.reel.poster_gen.wrapping_add(1);
+        let poster_gen = self.reel.poster_gen;
+        let reel_gen = self.reel.generation;
+        if let (Some(client), Some(path)) = (
+            self.catalog.current().map(|c| c.client.clone()),
+            video.poster.clone(),
+        ) {
+            let renderer = cx.svg_renderer();
+            let worker = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let decoded = worker
+                    .spawn(async move {
+                        let bytes = client.art(&path, 342).ok()?;
+                        artwork::Artwork::decode(bytes, renderer).map(|a| a.image)
+                    })
+                    .await;
+                if let Some(image) = decoded {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.reel.generation != reel_gen || v.reel.poster_gen != poster_gen {
+                            cx.drop_image(image, None);
+                            return;
+                        }
+                        if let Some(card) = &mut v.reel.end_card {
+                            if let Some(old) = card.poster.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                        } else if v.reel.engine.is_some() {
+                            if let Some(old) = v.reel.trailer_poster.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                        } else {
+                            cx.drop_image(image, None);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         let engine = Player::trailer(video);
         engine.boxed_subtitles(true);
         if self.reel.levelling {
@@ -559,6 +674,11 @@ impl Session {
     }
 
     fn advance_reel_inner(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.reel.poster_gen = self.reel.poster_gen.wrapping_add(1);
+        if let Some(image) = self.reel.trailer_poster.take() {
+            cx.drop_image(image, Some(w));
+        }
+        self.reel.clear_end_card(Some(w), cx);
         self.reel.clear_media(Some(w), cx);
         self.reel.failed_trailer = None;
         self.reel.current_trailer = None;
@@ -615,7 +735,10 @@ impl Session {
     }
 
     fn start_reel_poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.reel.phase != Phase::Playing || self.reel.paused || self.reel.engine.is_none() {
+        if self.reel.phase != Phase::Playing
+            || self.reel.paused
+            || (self.reel.engine.is_none() && self.reel.end_card.is_none())
+        {
             let _ = self.reel.poll_task.take();
             return;
         }
@@ -657,6 +780,28 @@ impl Session {
         }
         let visible = w.is_visible();
         let resident = hik_gpui::backend::system::resident(cx);
+        // A hidden card keeps polling with its time on hold, so it carries on
+        // from the same point once the window is back.
+        let hidden =
+            should_pause_for_hidden(visible, resident, self.preferences.snapshot().play_hidden);
+        if let Some(card) = &mut self.reel.end_card {
+            card.tick(Instant::now(), hidden);
+            if hidden {
+                return Some(POLL_HIDDEN);
+            }
+            let dur = if HikUiState::snapshot(cx).reduced_motion {
+                END_CARD_SECS + 0.5
+            } else {
+                END_CARD_SECS
+            };
+            if !card.hovered && card.elapsed >= dur {
+                let keep = self.advance_reel_inner(w, cx) && !self.reel.paused;
+                cx.notify();
+                return keep.then_some(poll_interval(visible, resident));
+            }
+            cx.notify();
+            return Some(POLL_END_CARD);
+        }
         let state = self.reel.engine.as_ref()?.poll();
         let delay = self.apply_reel_snapshot(state, visible, resident, w, cx);
         if let Some(hud) = self.reel.seek_hud {
@@ -724,6 +869,33 @@ impl Session {
             return None;
         }
         if state.ended {
+            let finished = self.reel.current_trailer.take();
+            let finished_title = finished
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| self.reel.title.clone());
+            let finished_tmdb = finished
+                .as_ref()
+                .and_then(|t| t.tmdb)
+                .or_else(|| self.reel.movie_target.as_ref().and_then(|(id, _, _)| *id));
+            let finished_year = finished
+                .as_ref()
+                .and_then(|t| t.year)
+                .or_else(|| self.reel.movie_target.as_ref().and_then(|(_, _, y)| *y));
+            let finished_poster_path = finished.as_ref().and_then(|t| t.poster.clone());
+            if !finished_title.trim().is_empty() {
+                self.reel.clear_media(Some(w), cx);
+                let poster = self.reel.trailer_poster.take();
+                self.reel.end_card = Some(ReelEndCard::new(
+                    finished_title,
+                    finished_tmdb,
+                    finished_year,
+                    finished_poster_path,
+                    poster,
+                ));
+                cx.notify();
+                return Some(POLL_END_CARD);
+            }
             let keep = self.advance_reel_inner(w, cx) && !self.reel.paused;
             cx.notify();
             return keep.then_some(poll_interval(visible, resident));
@@ -810,7 +982,8 @@ impl Session {
     }
 
     fn pause_reel(&mut self, cx: &mut Context<Self>) {
-        if self.reel.phase != Phase::Playing || self.reel.paused {
+        // An end card has nothing to pause. Its own tick holds it while hidden.
+        if self.reel.phase != Phase::Playing || self.reel.paused || self.reel.end_card.is_some() {
             return;
         }
         self.reel.paused = true;
@@ -837,13 +1010,20 @@ impl Session {
             self.pause_reel(cx);
         } else if !visible || resident {
             self.reel.awake.set(false);
-        } else if !self.reel.paused && self.reel.poll_task.is_none() && self.reel.engine.is_some() {
+        } else if !self.reel.paused
+            && self.reel.poll_task.is_none()
+            && (self.reel.engine.is_some() || self.reel.end_card.is_some())
+        {
             self.start_reel_poll(w, cx);
         }
     }
 
     fn toggle_reel_pause(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.reel.phase != Phase::Playing {
+            return;
+        }
+        if self.reel.end_card.is_some() {
+            self.skip_reel_trailer(w, cx);
             return;
         }
         if !self.reel.paused {
@@ -947,6 +1127,19 @@ impl Session {
                     && self.reel.focus.as_ref().is_some_and(|f| f.is_focused(w)) =>
             {
                 self.toggle_reel_pause(w, cx);
+                cx.stop_propagation();
+            }
+            // Enter still belongs to a focused button, such as Watchlist.
+            "enter"
+                if self.reel.phase == Phase::Playing
+                    && self.reel.end_card.is_some()
+                    && self.reel.focus.as_ref().is_some_and(|f| f.is_focused(w)) =>
+            {
+                self.skip_reel_trailer(w, cx);
+                cx.stop_propagation();
+            }
+            "right" if self.reel.phase == Phase::Playing && self.reel.end_card.is_some() => {
+                self.skip_reel_trailer(w, cx);
                 cx.stop_propagation();
             }
             "m" if self.reel.phase == Phase::Playing && !event.keystroke.modifiers.shift => {
@@ -1075,7 +1268,12 @@ impl Session {
             .justify_center()
             .gap(px(10.))
             .max_w(px(460.))
-            .child(HikSpinner::new("reel-loading", label.clone()).size(SpinnerSize::Large))
+            .child(
+                div()
+                    .w(px(240.))
+                    .max_w_full()
+                    .child(HikProgressBar::new("reel-loading", label.clone()).indeterminate(true)),
+            )
             .child(
                 div()
                     .id("reel-loading-heading")
@@ -1300,6 +1498,18 @@ impl Session {
             format!("{context_label}  ·  {count_label}")
         };
 
+        let watchlist_entry = self.reel.current_trailer.as_ref().map(|tr| {
+            crate::watchlist::WatchlistEntry::from_trailer(
+                tr.title.clone(),
+                tr.tmdb
+                    .or_else(|| self.reel.movie_target.as_ref().and_then(|(id, _, _)| *id)),
+            )
+            .with_meta(
+                tr.year
+                    .or_else(|| self.reel.movie_target.as_ref().and_then(|(_, _, y)| *y)),
+                tr.poster.clone(),
+            )
+        });
         let header = div()
             .flex_none()
             .w_full()
@@ -1340,7 +1550,31 @@ impl Session {
                             .text_color(white())
                             .child(title.clone()),
                     ),
-            );
+            )
+            .when_some(watchlist_entry, |row, entry| {
+                let saved = self.watchlist.contains_entry(&entry);
+                row.child(
+                    HikButton::new(
+                        "reel-watchlist",
+                        if saved { "In watchlist" } else { "Watchlist" },
+                    )
+                    .small(true)
+                    .icon(if saved {
+                        WATCHLIST_SAVED
+                    } else {
+                        WATCHLIST_ADD
+                    })
+                    .tooltip(HikTooltip::new(if saved {
+                        "In watchlist"
+                    } else {
+                        "Add to watchlist"
+                    }))
+                    .when(saved, |b| b.variant(ButtonVariant::Active))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.toggle_watchlist_entry(entry.clone(), cx);
+                    })),
+                )
+            });
 
         let mut stage = div()
             .id("reel-video")
@@ -1372,7 +1606,51 @@ impl Session {
             .items_center()
             .justify_center();
 
-        if let Some((ref failed, ref message)) = self.reel.failed_trailer {
+        if let Some(ref card) = self.reel.end_card {
+            let ui = HikUiState::snapshot(cx);
+            let t = &ui.theme;
+            let dur = if ui.reduced_motion {
+                END_CARD_SECS + 0.5
+            } else {
+                END_CARD_SECS
+            };
+            let entry =
+                crate::watchlist::WatchlistEntry::from_trailer(card.title.clone(), card.tmdb)
+                    .with_meta(card.year, card.poster_path.clone());
+            let saved = self.watchlist.contains_entry(&entry);
+            let end_box = super::screening::render_trailer_end_card(
+                super::screening::TrailerEndCardView {
+                    id: "reel-end-card",
+                    watchlist_id: "reel-end-card-watchlist",
+                    next_id: "reel-end-card-next",
+                    next_label: if single_movie { "Done" } else { "Next" },
+                    title: card.title.clone(),
+                    year: card.year,
+                    poster: card.poster.clone(),
+                    saved,
+                    hovered: card.hovered,
+                    remaining: 1. - (card.elapsed / dur),
+                    golden: false,
+                    compact,
+                    single_movie,
+                },
+                t,
+                cx.listener(|v, over: &bool, _, _| {
+                    if let Some(c) = &mut v.reel.end_card {
+                        c.hovered = *over;
+                        c.last_tick = Instant::now();
+                    }
+                }),
+                cx.listener(move |v, _, _, cx| {
+                    v.toggle_watchlist_entry(entry.clone(), cx);
+                }),
+                cx.listener(|v, _, w, cx| {
+                    v.reel.clear_end_card(Some(w), cx);
+                    v.skip_reel_trailer(w, cx);
+                }),
+            );
+            stage = stage.child(end_box);
+        } else if let Some((ref failed, ref message)) = self.reel.failed_trailer {
             let t = &HikUiState::snapshot(cx).theme;
             let recommend_skip = self.reel.consecutive_failures >= 3;
             let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
@@ -1545,18 +1823,21 @@ impl Session {
         } else {
             "1×"
         };
+        let (toggle_label, toggle_icon) = if self.reel.end_card.is_some() {
+            (if single_movie { "Done" } else { "Play next" }, PLAY_FILL)
+        } else if paused {
+            ("Play", PLAY_FILL)
+        } else {
+            ("Pause", PAUSE_FILL)
+        };
         let mut button_row = div()
             .w_full()
             .flex()
             .items_center()
             .gap(px(if narrow { 6. } else { 8. }))
             .child(
-                Transport::new(
-                    "reel-play-pause",
-                    if paused { "Play" } else { "Pause" },
-                    if paused { PLAY_FILL } else { PAUSE_FILL },
-                )
-                .on_click(cx.listener(|v, _, w, cx| v.toggle_reel_pause(w, cx))),
+                Transport::new("reel-play-pause", toggle_label, toggle_icon)
+                    .on_click(cx.listener(|v, _, w, cx| v.toggle_reel_pause(w, cx))),
             )
             .when(!narrow, |row| {
                 row.child(
@@ -1875,8 +2156,10 @@ mod tests {
                         w,
                         cx,
                     ),
-                    None
+                    Some(Duration::from_millis(80))
                 );
+                assert!(v.reel.end_card.is_some());
+                v.skip_reel_trailer(w, cx);
                 assert!(!v.reel.active() && v.reel.frame.is_none() && v.reel.poll_task.is_none());
                 assert!(v.page == PageId::Discovery);
                 assert_eq!(v.watch.title, "Arrival");
@@ -1919,6 +2202,150 @@ mod tests {
                 assert_eq!(v.reel.current_index, 2);
                 v.skip_reel_trailer(w, cx);
                 assert!(!v.reel.active() && v.page == PageId::Discovery);
+            });
+        });
+    }
+
+    /// A two-trailer reel resting on the first trailer's end card.
+    fn show_end_card(v: &mut Session, w: &mut Window, cx: &mut Context<Session>) {
+        v.reel.reset(Some(w), cx);
+        v.reel.year = 1994;
+        v.reel.phase = Phase::Playing;
+        v.reel.total = 2;
+        v.reel.current_index = 1;
+        v.reel.queue = trailers::Queue::fixture([Ok(sample_trailer("Two"))]);
+        v.reel.end_card = Some(ReelEndCard::new("One".into(), None, Some(1994), None, None));
+        let focus = v
+            .reel
+            .focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        w.focus(&focus, cx);
+    }
+
+    fn rewind_end_card(v: &mut Session, by: Duration) {
+        v.reel.end_card.as_mut().unwrap().last_tick -= by;
+    }
+
+    #[gpui::test]
+    fn reset_and_errors_clear_the_end_card(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                show_end_card(v, w, cx);
+                v.reel.reset(Some(w), cx);
+                assert!(v.reel.end_card.is_none());
+
+                // The next trailer plays instead of being skipped by a stale card.
+                v.reel.phase = Phase::Loading;
+                v.reel.movie_target = Some((None, "Next".into(), None));
+                assert!(v.apply_reel_item(
+                    trailers::Next::Play(sample_trailer("Next"), false),
+                    w,
+                    cx
+                ));
+                let generation = v.reel.generation;
+                v.reel_tick(generation, w, cx);
+                assert!(v.reel.active() && v.reel.end_card.is_none());
+                assert_eq!(v.reel.title, "Next");
+
+                show_end_card(v, w, cx);
+                v.reel.enter_error("Offline".into(), Some(w), cx);
+                assert!(v.reel.end_card.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn hovering_the_end_card_holds_its_timer(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                show_end_card(v, w, cx);
+                let generation = v.reel.generation;
+                v.reel.end_card.as_mut().unwrap().hovered = true;
+                rewind_end_card(v, Duration::from_secs(10));
+                assert_eq!(v.reel_tick(generation, w, cx), Some(POLL_END_CARD));
+                assert_eq!(v.reel.end_card.as_ref().unwrap().elapsed, 0.);
+
+                v.reel.end_card.as_mut().unwrap().hovered = false;
+                assert_eq!(v.reel_tick(generation, w, cx), Some(POLL_END_CARD));
+                assert!(v.reel.end_card.as_ref().unwrap().elapsed < 1.);
+
+                rewind_end_card(v, Duration::from_secs(10));
+                assert_eq!(v.reel_tick(generation, w, cx), Some(POLL_ACTIVE));
+                assert!(v.reel.end_card.is_none());
+                assert_eq!(v.reel.title, "Two");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn play_keys_advance_past_the_end_card(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                show_end_card(v, w, cx);
+                v.start_reel_poll(w, cx);
+                assert!(v.reel.poll_task.is_some());
+                v.toggle_reel_pause(w, cx);
+                assert!(v.reel.end_card.is_none() && !v.reel.paused);
+                assert_eq!(v.reel.title, "Two");
+                assert!(v.reel.engine.is_some() && v.reel.poll_task.is_some());
+
+                for key in ["space", "right", "enter"] {
+                    show_end_card(v, w, cx);
+                    let event = KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    v.reel_key(&event, w, cx);
+                    assert!(v.reel.end_card.is_none() && !v.reel.paused, "{key}");
+                    assert_eq!(v.reel.title, "Two", "{key}");
+                    assert!(v.reel.poll_task.is_some(), "{key}");
+                }
+
+                // The last card closes the reel.
+                show_end_card(v, w, cx);
+                v.reel.queue = Default::default();
+                v.toggle_reel_pause(w, cx);
+                assert!(!v.reel.active());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn hiding_the_window_holds_the_end_card_until_it_returns(cx: &mut TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                show_end_card(v, w, cx);
+                v.ensure_reel_subscriptions(w, cx);
+                v.start_reel_poll(w, cx);
+            });
+        });
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        cx.run_until_parked();
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(!w.is_visible());
+                assert!(!v.reel.paused && v.reel.poll_task.is_some());
+                rewind_end_card(v, Duration::from_secs(10));
+                let generation = v.reel.generation;
+                assert_eq!(v.reel_tick(generation, w, cx), Some(POLL_HIDDEN));
+                assert!(v.reel.end_card.as_ref().unwrap().elapsed < 1.);
+            });
+        });
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        cx.run_until_parked();
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.reel.end_card.is_some() && v.reel.poll_task.is_some());
+                rewind_end_card(v, Duration::from_secs(10));
+                let generation = v.reel.generation;
+                assert_eq!(v.reel_tick(generation, w, cx), Some(POLL_ACTIVE));
+                assert_eq!(v.reel.title, "Two");
             });
         });
     }
