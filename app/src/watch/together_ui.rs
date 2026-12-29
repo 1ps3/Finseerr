@@ -679,7 +679,25 @@ impl Session {
         };
         self.watch.hold_playback =
             self.watch_together_controls_playback() && self.watch_together_holding_playback();
-        for directive in &directives {
+        for (idx, directive) in directives.iter().enumerate() {
+            if matches!(directive, SyncDirective::PauseAt(_))
+                && directives[idx + 1..]
+                    .iter()
+                    .any(|d| matches!(d, SyncDirective::Seek(_) | SyncDirective::LoadItem { .. }))
+            {
+                // CommandKind::Seek emits a synthetic PauseAt(current) before Seek(target),
+                // and any earlier PauseAt in the same poll batch is superseded by a later
+                // Seek or LoadItem. Only pause the active engine here so we do not trigger
+                // a superseded reload, cancellation, or seek.
+                if self.watch_together.loading_item.is_none()
+                    && self.watch_together_controls_playback()
+                    && let Some(engine) = &self.watch.engine
+                {
+                    engine.pause();
+                    self.watch.pending_switch_paused = Some(true);
+                }
+                continue;
+            }
             self.apply_sync_directive(directive.clone(), w, cx);
         }
         if !directives.is_empty() || state_changed {
@@ -755,19 +773,19 @@ impl Session {
                 if let Some(engine) = &self.watch.engine {
                     engine.pause();
                     self.watch.pending_switch_paused = Some(true);
+                    let effective_transcode_target =
+                        self.watch.pending_transcode_seek.or_else(|| {
+                            self.media
+                                .switching_quality
+                                .then_some(self.media.switch_target_secs)
+                                .flatten()
+                        });
                     let pending_matches = self
                         .watch
                         .pending_sync_seek
                         .is_some_and(|p| (p.target() - position_secs).abs() <= 0.5)
-                        || self
-                            .watch
-                            .pending_transcode_seek
-                            .is_some_and(|t| (t - position_secs).abs() <= 0.5)
-                        || (self.media.switching_quality
-                            && self
-                                .media
-                                .switch_target_secs
-                                .is_some_and(|t| (t - position_secs).abs() <= 0.5));
+                        || effective_transcode_target
+                            .is_some_and(|t| (t - position_secs).abs() <= 0.5);
                     if !pending_matches {
                         let supersedes_dispatched = matches!(
                             self.watch.pending_sync_seek,
@@ -776,13 +794,20 @@ impl Session {
                         );
                         self.watch.pending_sync_seek = None;
                         self.watch.pending_transcode_seek = None;
-                        if self.media.switching_quality {
-                            self.media.cancel_quality_switch();
-                        }
-                        if supersedes_dispatched
-                            || (self.watch.state.position - position_secs).abs() > 0.5
-                        {
-                            self.apply_local_seek_from_sync(position_secs, false);
+                        let switch_matches = self.media.switching_quality
+                            && self
+                                .media
+                                .switch_target_secs
+                                .is_some_and(|t| (t - position_secs).abs() <= 0.5);
+                        if !switch_matches {
+                            if self.media.switching_quality {
+                                self.media.cancel_quality_switch_with_rollback(cx);
+                            }
+                            if supersedes_dispatched
+                                || (self.watch.state.position - position_secs).abs() > 0.5
+                            {
+                                self.apply_local_seek_from_sync(position_secs, false);
+                            }
                         }
                     }
                 }
@@ -807,10 +832,23 @@ impl Session {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
-                if self.media.switching_quality {
-                    self.media.cancel_quality_switch();
+                if let Some(engine) = &self.watch.engine {
+                    engine.pause();
+                    self.watch.pending_switch_paused = Some(true);
                 }
-                self.apply_local_seek_from_sync(position_secs, false);
+                self.watch.pending_sync_seek = None;
+                self.watch.pending_transcode_seek = None;
+                let switch_matches = self.media.switching_quality
+                    && self
+                        .media
+                        .switch_target_secs
+                        .is_some_and(|t| (t - position_secs).abs() <= 0.5);
+                if !switch_matches {
+                    if self.media.switching_quality {
+                        self.media.cancel_quality_switch_with_rollback(cx);
+                    }
+                    self.apply_local_seek_from_sync(position_secs, false);
+                }
             }
             SyncDirective::DriftSeek(position_secs) => {
                 if !self.watch_together_controls_playback() {
@@ -853,7 +891,7 @@ impl Session {
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
                 if self.media.switching_quality {
-                    self.media.cancel_quality_switch();
+                    self.media.cancel_quality_switch_with_rollback(cx);
                 }
                 let already_loaded = self.watch.identity.as_ref().is_some_and(|(sid, id)| {
                     self.watch_together
@@ -918,7 +956,7 @@ impl Session {
                     self.watch.pending_sync_seek = None;
                     self.watch.pending_transcode_seek = None;
                     if self.media.switching_quality {
-                        self.media.cancel_quality_switch();
+                        self.media.cancel_quality_switch_with_rollback(cx);
                     }
                     self.watch.enter_group_intermission(at, cx);
                 }
@@ -945,7 +983,7 @@ impl Session {
         }
     }
 
-    fn apply_local_seek_from_sync(&mut self, seconds: f64, drift: bool) {
+    pub(super) fn apply_local_seek_from_sync(&mut self, seconds: f64, drift: bool) {
         if !seconds.is_finite() || seconds < 0. {
             return;
         }
@@ -2018,20 +2056,25 @@ mod tests {
                 v.watch.state.seekable = false;
                 v.watch.state.position = 0.;
                 // Simulate monitor_player having already consumed pending_transcode_seek
-                // and started an async transcode negotiation for 1800s.
+                // and started an async transcode negotiation for 1800s (from Auto to P720_4).
+                v.media.quality_tier = media::QualityTier::P720_4;
                 v.media.switching_quality = true;
                 v.media.switch_target_secs = Some(1800.);
+                v.media.switch_rollback_tier = Some(media::QualityTier::Auto);
                 let before_gen = v.media.switch_generation;
 
-                // Matching PauseAt(1800) preserves the in-flight 1800s switch.
+                // Matching PauseAt(1800) preserves the in-flight 1800s switch and tier.
                 v.apply_sync_directive(SyncDirective::PauseAt(1800.), w, cx);
                 assert!(v.media.switching_quality);
                 assert_eq!(v.media.switch_generation, before_gen);
+                assert_eq!(v.media.quality_tier, media::QualityTier::P720_4);
 
-                // PauseAt(0) cancels the superseded 1800s switch even when position is still 0.
+                // PauseAt(0) cancels the superseded 1800s switch even when position is still 0,
+                // and restores the pre-switch quality tier.
                 v.apply_sync_directive(SyncDirective::PauseAt(0.), w, cx);
                 assert!(!v.media.switching_quality);
                 assert_ne!(v.media.switch_generation, before_gen);
+                assert_eq!(v.media.quality_tier, media::QualityTier::Auto);
 
                 // Simulate another in-flight 1800s switch superseded by a LoadItem(0) restart.
                 v.media.switching_quality = true;
@@ -2113,6 +2156,107 @@ mod tests {
                 let pending = v.watch_together.loading_item.as_ref().unwrap();
                 assert_eq!(pending.start_secs, 0.);
                 assert!(pending.skip_cinema);
+
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn command_seek_through_poll_does_not_corrupt_pending_load_or_cinema_intent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jellyfin::socket::SocketEvent;
+        use crate::jellyfin::syncplay::{CommandKind, SyncPlayCommand};
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.engine = None;
+                v.watch_together.loading_item = Some(PendingRoomLoad {
+                    item_id: "movie-1".into(),
+                    playlist_item_id: "pl-1".into(),
+                    skip_cinema: false,
+                    start_secs: 1800.,
+                });
+                let initial_gen = v.watch_together.load_gen;
+
+                // CommandKind::Seek(1800.) emits [PauseAt(0.), Seek(1800.)].
+                // The synthetic PauseAt(0.) must NOT abort or mutate the matching 1800s load.
+                tx.send(SocketEvent::Command(SyncPlayCommand {
+                    group_id: "g1".into(),
+                    playlist_item_id: Some("pl-1".into()),
+                    command: CommandKind::Seek,
+                    position_secs: Some(1800.),
+                    when_utc_ms: None,
+                    emitted_at_ms: None,
+                }))
+                .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch_together.load_gen, initial_gen);
+                assert_eq!(
+                    v.watch_together.loading_item.as_ref().unwrap().start_secs,
+                    1800.
+                );
+
+                // CommandKind::Seek(900.) must bump load_gen ONCE (not twice via PauseAt(0.)).
+                tx.send(SocketEvent::Command(SyncPlayCommand {
+                    group_id: "g1".into(),
+                    playlist_item_id: Some("pl-1".into()),
+                    command: CommandKind::Seek,
+                    position_secs: Some(900.),
+                    when_utc_ms: None,
+                    emitted_at_ms: None,
+                }))
+                .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch_together.load_gen, initial_gen.wrapping_add(1));
+                assert_eq!(
+                    v.watch_together.loading_item.as_ref().unwrap().start_secs,
+                    900.
+                );
+
+                // Ended-playback replay at 0s with skip_cinema=false: current_pos is 5400s,
+                // so CommandKind::Seek(0.) emits [PauseAt(5400.), Seek(0.)]. Synthetic
+                // PauseAt(5400.) must NOT flip skip_cinema to true.
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch.state.ended = true;
+                v.watch.state.position = 5400.;
+                v.watch_together.loading_item = Some(PendingRoomLoad {
+                    item_id: "movie-1".into(),
+                    playlist_item_id: "pl-1".into(),
+                    skip_cinema: false,
+                    start_secs: 0.,
+                });
+                let replay_gen = v.watch_together.load_gen;
+                tx.send(SocketEvent::Command(SyncPlayCommand {
+                    group_id: "g1".into(),
+                    playlist_item_id: Some("pl-1".into()),
+                    command: CommandKind::Seek,
+                    position_secs: Some(0.),
+                    when_utc_ms: None,
+                    emitted_at_ms: None,
+                }))
+                .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch_together.load_gen, replay_gen);
+                let pending = v.watch_together.loading_item.as_ref().unwrap();
+                assert_eq!(pending.start_secs, 0.);
+                assert!(!pending.skip_cinema);
 
                 v.leave_watch_together_group(cx);
             });

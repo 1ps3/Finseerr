@@ -661,6 +661,29 @@ impl WatchTogether {
         }
     }
 
+    /// Completes trailer hold when the feature player is ready. If the group sought
+    /// to another position while trailers were playing, arms a confirmed seek wait
+    /// and returns that target instead of sending a premature `Ready`.
+    pub(crate) fn finish_trailers_or_seek(&mut self, current_pos: f64) -> Option<f64> {
+        if self.trailer_hold != TrailerHold::PlayingTrailers {
+            return None;
+        }
+        if (current_pos - self.start_position).abs() > 0.5 {
+            self.trailer_hold = TrailerHold::ReadyWaitingForGroup;
+            self.state_generation = self.state_generation.wrapping_add(1);
+            self.state_changed = true;
+            self.seek_wait = Some(SeekWait::Player {
+                target: self.start_position,
+                since: Instant::now(),
+            });
+            self.local_buffering = true;
+            self.ready_reconcile_at = None;
+            return Some(self.start_position);
+        }
+        self.mark_trailers_ready();
+        None
+    }
+
     pub(crate) fn start_feature_for_group(&mut self) {
         if self.ended || self.playlist_item_id.is_empty() {
             return;
@@ -914,9 +937,33 @@ impl WatchTogether {
                 if self.group.state != GroupState::Waiting {
                     self.group.state = GroupState::Paused;
                     self.seek_wait = None;
-                } else if let Some(SeekWait::Group { retry_at, .. }) = &mut self.seek_wait {
-                    // Jellyfin acknowledged Ready and is waiting for another member.
-                    *retry_at = None;
+                } else if let Some(SeekWait::Group { retry_at, position }) = &mut self.seek_wait {
+                    if (*position - pos).abs() > 0.5 {
+                        self.seek_wait = Some(SeekWait::Player {
+                            target: pos,
+                            since: Instant::now(),
+                        });
+                        self.local_buffering = true;
+                        if self.trailer_hold == TrailerHold::ReadyWaitingForGroup {
+                            self.start_position = pos;
+                            self.ready_reconcile_at = None;
+                        }
+                    } else {
+                        // Jellyfin acknowledged Ready and is waiting for another member.
+                        *retry_at = None;
+                    }
+                } else if let Some(SeekWait::Player { target, .. }) = self.seek_wait
+                    && (target - pos).abs() > 0.5
+                {
+                    self.seek_wait = Some(SeekWait::Player {
+                        target: pos,
+                        since: Instant::now(),
+                    });
+                    self.local_buffering = true;
+                    if self.trailer_hold == TrailerHold::ReadyWaitingForGroup {
+                        self.start_position = pos;
+                        self.ready_reconcile_at = None;
+                    }
                 }
                 out.push(SyncDirective::PauseAt(pos));
             }
@@ -957,7 +1004,12 @@ impl WatchTogether {
                     TrailerHold::ReadyWaitingForGroup => {
                         self.start_position = pos;
                         self.group.state = GroupState::Waiting;
-                        self.status(false, pos, false);
+                        self.seek_wait = Some(SeekWait::Player {
+                            target: pos,
+                            since: Instant::now(),
+                        });
+                        self.local_buffering = true;
+                        self.ready_reconcile_at = None;
                         out.push(SyncDirective::Seek(pos));
                         return;
                     }
@@ -1196,15 +1248,37 @@ impl WatchTogether {
             if self.drift.speed_until.is_some() {
                 self.reset_playback(out);
             }
-            if self.trailer_hold == TrailerHold::ReadyWaitingForGroup
-                && !matches!(self.group.state, GroupState::Paused | GroupState::Playing)
-                && self.ready_reconcile_at.is_some_and(|at| now >= at)
-            {
-                self.ready_reconcile_at = None;
-                let _ = self.requests.send(Request::RefreshGroup(
-                    self.group.group_id.clone(),
-                    self.state_generation,
-                ));
+            if self.trailer_hold == TrailerHold::ReadyWaitingForGroup {
+                if let Some(SeekWait::Player { target, since }) = self.seek_wait {
+                    if !paused
+                        || buffering
+                        || out.iter().any(|d| matches!(d, SyncDirective::PauseAt(_)))
+                    {
+                        return;
+                    }
+                    let landed = (pos - target).abs() <= 0.5;
+                    if !landed && since.elapsed() < Duration::from_secs(6) {
+                        return;
+                    }
+                    let ready = if landed { pos } else { target };
+                    self.seek_wait = None;
+                    self.local_buffering = false;
+                    self.state_changed = true;
+                    self.status(false, ready, false);
+                    if !matches!(self.group.state, GroupState::Paused | GroupState::Playing) {
+                        self.ready_reconcile_at = Some(now + Duration::from_millis(1500));
+                    }
+                    return;
+                }
+                if !matches!(self.group.state, GroupState::Paused | GroupState::Playing)
+                    && self.ready_reconcile_at.is_some_and(|at| now >= at)
+                {
+                    self.ready_reconcile_at = None;
+                    let _ = self.requests.send(Request::RefreshGroup(
+                        self.group.group_id.clone(),
+                        self.state_generation,
+                    ));
+                }
             }
             return;
         }
@@ -1212,7 +1286,7 @@ impl WatchTogether {
             return;
         }
         if let Some(SeekWait::Player { target, since }) = self.seek_wait {
-            if !paused || buffering {
+            if !paused || buffering || out.iter().any(|d| matches!(d, SyncDirective::PauseAt(_))) {
                 return;
             }
             // Allow a keyframe mismatch only after the player has settled.
@@ -2310,7 +2384,8 @@ mod tests {
             room.intermission,
             IntermissionReady::ReadyWaitingForGroup { at: 4498.5 }
         );
-        // Now test Seek during TrailerHold::ReadyWaitingForGroup.
+        // Now test Seek during TrailerHold::ReadyWaitingForGroup: it must NOT send
+        // Ready before the player confirms landing at 30s.
         room.intermission = IntermissionReady::Inactive;
         room.group.state = GroupState::Playing;
         room.begin_trailer_hold();
@@ -2328,14 +2403,26 @@ mod tests {
             room.poll_events(0., true, false, true, None),
             [SyncDirective::Seek(30.)]
         );
+        // Still at 0s -> must NOT report Ready yet.
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert!(room.local_buffering);
+        // Once player lands at 30s -> sends Ready(30s).
+        assert!(room.poll_events(30., true, false, true, None).is_empty());
+        assert!(!room.local_buffering);
         flush(&room);
         room.leave();
         let sent = requests.join().unwrap();
-        let ready_count = sent
+        let ready_ticks: Vec<i64> = sent
             .iter()
             .filter(|(req, _)| req.contains("/SyncPlay/Ready"))
-            .count();
-        assert_eq!(ready_count, 4, "expected 4 Ready reports, got {sent:?}");
+            .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            ready_ticks.len(),
+            4,
+            "expected 4 Ready reports, got {sent:?}"
+        );
+        assert_eq!(*ready_ticks.last().unwrap(), 300_000_000_i64);
     }
 
     #[test]
@@ -3101,5 +3188,90 @@ mod tests {
         assert!(sent[2].0.starts_with("POST /base/SyncPlay/Ready "));
         assert_eq!(sent[2].1["PositionTicks"], 9_000_000_000_i64);
         assert!(sent[3].0.starts_with("POST /base/SyncPlay/Leave "));
+    }
+
+    #[test]
+    fn pause_at_changed_position_while_waiting_retargets_seek_wait() {
+        let (mut room, tx, requests) = room(2);
+        room.group.state = GroupState::Waiting;
+        room.seek_wait = Some(SeekWait::Player {
+            target: 900.,
+            since: Instant::now() - Duration::from_secs(7),
+        });
+        room.local_buffering = true;
+
+        // A changed Pause(0.) while Waiting must retarget SeekWait::Player from 900. to 0.
+        // instead of letting the old 6s timeout send a stale Ready(900.).
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: None,
+            command: CommandKind::Pause,
+            position_secs: Some(0.),
+            when_utc_ms: None,
+            emitted_at_ms: None,
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(900., true, false, true, None),
+            [SyncDirective::PauseAt(0.)]
+        );
+        assert!(room.local_buffering);
+        // Even on the next poll while player is still at 900., Ready must NOT fire.
+        assert!(room.poll_events(900., true, false, true, None).is_empty());
+        assert!(room.local_buffering);
+        // Once the player lands at 0., Ready(0.) is reported.
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert!(!room.local_buffering);
+
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[2].0.starts_with("POST /base/SyncPlay/Ready "));
+        assert_eq!(sent[2].1["PositionTicks"], 0);
+        assert!(sent[3].0.starts_with("POST /base/SyncPlay/Leave "));
+    }
+
+    #[test]
+    fn seek_during_playing_trailers_defers_ready_until_feature_seeks() {
+        let (mut room, tx, requests) = room(4);
+        room.group.state = GroupState::Waiting;
+        room.begin_trailer_hold();
+        assert_eq!(room.trailer_hold, TrailerHold::PlayingTrailers);
+
+        // Remote member seeks to 300s while trailers are playing.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(300.),
+        }))
+        .unwrap();
+        assert!(room.poll_events(0., true, true, true, None).is_empty());
+        assert_eq!(room.start_position, 300.);
+
+        // Trailers finish with feature player still at 0s: must request a seek to 300s
+        // instead of reporting Ready(300s) while still at 0s.
+        assert_eq!(room.finish_trailers_or_seek(0.), Some(300.));
+        assert_eq!(room.trailer_hold, TrailerHold::ReadyWaitingForGroup);
+        assert!(room.local_buffering);
+        // Polling while still at 0s must not send Ready.
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert!(room.local_buffering);
+        // Once feature player lands at 300s, Ready(300s) is sent.
+        assert!(room.poll_events(300., true, false, true, None).is_empty());
+        assert!(!room.local_buffering);
+
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        let ready: Vec<i64> = sent
+            .iter()
+            .filter(|(req, _)| req.contains("/SyncPlay/Ready"))
+            .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ready, vec![3_000_000_000_i64]);
     }
 }

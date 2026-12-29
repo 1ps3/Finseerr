@@ -804,8 +804,9 @@ impl Session {
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
-        let preserve_compact_browsing = (seamless_switch || recovering) && self.shell.is_compact();
-        if !preserve_compact_browsing {
+        let preserve_browsing = (seamless_switch && !self.showing_player())
+            || ((seamless_switch || recovering) && self.shell.is_compact());
+        if !preserve_browsing {
             self.watch.origin = match self.discovery.nav.read(cx).selected() {
                 "player" if recovering || seamless_switch => self.watch.origin,
                 "discovery" => "discovery",
@@ -962,8 +963,10 @@ impl Session {
             s.set_preview_source(preview_server, preview_item, cx);
             s.sync(0., 0., false, cx);
         });
-        watch.show();
-        w.focus(&watch.area, cx);
+        if !preserve_browsing {
+            watch.show();
+            w.focus(&watch.area, cx);
+        }
         self.monitor_player(w, cx);
     }
 
@@ -1082,10 +1085,15 @@ impl Session {
                             && !v.watch.state.seeking
                             && v.watch.pending_sync_seek.is_none()
                             && v.watch.pending_transcode_seek.is_none()
+                            && !v.media.switching_quality
                             && v.watch_together_controls_playback()
-                            && let Some(room) = v.watch_together.room.as_mut()
                         {
-                            room.mark_trailers_ready();
+                            let seek_target = v.watch_together.room.as_mut().and_then(|room| {
+                                room.finish_trailers_or_seek(v.watch.state.position)
+                            });
+                            if let Some(target) = seek_target {
+                                v.apply_local_seek_from_sync(target, false);
+                            }
                         }
                         if let Some(previous) = previous {
                             let current = v.watch.active_tracks();
