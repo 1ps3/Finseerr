@@ -1185,7 +1185,12 @@ impl Session {
             .justify_center()
             .gap(px(10.))
             .max_w(px(460.))
-            .child(HikSpinner::new("reel-loading", label.clone()).size(SpinnerSize::Large))
+            .child(
+                div()
+                    .w(px(240.))
+                    .max_w_full()
+                    .child(HikProgressBar::new("reel-loading", label.clone()).indeterminate(true)),
+            )
             .child(
                 div()
                     .id("reel-loading-heading")

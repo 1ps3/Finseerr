@@ -10,9 +10,7 @@ use hik_gpui::{
         focus::FocusTrap,
         overlay::{Layer, OverlayKind, Panel},
     },
-    widgets::{
-        BannerTone, ButtonVariant, HikBanner, HikButton, HikScrollArea, HikSpinner, HikTextInput,
-    },
+    widgets::{BannerTone, ButtonVariant, HikBanner, HikButton, HikScrollArea, HikTextInput},
 };
 use std::rc::Rc;
 
@@ -1122,20 +1120,11 @@ impl Session {
             );
 
             if self.watch_together.loading_groups {
-                list_section = list_section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(8.))
-                        .child(HikSpinner::new("wt-loading", "Loading SyncPlay groups"))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.text_secondary)
-                                .child("Checking Jellyfin SyncPlay groups…"),
-                        ),
-                );
+                list_section = list_section.child(crate::browse::loading_bar_compact(
+                    "wt-loading",
+                    "Checking Jellyfin SyncPlay groups…",
+                    t,
+                ));
             } else if self.watch_together.groups.is_empty() {
                 list_section = list_section.child(
                     div()

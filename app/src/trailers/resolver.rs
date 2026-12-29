@@ -406,19 +406,25 @@ fn attribute<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The audio and video playlists mpv opens from a master playlist: the highest
-/// bitrate, with its English or default soundtrack. Empty for a media playlist.
+/// non-Dolby-Vision bitrate (preferring SDR), with its English or default soundtrack.
+/// Empty for a media playlist.
 fn renditions(text: &str, base: &Url) -> Vec<(Url, usize)> {
+    type VariantRank = (bool, bool, u64);
     let mut lines = text.lines().map(str::trim);
-    let mut best: Option<(u64, &str, Option<&str>)> = None;
+    let mut best: Option<(VariantRank, &str, Option<&str>)> = None;
     while let Some(line) = lines.next() {
         if line.starts_with("#EXT-X-STREAM-INF:")
             && let Some(uri) = lines.find(|l| !l.is_empty() && !l.starts_with('#'))
         {
+            let non_dv = !apple::is_dolby_vision_codecs(attribute(line, "CODECS"))
+                && !apple::is_dolby_vision_codecs(attribute(line, "SUPPLEMENTAL-CODECS"));
+            let sdr = apple::is_sdr_range(attribute(line, "VIDEO-RANGE"));
             let rate = attribute(line, "BANDWIDTH")
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
-            if best.is_none_or(|(top, ..)| rate > top) {
-                best = Some((rate, uri, attribute(line, "AUDIO")));
+            let rank = (non_dv, sdr, rate);
+            if best.is_none_or(|(top, ..)| rank > top) {
+                best = Some((rank, uri, attribute(line, "AUDIO")));
             }
         }
     }
@@ -436,7 +442,8 @@ fn renditions(text: &str, base: &Url) -> Vec<(Url, usize)> {
         .filter_map(|line| Some((line, attribute(line, "URI")?)))
         .max_by_key(|(line, _)| {
             (
-                attribute(line, "LANGUAGE").is_some_and(|lang| lang.starts_with("en")),
+                apple::is_english_language(attribute(line, "LANGUAGE")),
+                !apple::is_audio_description(attribute(line, "CHARACTERISTICS")),
                 attribute(line, "DEFAULT") == Some("YES"),
             )
         })

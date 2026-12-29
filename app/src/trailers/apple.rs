@@ -299,11 +299,184 @@ pub(super) fn resolve(
         }
         None => return None,
     };
+    let (url, audio) = resolve_non_dv_hls(&url, screen);
     Some(film.trailer(Media::Public {
         url,
-        audio: None,
+        audio,
         headers: vec![],
     }))
+}
+
+const MAX_HLS_PLAYLIST_BYTES: u64 = 512 << 10;
+
+pub(super) fn hls_attribute<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = line.split_once(':')?.1;
+    while let Some((key, tail)) = rest.split_once('=') {
+        let (value, next) = if let Some(quoted) = tail.strip_prefix('"') {
+            quoted.split_once('"')?
+        } else {
+            tail.find(',').map_or((tail, ""), |at| tail.split_at(at))
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            return Some(value.trim());
+        }
+        rest = next.trim_start_matches(',');
+    }
+    None
+}
+
+pub(super) fn is_dolby_vision_codecs(codecs: Option<&str>) -> bool {
+    codecs.is_some_and(|list| {
+        list.split(',').any(|codec| {
+            let token = codec.trim().to_ascii_lowercase();
+            token == "dvh1"
+                || token.starts_with("dvh1.")
+                || token == "dvhe"
+                || token.starts_with("dvhe.")
+        })
+    })
+}
+
+pub(super) fn is_sdr_range(video_range: Option<&str>) -> bool {
+    video_range.is_none_or(|range| range.eq_ignore_ascii_case("SDR"))
+}
+
+pub(super) fn is_english_language(lang: Option<&str>) -> bool {
+    lang.is_some_and(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        low == "en" || low == "eng" || low.starts_with("en-") || low.starts_with("en_")
+    })
+}
+
+pub(super) fn is_audio_description(characteristics: Option<&str>) -> bool {
+    characteristics.is_some_and(|c| c.to_ascii_lowercase().contains("describes-video"))
+}
+
+/// Inspect an Apple HLS master playlist and pick the highest-bitrate non-Dolby-Vision
+/// variant (preferring SDR so libmpv's software renderer displays accurate colors),
+/// paired with its English/default audio playlist when separate audio is declared.
+/// Returns `None` if the playlist has no master variants or no valid non-DV rendition.
+fn select_non_dv_variant(playlist: &str, base: &Url) -> Option<(String, Option<String>)> {
+    if !playlist.starts_with("#EXTM3U") {
+        return None;
+    }
+    let mut lines = playlist.lines().map(str::trim);
+    let mut best: Option<((bool, u64), String, Option<String>)> = None;
+    while let Some(line) = lines.next() {
+        if !line.starts_with("#EXT-X-STREAM-INF:") {
+            continue;
+        }
+        let Some(uri) = lines.find(|l| !l.is_empty() && !l.starts_with('#')) else {
+            break;
+        };
+        if is_dolby_vision_codecs(hls_attribute(line, "CODECS"))
+            || is_dolby_vision_codecs(hls_attribute(line, "SUPPLEMENTAL-CODECS"))
+        {
+            continue;
+        }
+        let Ok(joined) = base.join(uri) else {
+            continue;
+        };
+        let Some(video_url) = valid_hls_url(joined.as_str()) else {
+            continue;
+        };
+        let sdr = is_sdr_range(hls_attribute(line, "VIDEO-RANGE"));
+        let bandwidth = hls_attribute(line, "BANDWIDTH")
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let group = hls_attribute(line, "AUDIO").map(str::to_owned);
+        let rank = (sdr, bandwidth);
+        if best.as_ref().is_none_or(|(top, ..)| rank > *top) {
+            best = Some((rank, video_url, group));
+        }
+    }
+    let (_, video_url, group) = best?;
+    let audio_url = if let Some(group_id) = group.as_deref() {
+        let mut group_has_external_uri = false;
+        let mut best_audio: Option<((bool, bool, bool, bool), String)> = None;
+        for line in playlist.lines().map(str::trim) {
+            if !line.starts_with("#EXT-X-MEDIA:")
+                || !hls_attribute(line, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO"))
+                || hls_attribute(line, "GROUP-ID") != Some(group_id)
+            {
+                continue;
+            }
+            let Some(uri) = hls_attribute(line, "URI") else {
+                continue;
+            };
+            group_has_external_uri = true;
+            let Ok(joined) = base.join(uri) else {
+                continue;
+            };
+            let Some(valid_audio) = valid_hls_url(joined.as_str()) else {
+                continue;
+            };
+            let rank = (
+                is_english_language(hls_attribute(line, "LANGUAGE")),
+                !is_audio_description(hls_attribute(line, "CHARACTERISTICS")),
+                hls_attribute(line, "DEFAULT").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+                hls_attribute(line, "AUTOSELECT").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+            );
+            if best_audio.as_ref().is_none_or(|(top, _)| rank > *top) {
+                best_audio = Some((rank, valid_audio));
+            }
+        }
+        if group_has_external_uri && best_audio.is_none() {
+            return None;
+        }
+        best_audio.map(|(_, url)| url)
+    } else {
+        None
+    };
+    Some((video_url, audio_url))
+}
+
+fn resolve_non_dv_hls(master_url: &str, screen: &Screening<'_>) -> (String, Option<String>) {
+    if screen.stopped() {
+        return (master_url.to_owned(), None);
+    }
+    let Ok(base) = Url::parse(master_url) else {
+        return (master_url.to_owned(), None);
+    };
+    if valid_hls_url(base.as_str()).is_none() {
+        return (master_url.to_owned(), None);
+    }
+    let Ok(client) = Client::builder()
+        .user_agent(concat!(
+            "FinSeerr/",
+            env!("CARGO_PKG_VERSION"),
+            " (",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
+        .referer(false)
+        .redirect(Policy::none())
+        .no_gzip()
+        .no_deflate()
+        .timeout(Duration::from_secs(6))
+        .build()
+    else {
+        return (master_url.to_owned(), None);
+    };
+    let Ok(response) = client.get(base.clone()).send() else {
+        return (master_url.to_owned(), None);
+    };
+    if response.status().as_u16() != 200 {
+        return (master_url.to_owned(), None);
+    }
+    let mut body = Vec::new();
+    if response
+        .take(MAX_HLS_PLAYLIST_BYTES + 1)
+        .read_to_end(&mut body)
+        .is_err()
+        || body.len() as u64 > MAX_HLS_PLAYLIST_BYTES
+    {
+        return (master_url.to_owned(), None);
+    }
+    let Ok(text) = String::from_utf8(body) else {
+        return (master_url.to_owned(), None);
+    };
+    select_non_dv_variant(&text, &base).unwrap_or_else(|| (master_url.to_owned(), None))
 }
 
 #[test]
@@ -454,4 +627,61 @@ fn regional_year_skew_and_hero_preview_fallback_are_supported() {
     assert!(valid_hls_url("https://play-edge.itunes.apple.com/p.m3u8#frag").is_none());
     assert!(valid_hls_url("https://.apple.com/p.m3u8").is_none());
     assert!(valid_hls_url("https://play-edge.itunes.apple.com/p.m3u8\nX").is_none());
+}
+
+#[test]
+fn apple_master_playlist_skips_dolby_vision_and_pairs_english_audio() {
+    let base = Url::parse("https://play-edge.itunes.apple.com/tenzing/master.m3u8").unwrap();
+    let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud-sdr\",NAME=\"French\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,URI=\"audio_fr.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud-sdr\",NAME=\"English (AD)\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=YES,CHARACTERISTICS=\"public.accessibility.describes-video\",URI=\"audio_en_ad.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud-sdr\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio_en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud-dv\",NAME=\"English Atmos\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio_atmos.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=18500000,CODECS=\"dvh1.05.06,ec-3\",VIDEO-RANGE=PQ,AUDIO=\"aud-dv\"
+dv_4k.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=14200000,CODECS=\"dvhe.05.09,ec-3\",VIDEO-RANGE=PQ,AUDIO=\"aud-dv\"
+dvhe_4k.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"hvc1.2.4.L150.B0\",VIDEO-RANGE=PQ,AUDIO=\"aud-sdr\"
+hdr10_4k.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4200000,CODECS=\"avc1.640028\",VIDEO-RANGE=SDR,AUDIO=\"aud-sdr\"
+sdr_720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8600000,CODECS=\"hvc1.1.6.L120.90\",VIDEO-RANGE=SDR,AUDIO=\"aud-sdr\"
+sdr_1080p.m3u8
+";
+    assert_eq!(
+        select_non_dv_variant(master, &base),
+        Some((
+            "https://play-edge.itunes.apple.com/tenzing/sdr_1080p.m3u8".into(),
+            Some("https://play-edge.itunes.apple.com/tenzing/audio_en.m3u8".into()),
+        ))
+    );
+
+    // When only DV and HDR10 (no SDR) are present, pick HDR10 instead of DV.
+    let hdr_only = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=18000000,CODECS=\"dvh1.05.06\",VIDEO-RANGE=PQ
+dv.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=11000000,CODECS=\"hvc1.2.4.L150.B0\",VIDEO-RANGE=PQ
+hdr10.m3u8
+";
+    assert_eq!(
+        select_non_dv_variant(hdr_only, &base),
+        Some((
+            "https://play-edge.itunes.apple.com/tenzing/hdr10.m3u8".into(),
+            None
+        ))
+    );
+
+    // Media playlist (no master variants) returns None so caller falls back cleanly.
+    let media_only = "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    assert_eq!(select_non_dv_variant(media_only, &base), None);
+
+    // Non-Apple / insecure variant URIs are strictly rejected.
+    let off_origin = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=9000000,CODECS=\"avc1.640028\",VIDEO-RANGE=SDR
+https://evil.invalid/video.m3u8
+";
+    assert_eq!(select_non_dv_variant(off_origin, &base), None);
 }

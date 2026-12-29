@@ -1285,9 +1285,16 @@ impl Render for Session {
         }
         let content = if self.quitting {
             ShellContent::new(
-                Page::row()
-                    .child(HikSpinner::new("quitting", "Signing out"))
-                    .child("Saving progress and signing out…"),
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(browse::loading_bar(
+                        "quitting",
+                        "Saving progress and signing out…",
+                        &t,
+                    )),
             )
         } else if compact {
             // Compact mode is always the dedicated mini-player, even when nothing

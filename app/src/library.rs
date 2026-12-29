@@ -1155,6 +1155,12 @@ impl Session {
         let query = self.library.search.read(cx).text().trim().to_owned();
         let filters = self.discovery.local_filters.clone();
         let watchlist = self.watchlist.clone();
+        let watchlist_gen = self.watchlist.generation();
+        let watchlist_entries = if kind == LibraryKind::Watchlist {
+            self.watchlist.entries().to_vec()
+        } else {
+            Vec::new()
+        };
 
         // Keep existing sidebar titles, Continue Watching, and cached artwork live
         // while the new filter/page fetches off-screen, then swap atomically on commit.
@@ -1196,9 +1202,86 @@ impl Session {
                         .filter_map(|(i, start_offset)| {
                             let server = servers.get(i)?;
                             let query = request_query.as_str();
+                            let wl_entries = watchlist_entries.as_slice();
                             Some(scope.spawn(move || {
-                                let titles_res =
-                                    server.library_titles_page(start_offset, query, kind_str);
+                                let (titles_res, server_favorites) = if kind
+                                    == LibraryKind::Watchlist
+                                {
+                                    let query_lower = query.trim().to_ascii_lowercase();
+                                    let mut seen = HashSet::new();
+                                    let mut items = Vec::new();
+                                    let mut favs = Vec::new();
+                                    match server.favorite_items() {
+                                        Ok(list) => {
+                                            for movie in list {
+                                                if seen.insert(movie.id.clone()) {
+                                                    favs.push(movie.clone());
+                                                    items.push(movie);
+                                                }
+                                            }
+                                            // Also resolve local-only watchlist entries that may not be
+                                            // favorited on Jellyfin yet.
+                                            for entry in wl_entries {
+                                                let mut resolved = false;
+                                                for (sid, item_id) in &entry.jellyfin_ids {
+                                                    if sid == &server.id
+                                                        && !seen.contains(item_id)
+                                                        && let Ok(movie) =
+                                                            server.item_by_id(item_id)
+                                                    {
+                                                        if seen.insert(movie.id.clone()) {
+                                                            items.push(movie);
+                                                        }
+                                                        resolved = true;
+                                                    }
+                                                }
+                                                if resolved {
+                                                    continue;
+                                                }
+                                                if let Some(tmdb) = entry.tmdb.filter(|&id| id > 0)
+                                                {
+                                                    if !entry.tv {
+                                                        if let Ok(movies) =
+                                                            server.by_tmdb(tmdb, &entry.title)
+                                                        {
+                                                            for movie in movies {
+                                                                if seen.insert(movie.id.clone()) {
+                                                                    items.push(movie);
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if let Ok(ids) = server
+                                                        .series_ids_by_tmdb(tmdb, &entry.title)
+                                                    {
+                                                        for id in ids {
+                                                            if !seen.contains(&id)
+                                                                && let Ok(movie) =
+                                                                    server.item_by_id(&id)
+                                                                && seen.insert(movie.id.clone())
+                                                            {
+                                                                items.push(movie);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !query_lower.is_empty() {
+                                                items.retain(|m| {
+                                                    m.title
+                                                        .to_ascii_lowercase()
+                                                        .contains(&query_lower)
+                                                });
+                                            }
+                                            (Ok((items, 0)), favs)
+                                        }
+                                        Err(err) => (Err(err), Vec::new()),
+                                    }
+                                } else {
+                                    (
+                                        server.library_titles_page(start_offset, query, kind_str),
+                                        Vec::new(),
+                                    )
+                                };
                                 match titles_res {
                                     Ok((list, raw_len)) => {
                                         let in_progress = if fetch_resumes {
@@ -1225,6 +1308,7 @@ impl Session {
                                                 result: Ok((list, raw_len)),
                                             },
                                             in_progress,
+                                            server_favorites,
                                         )
                                     }
                                     Err(err) => (
@@ -1232,6 +1316,7 @@ impl Session {
                                             server: i,
                                             result: Err(format!("{} · {err}", server.name)),
                                         },
+                                        Vec::new(),
                                         Vec::new(),
                                     ),
                                 }
@@ -1242,15 +1327,24 @@ impl Session {
                 });
                 let mut outcomes = Vec::with_capacity(per_server.len());
                 let mut resumes = Vec::new();
-                for (outcome, server_resumes) in per_server {
+                let mut favorites = Vec::new();
+                for (outcome, server_resumes, server_favs) in per_server {
                     outcomes.push(outcome);
                     resumes.extend(server_resumes);
+                    favorites.extend(server_favs);
                 }
-                Ok((load_seq, staged_feed, outcomes, resumes))
+                Ok((load_seq, staged_feed, outcomes, resumes, favorites))
             },
-            move |view, (load_seq, mut new_feed, outcomes, fetched_resumes), w, cx| {
+            move |view,
+                  (load_seq, mut new_feed, outcomes, fetched_resumes, fetched_favorites),
+                  w,
+                  cx| {
                 if view.library.load_seq != load_seq {
                     return;
+                }
+                if !fetched_favorites.is_empty() && view.watchlist.generation() == watchlist_gen {
+                    view.watchlist.merge_jellyfin_favorites(&fetched_favorites);
+                    new_feed.watchlist = view.watchlist.clone();
                 }
                 let succeeded: HashSet<usize> = outcomes
                     .iter()
@@ -1264,6 +1358,10 @@ impl Session {
                     |copies| Title { copies },
                     |title| &mut title.copies,
                 );
+                if kind == LibraryKind::Watchlist {
+                    // Direct favorite + watchlist lookup already fetched every matching title.
+                    new_feed.mark_all_exhausted();
+                }
                 let mut resumes = if fetch_resumes {
                     fetched_resumes
                 } else {
@@ -2959,19 +3057,26 @@ impl Session {
             if library.initial_pending {
                 body = body.child(browse::loading_bar("loading", kind.loading_label(), t));
             } else if self.error.is_none() && !library.is_loading_more(self.epoch) {
-                body = body.child(
-                    HikEmptyState::new("empty", kind.empty_title())
-                        .description("Check the media or server filter, or try another search."),
-                );
+                let empty_desc = if kind == LibraryKind::Watchlist {
+                    if self.watchlist.entries().is_empty() {
+                        "Add movies or shows from Details or Trailers, or favorite them in Jellyfin."
+                    } else {
+                        "None of your saved watchlist titles are in your connected Jellyfin libraries yet."
+                    }
+                } else {
+                    "Check the media or server filter, or try another search."
+                };
+                body = body
+                    .child(HikEmptyState::new("empty", kind.empty_title()).description(empty_desc));
             }
         }
         body.when(library.is_loading_more(self.epoch), |el| {
             let more = kind.loading_more_label();
-            el.child(
-                Page::row()
-                    .child(HikSpinner::new("loading-more", more))
-                    .child(format!("{more}…")),
-            )
+            if library.feed.grid.is_empty() {
+                el.child(browse::loading_bar("loading-more", more, t))
+            } else {
+                el.child(browse::loading_bar_compact("loading-more", more, t))
+            }
         })
     }
 
@@ -3525,21 +3630,22 @@ impl Session {
                     body = body.child(card);
                 }
                 if self.library.checking > 0 {
-                    body = body.child(
-                        Page::row()
-                            .child(HikSpinner::new("other-copies", "Searching servers"))
-                            .child("Checking other servers…"),
-                    );
+                    body = body.child(browse::loading_bar_compact(
+                        "other-copies",
+                        "Checking other servers…",
+                        t,
+                    ));
                 }
             }
             if self.busy {
-                body = body.child(HikSpinner::new(
+                body = body.child(browse::loading_bar_compact(
                     "starting",
                     if m.is_episode() {
-                        "Opening episode"
+                        "Opening episode…"
                     } else {
-                        "Opening movie"
+                        "Opening movie…"
                     },
+                    t,
                 ));
             }
         }
