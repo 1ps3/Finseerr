@@ -733,6 +733,22 @@ impl Session {
                 }
             }
             SyncDirective::PauseAt(position_secs) => {
+                if let Some(pending) = self.watch_together.loading_item.clone() {
+                    if position_secs.is_finite()
+                        && position_secs >= 0.
+                        && (pending.start_secs - position_secs).abs() > 0.5
+                    {
+                        let target = if position_secs <= 0.
+                            && (pending.skip_cinema || pending.start_secs > 0.)
+                        {
+                            syncplay::SKIP_CINEMA_SENTINEL_SECS
+                        } else {
+                            position_secs
+                        };
+                        self.load_watch_together_item(pending.item_id, target, false, w, cx);
+                    }
+                    return;
+                }
                 if !self.watch_together_controls_playback() {
                     return;
                 }
@@ -746,7 +762,12 @@ impl Session {
                         || self
                             .watch
                             .pending_transcode_seek
-                            .is_some_and(|t| (t - position_secs).abs() <= 0.5);
+                            .is_some_and(|t| (t - position_secs).abs() <= 0.5)
+                        || (self.media.switching_quality
+                            && self
+                                .media
+                                .switch_target_secs
+                                .is_some_and(|t| (t - position_secs).abs() <= 0.5));
                     if !pending_matches {
                         let supersedes_dispatched = matches!(
                             self.watch.pending_sync_seek,
@@ -755,6 +776,9 @@ impl Session {
                         );
                         self.watch.pending_sync_seek = None;
                         self.watch.pending_transcode_seek = None;
+                        if self.media.switching_quality {
+                            self.media.cancel_quality_switch();
+                        }
                         if supersedes_dispatched
                             || (self.watch.state.position - position_secs).abs() > 0.5
                         {
@@ -764,8 +788,27 @@ impl Session {
                 }
             }
             SyncDirective::Seek(position_secs) => {
+                if let Some(pending) = self.watch_together.loading_item.clone() {
+                    if position_secs.is_finite()
+                        && position_secs >= 0.
+                        && (pending.start_secs - position_secs).abs() > 0.5
+                    {
+                        let target = if position_secs <= 0.
+                            && (pending.skip_cinema || pending.start_secs > 0.)
+                        {
+                            syncplay::SKIP_CINEMA_SENTINEL_SECS
+                        } else {
+                            position_secs
+                        };
+                        self.load_watch_together_item(pending.item_id, target, false, w, cx);
+                    }
+                    return;
+                }
                 if !self.watch_together_controls_playback() {
                     return;
+                }
+                if self.media.switching_quality {
+                    self.media.cancel_quality_switch();
                 }
                 self.apply_local_seek_from_sync(position_secs, false);
             }
@@ -788,6 +831,9 @@ impl Session {
                 self.watch_together.loading_item = None;
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                if self.media.switching_quality {
+                    self.media.cancel_quality_switch();
+                }
                 if self.watch_together_controls_playback() {
                     self.watch.cancel_screening_for_group_stop(w, cx);
                     if let Some(engine) = &self.watch.engine {
@@ -806,6 +852,9 @@ impl Session {
                 });
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                if self.media.switching_quality {
+                    self.media.cancel_quality_switch();
+                }
                 let already_loaded = self.watch.identity.as_ref().is_some_and(|(sid, id)| {
                     self.watch_together
                         .room
@@ -866,6 +915,11 @@ impl Session {
             }
             SyncDirective::EnterIntermission(at) => {
                 if self.watch_together_controls_playback() {
+                    self.watch.pending_sync_seek = None;
+                    self.watch.pending_transcode_seek = None;
+                    if self.media.switching_quality {
+                        self.media.cancel_quality_switch();
+                    }
                     self.watch.enter_group_intermission(at, cx);
                 }
             }
@@ -1928,6 +1982,137 @@ mod tests {
                 let pending = v.watch_together.loading_item.as_ref().unwrap();
                 assert!(!pending.skip_cinema);
                 assert_eq!(pending.start_secs, 1800.);
+
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn already_loaded_restart_cancels_in_flight_transcode_switch(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.state.duration = 5400.;
+                v.watch.state.seekable = false;
+                v.watch.state.position = 0.;
+                // Simulate monitor_player having already consumed pending_transcode_seek
+                // and started an async transcode negotiation for 1800s.
+                v.media.switching_quality = true;
+                v.media.switch_target_secs = Some(1800.);
+                let before_gen = v.media.switch_generation;
+
+                // Matching PauseAt(1800) preserves the in-flight 1800s switch.
+                v.apply_sync_directive(SyncDirective::PauseAt(1800.), w, cx);
+                assert!(v.media.switching_quality);
+                assert_eq!(v.media.switch_generation, before_gen);
+
+                // PauseAt(0) cancels the superseded 1800s switch even when position is still 0.
+                v.apply_sync_directive(SyncDirective::PauseAt(0.), w, cx);
+                assert!(!v.media.switching_quality);
+                assert_ne!(v.media.switch_generation, before_gen);
+
+                // Simulate another in-flight 1800s switch superseded by a LoadItem(0) restart.
+                v.media.switching_quality = true;
+                v.media.switch_target_secs = Some(1800.);
+                let before_restart_gen = v.media.switch_generation;
+
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: 0.,
+                        autoplay: false,
+                    },
+                    w,
+                    cx,
+                );
+
+                // The in-flight 1800s transcode switch must be cancelled so its callback
+                // cannot install the stale stream over the restarted 0s playback.
+                assert!(!v.media.switching_quality);
+                assert_ne!(v.media.switch_generation, before_restart_gen);
+
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn pause_at_changed_position_during_guest_load_supersedes_pending_load(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.engine = None;
+                v.watch_together.loading_item = Some(PendingRoomLoad {
+                    item_id: "movie-1".into(),
+                    playlist_item_id: "pl-1".into(),
+                    skip_cinema: false,
+                    start_secs: 1800.,
+                });
+                let initial_gen = v.watch_together.load_gen;
+
+                // Matching PauseAt(1800) must not disturb the in-flight load.
+                v.apply_sync_directive(SyncDirective::PauseAt(1800.), w, cx);
+                assert_eq!(v.watch_together.load_gen, initial_gen);
+                assert_eq!(
+                    v.watch_together.loading_item.as_ref().unwrap().start_secs,
+                    1800.
+                );
+
+                // Changed PauseAt(900) before engine exists must supersede the pending load
+                // so the guest negotiates and launches at 900s instead of 1800s.
+                v.apply_sync_directive(SyncDirective::PauseAt(900.), w, cx);
+                let after_900_gen = v.watch_together.load_gen;
+                assert_ne!(after_900_gen, initial_gen);
+                assert_eq!(
+                    v.watch_together.loading_item.as_ref().unwrap().start_secs,
+                    900.
+                );
+
+                // A PauseAt(0) after a mid-movie load seeks back to 0 without launching cinema.
+                v.apply_sync_directive(SyncDirective::PauseAt(0.), w, cx);
+                assert_ne!(v.watch_together.load_gen, after_900_gen);
+                let pending = v.watch_together.loading_item.as_ref().unwrap();
+                assert_eq!(pending.start_secs, 0.);
+                assert!(pending.skip_cinema);
 
                 v.leave_watch_together_group(cx);
             });

@@ -1270,13 +1270,25 @@ impl WatchTogether {
                 }
                 return;
             }
-            if !paused && !buffering && pos >= at && pos - at < 3.0 {
+            if !paused
+                && !buffering
+                && pos >= at
+                && pos - at < 3.0
+                && !out.iter().any(|d| matches!(d, SyncDirective::PauseAt(_)))
+            {
                 self.reset_playback(out);
                 if self.enter_intermission(at) {
                     out.push(SyncDirective::EnterIntermission(at));
                 }
                 return;
             }
+        }
+        if !buffering
+            && out
+                .iter()
+                .any(|d| matches!(d, SyncDirective::PauseAt(p) if (p - pos).abs() > 0.5))
+        {
+            return;
         }
         if buffering != self.local_buffering {
             self.state_changed = true;
@@ -3053,5 +3065,41 @@ mod tests {
         flush(&room);
         room.leave();
         check(requests, &["Buffering", "Buffering", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn pause_at_changed_position_in_same_poll_blocks_premature_ready() {
+        let (mut room, tx, requests) = room(2);
+        room.group.state = GroupState::Waiting;
+        room.local_buffering = true;
+
+        // Buffering clears (true -> false) in the same poll that receives PauseAt(900.)
+        // while the player's cached position is still 0.0. Ready must NOT be sent at 0.0.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: None,
+            command: CommandKind::Pause,
+            position_secs: Some(900.),
+            when_utc_ms: None,
+            emitted_at_ms: None,
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::PauseAt(900.)]
+        );
+        assert!(room.local_buffering);
+
+        // Once the player actually lands at 900. and buffering is false, Ready is sent at 900.
+        assert!(room.poll_events(900., true, false, true, None).is_empty());
+        assert!(!room.local_buffering);
+
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[2].0.starts_with("POST /base/SyncPlay/Ready "));
+        assert_eq!(sent[2].1["PositionTicks"], 9_000_000_000_i64);
+        assert!(sent[3].0.starts_with("POST /base/SyncPlay/Leave "));
     }
 }

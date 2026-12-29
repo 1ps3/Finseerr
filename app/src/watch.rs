@@ -1058,6 +1058,7 @@ impl Session {
                         v.watch.hold_playback = v.watch_together_controls_playback()
                             && v.watch_together_holding_playback();
                         if !v.media.switching_quality
+                            && !v.watch.screening.in_break()
                             && let Some(target_secs) = v.watch.pending_transcode_seek.take()
                         {
                             let tier = v.media.quality_tier;

@@ -130,6 +130,7 @@ pub(crate) struct MediaControls {
     timing: Entity<HikSlider>,
     pub(super) quality_tier: QualityTier,
     pub(super) switching_quality: bool,
+    pub(super) switch_target_secs: Option<f64>,
     pub(super) switch_generation: u64,
     layer: std::rc::Weak<()>,
     pub(super) dialog: Option<u64>,
@@ -337,6 +338,7 @@ impl MediaControls {
                 QualityTier::Auto
             },
             switching_quality: false,
+            switch_target_secs: None,
             switch_generation: 0,
             layer: Default::default(),
             dialog: None,
@@ -357,6 +359,7 @@ impl MediaControls {
     pub(super) fn cancel_quality_switch(&mut self) {
         self.switch_generation = self.switch_generation.wrapping_add(1);
         self.switching_quality = false;
+        self.switch_target_secs = None;
     }
 
     pub(super) fn audio_delay_seconds(&self) -> f64 {
@@ -562,6 +565,7 @@ impl Session {
         let previous_tier = rollback_tier;
         self.media.quality_tier = tier;
         self.media.switching_quality = true;
+        self.media.switch_target_secs = Some(movie.resume);
         self.media.switch_generation = self.media.switch_generation.wrapping_add(1);
         let switch_gen = self.media.switch_generation;
         let epoch = self.epoch;
@@ -595,9 +599,11 @@ impl Session {
                         return;
                     }
                     v.media.switching_quality = false;
+                    v.media.switch_target_secs = None;
                     if v.epoch != epoch
                         || !v.showing_player()
                         || v.watch.screening.pre_show()
+                        || v.watch.screening.in_break()
                         || v.watch.retry.is_active()
                         || v.watch.episodes.counting_down()
                         || v.watch.state.ended
