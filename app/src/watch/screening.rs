@@ -1228,11 +1228,6 @@ impl Session {
                 intro_opacity,
                 ui.reduced_motion,
             );
-            if let Some(lights) =
-                flavour::house_lights_overlay(0.80 * veil_opacity, s.golden_curtains, corner_radius)
-            {
-                backdrop_layer = backdrop_layer.child(lights);
-            }
             if corner_radius > 0. {
                 backdrop_layer = backdrop_layer.child(watch.corner_mask(t.bg_shell, corner_radius));
             }
@@ -1661,13 +1656,6 @@ impl Session {
                     w.request_animation_frame();
                 }
             }
-            // Smooth house-lights dimming curve as the curtains part for the feature.
-            let house_level = (1. - p * 1.25).clamp(0., 1.);
-            if let Some(lights) =
-                flavour::house_lights_overlay(house_level, s.golden_curtains, corner_radius)
-            {
-                layer = layer.child(lights);
-            }
             if !s.options.fade && corner_radius > 0. {
                 layer = layer.child(watch.corner_mask(ui.theme.bg_shell, corner_radius));
             }
@@ -1984,11 +1972,6 @@ impl Session {
                             ),
                         ),
                 );
-                if let Some(lights) =
-                    flavour::house_lights_overlay(0.55, s.golden_curtains, corner_radius)
-                {
-                    layer = layer.child(lights);
-                }
                 layer = layer.child(end_box);
                 controls = controls.child(
                     Transport::pill("skip-feature", "Skip to feature")
@@ -2003,11 +1986,6 @@ impl Session {
                     ui.reduced_motion,
                     corner_radius,
                 ));
-                if let Some(lights) =
-                    flavour::house_lights_overlay(0.55, s.golden_curtains, corner_radius)
-                {
-                    layer = layer.child(lights);
-                }
                 if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
                 {
                     w.request_animation_frame();
@@ -2021,11 +1999,6 @@ impl Session {
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
                         ));
             } else {
-                if let Some(lights) =
-                    flavour::house_lights_overlay(0.45, s.golden_curtains, corner_radius)
-                {
-                    layer = layer.child(lights);
-                }
                 layer = layer.child(preparation::quiet_preparation_center(
                     prep_revealed.then(|| s.preparation_status(watch)),
                     compact,
