@@ -302,6 +302,7 @@ pub(crate) struct WatchTogether {
     last_pause_pos: Option<f64>,
     ready_reconcile_at: Option<Instant>,
     authoritative_unpause: bool,
+    play_seek_deferred: bool,
     state_generation: u64,
     last_queue_skip_cinema: bool,
 }
@@ -345,6 +346,7 @@ impl WatchTogether {
             last_pause_pos: None,
             ready_reconcile_at: None,
             authoritative_unpause: false,
+            play_seek_deferred: false,
             state_generation: 0,
             last_queue_skip_cinema: false,
         };
@@ -684,6 +686,45 @@ impl WatchTogether {
         None
     }
 
+    /// Cancels an active seek wait after a failed transcode/stream switch so the
+    /// 6-second keyframe timeout cannot report false readiness at an unreached target.
+    pub(crate) fn abort_seek_wait(&mut self) {
+        if self.seek_wait.take().is_some() {
+            self.local_buffering = false;
+            self.ready_reconcile_at = None;
+            self.state_changed = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_seek_wait(&self) -> bool {
+        self.seek_wait.is_some()
+    }
+
+    pub(crate) fn can_defer_play_for_seek(&self) -> bool {
+        !self.play_seek_deferred
+    }
+
+    /// Re-arms `scheduled_play` once per `Unpause` when a `PlayAt` arrives before
+    /// duration is known and must wait for a deferred seek to settle.
+    pub(crate) fn defer_play_for_seek(&mut self, target: f64) {
+        if self.play_seek_deferred {
+            return;
+        }
+        self.play_seek_deferred = true;
+        self.scheduled_play = self
+            .expected_anchor
+            .take()
+            .or_else(|| Some((Instant::now(), target)));
+        self.state_changed = true;
+    }
+
+    pub(crate) fn clear_scheduled_play(&mut self) {
+        if self.scheduled_play.take().is_some() {
+            self.state_changed = true;
+        }
+    }
+
     pub(crate) fn start_feature_for_group(&mut self) {
         if self.ended || self.playlist_item_id.is_empty() {
             return;
@@ -731,6 +772,7 @@ impl WatchTogether {
         self.last_pause_pos = None;
         self.ready_reconcile_at = None;
         self.authoritative_unpause = false;
+        self.play_seek_deferred = false;
         self.last_queue_skip_cinema = false;
         self.state_generation = self.state_generation.wrapping_add(1);
         self.drift.reset();
@@ -782,6 +824,8 @@ impl WatchTogether {
         if unchanged && !reconcile && !restart {
             return;
         }
+        let previous_seek_wait = self.seek_wait;
+        let previous_start = self.start_position;
         self.seek_wait = None;
         self.reset_playback(out);
         if !unchanged || restart {
@@ -822,7 +866,43 @@ impl WatchTogether {
                         self.status(true, self.start_position, false);
                     }
                     TrailerHold::ReadyWaitingForGroup => {
-                        self.status(false, self.start_position, false);
+                        let pending_seek = match previous_seek_wait {
+                            Some(SeekWait::Player { target, since }) => Some((target, since)),
+                            _ => None,
+                        };
+                        let position_changed = (normalized_start - previous_start).abs() > 0.5;
+                        if let Some((prev_target, prev_since)) = pending_seek {
+                            let target_changed = (normalized_start - prev_target).abs() > 0.5;
+                            self.seek_wait = Some(SeekWait::Player {
+                                target: self.start_position,
+                                since: if target_changed {
+                                    Instant::now()
+                                } else {
+                                    prev_since
+                                },
+                            });
+                            self.local_buffering = true;
+                            self.ready_reconcile_at = None;
+                            if !self.paused_for_trailers {
+                                self.status(true, self.start_position, false);
+                            }
+                            if target_changed {
+                                out.push(SyncDirective::Seek(self.start_position));
+                            }
+                        } else if position_changed {
+                            self.seek_wait = Some(SeekWait::Player {
+                                target: self.start_position,
+                                since: Instant::now(),
+                            });
+                            self.local_buffering = true;
+                            self.ready_reconcile_at = None;
+                            if !self.paused_for_trailers {
+                                self.status(true, self.start_position, false);
+                            }
+                            out.push(SyncDirective::Seek(self.start_position));
+                        } else {
+                            self.status(false, self.start_position, false);
+                        }
                     }
                     _ => {}
                 }
@@ -944,10 +1024,6 @@ impl WatchTogether {
                             since: Instant::now(),
                         });
                         self.local_buffering = true;
-                        if self.trailer_hold == TrailerHold::ReadyWaitingForGroup {
-                            self.start_position = pos;
-                            self.ready_reconcile_at = None;
-                        }
                     } else {
                         // Jellyfin acknowledged Ready and is waiting for another member.
                         *retry_at = None;
@@ -1030,6 +1106,7 @@ impl WatchTogether {
                 self.last_pause_pos = None;
                 self.ready_reconcile_at = None;
                 self.authoritative_unpause = true;
+                self.play_seek_deferred = false;
                 // Honor every authoritative Unpause matching the active item, even if
                 // this member is still watching trailers or opening curtains.
                 if self.trailer_hold != TrailerHold::Inactive {
@@ -3273,5 +3350,83 @@ mod tests {
             .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
             .collect();
         assert_eq!(ready, vec![3_000_000_000_i64]);
+    }
+
+    #[test]
+    fn reconnect_during_pending_trailer_seek_preserves_wait_without_premature_ready() {
+        let (mut room, tx, requests) = room(6);
+        room.group.state = GroupState::Waiting;
+        room.begin_trailer_hold();
+        room.mark_trailers_ready();
+
+        // Seek to 300s arms SeekWait::Player without sending Ready yet.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(300.),
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::Seek(300.)]
+        );
+        assert!(room.local_buffering);
+
+        // Reconnect and reconcile the same item while still seeking to 300s:
+        // must preserve SeekWait::Player and NOT send a premature Ready(300s).
+        room.force_queue_reconcile = true;
+        let mut q = PlayQueueUpdate {
+            reason: "Rejoin".into(),
+            playing_item_index: Some(0),
+            start_position_secs: 300.,
+            is_playing: false,
+            playlist: vec![PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+        };
+        tx.send(SocketEvent::GroupUpdate {
+            group_id: Some("room".into()),
+            update: GroupUpdate::PlayQueue(q.clone()),
+        })
+        .unwrap();
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert!(room.local_buffering);
+        assert!(matches!(
+            room.seek_wait,
+            Some(SeekWait::Player { target, .. }) if (target - 300.).abs() < 0.01
+        ));
+
+        // If another reconnect shows the group moved to 450s, retarget and emit Seek(450s).
+        room.force_queue_reconcile = true;
+        q.start_position_secs = 450.;
+        tx.send(SocketEvent::GroupUpdate {
+            group_id: Some("room".into()),
+            update: GroupUpdate::PlayQueue(q),
+        })
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::Seek(450.)]
+        );
+        assert!(room.local_buffering);
+
+        // Once the player actually lands at 450s, Ready(450s) is sent.
+        assert!(room.poll_events(450., true, false, true, None).is_empty());
+        assert!(!room.local_buffering);
+
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        let ready: Vec<i64> = sent
+            .iter()
+            .filter(|(req, _)| req.contains("/SyncPlay/Ready"))
+            .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
+            .collect();
+        // First Ready was mark_trailers_ready (0s), second Ready only after landing at 450s.
+        assert_eq!(ready, vec![0, 4_500_000_000_i64]);
     }
 }

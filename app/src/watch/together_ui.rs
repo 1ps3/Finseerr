@@ -739,15 +739,51 @@ impl Session {
                     } else {
                         position_secs.max(0.)
                     };
-                    let supersedes_dispatched =
-                        previous_dispatched.is_some_and(|prev| (prev - target).abs() > 0.5);
-                    if (supersedes_dispatched || (self.watch.state.position - target).abs() > 0.5)
-                        && self.watch.can_seek()
-                    {
-                        engine.seek(target);
+                    let needs_seek = previous_dispatched
+                        .is_some_and(|prev| (prev - target).abs() > 0.5)
+                        || (self.watch.state.position - target).abs() > 0.5;
+                    if needs_seek {
+                        if self.watch.can_seek() {
+                            engine.seek(target);
+                            engine.resume();
+                            self.watch.pending_switch_paused = Some(false);
+                        } else {
+                            let can_defer_duration = self.watch.state.duration > 0.
+                                || self
+                                    .watch_together
+                                    .room
+                                    .as_ref()
+                                    .is_some_and(|r| r.can_defer_play_for_seek());
+                            if can_defer_duration {
+                                self.apply_local_seek_from_sync(target, false);
+                            }
+                            if self.watch.pending_transcode_seek.is_some() {
+                                // Non-seekable transcode: keep the stale stream paused until
+                                // the replacement stream opens at `target`.
+                                if let Some(engine) = &self.watch.engine {
+                                    engine.pause();
+                                }
+                                self.watch.pending_switch_paused = Some(false);
+                            } else if self.watch.pending_sync_seek.is_some() {
+                                // Duration not yet known: hold paused and re-arm PlayAt once.
+                                if let Some(engine) = &self.watch.engine {
+                                    engine.pause();
+                                }
+                                self.watch.pending_switch_paused = Some(false);
+                                if let Some(room) = self.watch_together.room.as_mut() {
+                                    room.defer_play_for_seek(target);
+                                }
+                            } else {
+                                if let Some(engine) = &self.watch.engine {
+                                    engine.resume();
+                                }
+                                self.watch.pending_switch_paused = Some(false);
+                            }
+                        }
+                    } else {
+                        engine.resume();
+                        self.watch.pending_switch_paused = Some(false);
                     }
-                    engine.resume();
-                    self.watch.pending_switch_paused = Some(false);
                 }
             }
             SyncDirective::PauseAt(position_secs) => {
@@ -870,7 +906,7 @@ impl Session {
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
                 if self.media.switching_quality {
-                    self.media.cancel_quality_switch();
+                    self.media.cancel_quality_switch_with_rollback(cx);
                 }
                 if self.watch_together_controls_playback() {
                     self.watch.cancel_screening_for_group_stop(w, cx);
@@ -2258,6 +2294,123 @@ mod tests {
                 assert_eq!(pending.start_secs, 0.);
                 assert!(!pending.skip_cinema);
 
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn play_at_on_non_seekable_transcode_pauses_and_routes_through_transcode_seek(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    (
+                        "200 OK",
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/movie-1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                    )
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Playing,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "movie-1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 54_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server.clone(), group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch
+                    .retry
+                    .capture(&server, &movie, &source, &stream, None);
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.state.duration = 5400.;
+                v.watch.state.seekable = false;
+                v.watch.state.position = 0.;
+                v.watch.state.paused = true;
+
+                // Authoritative PlayAt(300.) on a transcoded stream prepared at 0s must NOT
+                // blindly resume at 0s; it must queue a transcode seek to 300s and mark the
+                // replacement stream to start unpaused.
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 300.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                assert_eq!(v.watch.pending_transcode_seek, Some(300.));
+                assert_eq!(v.watch.pending_switch_paused, Some(false));
+
+                v.watch.engine = None;
                 v.leave_watch_together_group(cx);
             });
         });

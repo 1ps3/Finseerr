@@ -780,14 +780,18 @@ impl Session {
                 .watch
                 .pending_switch_paused
                 .unwrap_or(self.watch.state.paused);
-        self.library.choice = None;
-        self.library.quality_prompt = None;
-        self.library.quality_override = None;
-        self.library.allow_conversion_once = false;
-        self.library.throughput.cancel_measuring();
-        if self.sources_open() {
-            self.restore_episode_selection();
-            self.shell.overlays().dismiss(w, cx);
+        let preserve_browsing = (seamless_switch && !self.showing_player())
+            || ((seamless_switch || recovering) && self.shell.is_compact());
+        if !preserve_browsing {
+            self.library.choice = None;
+            self.library.quality_prompt = None;
+            self.library.quality_override = None;
+            self.library.allow_conversion_once = false;
+            self.library.throughput.cancel_measuring();
+            if self.sources_open() {
+                self.restore_episode_selection();
+                self.shell.overlays().dismiss(w, cx);
+            }
         }
         if !seamless_switch {
             self.media.cancel_quality_switch();
@@ -804,8 +808,6 @@ impl Session {
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
-        let preserve_browsing = (seamless_switch && !self.showing_player())
-            || ((seamless_switch || recovering) && self.shell.is_compact());
         if !preserve_browsing {
             self.watch.origin = match self.discovery.nav.read(cx).selected() {
                 "player" if recovering || seamless_switch => self.watch.origin,
@@ -1737,6 +1739,11 @@ impl Session {
                     let clamped = target.clamp(0., self.watch.state.duration);
                     let can_seek = self.watch.can_seek();
                     self.seek_feature_locally_with_record(clamped, record_user_seek);
+                    if self.watch.pending_transcode_seek.is_some()
+                        && let Some(room) = self.watch_together.room.as_mut()
+                    {
+                        room.clear_scheduled_play();
+                    }
                     if can_seek
                         && !self.media.switching_quality
                         && (self.watch.state.position - clamped).abs() > 0.5
