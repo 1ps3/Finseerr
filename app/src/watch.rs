@@ -317,6 +317,16 @@ pub(super) enum PendingSyncSeek {
     },
 }
 
+impl PendingSyncSeek {
+    pub(super) fn target(&self) -> f64 {
+        match *self {
+            Self::WaitingForDuration { target, .. } | Self::WaitingForConfirm { target, .. } => {
+                target
+            }
+        }
+    }
+}
+
 pub struct Playback {
     caption: caption::Caption,
     episodes: episodes::Episodes,
@@ -362,7 +372,7 @@ pub struct Playback {
     last_seek: Option<Instant>,
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
-    pending_transcode_seek: Option<f64>,
+    pub(super) pending_transcode_seek: Option<f64>,
     pub(super) pending_sync_seek: Option<PendingSyncSeek>,
     pub(super) pending_switch_speed: Option<f64>,
     pending_switch_paused: Option<bool>,

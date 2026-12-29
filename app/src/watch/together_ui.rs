@@ -703,7 +703,12 @@ impl Session {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
+                let previous_dispatched = self.watch.pending_sync_seek.and_then(|p| match p {
+                    PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
+                    PendingSyncSeek::WaitingForDuration { .. } => None,
+                });
                 self.watch.pending_sync_seek = None;
+                self.watch.pending_transcode_seek = None;
                 if self.watch.screening.pre_show() {
                     self.watch.finish_pre_show_immediately(w, cx);
                 }
@@ -716,7 +721,11 @@ impl Session {
                     } else {
                         position_secs.max(0.)
                     };
-                    if (self.watch.state.position - target).abs() > 0.5 && self.watch.can_seek() {
+                    let supersedes_dispatched =
+                        previous_dispatched.is_some_and(|prev| (prev - target).abs() > 0.5);
+                    if (supersedes_dispatched || (self.watch.state.position - target).abs() > 0.5)
+                        && self.watch.can_seek()
+                    {
                         engine.seek(target);
                     }
                     engine.resume();
@@ -727,16 +736,30 @@ impl Session {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
-                self.watch.pending_sync_seek = None;
                 if let Some(engine) = &self.watch.engine {
                     engine.pause();
                     self.watch.pending_switch_paused = Some(true);
-                    if (self.watch.state.position - position_secs).abs() > 0.5
-                        && self.watch.can_seek()
-                    {
-                        engine.seek(
-                            position_secs.clamp(0., self.watch.state.duration.max(position_secs)),
+                    let pending_matches = self
+                        .watch
+                        .pending_sync_seek
+                        .is_some_and(|p| (p.target() - position_secs).abs() <= 0.5)
+                        || self
+                            .watch
+                            .pending_transcode_seek
+                            .is_some_and(|t| (t - position_secs).abs() <= 0.5);
+                    if !pending_matches {
+                        let supersedes_dispatched = matches!(
+                            self.watch.pending_sync_seek,
+                            Some(PendingSyncSeek::WaitingForConfirm { target, .. })
+                                if (target - position_secs).abs() > 0.5
                         );
+                        self.watch.pending_sync_seek = None;
+                        self.watch.pending_transcode_seek = None;
+                        if supersedes_dispatched
+                            || (self.watch.state.position - position_secs).abs() > 0.5
+                        {
+                            self.apply_local_seek_from_sync(position_secs, false);
+                        }
                     }
                 }
             }
@@ -764,6 +787,7 @@ impl Session {
                 self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
                 self.watch_together.loading_item = None;
                 self.watch.pending_sync_seek = None;
+                self.watch.pending_transcode_seek = None;
                 if self.watch_together_controls_playback() {
                     self.watch.cancel_screening_for_group_stop(w, cx);
                     if let Some(engine) = &self.watch.engine {
@@ -776,7 +800,12 @@ impl Session {
                 start_position_secs,
                 autoplay,
             } => {
+                let previous_dispatched = self.watch.pending_sync_seek.and_then(|p| match p {
+                    PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
+                    PendingSyncSeek::WaitingForDuration { .. } => None,
+                });
                 self.watch.pending_sync_seek = None;
+                self.watch.pending_transcode_seek = None;
                 let already_loaded = self.watch.identity.as_ref().is_some_and(|(sid, id)| {
                     self.watch_together
                         .room
@@ -817,7 +846,11 @@ impl Session {
                         self.watch.finish_break_immediately(cx);
                     }
                     self.watch.align_screening_for_watch_together(cx);
-                    if (self.watch.state.position - effective_start).abs() > 1.0 {
+                    let supersedes_dispatched = previous_dispatched
+                        .is_some_and(|prev| (prev - effective_start).abs() > 1.0);
+                    if supersedes_dispatched
+                        || (self.watch.state.position - effective_start).abs() > 1.0
+                    {
                         self.apply_local_seek_from_sync(effective_start, false);
                     }
                     if let Some(engine) = &self.watch.engine {
@@ -1694,6 +1727,150 @@ mod tests {
                 v.watch.engine = None;
                 v.leave_watch_together_group(cx);
                 assert_eq!(v.watch.pending_sync_seek, None);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn already_loaded_restart_supersedes_dispatched_seek_and_transcode_seek(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.state.duration = 5400.;
+                v.watch.state.seekable = true;
+                v.watch.state.position = 0.;
+                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                    target: 1800.,
+                    since: Instant::now(),
+                });
+                v.watch.pending_transcode_seek = Some(1800.);
+                v.watch.last_seek = None;
+
+                // Same-item restart at 0.0 while snapshot still reads 0.0 must clear
+                // pending_transcode_seek AND dispatch a corrective seek(0.0) to override
+                // the in-flight seek(1800.0) in mpv's command queue.
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: 0.,
+                        autoplay: false,
+                    },
+                    w,
+                    cx,
+                );
+
+                assert_eq!(v.watch.pending_transcode_seek, None);
+                assert_eq!(v.watch.pending_sync_seek, None);
+                assert!(v.watch.last_seek.is_some());
+
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn pause_at_preserves_matching_deferred_seek_and_routes_changed_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.connected = true;
+                room.local_buffering = true;
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.state.duration = 0.;
+                v.watch.state.position = 0.;
+
+                // LoadItem(1800) defers seek while duration == 0.
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: 1800.,
+                        autoplay: false,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration { target, .. })
+                        if (target - 1800.).abs() < 0.01
+                ));
+
+                // PauseAt(1800) must preserve the matching deferred seek and keep buffering=true.
+                v.apply_sync_directive(SyncDirective::PauseAt(1800.), w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration { target, .. })
+                        if (target - 1800.).abs() < 0.01
+                ));
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+
+                // PauseAt(900) with a changed position replaces the deferred target cleanly.
+                v.apply_sync_directive(SyncDirective::PauseAt(900.), w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration { target, .. })
+                        if (target - 900.).abs() < 0.01
+                ));
+
+                // Once duration & seekable arrive, PauseAt(300) dispatches & arms WaitingForConfirm.
+                v.watch.state.duration = 5400.;
+                v.watch.state.seekable = true;
+                v.apply_sync_directive(SyncDirective::PauseAt(300.), w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForConfirm { target, .. })
+                        if (target - 300.).abs() < 0.01
+                ));
+
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
             });
         });
         let _ = worker.join();
