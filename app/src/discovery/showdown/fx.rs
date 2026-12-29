@@ -1,11 +1,11 @@
 //! Native GPUI geometry, motion curves, and vector canvas painters for Movie Showdown:
-//! - Cinema Trophy dealer-fan intro geometry & warm stage spotlight
-//! - Arcade Fight matchup split-glow backdrop, diagonal energy slash, and fiery VS medallion
+//! - Cinema Trophy dealer-fan intro geometry (non-overlapping posters) & warm spotlight
+//! - Editorial VS hairline divider + understated circular medallion
 //! - Editorial Gallery winner spotlight, randomly perched/hanging gold crown, and gold-foil confetti
 use gpui::{
-    App, Background, Bounds, FontStyle, FontWeight, Hsla, LineCap, LineJoin, PathBuilder,
-    PathStyle, Pixels, Point, StrokeOptions, TextAlign, TextRun, Window, linear_color_stop,
-    linear_gradient, point, px, rgb, size,
+    App, Background, Bounds, FontWeight, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels,
+    Point, StrokeOptions, TextAlign, TextRun, Window, linear_color_stop, linear_gradient, point,
+    px, rgb,
 };
 use hik_gpui::motion::Curve;
 use std::f32::consts::{PI, TAU};
@@ -23,6 +23,7 @@ pub(super) struct IntroCardPose {
     pub(super) top: f32,
     pub(super) width: f32,
     pub(super) height: f32,
+    pub(super) poster_h: f32,
     pub(super) opacity: f32,
     pub(super) z_rank: i32,
 }
@@ -44,6 +45,10 @@ fn ease_out_back(t: f32) -> f32 {
 
 /// Computes the Cinema Trophy dealer-fan card pose for contender `index` of `count`
 /// at `elapsed` seconds inside a track of `(stage_w, track_h)`.
+///
+/// Settled cards keep an explicit non-overlapping `gap` so no poster edge is ever clipped
+/// by its neighbor.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn intro_card_pose(
     index: usize,
     count: usize,
@@ -51,27 +56,23 @@ pub(super) fn intro_card_pose(
     stage_w: f32,
     track_h: f32,
     card_w: f32,
-    card_h: f32,
+    footer_h: f32,
+    gap: f32,
 ) -> IntroCardPose {
     let count = count.max(1);
     let offset = index as f32 - (count - 1) as f32 * 0.5;
-    let max_stride = if count > 1 {
-        ((stage_w - card_w - 28.).max(0.)) / (count - 1) as f32
-    } else {
-        0.
-    };
-    let stride = (card_w * 0.90).min(max_stride);
+    let stride = card_w + gap;
     let slot_x = offset * stride;
-    let slot_y = offset * offset * 1.65 - 7.0;
-    let slot_scale = (1.0 - offset.abs() * 0.025).clamp(0.84, 1.0);
+    let slot_y = offset * offset * 1.15 - 6.0;
+    let slot_scale = 1.0_f32;
 
     let (dx, dy, scale, opacity, z_rank) = if elapsed <= INTRO_PHASE1_END {
         let delay = 0.04 + index as f32 * 0.055;
         let raw = ((elapsed - delay) / 0.42).clamp(0.0, 1.0);
         let ease = ease_out_back(raw);
         let dx = slot_x * ease;
-        let dy = 72.0 + (slot_y - 72.0) * ease;
-        let scale = (0.56 + (slot_scale - 0.56) * ease).max(0.40);
+        let dy = 68.0 + (slot_y - 68.0) * ease;
+        let scale = (0.58 + (slot_scale - 0.58) * ease).max(0.42);
         let opacity = Curve::EaseOut.eval((raw * 1.45).clamp(0.0, 1.0));
         let z_rank = 100 - (offset.abs() * 10.0).round() as i32;
         (dx, dy, scale, opacity, z_rank)
@@ -79,35 +80,37 @@ pub(super) fn intro_card_pose(
         let p2 = Curve::HikOut.eval(
             ((elapsed - INTRO_PHASE1_END) / (INTRO_DURATION - INTRO_PHASE1_END)).clamp(0.0, 1.0),
         );
-        let match_dx = (card_w * 0.92 + 26.).min((stage_w * 0.25).max(card_w * 0.62));
+        let match_dx = (card_w * 0.96 + 32.).min((stage_w * 0.24).max(card_w * 0.65));
         if index == 0 {
             let dx = slot_x + (-match_dx - slot_x) * p2;
             let dy = slot_y + (-6.0 - slot_y) * p2;
-            let scale = slot_scale + (1.12 - slot_scale) * p2;
+            let scale = slot_scale + (1.10 - slot_scale) * p2;
             (dx, dy, scale, 1.0, 200)
         } else if index == 1 {
             let dx = slot_x + (match_dx - slot_x) * p2;
             let dy = slot_y + (-6.0 - slot_y) * p2;
-            let scale = slot_scale + (1.12 - slot_scale) * p2;
+            let scale = slot_scale + (1.10 - slot_scale) * p2;
             (dx, dy, scale, 1.0, 201)
         } else {
             let dy = slot_y + 18.0 * p2;
-            let scale = slot_scale * (1.0 - 0.16 * p2);
+            let scale = slot_scale * (1.0 - 0.14 * p2);
             let opacity = (1.0 - 0.88 * p2).clamp(0.0, 1.0);
             let z_rank = 100 - (offset.abs() * 10.0).round() as i32;
             (slot_x, dy, scale, opacity, z_rank)
         }
     };
 
-    let width = (card_w * scale).max(24.);
-    let height = (card_h * scale).max(36.);
-    let left = stage_w * 0.5 + dx - width * 0.5;
-    let top = track_h * 0.5 + dy - height * 0.5;
+    let width = (card_w * scale).max(24.).round();
+    let poster_h = (width * 1.5).round();
+    let height = poster_h + (footer_h * scale).round();
+    let left = (stage_w * 0.5 + dx - width * 0.5).round();
+    let top = (track_h * 0.5 + dy - height * 0.5).round();
     IntroCardPose {
         left,
         top,
         width,
         height,
+        poster_h,
         opacity,
         z_rank,
     }
@@ -198,7 +201,7 @@ fn fill_ellipse(
     }
 }
 
-fn paint_radial_glow(
+pub(super) fn paint_radial_glow(
     w: &mut Window,
     center: Point<Pixels>,
     rx: f32,
@@ -222,7 +225,7 @@ fn paint_radial_glow(
     }
 }
 
-/// Cinema Trophy warm gold spotlight + subtle cyan/rose side accents for the Intro stage.
+/// Cinema Trophy warm gold spotlight for the full-frame Intro stage.
 pub(super) fn paint_cinema_backdrop(bounds: Bounds<Pixels>, light: bool, w: &mut Window) {
     let bw = f32::from(bounds.size.width);
     let bh = f32::from(bounds.size.height);
@@ -232,98 +235,22 @@ pub(super) fn paint_cinema_backdrop(bounds: Bounds<Pixels>, light: bool, w: &mut
     let scale = if light { 0.72 } else { 1.0 };
     paint_radial_glow(
         w,
-        bounds.origin + point(px(bw * 0.50), px(bh * 0.54)),
-        bw * 0.36,
-        bh * 0.46,
+        bounds.origin + point(px(bw * 0.50), px(bh * 0.52)),
+        bw * 0.38,
+        bh * 0.44,
         Hsla::from(rgb(0xf6c453)),
-        0.14 * scale,
+        0.10 * scale,
         8,
     );
-    paint_radial_glow(
-        w,
-        bounds.origin + point(px(bw * 0.18), px(bh * 0.58)),
-        bw * 0.24,
-        bh * 0.36,
-        Hsla::from(rgb(0x38bdf8)),
-        0.07 * scale,
-        6,
-    );
-    paint_radial_glow(
-        w,
-        bounds.origin + point(px(bw * 0.82), px(bh * 0.58)),
-        bw * 0.24,
-        bh * 0.36,
-        Hsla::from(rgb(0xf472b6)),
-        0.06 * scale,
-        6,
-    );
 }
 
-/// Arcade Fight split-glow arena backdrop: cyan fighter glow on the left, crimson on the right.
-pub(super) fn paint_arcade_backdrop(
+/// Subtle Editorial VS centerpiece: delicate vertical hairline fading at both ends
+/// and an understated circular `VS` ring.
+pub(super) fn paint_editorial_vs(
     bounds: Bounds<Pixels>,
-    hovered_side: Option<usize>,
-    light: bool,
-    w: &mut Window,
-) {
-    let bw = f32::from(bounds.size.width);
-    let bh = f32::from(bounds.size.height);
-    if bw <= 1. || bh <= 1. {
-        return;
-    }
-    let cyan = Hsla::from(rgb(0x38bdf8));
-    let rose = Hsla::from(rgb(0xf43f5e));
-    let base = if light { 0.10 } else { 0.14 };
-    let (left_a, right_a) = match hovered_side {
-        Some(0) => (base * 1.45, base * 0.55),
-        Some(1) => (base * 0.55, base * 1.45),
-        _ => (base, base),
-    };
-    let left_bounds = Bounds::new(bounds.origin, size(px(bw * 0.54), bounds.size.height));
-    w.paint_quad(gpui::fill(
-        left_bounds,
-        linear_gradient(
-            106.,
-            linear_color_stop(cyan.opacity(left_a), 0.0),
-            linear_color_stop(cyan.opacity(0.0), 1.0),
-        ),
-    ));
-    let right_bounds = Bounds::new(
-        bounds.origin + point(px(bw * 0.46), px(0.)),
-        size(px(bw * 0.54), bounds.size.height),
-    );
-    w.paint_quad(gpui::fill(
-        right_bounds,
-        linear_gradient(
-            286.,
-            linear_color_stop(rose.opacity(right_a), 0.0),
-            linear_color_stop(rose.opacity(0.0), 1.0),
-        ),
-    ));
-    paint_radial_glow(
-        w,
-        bounds.origin + point(px(bw * 0.24), px(bh * 0.56)),
-        bw * 0.28,
-        bh * 0.42,
-        cyan,
-        left_a * 0.65,
-        6,
-    );
-    paint_radial_glow(
-        w,
-        bounds.origin + point(px(bw * 0.76), px(bh * 0.56)),
-        bw * 0.28,
-        bh * 0.42,
-        rose,
-        right_a * 0.65,
-        6,
-    );
-}
-
-/// Arcade Fight diagonal energy slash + fiery gold/orange/crimson italic `VS` medallion.
-pub(super) fn paint_arcade_vs(
-    bounds: Bounds<Pixels>,
-    hovered_side: Option<usize>,
+    ring_bg: Hsla,
+    ring_border: Hsla,
+    text_color: Hsla,
     light: bool,
     w: &mut Window,
     cx: &mut App,
@@ -337,134 +264,65 @@ pub(super) fn paint_arcade_vs(
     let cx_f = f32::from(center.x);
     let cy_f = f32::from(center.y);
 
-    // 14-degree diagonal slash spanning the contender poster height.
-    let half_h = (bh * 0.47).max(32.);
-    let tilt_dx = half_h * (14.0_f32.to_radians()).tan();
-    let top_pt = point(px(cx_f + tilt_dx), px(cy_f - half_h));
-    let bot_pt = point(px(cx_f - tilt_dx), px(cy_f + half_h));
-
-    let cyan = Hsla::from(rgb(0x38bdf8));
-    let gold = Hsla::from(rgb(0xf6c453));
-    let rose = Hsla::from(rgb(0xf43f5e));
-    let (top_boost, bot_boost) = match hovered_side {
-        Some(0) => (1.0, 0.68),
-        Some(1) => (0.68, 1.0),
-        _ => (0.86, 0.86),
+    let radius = (bw * 0.34).clamp(18., 22.);
+    let half_h = (bh * 0.44).max(radius + 20.);
+    let line_color = if light {
+        gpui::black().opacity(0.16)
+    } else {
+        gpui::white().opacity(0.18)
     };
 
-    let draw_slash_half =
-        |w: &mut Window, a: Point<Pixels>, b: Point<Pixels>, width: f32, grad: Background| {
-            let mut pb = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-                line_width: width,
-                line_cap: LineCap::Round,
-                ..Default::default()
-            }));
-            pb.move_to(a);
-            pb.line_to(b);
-            if let Ok(built) = pb.build() {
-                w.paint_path(built, grad);
-            }
-        };
+    let draw_line = |w: &mut Window, y0: f32, y1: f32, grad: Background| {
+        let mut pb = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: 1.0,
+            line_cap: LineCap::Round,
+            ..Default::default()
+        }));
+        pb.move_to(point(px(cx_f), px(y0)));
+        pb.line_to(point(px(cx_f), px(y1)));
+        if let Ok(built) = pb.build() {
+            w.paint_path(built, grad);
+        }
+    };
 
-    // Soft outer glow behind the diagonal slash.
-    draw_slash_half(
-        w,
-        top_pt,
-        center,
-        9.0,
-        linear_gradient(
-            180.,
-            linear_color_stop(cyan.opacity(0.0), 0.0),
-            linear_color_stop(cyan.opacity(0.28 * top_boost), 1.0),
-        ),
-    );
-    draw_slash_half(
-        w,
-        center,
-        bot_pt,
-        9.0,
-        linear_gradient(
-            180.,
-            linear_color_stop(rose.opacity(0.28 * bot_boost), 0.0),
-            linear_color_stop(rose.opacity(0.0), 1.0),
-        ),
-    );
+    // Upper and lower hairline segments stopping neatly at the ring edge.
+    let gap = radius + 6.0;
+    if half_h > gap + 4.0 {
+        draw_line(
+            w,
+            cy_f - half_h,
+            cy_f - gap,
+            linear_gradient(
+                180.,
+                linear_color_stop(line_color.opacity(0.0), 0.0),
+                linear_color_stop(line_color, 1.0),
+            ),
+        );
+        draw_line(
+            w,
+            cy_f + gap,
+            cy_f + half_h,
+            linear_gradient(
+                180.,
+                linear_color_stop(line_color, 0.0),
+                linear_color_stop(line_color.opacity(0.0), 1.0),
+            ),
+        );
+    }
 
-    // Crisp luminous core slash.
-    draw_slash_half(
-        w,
-        top_pt,
-        center,
-        2.6,
-        linear_gradient(
-            180.,
-            linear_color_stop(cyan.opacity(0.0), 0.0),
-            linear_color_stop(gold.opacity(0.95), 1.0),
-        ),
-    );
-    draw_slash_half(
-        w,
-        center,
-        bot_pt,
-        2.6,
-        linear_gradient(
-            180.,
-            linear_color_stop(gold.opacity(0.95), 0.0),
-            linear_color_stop(rose.opacity(0.0), 1.0),
-        ),
-    );
-
-    // Fiery medallion aura + gradient disc.
-    let radius = (bw * 0.37).clamp(21., 29.);
-    let aura_alpha = if light { 0.24 } else { 0.38 };
-    paint_radial_glow(
-        w,
-        center,
-        radius * 1.65,
-        radius * 1.65,
-        Hsla::from(rgb(0xf97316)),
-        aura_alpha,
-        6,
-    );
-    // Subtle dark grounding shadow behind medallion.
+    // Subtle grounding shadow and matte circular badge.
     fill_ellipse(
         w,
-        center + point(px(0.), px(3.)),
-        radius + 1.5,
-        radius + 1.5,
-        gpui::black().opacity(if light { 0.20 } else { 0.45 }),
+        center + point(px(0.), px(4.)),
+        radius + 1.0,
+        radius + 1.0,
+        gpui::black().opacity(if light { 0.10 } else { 0.34 }),
     );
-    // Fiery gradient fill (#fde047 -> #f43f5e with warm orange midpoint tint).
-    fill_ellipse(
-        w,
-        center,
-        radius,
-        radius,
-        linear_gradient(
-            132.,
-            linear_color_stop(Hsla::from(rgb(0xfde047)), 0.0),
-            linear_color_stop(Hsla::from(rgb(0xf43f5e)), 1.0),
-        ),
-    );
-    fill_ellipse(
-        w,
-        center + point(px(-radius * 0.16), px(-radius * 0.18)),
-        radius * 0.72,
-        radius * 0.58,
-        Hsla::from(rgb(0xf97316)).opacity(0.32),
-    );
-    // Top glossy highlight crescent.
-    fill_ellipse(
-        w,
-        center + point(px(-radius * 0.12), px(-radius * 0.42)),
-        radius * 0.58,
-        radius * 0.28,
-        gpui::white().opacity(0.28),
-    );
+    fill_ellipse(w, center, radius, radius, ring_bg);
 
-    // Crisp rim stroke.
+    // Crisp 1px editorial border ring.
     let mut ring = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: 2.0,
+        line_width: 1.0,
         ..Default::default()
     }));
     let r = radius - 0.5;
@@ -492,82 +350,49 @@ pub(super) fn paint_arcade_vs(
     );
     ring.close();
     if let Ok(built) = ring.build() {
-        w.paint_path(
-            built,
-            gpui::white().opacity(if light { 0.80 } else { 0.56 }),
-        );
+        w.paint_path(built, ring_border);
     }
 
-    // Bold italic "VS" label centered in the medallion.
-    let font_size = px((radius * 0.72).clamp(15., 21.));
+    // Quiet upright tracked "VS" label centered inside the ring.
+    let font_size = px((radius * 0.56).clamp(10.5, 12.5));
     let mut font = w.text_style().font();
-    font.weight = FontWeight::EXTRA_BOLD;
-    font.style = FontStyle::Italic;
-    let label = "VS";
-    let highlight_run = TextRun {
-        len: label.len(),
-        font: font.clone(),
-        color: gpui::white().opacity(0.32),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let ink_run = TextRun {
+    font.weight = FontWeight::SEMIBOLD;
+    let label = "V S";
+    let run = TextRun {
         len: label.len(),
         font,
-        color: Hsla::from(rgb(0x0f1016)),
+        color: text_color,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    let shaped_hi = w
-        .text_system()
-        .shape_line(label.into(), font_size, &[highlight_run], None);
     let shaped = w
         .text_system()
-        .shape_line(label.into(), font_size, &[ink_run], None);
-    let line_h = font_size * 1.2;
-    let origin = point(center.x - shaped.width * 0.52, center.y - line_h * 0.52);
-    let _ = shaped_hi.paint(
-        origin + point(px(0.8), px(0.9)),
-        line_h,
-        TextAlign::Left,
-        None,
-        w,
-        cx,
-    );
+        .shape_line(label.into(), font_size, &[run], None);
+    let line_h = font_size * 1.25;
+    let origin = point(center.x - shaped.width * 0.5, center.y - line_h * 0.5);
     let _ = shaped.paint(origin, line_h, TextAlign::Left, None, w, cx);
 }
 
 /// Editorial Gallery calm radial spotlight behind the full-color champion poster.
-pub(super) fn paint_editorial_backdrop(bounds: Bounds<Pixels>, light: bool, w: &mut Window) {
+pub(super) fn paint_editorial_backdrop(
+    bounds: Bounds<Pixels>,
+    poster_accent: Option<Hsla>,
+    light: bool,
+    w: &mut Window,
+) {
     let bw = f32::from(bounds.size.width);
     let bh = f32::from(bounds.size.height);
     if bw <= 1. || bh <= 1. {
         return;
     }
-    let center = bounds.origin + point(px(bw * 0.5), px(bh * 0.52));
+    let center = bounds.origin + point(px(bw * 0.5), px(bh * 0.54));
+    let glow = poster_accent.unwrap_or_else(|| Hsla::from(rgb(0xf6c453)));
     if light {
-        paint_radial_glow(
-            w,
-            center,
-            bw * 0.34,
-            bh * 0.44,
-            Hsla::from(rgb(0xf6c453)),
-            0.09,
-            8,
-        );
+        paint_radial_glow(w, center, bw * 0.30, bh * 0.40, glow, 0.08, 8);
     } else {
-        paint_radial_glow(w, center, bw * 0.34, bh * 0.44, gpui::white(), 0.055, 8);
-        paint_radial_glow(
-            w,
-            center,
-            bw * 0.22,
-            bh * 0.30,
-            Hsla::from(rgb(0xf6c453)),
-            0.06,
-            6,
-        );
+        paint_radial_glow(w, center, bw * 0.32, bh * 0.42, gpui::white(), 0.045, 8);
+        paint_radial_glow(w, center, bw * 0.22, bh * 0.32, glow, 0.09, 7);
     }
 }
 
@@ -634,7 +459,6 @@ pub(super) fn paint_editorial_crown(
     let angle_rad = pose.angle_deg.to_radians() * (0.45 + 0.55 * settle.clamp(0.0, 1.15));
     let (sin_a, cos_a) = angle_rad.sin_cos();
 
-    // Crown body vertices centered on base pivot (0, 0), rising upward to y = -26.
     const BODY: [(f32, f32); 7] = [
         (-21.0, -4.0),
         (-17.0, -21.5),
@@ -813,7 +637,6 @@ pub(super) fn build_confetti_pieces(seed: u64) -> Vec<FoilPiece> {
         }
     };
 
-    // Left cannon, right cannon, and crown burst fanning outward from behind the champion poster.
     spawn_fan(-0.46, 0.34, 30, -PI * 0.94, -PI * 0.52, 235., 530.);
     spawn_fan(0.46, 0.34, 30, -PI * 0.48, -PI * 0.06, 235., 530.);
     spawn_fan(0.0, 0.04, 24, -PI * 0.86, -PI * 0.14, 185., 430.);
@@ -922,7 +745,6 @@ mod tests {
         assert!(right.angle_deg > 25.0);
         assert!(right.drop_y > 12.0);
 
-        // Symmetry between mirror positions across the top edge.
         assert!((left.angle_deg + right.angle_deg).abs() < 1e-4);
         assert!((left.drop_y - right.drop_y).abs() < 1e-4);
     }
@@ -936,23 +758,73 @@ mod tests {
     }
 
     #[test]
-    fn intro_fan_fits_within_stage_and_pulls_match_one_to_front() {
-        let stage_w = 720.;
-        let track_h = 200.;
-        let card_w = 96.;
-        let card_h = 144.;
+    fn intro_fan_has_no_overlap_and_pulls_match_one_to_front() {
+        let stage_w: f32 = 960.;
+        let track_h: f32 = 260.;
+        let gap: f32 = 12.;
+        let card_w = ((stage_w - gap * 7.0) / 8.0).floor();
+        let footer_h: f32 = 24.;
 
-        // At end of Phase 1, all 8 cards are visible and stay within stage width.
-        for i in 0..8 {
-            let pose = intro_card_pose(i, 8, INTRO_PHASE1_END, stage_w, track_h, card_w, card_h);
+        // At end of Phase 1, all 8 cards are visible, within bounds, and strictly non-overlapping.
+        let poses: Vec<_> = (0..8)
+            .map(|i| {
+                intro_card_pose(
+                    i,
+                    8,
+                    INTRO_PHASE1_END,
+                    stage_w,
+                    track_h,
+                    card_w,
+                    footer_h,
+                    gap,
+                )
+            })
+            .collect();
+        for pose in &poses {
             assert!(pose.opacity > 0.99);
-            assert!(pose.left >= 0.0 && pose.left + pose.width <= stage_w + 1.0);
+            assert!(pose.left >= -1.0 && pose.left + pose.width <= stage_w + 1.0);
+            assert_eq!(pose.poster_h, (pose.width * 1.5).round());
+        }
+        for pair in poses.windows(2) {
+            assert!(
+                pair[0].left + pair[0].width < pair[1].left,
+                "intro cards overlapped: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
         }
 
         // At end of Phase 2, #1 and #2 pull forward on top while #3..#8 recede and fade.
-        let p0 = intro_card_pose(0, 8, INTRO_DURATION, stage_w, track_h, card_w, card_h);
-        let p1 = intro_card_pose(1, 8, INTRO_DURATION, stage_w, track_h, card_w, card_h);
-        let p4 = intro_card_pose(4, 8, INTRO_DURATION, stage_w, track_h, card_w, card_h);
+        let p0 = intro_card_pose(
+            0,
+            8,
+            INTRO_DURATION,
+            stage_w,
+            track_h,
+            card_w,
+            footer_h,
+            gap,
+        );
+        let p1 = intro_card_pose(
+            1,
+            8,
+            INTRO_DURATION,
+            stage_w,
+            track_h,
+            card_w,
+            footer_h,
+            gap,
+        );
+        let p4 = intro_card_pose(
+            4,
+            8,
+            INTRO_DURATION,
+            stage_w,
+            track_h,
+            card_w,
+            footer_h,
+            gap,
+        );
         assert!(p0.z_rank > p4.z_rank && p1.z_rank > p4.z_rank);
         assert!(p0.width > card_w && p1.width > card_w);
         assert!(p0.left < p1.left);

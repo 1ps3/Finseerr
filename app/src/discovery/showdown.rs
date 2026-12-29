@@ -1,14 +1,14 @@
 //! A local tournament over the current Discovery result set.
-//! Combines:
-//! 1. Cinema Trophy dealer-fan contender intro (skippable on click/Space/Enter/Escape)
-//! 2. Arcade Fight matchup stage (split glow, diagonal slash, fiery VS medallion, keycap controls)
-//! 3. Editorial Gallery winner stage (randomly placed hanging gold crown, gold-foil confetti,
-//!    receding monochrome defeated stacks, and click-through champion poster)
+//! Full-frame experience combining:
+//! 1. Cinema Trophy dealer-fan contender intro (non-overlapping posters, skippable)
+//! 2. Poster-lit Matchup stage with per-poster average-color glow and subtle Editorial VS
+//! 3. Editorial Gallery winner stage (randomly placed hanging gold crown, full-frame
+//!    gold-foil confetti, receding monochrome defeated stacks, click-through poster)
 use super::*;
 use bracket::{Bracket, ShowdownScope};
 use gpui::{
-    BoxShadow, Div, Hsla, KeyDownEvent, ObjectFit, ScrollHandle, canvas, linear_color_stop,
-    linear_gradient, point,
+    BoxShadow, Div, Hsla, KeyDownEvent, ObjectFit, canvas, linear_color_stop, linear_gradient,
+    point,
 };
 use std::time::Instant;
 
@@ -40,7 +40,6 @@ pub(super) struct Showdown {
     monochrome: HashMap<Art, Arc<gpui::RenderImage>>,
     monochrome_pending: HashSet<Art>,
     monochrome_gen: u64,
-    pub(super) scroll: ScrollHandle,
 }
 
 impl Showdown {
@@ -138,7 +137,6 @@ impl Session {
             monochrome: HashMap::new(),
             monochrome_pending: HashSet::new(),
             monochrome_gen: 0,
-            scroll: ScrollHandle::new(),
         });
         self.deal_showdown(ShowdownScope::All, w, cx);
     }
@@ -186,7 +184,6 @@ impl Session {
         let Some(game) = &mut self.discovery.showdown else {
             return;
         };
-        game.scroll.set_offset(Default::default());
         game.hovered_side = None;
         let has_winner = game.bracket.as_ref().and_then(Bracket::winner).is_some();
         if has_winner {
@@ -497,6 +494,22 @@ impl Session {
             .child(right)
     }
 
+    fn showdown_frame_metrics(&self, t: &HikTheme) -> (f32, f32, f32, f32) {
+        let d = &self.discovery;
+        let layout = hik_gpui::layout::ShellLayout::for_theme(t.id);
+        let compact = self.shell.is_compact();
+        let covered = if layout.glass && !compact {
+            layout.toolbar
+        } else {
+            0.
+        };
+        let toolbar_h = (if d.width < 555. { 81. } else { 36. }) + if compact { 10. } else { 29. };
+        let top_pad = covered + toolbar_h + 6.;
+        let avail_h = (d.height - toolbar_h - 24.).max(260.);
+        let radius = artwork::canvas_inner_radius(t, compact);
+        (top_pad, avail_h, d.width.max(320.), radius)
+    }
+
     pub(super) fn showdown_body(
         &self,
         game: &Showdown,
@@ -504,14 +517,15 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let d = &self.discovery;
-        let body = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .w_full()
-            .gap(px(14.))
+        let (top_pad, avail_h, stage_w, radius) = self.showdown_frame_metrics(t);
+        let root = div()
+            .absolute()
+            .inset_0()
+            .debug_selector(|| "showdown-stage".into())
+            .overflow_hidden()
+            .rounded(px(radius))
             .text_color(t.text_primary);
+
         let Some(bracket) = &game.bracket else {
             let hint = match game.scope {
                 ShowdownScope::Library => "Try All matches or adjust your Discovery filters.",
@@ -522,25 +536,28 @@ impl Session {
                     "Go back to Discovery and load more movies or change your filters."
                 }
             };
-            return body
-                .child(HikEmptyState::new("showdown-empty", "Two movies needed").description(hint))
-                .child(
-                    HikButton::new("showdown-return", "Back to Discovery")
-                        .on_click(cx.listener(|v, _, w, cx| v.leave_showdown(w, cx))),
-                );
+            return root.child(
+                div()
+                    .size_full()
+                    .pt(px(top_pad))
+                    .pb(px(24.))
+                    .px(px(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(14.))
+                    .child(
+                        HikEmptyState::new("showdown-empty", "Two movies needed").description(hint),
+                    )
+                    .child(
+                        HikButton::new("showdown-return", "Back to Discovery")
+                            .on_click(cx.listener(|v, _, w, cx| v.leave_showdown(w, cx))),
+                    ),
+            );
         };
 
-        let compact = self.shell.is_compact();
-        let inset = if compact {
-            12.
-        } else if d.width < 610. {
-            16.
-        } else {
-            24.
-        };
-        let content_w = (d.width - 2. * inset).max(320.);
         let reduced = HikUiState::snapshot(cx).reduced_motion;
-
         if !reduced && let Some(intro) = game.intro {
             let elapsed = intro.started_at.elapsed().as_secs_f32();
             if elapsed < fx::INTRO_DURATION {
@@ -551,9 +568,10 @@ impl Session {
                         cx.notify();
                     });
                 });
-                return body.child(self.render_showdown_intro(bracket, elapsed, content_w, t, cx));
+                return self.render_showdown_intro(
+                    root, bracket, elapsed, stage_w, avail_h, top_pad, t, cx,
+                );
             }
-            // Intro just completed: clear it cleanly on next frame and show Match 1 immediately.
             let owner = cx.weak_entity();
             w.on_next_frame(move |_, cx| {
                 let _ = owner.update(cx, |v, _| v.finish_elapsed_showdown_intro());
@@ -561,34 +579,24 @@ impl Session {
         }
 
         if let Some(winner) = bracket.winner() {
-            body.child(
-                self.render_showdown_winner(game, bracket, winner, content_w, reduced, t, cx),
+            self.render_showdown_winner(
+                root, game, bracket, winner, stage_w, avail_h, top_pad, reduced, t, cx,
             )
         } else {
-            body.child(self.render_showdown_matchup(game, bracket, content_w, t, cx))
+            self.render_showdown_matchup(root, game, bracket, stage_w, avail_h, top_pad, t, cx)
         }
     }
 
-    fn showdown_arena_surface(&self, t: &HikTheme) -> Div {
-        let light = t.id.is_light();
-        let bg =
-            hik_gpui::tokens::mix_srgb(t.bg_panel, t.bg_canvas, if light { 0.45 } else { 0.30 });
-        div()
-            .relative()
-            .w_full()
-            .rounded(px(14.))
-            .bg(bg)
-            .border_1()
-            .border_color(t.border_subtle)
-            .overflow_hidden()
-    }
-
-    /// Stage 1: Cinema Trophy dealer-fan contender lineup reveal.
+    /// Stage 1: Full-frame Cinema Trophy dealer-fan contender lineup with non-overlapping 2:3 posters.
+    #[allow(clippy::too_many_arguments)]
     fn render_showdown_intro(
         &self,
+        root: Div,
         bracket: &Bracket,
         elapsed: f32,
-        content_w: f32,
+        stage_w: f32,
+        avail_h: f32,
+        top_pad: f32,
         t: &HikTheme,
         cx: &Context<Self>,
     ) -> Div {
@@ -598,10 +606,15 @@ impl Session {
         let count = contenders.len();
         let phase2 = elapsed > fx::INTRO_PHASE1_END;
 
-        let track_w = (content_w - 36.).max(280.);
-        let card_w = ((track_w - 32.) / 6.3).clamp(62., 114.).floor();
-        let card_h = (card_w * 1.5).round();
-        let track_h = (card_h * 1.28 + 36.).clamp(184., 270.);
+        let pad_x = if stage_w < 610. { 16. } else { 32. };
+        let track_w = (stage_w - 2. * pad_x).max(280.);
+        let gap = if track_w < 540. { 6. } else { 12. };
+        let footer_h = 24.;
+        let max_w_fit = ((track_w - gap * count.saturating_sub(1) as f32) / count as f32).floor();
+        let max_w_h = ((avail_h - 155. - footer_h) / 1.5).floor();
+        let card_w = max_w_fit.min(max_w_h).clamp(44., 138.).floor();
+        let base_h = (card_w * 1.5).round() + footer_h;
+        let track_h = (base_h * 1.14 + 34.).max(170.);
 
         let first_title = contenders
             .first()
@@ -627,7 +640,7 @@ impl Session {
             .map(|i| {
                 (
                     i,
-                    fx::intro_card_pose(i, count, elapsed, track_w, track_h, card_w, card_h),
+                    fx::intro_card_pose(i, count, elapsed, track_w, track_h, card_w, footer_h, gap),
                 )
             })
             .collect();
@@ -638,73 +651,60 @@ impl Session {
             let Some(entry) = d.entry(contenders[i]) else {
                 continue;
             };
-            let poster = d.image(entry.poster());
-            let (border_col, glow_col) = if i == 0 {
-                (t.glow_cyan.opacity(0.84), Some(t.glow_cyan.opacity(0.28)))
-            } else if i == 1 {
-                (
-                    t.accent_warn.opacity(0.84),
-                    Some(t.accent_warn.opacity(0.28)),
-                )
+            let artwork = d.artwork(entry.poster());
+            let poster = artwork.map(|a| a.image.clone());
+            let poster_accent = artwork.and_then(|a| a.accent);
+            let is_opening = i < 2;
+            let glow_alpha = if is_opening {
+                if light { 0.24 } else { 0.30 }
+            } else if light {
+                0.10
             } else {
-                (
-                    if light {
-                        gpui::black().opacity(0.16)
-                    } else {
-                        gpui::white().opacity(0.16)
-                    },
-                    None,
-                )
+                0.14
             };
             let mut shadows = vec![BoxShadow {
-                color: gpui::black().opacity(if light { 0.20 } else { 0.48 }),
+                color: gpui::black().opacity(if light { 0.18 } else { 0.46 }),
                 offset: point(px(0.), px(10.)),
                 blur_radius: px(20.),
                 spread_radius: px(0.),
                 inset: false,
             }];
-            if let Some(glow) = glow_col {
+            if let Some(accent) = poster_accent {
                 shadows.push(BoxShadow {
-                    color: glow,
+                    color: accent.opacity(glow_alpha),
                     offset: point(px(0.), px(0.)),
-                    blur_radius: px(16.),
-                    spread_radius: px(1.),
+                    blur_radius: px(if is_opening { 22. } else { 14. }),
+                    spread_radius: px(0.),
                     inset: false,
                 });
             }
-            let art_layer = match poster {
-                Some(image) => div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
-                None => div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(t.bg_well)
-                    .child(logo::mark(28.)),
-            };
-            let card = div()
-                .absolute()
-                .left(px(pose.left))
-                .top(px(pose.top))
+            let poster_box = div()
+                .relative()
                 .w(px(pose.width))
-                .h(px(pose.height))
-                .opacity(pose.opacity)
+                .h(px(pose.poster_h))
                 .rounded(px(9.))
                 .overflow_hidden()
                 .bg(t.bg_well)
-                .border_1()
-                .border_color(border_col)
                 .shadow(shadows)
-                .child(art_layer)
+                .child(match poster {
+                    Some(image) => div().size_full().child(
+                        img(image)
+                            .size_full()
+                            .rounded(px(9.))
+                            .object_fit(ObjectFit::Cover),
+                    ),
+                    None => div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(logo::mark(26.)),
+                })
                 .child(
                     div()
                         .absolute()
-                        .top(px(5.))
-                        .left(px(5.))
+                        .top(px(6.))
+                        .left(px(6.))
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(4.))
@@ -713,106 +713,116 @@ impl Session {
                         .border_color(gpui::white().opacity(0.16))
                         .text_size(px(9.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(gpui::white().opacity(0.90))
+                        .text_color(gpui::white().opacity(0.92))
                         .child(format!("#{}", i + 1)),
-                )
+                );
+
+            let card = div()
+                .debug_selector(move || format!("showdown-intro-card-{i}"))
+                .absolute()
+                .left(px(pose.left))
+                .top(px(pose.top))
+                .w(px(pose.width))
+                .h(px(pose.height))
+                .opacity(pose.opacity)
+                .flex()
+                .flex_col()
+                .child(poster_box)
                 .child(
                     div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .pt(px(16.))
-                        .pb(px(5.))
-                        .px(px(6.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(gpui::black().opacity(0.0), 0.0),
-                            linear_color_stop(gpui::rgba(0x08090df0), 0.62),
-                        ))
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui::white())
+                        .w_full()
+                        .pt(px(5.))
+                        .px(px(2.))
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary.opacity(0.88))
                         .truncate()
                         .child(entry.item.credit.title.clone()),
                 );
             track = track.child(card);
         }
 
-        self.showdown_arena_surface(t)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, _| {
-                        fx::paint_cinema_backdrop(bounds, light, w);
-                    },
+        root.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| {
+                    fx::paint_cinema_backdrop(bounds, light, w);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .id("showdown-intro")
+                .debug_selector(|| "showdown-intro".into())
+                .relative()
+                .size_full()
+                .pt(px(top_pad))
+                .pb(px(20.))
+                .px(px(pad_x))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(16.))
+                .cursor_pointer()
+                .on_click(cx.listener(|v, _, w, cx| v.skip_showdown_intro(w, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.accent_warn)
+                                .child(format!("{count} CONTENDERS ENTER THE BRACKET")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text_primary)
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .id("showdown-progress")
+                                .role(gpui::Role::Status)
+                                .text_size(px(12.5))
+                                .text_color(t.text_secondary)
+                                .child(subtitle),
+                        ),
                 )
-                .absolute()
-                .inset_0(),
-            )
-            .child(
-                div()
-                    .id("showdown-intro")
-                    .debug_selector(|| "showdown-intro".into())
-                    .relative()
-                    .w_full()
-                    .px(px(18.))
-                    .py(px(22.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|v, _, w, cx| v.skip_showdown_intro(w, cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.accent_warn)
-                                    .child(format!("{count} CONTENDERS ENTER THE BRACKET")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(21.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text_primary)
-                                    .child(heading),
-                            )
-                            .child(
-                                div()
-                                    .id("showdown-progress")
-                                    .role(gpui::Role::Status)
-                                    .text_size(px(12.5))
-                                    .text_color(t.text_secondary)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(track)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .child(div().size(px(6.)).rounded_full().bg(t.accent_warn))
-                            .child("Click anywhere or press Space to skip"),
-                    ),
-            )
+                .child(track)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .text_size(px(11.5))
+                        .text_color(t.text_secondary)
+                        .child(div().size(px(6.)).rounded_full().bg(t.accent_warn))
+                        .child("Click anywhere or press Space to skip"),
+                ),
+        )
     }
 
-    /// Stage 2: Arcade Fight matchup stage with split glow, diagonal slash, and fiery VS medallion.
+    /// Stage 2: Full-frame matchup with per-poster average-color ambient glow,
+    /// subtle Editorial VS divider, and direct poster click selection (no Choose buttons).
+    #[allow(clippy::too_many_arguments)]
     fn render_showdown_matchup(
         &self,
+        root: Div,
         game: &Showdown,
         bracket: &Bracket,
-        content_w: f32,
+        stage_w: f32,
+        avail_h: f32,
+        top_pad: f32,
         t: &HikTheme,
         cx: &Context<Self>,
     ) -> Div {
@@ -851,35 +861,49 @@ impl Session {
             .pt(px(2.));
         for idx in 0..total {
             let (pip_w, pip_bg) = if idx < completed {
-                (18., t.glow_cyan.opacity(0.78))
+                (
+                    18.,
+                    t.text_secondary.opacity(if light { 0.50 } else { 0.55 }),
+                )
             } else if idx == completed {
-                (28., t.accent_warn)
+                (26., t.accent_warn)
             } else {
                 (
                     18.,
-                    t.border_strong.opacity(if light { 0.35 } else { 0.42 }),
+                    t.border_strong.opacity(if light { 0.34 } else { 0.36 }),
                 )
             };
             pips = pips.child(div().w(px(pip_w)).h(px(4.)).rounded_full().bg(pip_bg));
         }
 
-        let arena_pad_x = if content_w < 500. { 12. } else { 22. };
-        let vs_w = if content_w < 500. { 54. } else { 74. };
-        let pair_gap = if content_w < 500. { 10. } else { 22. };
-        let max_w_by_width = ((content_w - 2. * arena_pad_x - vs_w - 2. * pair_gap) / 2.).floor();
-        let max_w_by_height = ((d.height - 325.) / 1.5).floor();
+        let pad_x = if stage_w < 540. { 16. } else { 32. };
+        let vs_w = if stage_w < 540. { 50. } else { 72. };
+        let pair_gap = if stage_w < 540. { 12. } else { 28. };
+        let max_w_by_width = ((stage_w - 2. * pad_x - vs_w - 2. * pair_gap) / 2.).floor();
+        let max_w_by_height = ((avail_h - 150. - ui::CARD_FOOTER_HEIGHT) / 1.5).floor();
         let width = max_w_by_width
             .min(max_w_by_height)
-            .clamp(108., 254.)
+            .clamp(112., 268.)
             .floor();
         let card_h = ui::card_height(width);
+
+        let ring_bg = if light {
+            t.bg_card
+        } else {
+            hik_gpui::tokens::mix_srgb(t.bg_panel, t.bg_canvas, 0.35)
+        };
+        let ring_border = if light {
+            gpui::black().opacity(0.18)
+        } else {
+            gpui::white().opacity(0.22)
+        };
+        let ring_ink = t.text_primary.opacity(0.88);
 
         let mut pair = div()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(pair_gap))
-            .pt(px(2.));
+            .gap(px(pair_gap));
         let visible = game.visible();
         for (i, pos) in visible.into_iter().enumerate() {
             let Some(entry) = d.entry(pos) else {
@@ -896,163 +920,149 @@ impl Session {
                             canvas(
                                 |_, _, _| (),
                                 move |bounds, _, w, cx| {
-                                    fx::paint_arcade_vs(bounds, hovered_side, light, w, cx);
+                                    fx::paint_editorial_vs(
+                                        bounds,
+                                        ring_bg,
+                                        ring_border,
+                                        ring_ink,
+                                        light,
+                                        w,
+                                        cx,
+                                    );
                                 },
                             )
                             .size_full(),
                         ),
                 );
             }
+
             let is_left = i == 0;
             let dimmed = hovered_side.is_some_and(|side| side != i);
             let highlighted = hovered_side == Some(i);
-            let accent = if is_left { t.glow_cyan } else { t.glow_red };
-            let id = if is_left {
+            let selector = if is_left {
                 "showdown-first"
             } else {
                 "showdown-second"
             };
-            let key_label = if is_left { "1" } else { "2" };
-            let aria = format!("Choose {key_label} · {}", entry.item.credit.title);
-            let btn_bg = if highlighted {
-                hik_gpui::tokens::mix_srgb(accent, t.bg_panel, if light { 0.16 } else { 0.22 })
+            let poster_accent = d
+                .artwork(entry.poster())
+                .and_then(|a| a.accent)
+                .unwrap_or(t.slider_accent);
+            let glow_alpha = if highlighted {
+                if light { 0.24 } else { 0.34 }
+            } else if dimmed {
+                if light { 0.08 } else { 0.11 }
+            } else if light {
+                0.15
             } else {
-                t.ctrl_bg
+                0.23
             };
-            let btn_border = if highlighted {
-                accent.opacity(0.75)
-            } else {
-                t.border
-            };
-            let btn_hover_bg =
-                hik_gpui::tokens::mix_srgb(accent, t.bg_panel, if light { 0.18 } else { 0.25 });
-            let btn_hover_border = accent.opacity(0.82);
-
-            let choose_btn = div()
-                .id(id)
-                .debug_selector(move || id.to_string())
-                .role(gpui::Role::Button)
-                .aria_label(aria)
-                .cursor_pointer()
-                .w(px(width))
-                .h(px(34.))
-                .rounded(px(9.))
-                .bg(btn_bg)
-                .border_1()
-                .border_color(btn_border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(7.))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text_primary)
-                .hover(move |s| s.bg(btn_hover_bg).border_color(btn_hover_border))
-                .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
-                    v.hover_contender(pos, *hovered, cx);
-                }))
-                .on_click(cx.listener(move |v, _, w, cx| v.select_discovery_card(pos, w, cx)))
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(5.))
-                        .bg(if light {
-                            gpui::black().opacity(0.08)
-                        } else {
-                            gpui::white().opacity(0.12)
-                        })
-                        .border_1()
-                        .border_color(if light {
-                            gpui::black().opacity(0.14)
-                        } else {
-                            gpui::white().opacity(0.18)
-                        })
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .child(key_label),
-                )
-                .child("Choose");
+            let glow_spread = 54.0_f32;
 
             pair = pair.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.))
+                    .relative()
                     .w(px(width))
-                    .opacity(if dimmed { 0.72 } else { 1.0 })
-                    .child(self.discovery_card(pos, entry, width, t, cx))
-                    .child(choose_btn),
+                    .debug_selector(move || selector.to_string())
+                    .opacity(if dimmed { 0.74 } else { 1.0 })
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, w, _| {
+                                let bw = f32::from(bounds.size.width);
+                                let bh = f32::from(bounds.size.height);
+                                if bw <= 1. || bh <= 1. {
+                                    return;
+                                }
+                                fx::paint_radial_glow(
+                                    w,
+                                    bounds.center(),
+                                    bw * 0.50,
+                                    bh * 0.50,
+                                    poster_accent,
+                                    glow_alpha,
+                                    8,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .left(px(-glow_spread))
+                        .right(px(-glow_spread))
+                        .top(px(-glow_spread))
+                        .bottom(px(-glow_spread)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(width))
+                            .child(self.discovery_card(pos, entry, width, t, cx)),
+                    ),
             );
         }
 
-        self.showdown_arena_surface(t)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, _| {
-                        fx::paint_arcade_backdrop(bounds, hovered_side, light, w);
-                    },
+        root.child(
+            div()
+                .relative()
+                .size_full()
+                .pt(px(top_pad))
+                .pb(px(18.))
+                .px(px(pad_x))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.accent_warn)
+                                .child(eyebrow),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text_primary)
+                                .child(title),
+                        )
+                        .child(pips)
+                        .child(
+                            div()
+                                .pt(px(1.))
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .child(format!("{left_count} of {} movies remaining", total + 1)),
+                        ),
                 )
-                .absolute()
-                .inset_0(),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .px(px(arena_pad_x))
-                    .py(px(18.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.accent_warn)
-                                    .child(eyebrow),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(21.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text_primary)
-                                    .child(title),
-                            )
-                            .child(pips)
-                            .child(
-                                div()
-                                    .pt(px(1.))
-                                    .text_size(px(11.5))
-                                    .text_color(t.text_secondary)
-                                    .child(format!(
-                                        "{left_count} of {} movies remaining",
-                                        total + 1
-                                    )),
-                            ),
-                    )
-                    .child(pair),
-            )
+                .child(pair)
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.text_secondary.opacity(0.75))
+                        .child("Click a poster or press 1 / 2 to choose"),
+                ),
+        )
     }
 
-    /// Stage 3: Editorial Gallery winner celebration with monochrome defeated stacks,
-    /// randomly placed hanging crown, gold-foil confetti, and click-through champion poster.
+    /// Stage 3: Full-frame Editorial Gallery winner celebration with monochrome defeated stacks,
+    /// randomly placed hanging crown, full-frame gold-foil confetti, and click-through poster.
     #[allow(clippy::too_many_arguments)]
     fn render_showdown_winner(
         &self,
+        root: Div,
         game: &Showdown,
         bracket: &Bracket,
         winner_pos: Position,
-        content_w: f32,
+        stage_w: f32,
+        avail_h: f32,
+        top_pad: f32,
         reduced: bool,
         t: &HikTheme,
         cx: &Context<Self>,
@@ -1060,21 +1070,23 @@ impl Session {
         let d = &self.discovery;
         let light = t.id.is_light();
         let Some(winner_entry) = d.entry(winner_pos) else {
-            return div();
+            return root;
         };
+        let winner_accent = d.artwork(winner_entry.poster()).and_then(|a| a.accent);
         let beaten_total = bracket.total();
         let noun = if beaten_total == 1 { "movie" } else { "movies" };
         let sub = format!("Defeated {beaten_total} {noun} · Click the poster to open details");
 
-        let stage_w = (content_w - 36.).max(288.);
-        let champ_w = ((stage_w * 0.42).min((d.height - 305.) / 1.5))
-            .clamp(138., 234.)
+        let pad_x = if stage_w < 540. { 16. } else { 28. };
+        let gallery_w = (stage_w - 2. * pad_x).max(288.);
+        let champ_w = ((gallery_w * 0.40).min((avail_h - 148. - ui::CARD_FOOTER_HEIGHT) / 1.5))
+            .clamp(138., 246.)
             .floor();
         let champ_h = ui::card_height(champ_w);
         let crown_headroom = 46.;
-        let card_left = ((stage_w - champ_w) * 0.5).floor();
+        let card_left = ((gallery_w - champ_w) * 0.5).floor();
         let card_top = crown_headroom;
-        let stage_h = crown_headroom + champ_h + 26.;
+        let gallery_h = crown_headroom + champ_h + 26.;
 
         // Split up to 6 most-recently-beaten contenders across left and right stacks (inner -> outer).
         let mut left_stack: Vec<Position> = Vec::with_capacity(3);
@@ -1099,17 +1111,16 @@ impl Session {
             OPACITIES_DARK
         };
         let outer_half = (champ_w * SCALES[2]) * 0.5;
-        let avail_half = (stage_w * 0.5 - outer_half - 6.).max(champ_w * 0.38);
+        let avail_half = (gallery_w * 0.5 - outer_half - 6.).max(champ_w * 0.38);
         let spread = (avail_half / (champ_w * BASE_DX_MULT[2])).clamp(0.46, 1.0);
 
-        let mut gallery = div().relative().w(px(stage_w)).h(px(stage_h));
+        let mut gallery = div().relative().w(px(gallery_w)).h(px(gallery_h));
 
-        // Paint outer tiers first so inner defeated cards layer cleanly in front of outer cards.
         for tier in (0..3).rev() {
             let d_w = (champ_w * SCALES[tier]).round();
             let d_h = (champ_h * SCALES[tier]).round();
             let dx = (champ_w * BASE_DX_MULT[tier] * spread).round();
-            let top = (card_top + (champ_h - d_h) * 0.5 + Y_DROPS[tier]).min(stage_h - d_h - 4.);
+            let top = (card_top + (champ_h - d_h) * 0.5 + Y_DROPS[tier]).min(gallery_h - d_h - 4.);
             let opacity = opacities[tier];
 
             for (side_idx, stack) in [(&left_stack, -1.0_f32), (&right_stack, 1.0_f32)] {
@@ -1120,7 +1131,7 @@ impl Session {
                     continue;
                 };
                 let side_name = if stack < 0. { "left" } else { "right" };
-                let left = stage_w * 0.5 + stack * dx - d_w * 0.5;
+                let left = (gallery_w * 0.5 + stack * dx - d_w * 0.5).round();
                 let art_key = entry.poster();
                 let mono_image = art_key
                     .as_ref()
@@ -1128,10 +1139,12 @@ impl Session {
                     .or_else(|| d.image(art_key));
 
                 let art_el = match mono_image {
-                    Some(image) => div()
-                        .absolute()
-                        .inset_0()
-                        .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                    Some(image) => div().absolute().inset_0().child(
+                        img(image)
+                            .size_full()
+                            .rounded(px(10.))
+                            .object_fit(ObjectFit::Cover),
+                    ),
                     None => div()
                         .absolute()
                         .inset_0()
@@ -1194,6 +1207,7 @@ impl Session {
         }
 
         // Front-and-center full-color champion card (clicks directly through to Details).
+        let glow_color = winner_accent.unwrap_or(t.accent_warn);
         let champion_glow = div()
             .debug_selector(|| "showdown-winner".into())
             .absolute()
@@ -1210,9 +1224,9 @@ impl Session {
                     inset: false,
                 },
                 BoxShadow {
-                    color: t.accent_warn.opacity(if light { 0.22 } else { 0.18 }),
+                    color: glow_color.opacity(if light { 0.22 } else { 0.26 }),
                     offset: point(px(0.), px(0.)),
-                    blur_radius: px(26.),
+                    blur_radius: px(32.),
                     spread_radius: px(1.),
                     inset: false,
                 },
@@ -1247,13 +1261,12 @@ impl Session {
             );
         }
 
-        let mut arena = self
-            .showdown_arena_surface(t)
+        let mut frame = root
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, w, _| {
-                        fx::paint_editorial_backdrop(bounds, light, w);
+                        fx::paint_editorial_backdrop(bounds, winner_accent, light, w);
                     },
                 )
                 .absolute()
@@ -1262,14 +1275,15 @@ impl Session {
             .child(
                 div()
                     .relative()
-                    .w_full()
-                    .px(px(18.))
-                    .pt(px(20.))
+                    .size_full()
+                    .pt(px(top_pad))
                     .pb(px(18.))
+                    .px(px(pad_x))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.))
+                    .justify_center()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
@@ -1304,20 +1318,20 @@ impl Session {
                     .child(gallery),
             );
 
-        // Editorial gold-foil confetti burst overlay (click-through, auto-stops cleanly).
+        // Full-frame editorial gold-foil confetti burst overlay (click-through, auto-stops cleanly).
         if !reduced && let Some(cel) = &game.celebration {
             let pieces = cel.pieces.clone();
             let started_at = cel.started_at;
-            arena = arena.child(
+            frame = frame.child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, w, cx| {
                         let elapsed = started_at.elapsed().as_secs_f32();
-                        let card_top_in_arena =
-                            (f32::from(bounds.size.height) * 0.56 - champ_h * 0.50).max(56.);
+                        let card_top_in_frame =
+                            (f32::from(bounds.size.height) * 0.56 - champ_h * 0.50).max(top_pad);
                         let alive = fx::paint_editorial_confetti(
                             bounds,
-                            card_top_in_arena,
+                            card_top_in_frame,
                             champ_w,
                             champ_h,
                             &pieces,
@@ -1335,18 +1349,11 @@ impl Session {
             );
         }
 
-        arena
+        frame
     }
 
     pub(super) fn showdown_card_accent(&self, pos: Position, t: &HikTheme) -> Option<Hsla> {
         let game = self.discovery.showdown.as_ref()?;
-        if let Some(side) = game.bracket_side(pos) {
-            return Some(if side == 0 {
-                t.glow_cyan
-            } else {
-                hik_gpui::tokens::mix_srgb(t.glow_red, t.accent_warn, 0.22)
-            });
-        }
         game.is_winner(pos).then_some(t.accent_warn)
     }
 }

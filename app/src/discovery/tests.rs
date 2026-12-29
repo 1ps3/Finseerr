@@ -176,7 +176,15 @@ fn showdown_respects_scope_undo_and_only_opens_details_on_command(cx: &mut gpui:
     cx.run_until_parked();
     draw(cx);
     let panel = cx.debug_bounds("browse-canvas").unwrap();
-    assert!(cx.debug_bounds("showdown-second").unwrap().right() < panel.right());
+    let stage = cx.debug_bounds("showdown-stage").unwrap();
+    let tools = cx.debug_bounds("browse-tools").unwrap();
+    assert!(
+        (stage.size.width - panel.size.width).abs() <= px(2.)
+            && (stage.size.height - panel.size.height).abs() <= px(2.),
+        "stage {stage:?} should fill canvas {panel:?}"
+    );
+    let second = cx.debug_bounds("showdown-second").unwrap();
+    assert!(second.right() < panel.right() && second.top() >= tools.bottom());
     let first = pair(cx)[0];
     cx.simulate_keystrokes("1");
     draw(cx);

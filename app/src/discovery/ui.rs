@@ -777,13 +777,7 @@ impl Session {
             return self.reel_panel(t, w, cx);
         }
         if let Some(game) = &d.showdown {
-            return self.browse_frame(
-                self.showdown_body(game, t, w, cx),
-                Some(&game.scroll),
-                t,
-                w,
-                cx,
-            );
+            return self.browse_frame(self.showdown_body(game, t, w, cx), None, t, w, cx);
         }
         if d.grid() {
             body = body.children(self.warning(cx));
