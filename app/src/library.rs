@@ -1365,10 +1365,7 @@ impl Session {
                 if !summary.errors.is_empty() {
                     view.fail(summary.errors.join("  ·  "), cx);
                 }
-                if !cfg!(test)
-                    && (fetch_resumes || kind == LibraryKind::Watchlist)
-                    && !succeeded.is_empty()
-                {
+                if !cfg!(test) && fetch_resumes && !succeeded.is_empty() {
                     view.sync_watchlist_from_servers(cx);
                 }
                 view.sync_after_data_change(w, cx);
@@ -1379,6 +1376,24 @@ impl Session {
                 }
             },
         );
+    }
+
+    pub(crate) fn refresh_watchlist_view_if_stale(
+        &mut self,
+        displayed: PageId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if displayed == PageId::Library
+            && self.library.kind == LibraryKind::Watchlist
+            && !self.library.initial_pending
+            && !self.busy
+            && !self.library.is_empty()
+            && self.library.feed.watchlist != self.watchlist
+        {
+            self.library.feed.watchlist = self.watchlist.clone();
+            self.load_filtered(w, cx);
+        }
     }
 
     pub(crate) fn restore_episode_selection(&mut self) {

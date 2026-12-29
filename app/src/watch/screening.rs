@@ -61,8 +61,10 @@ struct TrailerEndCard {
     title: String,
     tmdb: Option<u64>,
     year: Option<i32>,
-    started: Instant,
+    elapsed: f32,
+    last_tick: Instant,
     hovered: bool,
+    dismissed: bool,
 }
 
 struct BreakResume {
@@ -178,6 +180,7 @@ pub(super) struct Screening {
     lobby_slide_count: usize,
     end_card: Option<TrailerEndCard>,
     finding_started: Option<Instant>,
+    last_loaded_count: usize,
     initial_prefetch_done: bool,
     intermission_entered_at: Option<f64>,
     trailers_finished_notify: bool,
@@ -208,7 +211,11 @@ impl Screening {
     }
 
     pub(super) fn dismiss_end_card_if_open(&mut self) -> bool {
-        self.end_card.take().is_some()
+        if let Some(card) = &mut self.end_card {
+            card.dismissed = true;
+            return true;
+        }
+        false
     }
 
     pub(super) fn set_glow(&mut self, mode: Glow) {
@@ -594,7 +601,7 @@ impl Playback {
         });
         if let Some(p) = &self.engine {
             p.volume(self.volume.read(cx).value());
-            if !s.hidden {
+            if !s.hidden && !self.hold_playback {
                 p.resume();
             }
         }
@@ -613,9 +620,14 @@ impl Playback {
         s.tick_preparation(image_ready, now, cx);
         match s.phase {
             Phase::Finding => {
+                let loaded = s.queue.loaded();
+                let count_changed = loaded != s.last_loaded_count;
+                s.last_loaded_count = loaded;
                 s.load_next(w, cx, volume);
                 if s.phase != Phase::Finding {
                     self.show();
+                    cx.notify();
+                } else if count_changed {
                     cx.notify();
                 }
             }
@@ -623,13 +635,17 @@ impl Playback {
                 if s.failed_trailer.is_some() {
                     return;
                 }
-                if let Some(card) = &s.end_card {
+                if let Some(card) = &mut s.end_card {
                     let dur = if HikUiState::snapshot(cx).reduced_motion {
                         END_CARD_SECS + 0.5
                     } else {
                         END_CARD_SECS
                     };
-                    if !card.hovered && card.started.elapsed().as_secs_f32() >= dur {
+                    if !card.hovered {
+                        card.elapsed += now.saturating_duration_since(card.last_tick).as_secs_f32();
+                    }
+                    card.last_tick = now;
+                    if card.dismissed || (!card.hovered && card.elapsed >= dur) {
                         s.end_card = None;
                         s.next(w, cx, volume);
                         self.show();
@@ -701,8 +717,10 @@ impl Playback {
                             title: finished_title,
                             tmdb: finished_tmdb,
                             year: finished_year,
-                            started: now,
+                            elapsed: 0.,
+                            last_tick: now,
                             hovered: false,
+                            dismissed: false,
                         });
                     } else if s.options.count > 0 {
                         let slide_idx = s.lobby_slide_count;
@@ -867,11 +885,48 @@ impl Playback {
         s.fade = 0.;
         if let Some(player) = &self.engine {
             player.volume(self.volume.read(cx).value());
-            if !s.hidden {
+            if !s.hidden && !self.hold_playback {
                 player.resume();
             }
         }
         self.show();
+        cx.notify();
+    }
+    pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
+        s.options.minutes = 0;
+        let at = syncplay::group_intermission_at(
+            &self.chapters,
+            self.state.duration,
+            self.state.position.max(0.),
+        );
+        s.at = at;
+        self.seek
+            .update(cx, |slider, cx| slider.set_intermission(at, cx));
+    }
+    pub(super) fn cancel_screening_for_group_stop(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Session>,
+    ) {
+        let s = &mut self.screening;
+        s.cancel.store(true, Ordering::Release);
+        s.queue = Default::default();
+        s.trailer = None;
+        s.current_trailer = None;
+        s.failed_trailer = None;
+        s.end_card = None;
+        s.lobby_slide = None;
+        s.break_start = None;
+        s.break_resume = None;
+        s.sound = None;
+        s.ticket_rip_sound = None;
+        s.audience_sound = None;
+        if let Some(i) = s.still.take() {
+            s.light = Default::default();
+            cx.drop_image(i, Some(w));
+        }
+        s.phase = Phase::Feature;
         cx.notify();
     }
     pub(super) fn enter_group_intermission(&mut self, at: f64, cx: &mut Context<Session>) {
@@ -888,7 +943,13 @@ impl Playback {
             .update(cx, |slider, cx| slider.set_intermission(None, cx));
         if let Some(p) = &self.engine {
             p.pause();
-            let _ = at;
+            if at.is_finite()
+                && at >= 0.
+                && (self.state.position - at).abs() > 1.0
+                && self.can_seek()
+            {
+                p.seek(at.clamp(0., self.state.duration.max(at)));
+            }
         }
         cx.notify();
     }
@@ -1293,8 +1354,9 @@ impl Session {
                                             .variant(ButtonVariant::PrimaryCta)
                                             .full_width(true)
                                             .on_click(cx.listener(|v, _, _, cx| {
+                                                let pos = v.watch.state.position;
                                                 if let Some(room) = v.watch_together.room.as_mut() {
-                                                    room.mark_intermission_ready();
+                                                    room.ensure_intermission_ready(pos);
                                                 }
                                                 cx.notify();
                                             })),
@@ -1811,6 +1873,7 @@ impl Session {
                     .on_hover(cx.listener(|v, over: &bool, _, _| {
                         if let Some(c) = &mut v.watch.screening.end_card {
                             c.hovered = *over;
+                            c.last_tick = Instant::now();
                         }
                     }))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())

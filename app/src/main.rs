@@ -1164,6 +1164,12 @@ impl Session {
     }
 
     pub(crate) fn finish_ended_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.watch_together_controls_playback() {
+            if let Some(room) = &self.watch_together.room {
+                room.next_item();
+            }
+            return;
+        }
         if self.page == PageId::Player {
             self.back_to_library(window, cx);
         } else {
@@ -1180,6 +1186,9 @@ impl Session {
         self.form.erase_password(cx);
         self.form.pair = None;
         if self.page == PageId::Player {
+            if self.watch_together_controls_playback() {
+                self.leave_watch_together_group(cx);
+            }
             let series = self.came_from_series();
             self.restore_player_origin(cx);
             self.stop_playback(window, cx);
@@ -1237,6 +1246,7 @@ impl Render for Session {
             self.finish_request_review(window, cx);
         }
         let displayed = self.displayed_page();
+        self.refresh_watchlist_view_if_stale(displayed, window, cx);
         self.refresh_ratings(displayed, window, cx);
         self.sync_video_cursor(window, cx);
         if displayed == PageId::Player

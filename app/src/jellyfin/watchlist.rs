@@ -82,27 +82,17 @@ impl Server {
         Ok(())
     }
 
-    /// Finds Jellyfin `Series` item IDs matching a TMDB ID (or an exact
-    /// normalized title match when `tmdb == 0`).
-    #[allow(dead_code)]
+    /// Finds Jellyfin `Series` item IDs carrying a TMDB ID. The title only narrows
+    /// the search: it never identifies a series by itself.
     pub fn series_ids_by_tmdb(&self, tmdb: u64, title: &str) -> Result<Vec<String>, String> {
         const SERIES_PAGE_LIMIT: usize = 64;
         const SERIES_MAX_PAGES: usize = 64;
 
-        fn normalize_series_title(title: &str) -> String {
-            title
-                .split_whitespace()
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
-
-        let title = title.trim();
-        if tmdb == 0 && title.is_empty() {
+        if tmdb == 0 {
             return Ok(Vec::new());
         }
-        let normalized_title = (tmdb == 0).then(|| normalize_series_title(title));
-        let provider = (tmdb != 0).then(|| format!("Tmdb.{tmdb}"));
+        let title = title.trim();
+        let provider = format!("Tmdb.{tmdb}");
 
         let mut filters: Vec<(&str, &str)> = vec![
             ("IncludeItemTypes", "Series"),
@@ -110,13 +100,11 @@ impl Server {
             ("CollapseBoxSetItems", "false"),
             ("Fields", "ProviderIds"),
             ("EnableImages", "false"),
+            ("HasTmdbId", "true"),
+            ("AnyProviderIdEquals", &provider),
         ];
         if !title.is_empty() {
             filters.push(("SearchTerm", title));
-        }
-        if let Some(provider) = provider.as_deref() {
-            filters.push(("HasTmdbId", "true"));
-            filters.push(("AnyProviderIdEquals", provider));
         }
 
         let mut matched = Vec::new();
@@ -149,18 +137,7 @@ impl Server {
                 if !valid_id(id) || !seen.insert(id.to_owned()) {
                     continue;
                 }
-                if field(item, "Type") != "Series" {
-                    continue;
-                }
-                let is_match = if tmdb != 0 {
-                    provider_tmdb(item) == Some(tmdb)
-                } else {
-                    normalized_title.as_deref().is_some_and(|expected| {
-                        !expected.is_empty()
-                            && normalize_series_title(field(item, "Name")) == expected
-                    })
-                };
-                if is_match {
+                if field(item, "Type") == "Series" && provider_tmdb(item) == Some(tmdb) {
                     matched.push(id.to_owned());
                 }
             }
@@ -319,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn series_ids_by_tmdb_matches_provider_and_falls_back_to_title_when_zero() {
+    fn series_ids_by_tmdb_matches_only_the_provider_id() {
         let (address, worker) = mock(vec![
             (200, credentials()),
             (200, json!({"ServerName": "Home"})),
@@ -345,28 +322,19 @@ mod tests {
                     ]
                 }),
             ),
-            // Fallback title match when tmdb == 0
-            (
-                200,
-                json!({
-                    "Items": [
-                        {"Id": "movie-title", "Type": "Movie", "Name": "Severance"},
-                        {"Id": "show-partial", "Type": "Series", "Name": "Severance Extras"},
-                        {"Id": "../bad", "Type": "Series", "Name": "Severance"},
-                        {"Id": "show-exact", "Type": "Series", "Name": "  severance  "}
-                    ]
-                }),
-            ),
         ]);
 
         let server = Server::login(&address, "me", "secret").unwrap();
-        assert!(server.series_ids_by_tmdb(0, "   ").unwrap().is_empty());
+        // Without a TMDB ID nothing is matched, or even requested.
+        assert!(
+            server
+                .series_ids_by_tmdb(0, "Breaking Bad")
+                .unwrap()
+                .is_empty()
+        );
 
         let by_id = server.series_ids_by_tmdb(1396, "Breaking Bad").unwrap();
         assert_eq!(by_id, vec!["show-1", "show-2"]);
-
-        let by_title = server.series_ids_by_tmdb(0, "  Severance  ").unwrap();
-        assert_eq!(by_title, vec!["show-exact"]);
 
         let requests = worker.join().unwrap();
         assert!(requests[2].0.contains("IncludeItemTypes=Series"));
@@ -374,10 +342,6 @@ mod tests {
         assert!(requests[2].0.contains("AnyProviderIdEquals=Tmdb.1396"));
         assert!(requests[2].0.contains("SearchTerm=Breaking+Bad"));
         assert!(requests[3].0.contains("StartIndex=3"));
-
-        assert!(requests[4].0.contains("IncludeItemTypes=Series"));
-        assert!(requests[4].0.contains("SearchTerm=Severance"));
-        assert!(!requests[4].0.contains("AnyProviderIdEquals"));
-        assert!(!requests[4].0.contains("HasTmdbId"));
+        assert_eq!(requests.len(), 4);
     }
 }

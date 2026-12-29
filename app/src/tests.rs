@@ -1043,9 +1043,7 @@ fn mac_title_bar_mark_follows_appearance_and_window_size(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(
-    cx: &mut TestAppContext,
-) {
+fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     let draw = |cx: &mut VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
     cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
@@ -1067,8 +1065,17 @@ fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(
                 )
             })
         };
-        for label in ["Settings…", "Hide FinSeerr", "Hide Others", "Show All", "Quit FinSeerr"] {
-            assert!(has_action(&menus[0], label), "missing app menu item {label}");
+        for label in [
+            "Settings…",
+            "Hide FinSeerr",
+            "Hide Others",
+            "Show All",
+            "Quit FinSeerr",
+        ] {
+            assert!(
+                has_action(&menus[0], label),
+                "missing app menu item {label}"
+            );
         }
         assert!(menus[0].items.iter().any(|item| matches!(
             item,
@@ -1101,9 +1108,7 @@ fn quit_action_and_mac_cmd_q_trigger_guarded_quit_across_focus_contexts(
     // 1) Cmd+Q while focus is inside the password input triggers guarded quit without typing 'q'.
     cx.update(|w, app| {
         view.update(app, |v, cx| {
-            v.form
-                .password
-                .update(cx, |p, cx| p.set_text("secret", cx));
+            v.form.password.update(cx, |p, cx| p.set_text("secret", cx));
             let handle = v.form.password.focus_handle(cx);
             w.focus(&handle, cx);
         });
@@ -1198,9 +1203,7 @@ fn mac_menu_commands_cover_window_view_edit_and_close_policy(cx: &mut TestAppCon
                 hide_count.set(hide_count.get() + 1);
                 Ok(())
             }));
-            v.form
-                .password
-                .update(cx, |p, cx| p.set_text("secret", cx));
+            v.form.password.update(cx, |p, cx| p.set_text("secret", cx));
             let handle = v.form.password.focus_handle(cx);
             w.focus(&handle, cx);
         });
@@ -1248,9 +1251,7 @@ fn mac_menu_commands_cover_window_view_edit_and_close_policy(cx: &mut TestAppCon
             v.quitting = false;
             v.quitting_flag.set(false);
             v.edit_preferences(|s| s.close_action = CloseAction::AskOnce, cx);
-            v.form
-                .password
-                .update(cx, |p, cx| p.set_text("secret", cx));
+            v.form.password.update(cx, |p, cx| p.set_text("secret", cx));
             let handle = v.form.password.focus_handle(cx);
             w.focus(&handle, cx);
         });

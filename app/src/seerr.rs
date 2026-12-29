@@ -733,8 +733,10 @@ fn filmography(raw: &Value) -> Result<Vec<Credit>, String> {
     const MAX_ROLES_PER_CREDIT: usize = 32;
     let mut indices = HashMap::new();
     let mut credits = Vec::new();
-    let mut seen_roles: Vec<(std::collections::HashSet<String>, std::collections::HashSet<String>)> =
-        Vec::new();
+    let mut seen_roles: Vec<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> = Vec::new();
     for (list, role) in [("cast", "character"), ("crew", "job")] {
         for item in raw[list].as_array().ok_or(INVALID)? {
             let tv = match field(item, "mediaType") {
@@ -762,9 +764,7 @@ fn filmography(raw: &Value) -> Result<Vec<Credit>, String> {
                 (&mut work.crew_role, &mut seen_roles[index].1)
             };
             let name = field(item, role);
-            if !name.is_empty()
-                && seen.len() < MAX_ROLES_PER_CREDIT
-                && seen.insert(name.to_owned())
+            if !name.is_empty() && seen.len() < MAX_ROLES_PER_CREDIT && seen.insert(name.to_owned())
             {
                 if !roles.is_empty() {
                     roles.push_str(" · ");

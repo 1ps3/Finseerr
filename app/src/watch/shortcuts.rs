@@ -916,7 +916,13 @@ impl Session {
                 }
                 self.toggle_stats_overlay(cx);
             }
-            PlayerShortcut::SeekBy(delta) => self.skip(delta, cx),
+            PlayerShortcut::SeekBy(delta) => {
+                if delta > 0. && self.watch.screening.dismiss_end_card_if_open() {
+                    cx.notify();
+                    return true;
+                }
+                self.skip(delta, cx);
+            }
             PlayerShortcut::VolumeBy(delta) => self.adjust_volume(delta, cx),
             PlayerShortcut::CycleAudio => {
                 if !self.media_active() {
@@ -925,13 +931,13 @@ impl Session {
                 self.cycle_audio(cx);
             }
             PlayerShortcut::StepSpeed(delta) => {
-                if !self.media_active() {
+                if !self.media_active() || self.watch_together_controls_playback() {
                     return false;
                 }
                 self.step_speed(delta, cx);
             }
             PlayerShortcut::ResetSpeed => {
-                if !self.media_active() {
+                if !self.media_active() || self.watch_together_controls_playback() {
                     return false;
                 }
                 self.set_speed_percent(100, cx);
@@ -1351,8 +1357,7 @@ mod tests {
             .flat_map(|g| g.entries.iter().flat_map(|e| e.keys.iter().copied()))
             .collect();
         for required in [
-            "⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⌃⌘F", "⌘M", "⌘W", "⌘H", "⌥⌘H", "⌘Q", "⇧←", "⇧→",
-            "?",
+            "⌘K", "⌘R", "⌘,", "⌘B", "⇧⌘C", "⌃⌘F", "⌘M", "⌘W", "⌘H", "⌥⌘H", "⌘Q", "⇧←", "⇧→", "?",
         ] {
             assert!(
                 mac_caps.contains(&required),

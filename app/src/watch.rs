@@ -324,6 +324,8 @@ pub struct Playback {
     stats: stats::State,
     pub(super) engine: Option<Player>,
     stream: Option<jellyfin::Stream>,
+    pub(super) active_direct_play: bool,
+    pub(super) hold_playback: bool,
     reports: Option<Reports>,
     pub(super) state: Snapshot,
     pub(super) image: Option<Arc<RenderImage>>,
@@ -448,6 +450,8 @@ impl Playback {
             screening: Default::default(),
             stats: Default::default(),
             stream: None,
+            active_direct_play: true,
+            hold_playback: false,
             reports: None,
             state: Snapshot::default(),
             image: None,
@@ -508,6 +512,8 @@ impl Playback {
         self.monitor_running = false;
         self.engine.take();
         self.stream.take();
+        self.active_direct_play = true;
+        self.hold_playback = false;
         let mut reports = self.reports.take()?;
         reports.send("stop", &self.state);
         Some(Finish(reports.worker))
@@ -787,12 +793,17 @@ impl Session {
         self.watch.identity = Some((server.id.clone(), movie.id.clone()));
         let preview_server = server.clone();
         let preview_item = movie.id.clone();
-        if !seamless_switch
-            && !self.watch_together.pending_room_load
-            && let Some(room) = &self.watch_together.room
-            && room.server.id == server.id
-        {
-            room.set_new_queue(vec![movie.id.clone()], 0, resume);
+        if !seamless_switch && !self.watch_together.pending_room_load && !recovering {
+            let different_server = self
+                .watch_together
+                .room
+                .as_ref()
+                .is_some_and(|room| room.server.id != server.id);
+            if different_server {
+                self.leave_watch_together_group(cx);
+            } else if let Some(room) = &self.watch_together.room {
+                room.set_new_queue(vec![movie.id.clone()], 0, resume);
+            }
         }
         let is_episode = movie.is_episode();
         if is_episode {
@@ -873,6 +884,7 @@ impl Session {
         watch.external = (!stream.external_subtitles.is_empty()).then(|| stream.clone());
         watch.engine = Some(engine);
         watch.set_glow(watch.glow);
+        watch.active_direct_play = stream.method == "DirectPlay";
         watch.stream = Some(stream);
         watch.title = title;
         watch.metadata = metadata;
@@ -917,7 +929,7 @@ impl Session {
     }
 
     pub(crate) fn pause_for_browsing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.watch_together_active() {
+        if self.watch_together_controls_playback() {
             return;
         }
         self.watch.monitor_generation = self.watch.monitor_generation.wrapping_add(1);
@@ -979,13 +991,15 @@ impl Session {
                             }
                             return false;
                         }
-                        if !v.showing_player() && !v.watch_together_active() {
+                        if !v.showing_player() && !v.watch_together_controls_playback() {
                             v.pause_for_browsing(w, cx);
                             return false;
                         }
                         if v.watch_together_active() {
                             v.poll_watch_together_once(w, cx);
                         }
+                        v.watch.hold_playback = v.watch_together_controls_playback()
+                            && v.watch_together_holding_playback();
                         if !v.media.switching_quality
                             && let Some(target_secs) = v.watch.pending_transcode_seek.take()
                         {
@@ -998,11 +1012,14 @@ impl Session {
                         let previous = v.media.open().then(|| v.watch.active_tracks().clone());
                         let playing = v.watch.tick(w, cx);
                         if let Some(at) = v.watch.screening.take_intermission_entered()
+                            && v.watch_together_controls_playback()
                             && let Some(room) = v.watch_together.room.as_mut()
                         {
                             room.enter_intermission(at);
                         }
-                        if v.watch.screening.take_trailers_finished()
+                        if v.watch.image.is_some()
+                            && v.watch.screening.take_trailers_finished()
+                            && v.watch_together_controls_playback()
                             && let Some(room) = v.watch_together.room.as_mut()
                         {
                             room.mark_trailers_ready();
@@ -1238,14 +1255,12 @@ impl Session {
     fn toggle_movie(&mut self, cx: &mut Context<Self>) {
         self.watch.screening.clear_sleep_pause();
         if self.watch.screening.in_break() {
-            if let Some(room) = self.watch_together.room.as_mut() {
-                if matches!(
-                    room.intermission,
-                    syncplay::IntermissionReady::WaitingForMe { .. }
-                ) {
-                    room.mark_intermission_ready();
-                    cx.notify();
-                }
+            if self.watch_together_controls_playback()
+                && let Some(room) = self.watch_together.room.as_mut()
+            {
+                let pos = self.watch.state.position;
+                room.ensure_intermission_ready(pos);
+                cx.notify();
                 return;
             }
             self.watch.resume_feature(cx);
@@ -1267,7 +1282,9 @@ impl Session {
             return;
         }
         self.watch.show();
-        if let Some(room) = &self.watch_together.room {
+        if self.watch_together_controls_playback()
+            && let Some(room) = &self.watch_together.room
+        {
             let next_paused = !self
                 .watch
                 .pending_switch_paused
@@ -1596,7 +1613,9 @@ impl Session {
             self.watch.show();
             return;
         }
-        if let Some(room) = &self.watch_together.room {
+        if self.watch_together_controls_playback()
+            && let Some(room) = &self.watch_together.room
+        {
             if seconds.is_finite() && seconds >= 0. {
                 let dur = self.watch.state.duration;
                 let clamped = if dur.is_finite() && dur > 0. {

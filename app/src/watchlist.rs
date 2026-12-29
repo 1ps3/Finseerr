@@ -3,9 +3,11 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError, mpsc},
 };
 
 const MAX_WATCHLIST_BYTES: u64 = 2 * 1024 * 1024;
@@ -20,6 +22,9 @@ pub(crate) struct WatchlistEntry {
     pub(crate) tv: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) movie_key: String,
+    /// Exact Jellyfin items behind this entry, as `(server_id, item_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) jellyfin_ids: Vec<(String, String)>,
 }
 
 impl WatchlistEntry {
@@ -30,12 +35,18 @@ impl WatchlistEntry {
             Some(id) => Watchlist::key_for_tmdb(id, tv),
             None => format!("{}:key:{}", if tv { "tv" } else { "m" }, movie.key),
         };
+        let jellyfin_ids = if movie.account().is_empty() || movie.id.is_empty() {
+            Vec::new()
+        } else {
+            vec![(movie.account().to_owned(), movie.id.clone())]
+        };
         Self {
             id,
             title: movie.title.clone(),
             tmdb,
             tv,
             movie_key: movie.key.clone(),
+            jellyfin_ids,
         }
     }
 
@@ -46,6 +57,7 @@ impl WatchlistEntry {
             tmdb: Some(tmdb),
             tv,
             movie_key: String::new(),
+            jellyfin_ids: Vec::new(),
         }
     }
 
@@ -76,6 +88,7 @@ impl WatchlistEntry {
             tmdb,
             tv: false,
             movie_key: String::new(),
+            jellyfin_ids: Vec::new(),
         }
     }
 
@@ -91,7 +104,81 @@ impl WatchlistEntry {
         {
             return true;
         }
-        !self.movie_key.is_empty() && self.movie_key == other.movie_key
+        if !self.movie_key.is_empty() && self.movie_key == other.movie_key {
+            return true;
+        }
+        self.jellyfin_ids
+            .iter()
+            .any(|id| other.jellyfin_ids.contains(id))
+    }
+
+    /// Fills gaps from another record of the same title. Returns `true` if anything changed.
+    fn absorb(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if self.movie_key.is_empty() && !other.movie_key.is_empty() {
+            self.movie_key = other.movie_key.clone();
+            changed = true;
+        }
+        if self.tmdb.is_none() && other.tmdb.is_some() {
+            self.tmdb = other.tmdb;
+            if !self.id.starts_with("m:tmdb:") && !self.id.starts_with("tv:tmdb:") {
+                self.id = other.id.clone();
+            }
+            changed = true;
+        }
+        if self.title.trim().is_empty() && !other.title.is_empty() {
+            self.title = other.title.clone();
+            changed = true;
+        }
+        for id in &other.jellyfin_ids {
+            if !self.jellyfin_ids.contains(id) {
+                self.jellyfin_ids.push(id.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Every key that identifies this title, used to remember removals.
+    fn identity_keys(&self) -> Vec<String> {
+        let mut keys = vec![self.id.clone()];
+        if !self.movie_key.is_empty() {
+            keys.push(self.movie_key.clone());
+        }
+        if let Some(tmdb) = self.tmdb {
+            keys.push(Watchlist::key_for_tmdb(tmdb, self.tv));
+            keys.push(format!(
+                "{}:tmdb:{tmdb}",
+                if self.tv { "series" } else { "movie" }
+            ));
+        }
+        keys.extend(
+            self.jellyfin_ids
+                .iter()
+                .map(|(server, item)| format!("item:{server}:{item}")),
+        );
+        keys
+    }
+
+    /// Item IDs known to belong to this title on one server. Entries saved before
+    /// `jellyfin_ids` existed may only carry the ID inside their `item:` key.
+    fn items_on(&self, server_id: &str) -> Vec<&str> {
+        let mut items: Vec<&str> = self
+            .jellyfin_ids
+            .iter()
+            .filter(|(server, _)| server == server_id)
+            .map(|(_, item)| item.as_str())
+            .collect();
+        if let Some(item) = self
+            .movie_key
+            .strip_prefix("item:")
+            .and_then(|rest| rest.strip_prefix(server_id))
+            .and_then(|rest| rest.strip_prefix(':'))
+            && !items.contains(&item)
+        {
+            items.push(item);
+        }
+        items
     }
 }
 
@@ -100,12 +187,26 @@ struct Store {
     entries: Vec<WatchlistEntry>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub(crate) struct Watchlist {
     path: Option<PathBuf>,
     entries: Vec<WatchlistEntry>,
     corrupt_on_disk: bool,
+    /// Counts successful toggles, so a favorites fetch can tell it is out of date.
+    generation: u64,
+    /// Identity keys of titles removed since launch. Jellyfin may still list them
+    /// as favorites until its own removal succeeds.
+    session_removed: HashSet<String>,
 }
+
+/// Only the saved titles matter to observers, not session bookkeeping.
+impl PartialEq for Watchlist {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for Watchlist {}
 
 fn profile_dir() -> Option<PathBuf> {
     if cfg!(test) {
@@ -132,18 +233,16 @@ impl Watchlist {
             Ok(Some(store)) => Self {
                 path: Some(path),
                 entries: store.entries,
-                corrupt_on_disk: false,
+                ..Self::default()
             },
             Ok(None) => Self {
                 path: Some(path),
-                entries: Vec::new(),
-                corrupt_on_disk: false,
+                ..Self::default()
             },
             // Preserve unreadable/corrupt watchlists on disk instead of overwriting them on toggle.
             Err(_) => Self {
-                path: None,
-                entries: Vec::new(),
                 corrupt_on_disk: true,
+                ..Self::default()
             },
         }
     }
@@ -167,7 +266,13 @@ impl Watchlist {
             {
                 return true;
             }
-            !entry.movie_key.is_empty() && entry.movie_key == movie.key
+            if !entry.movie_key.is_empty() && entry.movie_key == movie.key {
+                return true;
+            }
+            entry
+                .jellyfin_ids
+                .iter()
+                .any(|(server, item)| server == movie.account() && *item == movie.id)
         })
     }
 
@@ -186,8 +291,13 @@ impl Watchlist {
         &self.entries
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Merges Jellyfin favorite movies/series into this watchlist without removing
-    /// local-only entries (such as trailers or unowned Seerr titles).
+    /// local-only entries (such as trailers or unowned Seerr titles) or restoring
+    /// titles removed this session.
     /// Returns `true` if the watchlist changed and was persisted.
     pub(crate) fn merge_jellyfin_favorites(&mut self, movies: &[Movie]) -> bool {
         if self.corrupt_on_disk || movies.is_empty() {
@@ -202,21 +312,13 @@ impl Watchlist {
             }
             let incoming = WatchlistEntry::from_movie(movie);
             if let Some(existing) = self.entries.iter_mut().find(|e| e.matches_entry(&incoming)) {
-                if existing.movie_key.is_empty() && !incoming.movie_key.is_empty() {
-                    existing.movie_key = incoming.movie_key;
-                    changed = true;
-                }
-                if existing.tmdb.is_none() && incoming.tmdb.is_some() {
-                    existing.tmdb = incoming.tmdb;
-                    if !existing.id.starts_with("m:tmdb:") && !existing.id.starts_with("tv:tmdb:") {
-                        existing.id = incoming.id;
-                    }
-                    changed = true;
-                }
-                if existing.title.trim().is_empty() && !incoming.title.is_empty() {
-                    existing.title = incoming.title;
-                    changed = true;
-                }
+                changed |= existing.absorb(&incoming);
+            } else if incoming
+                .identity_keys()
+                .iter()
+                .any(|key| self.session_removed.contains(key))
+            {
+                continue;
             } else {
                 self.entries.push(incoming);
                 changed = true;
@@ -233,26 +335,45 @@ impl Watchlist {
         true
     }
 
-    /// Toggles an entry in the Watchlist and persists immediately.
-    /// Returns `Ok(true)` if added, `Ok(false)` if removed, or `Err` if persistence failed.
+    /// Toggles an entry and persists immediately. Returns whether it was added,
+    /// or `Err` if persistence failed.
+    #[cfg(test)]
     pub(crate) fn toggle(&mut self, entry: WatchlistEntry) -> Result<bool, String> {
+        self.toggle_resolved(entry).map(|(added, _)| added)
+    }
+
+    /// Like `toggle`, and also returns the entry with everything the saved copy knew
+    /// about it, so a removal reaches the exact Jellyfin items.
+    fn toggle_resolved(&mut self, entry: WatchlistEntry) -> Result<(bool, WatchlistEntry), String> {
         if self.corrupt_on_disk {
             return Err("Your saved watchlist file couldn’t be read and wasn’t modified.".into());
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.matches_entry(&entry)) {
-            let removed = self.entries.remove(pos);
-            if let Err(err) = self.save() {
-                self.entries.insert(pos, removed);
-                return Err(err);
+        let previous = self.entries.clone();
+        let mut resolved = entry.clone();
+        self.entries.retain(|saved| {
+            let matched = saved.matches_entry(&entry);
+            if matched {
+                resolved.absorb(saved);
             }
-            return Ok(false);
+            !matched
+        });
+        let added = self.entries.len() == previous.len();
+        if added {
+            self.entries.push(entry);
         }
-        self.entries.push(entry);
         if let Err(err) = self.save() {
-            self.entries.pop();
+            self.entries = previous;
             return Err(err);
         }
-        Ok(true)
+        self.generation = self.generation.wrapping_add(1);
+        for key in resolved.identity_keys() {
+            if added {
+                self.session_removed.remove(&key);
+            } else {
+                self.session_removed.insert(key);
+            }
+        }
+        Ok((added, resolved))
     }
 
     #[cfg(test)]
@@ -280,51 +401,93 @@ impl Watchlist {
 
 /// Best-effort blocking sync of a Watchlist toggle to all connected Jellyfin servers.
 /// Intended to run on a background worker thread; never panics and ignores per-server errors.
+///
+/// Only exact item IDs and verified provider IDs are used. A shared title never is,
+/// since it could change an unrelated show's favorite.
 pub(crate) fn sync_entry_to_servers(servers: &[Server], entry: &WatchlistEntry, added: bool) {
     for server in servers {
-        if let Some(tmdb) = entry.tmdb.filter(|&id| id > 0) {
-            if !entry.tv {
-                if let Ok(movies) = server.by_tmdb(tmdb, &entry.title) {
-                    for movie in movies {
-                        let _ = server.set_favorite(&movie.id, added);
-                    }
-                }
-            } else if let Ok(ids) = server.series_ids_by_tmdb(tmdb, &entry.title) {
-                for id in ids {
-                    let _ = server.set_favorite(&id, added);
-                }
-            }
-        } else if let Some(item_id) = entry
-            .movie_key
-            .strip_prefix("item:")
-            .and_then(|rest| rest.strip_prefix(&server.id))
-            .and_then(|rest| rest.strip_prefix(':'))
-        {
+        let known = entry.items_on(&server.id);
+        for item_id in &known {
             let _ = server.set_favorite(item_id, added);
-        } else if entry.tv
-            && !entry.title.trim().is_empty()
-            && let Ok(ids) = server.series_ids_by_tmdb(0, &entry.title)
-        {
-            for id in ids {
-                let _ = server.set_favorite(&id, added);
+        }
+        // Adding the known item is enough. A removal also has to clear any other
+        // copies, or the title would come back with the next favorites sync.
+        if added && !known.is_empty() {
+            continue;
+        }
+        let Some(tmdb) = entry.tmdb.filter(|&id| id > 0) else {
+            continue;
+        };
+        let found = if entry.tv {
+            server.series_ids_by_tmdb(tmdb, &entry.title)
+        } else {
+            server
+                .by_tmdb(tmdb, &entry.title)
+                .map(|movies| movies.into_iter().map(|movie| movie.id).collect())
+        };
+        for item_id in found.unwrap_or_default() {
+            if !known.contains(&item_id.as_str()) {
+                let _ = server.set_favorite(&item_id, added);
             }
         }
     }
 }
 
+struct SyncJob {
+    servers: Vec<Server>,
+    entry: WatchlistEntry,
+    added: bool,
+}
+
+/// Runs Jellyfin writes one at a time, in the order they were queued, so rapid
+/// toggles can't overtake each other. The worker thread starts on first use.
+struct SyncQueue(Mutex<Option<mpsc::Sender<SyncJob>>>);
+
+static SYNC_QUEUE: SyncQueue = SyncQueue::new();
+
+impl SyncQueue {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn push(&self, job: SyncJob) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let job = match slot.as_ref() {
+            Some(sender) => match sender.send(job) {
+                Ok(()) => return,
+                // The worker is gone, so start another.
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let (sender, jobs) = mpsc::channel::<SyncJob>();
+        let _ = sender.send(job);
+        *slot = std::thread::Builder::new()
+            .name("watchlist-sync".into())
+            .spawn(move || {
+                for job in jobs {
+                    sync_entry_to_servers(&job.servers, &job.entry, job.added);
+                }
+            })
+            .is_ok()
+            .then_some(sender);
+    }
+}
+
 impl Session {
     pub(crate) fn toggle_watchlist_entry(&mut self, entry: WatchlistEntry, cx: &mut Context<Self>) {
-        let added = match self.watchlist.toggle(entry.clone()) {
-            Ok(added) => added,
+        let title = entry.title.clone();
+        let (added, entry) = match self.watchlist.toggle_resolved(entry) {
+            Ok(toggled) => toggled,
             Err(msg) => {
                 self.fail(msg, cx);
                 return;
             }
         };
         let msg = if added {
-            format!("Added {} to Watchlist", entry.title)
+            format!("Added {title} to Watchlist")
         } else {
-            format!("Removed {} from Watchlist", entry.title)
+            format!("Removed {title} from Watchlist")
         };
         self.alerts.host.update(cx, |h, cx| {
             h.push_with_options(
@@ -341,11 +504,11 @@ impl Session {
         });
         let servers = self.library.servers();
         if !servers.is_empty() {
-            cx.background_executor()
-                .spawn(async move {
-                    sync_entry_to_servers(&servers, &entry, added);
-                })
-                .detach();
+            SYNC_QUEUE.push(SyncJob {
+                servers,
+                entry,
+                added,
+            });
         }
         cx.notify();
     }
@@ -355,6 +518,7 @@ impl Session {
         if servers.is_empty() {
             return;
         }
+        let start_gen = self.watchlist.generation();
         let worker = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let favorites: Vec<Movie> = worker
@@ -372,7 +536,10 @@ impl Session {
                 return;
             }
             let _ = this.update(cx, |v, cx| {
-                if v.watchlist.merge_jellyfin_favorites(&favorites) {
+                // A toggle since the fetch began makes this snapshot out of date.
+                if v.watchlist.generation() == start_gen
+                    && v.watchlist.merge_jellyfin_favorites(&favorites)
+                {
                     cx.notify();
                 }
             });
@@ -663,5 +830,244 @@ mod tests {
         assert!(requests[5].contains("IncludeItemTypes=Series"));
         assert!(requests[5].contains("AnyProviderIdEquals=Tmdb.1396"));
         assert!(requests[6].starts_with("DELETE /base/Users/me/FavoriteItems/s-bb "));
+    }
+
+    fn login_replies() -> Vec<(u16, serde_json::Value)> {
+        vec![
+            (
+                200,
+                serde_json::json!({"User":{"Id":"me"}, "ServerId":"main", "AccessToken":"tok"}),
+            ),
+            (200, serde_json::json!({"ServerName": "Home"})),
+        ]
+    }
+
+    fn parsed(server: &str, item: serde_json::Value) -> Movie {
+        Movie::parse(&item, server).unwrap()
+    }
+
+    #[test]
+    fn imdb_only_movie_keeps_its_item_id_and_syncs_the_exact_delete() {
+        let mut replies = login_replies();
+        replies.push((200, serde_json::json!({"IsFavorite": false})));
+        let (address, worker) = mock_jellyfin(replies);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let movie = parsed(
+            &server.id,
+            serde_json::json!({
+                "Id": "imdb-1", "Type": "Movie", "Name": "Obscure",
+                "ProviderIds": {"Imdb": "tt1234567"},
+            }),
+        );
+        let ids = vec![(server.id.clone(), "imdb-1".to_owned())];
+
+        // An entry saved before item IDs were kept picks its ID up from the favorites.
+        let dir = tempfile::tempdir().unwrap();
+        let mut wl = Watchlist::open(Some(dir.path().to_owned()));
+        let mut legacy = WatchlistEntry::from_movie(&movie);
+        assert_eq!(legacy.tmdb, None);
+        assert_eq!(legacy.jellyfin_ids, ids);
+        legacy.jellyfin_ids.clear();
+        wl.toggle(legacy.clone()).unwrap();
+        assert!(
+            !fs::read_to_string(dir.path().join("watchlist-v1.json"))
+                .unwrap()
+                .contains("jellyfin_ids")
+        );
+        assert!(wl.merge_jellyfin_favorites(std::slice::from_ref(&movie)));
+        assert!(!wl.merge_jellyfin_favorites(std::slice::from_ref(&movie)));
+
+        let mut wl = Watchlist::open(Some(dir.path().to_owned()));
+        assert_eq!(wl.entries()[0].jellyfin_ids, ids);
+
+        // Removing by an ID-less entry still resolves to the saved item.
+        let (added, resolved) = wl.toggle_resolved(legacy).unwrap();
+        assert!(!added);
+        sync_entry_to_servers(&[server], &resolved, added);
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].starts_with("DELETE /base/Users/me/FavoriteItems/imdb-1 "));
+    }
+
+    #[test]
+    fn title_only_series_never_touches_another_server() {
+        let mut replies = login_replies();
+        replies.push((200, serde_json::json!({})));
+        let (address, worker) = mock_jellyfin(replies);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let series = parsed(
+            "another-account",
+            serde_json::json!({"Id": "s-1", "Type": "Series", "Name": "The Office"}),
+        );
+        let entry = WatchlistEntry::from_movie(&series);
+        assert_eq!(entry.tmdb, None);
+
+        for added in [true, false] {
+            assert!(entry.items_on(&server.id).is_empty());
+            sync_entry_to_servers(std::slice::from_ref(&server), &entry, added);
+        }
+        // Any lookup or write above would have taken the third reply instead.
+        server.set_favorite("sentinel", true).unwrap();
+        let requests = worker.join().unwrap();
+        assert!(requests[2].starts_with("POST /base/Users/me/FavoriteItems/sentinel "));
+        assert_eq!(entry.items_on("another-account"), ["s-1"]);
+    }
+
+    #[test]
+    fn removal_clears_other_copies_while_adding_uses_only_the_known_item() {
+        let copies = serde_json::json!({
+            "Items": [
+                {"Id": "m-1080", "Type": "Movie", "Name": "The Matrix", "ProviderIds": {"Tmdb": "603"}},
+                {"Id": "m-4k", "Type": "Movie", "Name": "The Matrix", "ProviderIds": {"Tmdb": "603"}}
+            ]
+        });
+        let mut replies = login_replies();
+        replies.extend([
+            (200, serde_json::json!({})),
+            (200, serde_json::json!({})),
+            (200, copies),
+            (200, serde_json::json!({})),
+        ]);
+        let (address, worker) = mock_jellyfin(replies);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let mut entry = WatchlistEntry::from_tmdb(603, false, "The Matrix".into());
+        entry.jellyfin_ids = vec![(server.id.clone(), "m-1080".into())];
+        sync_entry_to_servers(std::slice::from_ref(&server), &entry, true);
+        sync_entry_to_servers(&[server], &entry, false);
+
+        let requests = worker.join().unwrap();
+        assert!(requests[2].starts_with("POST /base/Users/me/FavoriteItems/m-1080 "));
+        assert!(requests[3].starts_with("DELETE /base/Users/me/FavoriteItems/m-1080 "));
+        assert!(requests[4].contains("AnyProviderIdEquals=Tmdb.603"));
+        assert!(requests[5].starts_with("DELETE /base/Users/me/FavoriteItems/m-4k "));
+    }
+
+    #[test]
+    fn removed_titles_stay_removed_until_added_again() {
+        let mut wl = Watchlist::default();
+        let matrix = sample_movie("jf-matrix", 603, false);
+        let other = sample_movie("jf-other", 604, false);
+        assert_eq!(wl.generation(), 0);
+        assert!(wl.merge_jellyfin_favorites(std::slice::from_ref(&matrix)));
+        assert_eq!(wl.generation(), 0);
+
+        // Removed through a different surface that only knows the TMDB ID.
+        let by_tmdb = WatchlistEntry::from_tmdb(603, false, "The Matrix".into());
+        assert!(!wl.toggle(by_tmdb.clone()).unwrap());
+        assert_eq!(wl.generation(), 1);
+        assert!(!wl.merge_jellyfin_favorites(std::slice::from_ref(&matrix)));
+        assert!(!wl.contains_movie(&matrix));
+        // Unrelated favorites still arrive.
+        assert!(wl.merge_jellyfin_favorites(&[matrix.clone(), other.clone()]));
+        assert!(wl.contains_movie(&other) && !wl.contains_movie(&matrix));
+
+        // The same item stays removed even if its provider IDs change.
+        let relabelled = parsed(
+            "test",
+            serde_json::json!({
+                "Id": "jf-matrix", "Type": "Movie", "Name": "The Matrix",
+                "ProviderIds": {"Imdb": "tt0133093"},
+            }),
+        );
+        assert!(!wl.merge_jellyfin_favorites(&[relabelled]));
+
+        // Adding it again lifts the block, so favorites can merge as usual.
+        assert!(wl.toggle(by_tmdb).unwrap());
+        assert_eq!(wl.generation(), 2);
+        assert!(wl.merge_jellyfin_favorites(std::slice::from_ref(&matrix)));
+        assert_eq!(
+            wl.entries()[1].jellyfin_ids,
+            [("test".to_owned(), "jf-matrix".to_owned())]
+        );
+        assert_eq!(wl.len(), 2);
+        assert!(!wl.session_removed.contains("m:tmdb:603"));
+        assert!(!wl.session_removed.contains("movie:tmdb:603"));
+    }
+
+    #[test]
+    fn equality_ignores_session_bookkeeping() {
+        let mut wl = Watchlist::default();
+        let entry = WatchlistEntry::from_tmdb(603, false, "The Matrix".into());
+        wl.toggle(entry.clone()).unwrap();
+        assert!(wl != Watchlist::default());
+        wl.toggle(entry).unwrap();
+        assert!(wl == Watchlist::default());
+    }
+
+    #[test]
+    fn sync_queue_delivers_rapid_toggles_in_order() {
+        const TOGGLES: usize = 9;
+        let mut replies = login_replies();
+        replies.extend((0..TOGGLES).map(|_| (200, serde_json::json!({}))));
+        let (address, worker) = mock_jellyfin(replies);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let movie = parsed(
+            &server.id,
+            serde_json::json!({
+                "Id": "rapid", "Type": "Movie", "Name": "Rapid",
+                "ProviderIds": {"Imdb": "tt7654321"},
+            }),
+        );
+
+        let queue = SyncQueue::new();
+        let mut wl = Watchlist::default();
+        for _ in 0..TOGGLES {
+            let (added, entry) = wl
+                .toggle_resolved(WatchlistEntry::from_movie(&movie))
+                .unwrap();
+            queue.push(SyncJob {
+                servers: vec![server.clone()],
+                entry,
+                added,
+            });
+        }
+
+        let requests = worker.join().unwrap();
+        let methods: Vec<_> = requests[2..]
+            .iter()
+            .map(|head| head.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "POST", "DELETE", "POST", "DELETE", "POST", "DELETE", "POST", "DELETE", "POST"
+            ]
+        );
+        assert!(wl.contains_movie(&movie));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn favorites_fetched_before_a_toggle_are_ignored(cx: &mut gpui::TestAppContext) {
+        let favorites = serde_json::json!({
+            "TotalRecordCount": 1,
+            "Items": [{"Id": "m1", "Type": "Movie", "Name": "Arrival", "ProviderIds": {"Tmdb": "329865"}}]
+        });
+        let mut replies = login_replies();
+        replies.extend([(200, favorites.clone()), (200, favorites)]);
+        let (address, worker) = mock_jellyfin(replies);
+        let server = Server::login(&address, "me", "secret").unwrap();
+
+        let (view, cx) = crate::tests::setup(cx);
+        view.update(cx, |v, cx| {
+            v.library.push_account_for_test(server);
+            v.sync_watchlist_from_servers(cx);
+            // No server write here: only the local change matters to the fetch.
+            v.watchlist
+                .toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+                .unwrap();
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            assert_eq!(v.watchlist.len(), 1);
+            v.sync_watchlist_from_servers(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.watchlist.len(), 2);
+            assert!(v.watchlist.contains_tmdb(329865, false));
+        });
+        assert_eq!(worker.join().unwrap().len(), 4);
     }
 }

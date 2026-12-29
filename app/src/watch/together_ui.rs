@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::jellyfin::syncplay::{GroupState, SyncPlayGroup};
-use gpui::{Role, ScrollHandle};
+use gpui::{KeyDownEvent, Role, ScrollHandle};
 use hik_gpui::{
     foundation::{
         focus::FocusTrap,
@@ -29,7 +29,15 @@ pub(crate) struct WatchTogetherUi {
     busy: bool,
     error: Option<String>,
     group_name: Entity<HikTextInput>,
+    close_focus: FocusHandle,
+    create_focus: FocusHandle,
+    refresh_focus: FocusHandle,
+    share_focus: FocusHandle,
+    leave_focus: FocusHandle,
+    server_focuses: Vec<FocusHandle>,
+    join_focuses: Vec<FocusHandle>,
     poll_task: Option<gpui::Task<()>>,
+    session_gen: u64,
     load_gen: u64,
 }
 
@@ -55,7 +63,15 @@ impl WatchTogetherUi {
             busy: false,
             error: None,
             group_name,
+            close_focus: cx.focus_handle().tab_stop(true),
+            create_focus: cx.focus_handle().tab_stop(true),
+            refresh_focus: cx.focus_handle().tab_stop(true),
+            share_focus: cx.focus_handle().tab_stop(true),
+            leave_focus: cx.focus_handle().tab_stop(true),
+            server_focuses: Vec::new(),
+            join_focuses: Vec::new(),
             poll_task: None,
+            session_gen: 0,
             load_gen: 0,
         }
     }
@@ -64,9 +80,25 @@ impl WatchTogetherUi {
         self.room.is_some()
     }
 
+    fn cancel_in_flight(&mut self) {
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.loading_item = None;
+        self.busy = false;
+    }
+
+    fn ensure_focus_handles(&mut self, servers: usize, groups: usize, cx: &mut Context<Session>) {
+        while self.server_focuses.len() < servers {
+            self.server_focuses.push(cx.focus_handle().tab_stop(true));
+        }
+        while self.join_focuses.len() < groups {
+            self.join_focuses.push(cx.focus_handle().tab_stop(true));
+        }
+    }
+
     pub(crate) fn leave_for_quit(&mut self) {
         self.poll_task = None;
-        self.loading_item = None;
+        self.cancel_in_flight();
         if let Some(mut room) = self.room.take() {
             room.leave();
         }
@@ -81,6 +113,8 @@ impl WatchTogetherUi {
             self.leave_for_quit();
             return true;
         }
+        // Also cancel any in-flight create/join/load for the removed server.
+        self.cancel_in_flight();
         false
     }
 }
@@ -99,6 +133,33 @@ impl Session {
         self.watch_together.active()
     }
 
+    /// True only when an active Watch Together group matches the current player's
+    /// Jellyfin server (and active playlist item when one is assigned).
+    pub(crate) fn watch_together_controls_playback(&self) -> bool {
+        let Some(room) = self.watch_together.room.as_ref() else {
+            return false;
+        };
+        if self.watch.engine.is_none() && self.watch_together.loading_item.is_none() {
+            return false;
+        }
+        let Some((server_id, item_id)) = self.watch.identity.as_ref() else {
+            return self.watch_together.loading_item.is_some();
+        };
+        if server_id != &room.server.id {
+            return false;
+        }
+        room.playing_item_id
+            .as_deref()
+            .is_none_or(|queued| queued.eq_ignore_ascii_case(item_id))
+    }
+
+    pub(crate) fn watch_together_holding_playback(&self) -> bool {
+        self.watch_together
+            .room
+            .as_ref()
+            .is_some_and(WatchTogether::is_holding_playback)
+    }
+
     pub(crate) fn watch_together_toolbar_label(&self) -> String {
         if let Some(room) = &self.watch_together.room {
             let count = room.group.participants.len().max(1);
@@ -110,6 +171,9 @@ impl Session {
 
     pub(crate) fn watch_together_hud_badge(&self) -> Option<gpui::Div> {
         let room = self.watch_together.room.as_ref()?;
+        if !self.watch_together_controls_playback() {
+            return None;
+        }
         let count = room.group.participants.len().max(1);
         let status = room.status_label();
         let label = format!("{} · {count} · {status}", room.group.group_name);
@@ -151,6 +215,11 @@ impl Session {
         if self.watch_together.selected_server >= servers.len() {
             self.watch_together.selected_server = 0;
         }
+        self.watch_together.ensure_focus_handles(
+            servers.len(),
+            self.watch_together.groups.len(),
+            cx,
+        );
         if self
             .watch_together
             .group_name
@@ -174,7 +243,7 @@ impl Session {
             self.refresh_watch_together_groups(cx);
         }
 
-        let close = cx.focus_handle().tab_stop(true);
+        let close = self.watch_together.close_focus.clone();
         let scroll = ScrollHandle::new();
         let token = Rc::new(());
         self.watch_together.layer = Rc::downgrade(&token);
@@ -184,7 +253,7 @@ impl Session {
             cx,
             move |v, _, w, cx| {
                 let _keep_alive = &token;
-                v.watch_together_panel(w, &close, &scroll, cx)
+                v.watch_together_panel(w, &scroll, cx)
             },
         );
         cx.notify();
@@ -227,6 +296,11 @@ impl Session {
                 v.watch_together.loading_groups = false;
                 match result {
                     Ok(groups) => {
+                        v.watch_together.ensure_focus_handles(
+                            v.library.servers().len(),
+                            groups.len(),
+                            cx,
+                        );
                         v.watch_together.groups = groups;
                         v.watch_together.error = None;
                     }
@@ -254,6 +328,7 @@ impl Session {
         else {
             return;
         };
+        let server_id = server.id.clone();
         let mut name = self
             .watch_together
             .group_name
@@ -271,6 +346,8 @@ impl Session {
             .filter(|(sid, _)| sid == &server.id && self.watch.engine.is_some())
             .map(|(_, item_id)| (item_id.clone(), self.watch.state.position.max(0.)));
 
+        self.watch_together.session_gen = self.watch_together.session_gen.wrapping_add(1);
+        let session_gen = self.watch_together.session_gen;
         self.watch_together.busy = true;
         self.watch_together.error = None;
         let worker = cx.background_executor().clone();
@@ -281,19 +358,35 @@ impl Session {
             > = worker
                 .spawn(async move {
                     let _ = server.syncplay_report_capabilities();
+                    // syncplay_socket() awaits the authenticated WebSocket handshake before returning.
                     let socket = server.syncplay_socket()?;
-                    let group = server.syncplay_new(&name)?;
+                    let group = match server.syncplay_new(&name) {
+                        Ok(group) => group,
+                        Err(err) => {
+                            socket.close();
+                            return Err(err);
+                        }
+                    };
                     Ok((server, group, socket))
                 })
                 .await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
+                    if v.quitting || v.watch_together.session_gen != session_gen {
+                        if let Ok((_, _, socket)) = result {
+                            socket.close();
+                        }
+                        return;
+                    }
                     v.watch_together.busy = false;
+                    let still_connected = v.library.servers().iter().any(|s| s.id == server_id);
                     match result {
-                        Ok((server, group, socket)) => {
+                        Ok((server, group, socket)) if still_connected => {
                             let group_name = group.group_name.clone();
                             let room = WatchTogether::connect(server, group, socket);
                             if let Some((item_id, pos)) = active_play {
+                                // Align any already-running local player to Watch Together break rules.
+                                v.watch.align_screening_for_watch_together(cx);
                                 room.set_new_queue(vec![item_id], 0, pos);
                             }
                             v.watch_together.room = Some(room);
@@ -305,6 +398,9 @@ impl Session {
                                 ToastTone::Ok,
                                 cx,
                             );
+                        }
+                        Ok((_, _, socket)) => {
+                            socket.close();
                         }
                         Err(err) => {
                             v.watch_together.error = Some(err);
@@ -335,8 +431,11 @@ impl Session {
         else {
             return;
         };
+        let server_id = server.id.clone();
         let group_id = group.group_id.clone();
         let group_name = group.group_name.clone();
+        self.watch_together.session_gen = self.watch_together.session_gen.wrapping_add(1);
+        let session_gen = self.watch_together.session_gen;
         self.watch_together.busy = true;
         self.watch_together.error = None;
         let worker = cx.background_executor().clone();
@@ -347,16 +446,27 @@ impl Session {
             > = worker
                 .spawn(async move {
                     let _ = server.syncplay_report_capabilities();
+                    // syncplay_socket() awaits the authenticated WebSocket handshake before returning.
                     let socket = server.syncplay_socket()?;
-                    server.syncplay_join(&group_id)?;
+                    if let Err(err) = server.syncplay_join(&group_id) {
+                        socket.close();
+                        return Err(err);
+                    }
                     Ok((server, group, socket))
                 })
                 .await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
+                    if v.quitting || v.watch_together.session_gen != session_gen {
+                        if let Ok((_, _, socket)) = result {
+                            socket.close();
+                        }
+                        return;
+                    }
                     v.watch_together.busy = false;
+                    let still_connected = v.library.servers().iter().any(|s| s.id == server_id);
                     match result {
-                        Ok((server, group, socket)) => {
+                        Ok((server, group, socket)) if still_connected => {
                             v.watch_together.room =
                                 Some(WatchTogether::connect(server, group, socket));
                             v.watch_together.error = None;
@@ -367,6 +477,9 @@ impl Session {
                                 ToastTone::Ok,
                                 cx,
                             );
+                        }
+                        Ok((_, _, socket)) => {
+                            socket.close();
                         }
                         Err(err) => {
                             v.watch_together.error = Some(err);
@@ -382,11 +495,10 @@ impl Session {
 
     pub(crate) fn leave_watch_together_group(&mut self, cx: &mut Context<Self>) {
         self.watch_together.poll_task = None;
-        self.watch_together.loading_item = None;
+        self.watch_together.cancel_in_flight();
         if let Some(mut room) = self.watch_together.room.take() {
             let name = room.group.group_name.clone();
             room.leave();
-            // Reset player speed back to 1x if drift correction nudged it.
             if let Some(engine) = &self.watch.engine {
                 engine.speed(1.0);
             }
@@ -417,6 +529,7 @@ impl Session {
         }
         let pos = self.watch.state.position.max(0.);
         room.set_new_queue(vec![item_id.clone()], 0, pos);
+        self.watch.align_screening_for_watch_together(cx);
         self.push_watch_together_toast(
             "Shared current title with the group.".into(),
             ToastTone::Ok,
@@ -461,38 +574,46 @@ impl Session {
     }
 
     pub(crate) fn poll_watch_together_once(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let current_pos = self.watch.state.position;
-        let current_paused = self.watch.state.paused || self.watch.screening.in_break();
+        let matched = self.watch_together_controls_playback();
+        let current_pos = if matched {
+            self.watch.state.position
+        } else {
+            0.
+        };
+        let current_paused = !matched || self.watch.state.paused || self.watch.screening.in_break();
         let current_buffering = self.watch_together.loading_item.is_some()
-            || self.watch.engine.is_none()
-            || self.watch.state.buffering
-            || self.watch.screening.pre_show();
-        let is_direct_play = self
-            .watch
-            .stream
-            .as_ref()
-            .is_none_or(|s| s.method == "DirectPlay");
-        let intermission_at = self.watch.screening.intermission_mark();
+            || (matched
+                && !self.watch.state.ended
+                && (self.watch.engine.is_none()
+                    || self.watch.state.buffering
+                    || self.watch.screening.pre_show()));
+        let is_direct_play = self.watch.active_direct_play;
+        let intermission_at = if matched {
+            self.watch.screening.intermission_mark()
+        } else {
+            None
+        };
 
-        let directives = {
+        let (directives, state_changed) = {
             let Some(room) = self.watch_together.room.as_mut() else {
                 return;
             };
-            room.poll_events(
+            let directives = room.poll_events(
                 current_pos,
                 current_paused,
                 current_buffering,
                 is_direct_play,
                 intermission_at,
-            )
+            );
+            let changed = room.take_state_changed();
+            (directives, changed)
         };
-        if directives.is_empty() {
-            return;
+        for directive in &directives {
+            self.apply_sync_directive(directive.clone(), w, cx);
         }
-        for directive in directives {
-            self.apply_sync_directive(directive, w, cx);
+        if !directives.is_empty() || state_changed {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn apply_sync_directive(
@@ -503,6 +624,9 @@ impl Session {
     ) {
         match directive {
             SyncDirective::PlayAt { position_secs, .. } => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
                 if self.watch.screening.pre_show() {
                     self.watch.skip_programme(true, w, cx);
                 }
@@ -521,6 +645,9 @@ impl Session {
                 }
             }
             SyncDirective::PauseAt(position_secs) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
                 if let Some(engine) = &self.watch.engine {
                     engine.pause();
                     if (self.watch.state.position - position_secs).abs() > 0.5
@@ -533,16 +660,27 @@ impl Session {
                 }
             }
             SyncDirective::Seek(position_secs) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
                 self.apply_local_seek_from_sync(position_secs);
             }
             SyncDirective::SetSpeed(speed) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
                 if let Some(engine) = &self.watch.engine {
                     engine.speed(speed);
                 }
             }
             SyncDirective::Stop => {
-                if let Some(engine) = &self.watch.engine {
-                    engine.pause();
+                self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
+                self.watch_together.loading_item = None;
+                if self.watch_together_controls_playback() {
+                    self.watch.cancel_screening_for_group_stop(w, cx);
+                    if let Some(engine) = &self.watch.engine {
+                        engine.pause();
+                    }
                 }
             }
             SyncDirective::LoadItem {
@@ -558,11 +696,15 @@ impl Session {
                         && id.eq_ignore_ascii_case(&item_id)
                 }) && self.watch.engine.is_some();
                 if already_loaded {
+                    // Cancel any superseded in-flight negotiation.
+                    self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
+                    self.watch_together.loading_item = None;
+                    self.watch.align_screening_for_watch_together(cx);
                     if (self.watch.state.position - start_position_secs).abs() > 1.0 {
                         self.apply_local_seek_from_sync(start_position_secs);
                     }
                     if let Some(engine) = &self.watch.engine {
-                        if autoplay {
+                        if autoplay && !self.watch_together_holding_playback() {
                             engine.resume();
                         } else {
                             engine.pause();
@@ -573,10 +715,12 @@ impl Session {
                 }
             }
             SyncDirective::EnterIntermission(at) => {
-                self.watch.enter_group_intermission(at, cx);
+                if self.watch_together_controls_playback() {
+                    self.watch.enter_group_intermission(at, cx);
+                }
             }
             SyncDirective::ResumeFromIntermission => {
-                if self.watch.screening.in_break() {
+                if self.watch_together_controls_playback() && self.watch.screening.in_break() {
                     self.watch.resume_feature(cx);
                 }
             }
@@ -585,7 +729,7 @@ impl Session {
             }
             SyncDirective::GroupEnded(reason) => {
                 self.watch_together.poll_task = None;
-                self.watch_together.loading_item = None;
+                self.watch_together.cancel_in_flight();
                 self.watch_together.room = None;
                 if let Some(engine) = &self.watch.engine {
                     engine.speed(1.0);
@@ -619,12 +763,21 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(server) = self.watch_together.room.as_ref().map(|r| r.server.clone()) else {
+        let Some((server, group_id, playlist_item_id)) =
+            self.watch_together.room.as_ref().map(|r| {
+                (
+                    r.server.clone(),
+                    r.group.group_id.clone(),
+                    r.playlist_item_id.clone(),
+                )
+            })
+        else {
             return;
         };
         if self.watch_together.loading_item.as_deref() == Some(item_id.as_str()) {
             return;
         }
+        let server_id = server.id.clone();
         self.watch_together.loading_item = Some(item_id.clone());
         self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
         let load_gen = self.watch_together.load_gen;
@@ -633,33 +786,60 @@ impl Session {
         let request = jellyfin::StreamRequest {
             mode,
             max_bitrate_bps: jellyfin::max_bitrate_for_mode(mode, estimate),
-            allow_conversion: true,
+            allow_conversion: mode != jellyfin::QualityMode::Original,
         };
+        let expected_item = item_id.clone();
         let worker = cx.background_executor().clone();
         cx.spawn_in(w, async move |this, cx| {
-            let loaded: Result<(Server, Movie, jellyfin::Source, jellyfin::Stream), String> =
-                worker
-                    .spawn(async move {
-                        let mut movie = server.item_by_id(&item_id)?;
-                        movie.resume = start_position_secs.max(0.);
-                        let source = movie.sources.first().cloned().ok_or_else(|| {
+            let loaded: Result<
+                (
+                    Server,
+                    Movie,
+                    jellyfin::Source,
+                    jellyfin::Stream,
+                    Option<String>,
+                ),
+                String,
+            > = worker
+                .spawn(async move {
+                    let mut movie = server.item_by_id(&item_id)?;
+                    movie.resume = start_position_secs.max(0.);
+                    let source =
+                        movie.sources.first().cloned().ok_or_else(|| {
                             "No playable copy found for this group title.".to_owned()
                         })?;
-                        let stream = match server.negotiate_stream(&movie, &source, request)? {
-                            jellyfin::StreamOffer::Ready(s)
-                            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
-                        };
-                        Ok((server, movie, source, stream))
-                    })
-                    .await;
+                    let (stream, note) = match server.negotiate_stream(&movie, &source, request)? {
+                        jellyfin::StreamOffer::Ready(s) => (s, None),
+                        jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => (
+                            s,
+                            Some("Converted stream to stay in sync with Watch Together.".into()),
+                        ),
+                    };
+                    Ok((server, movie, source, stream, note))
+                })
+                .await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
-                    if v.watch_together.load_gen != load_gen {
+                    if v.quitting || v.watch_together.load_gen != load_gen {
+                        return;
+                    }
+                    let room_matches = v.watch_together.room.as_ref().is_some_and(|r| {
+                        r.server.id == server_id
+                            && r.group.group_id == group_id
+                            && (playlist_item_id.is_empty()
+                                || r.playlist_item_id == playlist_item_id)
+                            && r.playing_item_id
+                                .as_deref()
+                                .is_none_or(|id| id.eq_ignore_ascii_case(&expected_item))
+                    });
+                    let server_exists = v.library.servers().iter().any(|s| s.id == server_id);
+                    if !room_matches || !server_exists {
+                        v.watch_together.loading_item = None;
                         return;
                     }
                     v.watch_together.loading_item = None;
                     match loaded {
-                        Ok((server, movie, source, stream)) => {
+                        Ok((server, movie, source, stream, conversion_note)) => {
                             let cinema = v.preferences.snapshot().cinema.enabled
                                 && start_position_secs <= 0.
                                 && !movie.series
@@ -675,14 +855,20 @@ impl Session {
                                 cx,
                             );
                             v.watch_together.pending_room_load = false;
-                            if !autoplay
-                                && !v.watch.screening.pre_show()
-                                && let Some(engine) = &v.watch.engine
-                            {
+                            if let Some(note) = conversion_note {
+                                v.push_watch_together_toast(note, ToastTone::Neutral, cx);
+                            }
+                            let should_pause = !autoplay
+                                || v.watch.screening.pre_show()
+                                || v.watch_together_holding_playback();
+                            if should_pause && let Some(engine) = &v.watch.engine {
                                 engine.pause();
                             }
                         }
                         Err(err) => {
+                            // Clear any stale mismatched player so poll_events does not
+                            // report Ready for the failed new item using an old movie.
+                            v.stop_playback(w, cx);
                             v.push_watch_together_toast(
                                 format!("Watch Together couldn’t load title: {err}"),
                                 ToastTone::Warn,
@@ -696,20 +882,14 @@ impl Session {
         .detach();
     }
 
-    fn watch_together_panel(
-        &self,
-        w: &Window,
-        close: &FocusHandle,
-        scroll: &ScrollHandle,
-        cx: &Context<Self>,
-    ) -> Panel {
+    fn watch_together_panel(&self, w: &Window, scroll: &ScrollHandle, cx: &Context<Self>) -> Panel {
         let t = &HikUiState::snapshot(cx).theme;
         let bg = if t.id.is_glass() {
             t.bg_canvas
         } else {
             t.bg_card
         };
-        let mut order = vec![close.clone()];
+        let mut order = vec![self.watch_together.close_focus.clone()];
 
         let mut body = div().flex().flex_col().gap(px(14.));
         if let Some(err) = &self.watch_together.error {
@@ -786,14 +966,18 @@ impl Session {
             body = body.child(info_card);
             let mut actions = div().flex().items_center().justify_end().gap(px(8.));
             if can_share_current {
+                order.push(self.watch_together.share_focus.clone());
                 actions = actions.child(
                     HikButton::new("wt-share-current", "Play current title for group")
+                        .track_focus(&self.watch_together.share_focus)
                         .on_click(cx.listener(|v, _, _, cx| v.queue_current_playback_in_group(cx))),
                 );
             }
+            order.push(self.watch_together.leave_focus.clone());
             actions = actions.child(
                 HikButton::new("wt-leave", "Leave group")
                     .variant(ButtonVariant::DangerSoft)
+                    .track_focus(&self.watch_together.leave_focus)
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.leave_watch_together_group(cx);
                         v.close_watch_together_dialog(w, cx);
@@ -806,15 +990,18 @@ impl Session {
                 let mut row = div().flex().flex_wrap().gap(px(6.));
                 for (i, server) in servers.iter().enumerate() {
                     let active = i == self.watch_together.selected_server;
-                    row = row.child(
-                        HikButton::new(format!("wt-server-{i}"), server.name.clone())
-                            .small(true)
-                            .when(active, |b| b.variant(ButtonVariant::Active))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.watch_together.selected_server = i;
-                                v.refresh_watch_together_groups(cx);
-                            })),
-                    );
+                    let mut btn = HikButton::new(format!("wt-server-{i}"), server.name.clone())
+                        .small(true)
+                        .when(active, |b| b.variant(ButtonVariant::Active))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.watch_together.selected_server = i;
+                            v.refresh_watch_together_groups(cx);
+                        }));
+                    if let Some(handle) = self.watch_together.server_focuses.get(i) {
+                        order.push(handle.clone());
+                        btn = btn.track_focus(handle);
+                    }
+                    row = row.child(btn);
                 }
                 body = body.child(
                     div()
@@ -833,6 +1020,9 @@ impl Session {
             }
 
             order.push(self.watch_together.group_name.focus_handle(cx));
+            if !self.watch_together.busy {
+                order.push(self.watch_together.create_focus.clone());
+            }
             body = body.child(
                 div()
                     .flex()
@@ -854,10 +1044,19 @@ impl Session {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .on_key_down(cx.listener(|v, event: &KeyDownEvent, w, cx| {
+                                if event.keystroke.key == "enter"
+                                    && v.watch_together.group_name.focus_handle(cx).is_focused(w)
+                                {
+                                    v.create_watch_together_group(w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .child(div().flex_1().child(self.watch_together.group_name.clone()))
                             .child(
                                 HikButton::new("wt-create", "Create group")
                                     .variant(ButtonVariant::PrimaryCta)
+                                    .track_focus(&self.watch_together.create_focus)
                                     .disabled(self.watch_together.busy)
                                     .on_click(cx.listener(|v, _, w, cx| {
                                         v.create_watch_together_group(w, cx)
@@ -866,6 +1065,9 @@ impl Session {
                     ),
             );
 
+            if !self.watch_together.loading_groups {
+                order.push(self.watch_together.refresh_focus.clone());
+            }
             let mut list_section = div().flex().flex_col().gap(px(8.)).child(
                 div()
                     .flex()
@@ -880,6 +1082,7 @@ impl Session {
                     .child(
                         HikButton::new("wt-refresh", "Refresh")
                             .small(true)
+                            .track_focus(&self.watch_together.refresh_focus)
                             .disabled(self.watch_together.loading_groups)
                             .on_click(
                                 cx.listener(|v, _, _, cx| v.refresh_watch_together_groups(cx)),
@@ -918,6 +1121,19 @@ impl Session {
                     } else {
                         group.participants.join(", ")
                     };
+                    let mut join_btn = HikButton::new(format!("wt-join-{i}"), "Join")
+                        .small(true)
+                        .variant(ButtonVariant::PrimaryCta)
+                        .disabled(self.watch_together.busy)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.join_watch_together_group(join_group.clone(), w, cx);
+                        }));
+                    if let Some(handle) = self.watch_together.join_focuses.get(i) {
+                        if !self.watch_together.busy {
+                            order.push(handle.clone());
+                        }
+                        join_btn = join_btn.track_focus(handle);
+                    }
                     list_section = list_section.child(
                         div()
                             .flex()
@@ -954,15 +1170,7 @@ impl Session {
                                             )),
                                     ),
                             )
-                            .child(
-                                HikButton::new(format!("wt-join-{i}"), "Join")
-                                    .small(true)
-                                    .variant(ButtonVariant::PrimaryCta)
-                                    .disabled(self.watch_together.busy)
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.join_watch_together_group(join_group.clone(), w, cx);
-                                    })),
-                            ),
+                            .child(join_btn),
                     );
                 }
             }
@@ -1014,7 +1222,7 @@ impl Session {
                     )
                     .child(
                         HikButton::new("close-watch-together", "Close")
-                            .track_focus(close)
+                            .track_focus(&self.watch_together.close_focus)
                             .on_click(
                                 cx.listener(|v, _, w, cx| v.close_watch_together_dialog(w, cx)),
                             ),
@@ -1030,5 +1238,46 @@ impl Session {
                     .content(body),
             );
         Panel::new(card, FocusTrap::new(order))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::socket::SyncSocket;
+    use crate::jellyfin::syncplay::mock_room_server;
+
+    #[gpui::test]
+    fn leave_and_server_removal_cancel_in_flight_generations(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Idle,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let before_load = v.watch_together.load_gen;
+                let before_sess = v.watch_together.session_gen;
+                v.watch_together.room = Some(WatchTogether::connect(server, group, socket));
+                v.watch_together.loading_item = Some("movie-1".into());
+                assert!(v.watch_together_active());
+                assert!(v.watch_together_controls_playback());
+                v.leave_watch_together_group(cx);
+                assert!(!v.watch_together_active());
+                assert!(v.watch_together.loading_item.is_none());
+                assert_ne!(v.watch_together.load_gen, before_load);
+                assert_ne!(v.watch_together.session_gen, before_sess);
+                let after_leave = v.watch_together.load_gen;
+                v.watch_together.on_server_removed(&server_id);
+                assert_ne!(v.watch_together.load_gen, after_leave);
+            });
+        });
+        let _ = worker.join();
     }
 }

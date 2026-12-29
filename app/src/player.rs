@@ -1685,16 +1685,20 @@ mod tests {
         let handle = unsafe { (api.create)() };
         assert!(!handle.is_null());
         let _core = Core { api, handle };
-        let set_str = |k: &CStr, v: &CStr| unsafe {
-            (api.set_option_string)(handle, k.as_ptr(), v.as_ptr())
-        };
+        let set_str =
+            |k: &CStr, v: &CStr| unsafe { (api.set_option_string)(handle, k.as_ptr(), v.as_ptr()) };
         assert!(
             set_str(
                 c"stream-lavf-o",
                 c"reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
             ) >= 0
         );
-        assert!(set_str(c"demuxer-lavf-o", c"protocol_whitelist=\"https,tls,tcp,crypto\"") >= 0);
+        assert!(
+            set_str(
+                c"demuxer-lavf-o",
+                c"protocol_whitelist=\"https,tls,tcp,crypto\""
+            ) >= 0
+        );
         assert!(set_string_list_option(
             api,
             handle,

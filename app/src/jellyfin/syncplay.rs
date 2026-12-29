@@ -67,6 +67,7 @@ pub(crate) enum CommandKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SyncPlayCommand {
     pub group_id: String,
+    pub playlist_item_id: Option<String>,
     pub command: CommandKind,
     pub when_utc_ms: Option<i64>,
     pub emitted_at_ms: Option<i64>,
@@ -315,6 +316,11 @@ pub(crate) fn parse_command(data: &Value) -> Option<SyncPlayCommand> {
     }
     Some(SyncPlayCommand {
         group_id: id(data, "GroupId")?,
+        playlist_item_id: if data["PlaylistItemId"].is_null() {
+            None
+        } else {
+            Some(id(data, "PlaylistItemId")?)
+        },
         command,
         position_secs,
         when_utc_ms: parse_utc_millis(field(data, "When")),
@@ -333,13 +339,6 @@ fn position(seconds: f64) -> Result<i64, String> {
     Ok(ticks(seconds))
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "SyncPlay entry points pending room UI integration"
-    )
-)]
 impl Server {
     fn syncplay_post(&self, path: &str, body: Value) -> Result<(), String> {
         let mut request = self.api.request(Method::POST, path).timeout(TIMEOUT);
@@ -413,6 +412,7 @@ impl Server {
     pub(crate) fn syncplay_unpause(&self) -> Result<(), String> {
         self.syncplay_post("SyncPlay/Unpause", Value::Null)
     }
+    #[cfg_attr(not(test), allow(dead_code, reason = "No group stop control yet"))]
     pub(crate) fn syncplay_stop(&self) -> Result<(), String> {
         self.syncplay_post("SyncPlay/Stop", Value::Null)
     }
@@ -501,12 +501,14 @@ impl Server {
         let v = self.syncplay_get("GetUtcTime")?;
         parse_utc_millis(field(&v, "ResponseTransmissionTime")).ok_or_else(|| INVALID.into())
     }
+    #[cfg_attr(not(test), allow(dead_code, reason = "No group queue controls yet"))]
     pub(crate) fn syncplay_next_item(&self, playlist_item_id: &str) -> Result<(), String> {
         self.syncplay_post(
             "SyncPlay/NextItem",
             json!({"PlaylistItemId":checked_id(playlist_item_id)?}),
         )
     }
+    #[cfg_attr(not(test), allow(dead_code, reason = "No group queue controls yet"))]
     pub(crate) fn syncplay_previous_item(&self, playlist_item_id: &str) -> Result<(), String> {
         self.syncplay_post(
             "SyncPlay/PreviousItem",
@@ -514,11 +516,14 @@ impl Server {
         )
     }
     pub(crate) fn syncplay_socket(&self) -> Result<SyncSocket, String> {
-        SyncSocket::connect(
+        let socket = SyncSocket::connect(
             self.api.base.clone(),
             self.api.authorization.clone(),
             self.api.device_id.clone(),
-        )
+        )?;
+        // Create and Join can emit the initial queue before their HTTP response.
+        socket.wait_connected(Duration::from_secs(12))?;
+        Ok(socket)
     }
     pub(crate) fn item_by_id(&self, item_id: &str) -> Result<Movie, String> {
         let item_id = checked_id(item_id)?;
@@ -572,12 +577,14 @@ mod tests {
             (204, Value::Null),
             (204, Value::Null),
             (200, json!([room(), room()])),
+            (403, json!("private-token")),
         ]);
         let server = Server::login(&address, "me", "secret").unwrap();
         server.syncplay_report_capabilities().unwrap();
         assert_eq!(server.syncplay_server_time().unwrap(), 125);
         server.syncplay_ping(40).unwrap();
         assert!(server.syncplay_new("Film").is_err());
+        assert!(server.syncplay_socket().is_err());
         let requests = worker.join().unwrap();
         assert!(
             requests[2]
@@ -593,7 +600,7 @@ mod tests {
         );
         assert!(requests[3].0.starts_with("GET /base/GetUtcTime "));
         assert_eq!(requests[4].1, json!({"Ping":40}));
-        server.syncplay_socket().unwrap().close();
+        assert!(requests[7].0.starts_with("GET /base/socket?deviceId="));
     }
 
     #[test]
@@ -651,6 +658,21 @@ mod tests {
     }
 
     #[test]
+    fn command_playlist_id_is_optional_but_must_be_valid_when_present() {
+        let mut data = json!({"GroupId":"g","Command":"Pause"});
+        assert_eq!(parse_command(&data).unwrap().playlist_item_id, None);
+        data["PlaylistItemId"] = json!("movie-1");
+        assert_eq!(
+            parse_command(&data).unwrap().playlist_item_id.as_deref(),
+            Some("movie-1")
+        );
+        for invalid in [json!(""), json!("../bad"), json!(3)] {
+            data["PlaylistItemId"] = invalid;
+            assert!(parse_command(&data).is_none());
+        }
+    }
+
+    #[test]
     fn parse_commands_and_nested_updates() {
         let cmd = parse_command(
             &json!({"GroupId":"g","Command":"Seek","PositionTicks":12340000,
@@ -661,6 +683,7 @@ mod tests {
             cmd,
             SyncPlayCommand {
                 group_id: "g".into(),
+                playlist_item_id: None,
                 command: CommandKind::Seek,
                 when_utc_ms: Some(1000),
                 emitted_at_ms: Some(0),

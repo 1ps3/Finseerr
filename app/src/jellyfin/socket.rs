@@ -8,7 +8,10 @@ use serde_json::Value;
 use std::{
     io::ErrorKind,
     net::TcpStream,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -22,7 +25,9 @@ use tungstenite::{
 };
 
 const LIMIT: usize = 2 << 20;
-const READ_TIMEOUT: Duration = Duration::from_millis(150);
+const READ_TIMEOUT: Duration = Duration::from_millis(300);
+const CONNECT_FAILED: &str = "Couldn’t connect to Jellyfin SyncPlay.";
+const CLOSED: &str = "Jellyfin SyncPlay connection closed.";
 const DISCONNECTED: &str = "Lost the Jellyfin connection. Reconnecting…";
 
 #[derive(Debug, PartialEq)]
@@ -36,9 +41,12 @@ pub(crate) enum SocketEvent {
     },
 }
 
+type Handshake = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+
 pub(crate) struct SyncSocket {
     events: Receiver<SocketEvent>,
-    stop: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+    stop: Mutex<Option<mpsc::Sender<()>>>,
+    handshake: Handshake,
 }
 
 impl SyncSocket {
@@ -59,14 +67,28 @@ impl SyncSocket {
         auth.set_sensitive(true);
         let (tx, events) = mpsc::sync_channel(32);
         let (stop, stopped) = mpsc::channel();
+        let handshake = Handshake::default();
+        let initial = handshake.clone();
         thread::Builder::new()
             .name("syncplay-socket".into())
-            .spawn(move || Worker { tx, stopped }.run(url, auth))
+            .spawn(move || Worker { tx, stopped }.run(url, auth, initial))
             .map_err(|_| "Couldn’t start the Jellyfin connection.")?;
         Ok(Self {
             events,
-            stop: std::sync::Mutex::new(Some(stop)),
+            stop: Mutex::new(Some(stop)),
+            handshake,
         })
+    }
+
+    /// Wait for the first upgrade without consuming the room's Connected event.
+    pub(crate) fn wait_connected(&self, timeout: Duration) -> Result<(), String> {
+        let (result, ready) = &*self.handshake;
+        let (result, _) = ready
+            .wait_timeout_while(result.lock().unwrap(), timeout, |r| r.is_none())
+            .unwrap();
+        result
+            .clone()
+            .unwrap_or_else(|| Err("Timed out connecting to Jellyfin SyncPlay.".into()))
     }
 
     pub(crate) fn try_recv(&self) -> Option<SocketEvent> {
@@ -75,6 +97,9 @@ impl SyncSocket {
 
     pub(crate) fn close(&self) {
         self.stop.lock().unwrap().take();
+        let (result, ready) = &*self.handshake;
+        *result.lock().unwrap() = Some(Err(CLOSED.into()));
+        ready.notify_all();
     }
 }
 
@@ -113,13 +138,25 @@ impl Worker {
         }
     }
 
-    fn run(&self, url: Url, auth: HeaderValue) {
+    fn run(&self, url: Url, auth: HeaderValue, initial: Handshake) {
         let mut backoff = Duration::from_secs(1);
+        let mut handshake = Some(initial);
         loop {
             if self.stopping(Duration::ZERO) {
                 return;
             }
-            if let Some(mut socket) = self.upgrade(&url, &auth) {
+            let socket = self.upgrade(&url, &auth);
+            if let Some(initial) = handshake.take() {
+                let (result, ready) = &*initial;
+                result.lock().unwrap().get_or_insert_with(|| {
+                    socket
+                        .as_ref()
+                        .map(|_| ())
+                        .ok_or_else(|| CONNECT_FAILED.into())
+                });
+                ready.notify_all();
+            }
+            if let Some(mut socket) = socket {
                 let start = Instant::now();
                 if !self.emit(SocketEvent::Connected) || !self.pump(&mut socket) {
                     return;
@@ -147,7 +184,7 @@ impl Worker {
             if self.stopping(Duration::ZERO) {
                 return None;
             }
-            if let Ok(tcp) = TcpStream::connect_timeout(&address, Duration::from_millis(400)) {
+            if let Ok(tcp) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
                 stream = Some(tcp);
                 break;
             }
@@ -268,7 +305,8 @@ impl SyncSocket {
         (
             Self {
                 events,
-                stop: std::sync::Mutex::new(None),
+                stop: Mutex::new(None),
+                handshake: Handshake::default(),
             },
             tx,
         )
@@ -355,7 +393,12 @@ mod tests {
         let socket = SyncSocket::connect(url, AUTH.into(), "device-1".into()).unwrap();
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            socket.wait_connected(Duration::from_millis(10)),
+            Err("Timed out connecting to Jellyfin SyncPlay.".into())
+        );
         let mut ws = tungstenite::accept(tcp).unwrap();
+        socket.wait_connected(Duration::from_secs(2)).unwrap();
         assert_eq!(
             socket.events.recv_timeout(Duration::from_secs(2)).unwrap(),
             SocketEvent::Connected
@@ -384,6 +427,10 @@ mod tests {
         }
         let start = Instant::now();
         socket.close();
+        assert_eq!(
+            socket.wait_connected(Duration::from_secs(2)),
+            Err(CLOSED.into())
+        );
         assert_eq!(stream.read_line(&mut line).unwrap(), 0);
         assert!(start.elapsed() < Duration::from_millis(500));
     }
@@ -409,6 +456,10 @@ mod tests {
         .unwrap();
         drop(tcp);
         assert_eq!(
+            socket.wait_connected(Duration::from_secs(2)),
+            Err(CONNECT_FAILED.into())
+        );
+        assert_eq!(
             socket.events.recv_timeout(Duration::from_secs(2)).unwrap(),
             SocketEvent::Disconnected(DISCONNECTED.into())
         );
@@ -417,6 +468,10 @@ mod tests {
         assert_eq!(
             socket.events.recv_timeout(Duration::from_secs(2)).unwrap(),
             SocketEvent::Connected
+        );
+        assert_eq!(
+            socket.wait_connected(Duration::ZERO),
+            Err(CONNECT_FAILED.into())
         );
         drop(ws);
     }
