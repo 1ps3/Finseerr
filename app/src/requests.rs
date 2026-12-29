@@ -130,7 +130,8 @@ fn status_badge(entry: &RequestEntry) -> (&'static str, StatusTone) {
             4 => ("Partial", StatusTone::Ok),
             3 => ("Processing", StatusTone::Accent),
             2 => ("Requested", StatusTone::Warn),
-            6 => ("Deleted", StatusTone::Danger),
+            6 => ("Blocked", StatusTone::Danger),
+            7 => ("Deleted", StatusTone::Danger),
             _ if entry.status == 5 => ("Completed", StatusTone::Ok),
             _ => ("Approved", StatusTone::Accent),
         },
@@ -172,6 +173,10 @@ impl Session {
             self.discovery.offset = self.discovery.scroll.offset();
         }
         self.details.clear(cx);
+        // Details can open this page from another tab.
+        self.discovery
+            .nav
+            .update(cx, |nav, cx| nav.set_selected("requests", cx));
         self.go(PageId::Requests, cx);
         w.focus(&self.shell.focus_handle(cx), cx);
         self.refresh_requests(w, cx);
@@ -656,6 +661,27 @@ mod tests {
     use super::*;
     use crate::seerr::parse_request_entries;
     use serde_json::json;
+
+    #[test]
+    fn badges_match_seerr_media_states() {
+        for (media_status, label) in [
+            (2, "Requested"),
+            (3, "Processing"),
+            (4, "Partial"),
+            (5, "Available"),
+            (6, "Blocked"),
+            (7, "Deleted"),
+        ] {
+            let payload = json!({"results":[{
+                "id":10, "status":2, "type":"movie",
+                "media":{"tmdbId":550, "mediaType":"movie", "status":media_status}
+            }]});
+            let entry = &parse_request_entries(&payload).unwrap()[0];
+            let (badge, tone) = status_badge(entry);
+            assert_eq!(badge, label);
+            assert_eq!(tone == StatusTone::Danger, media_status >= 6, "{label}");
+        }
+    }
 
     #[test]
     fn parses_seerr_download_progress_and_4k_queue() {

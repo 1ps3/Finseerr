@@ -137,6 +137,10 @@ impl Reel {
         self.phase != Phase::Idle
     }
 
+    pub(crate) fn occupies_audio(&self) -> bool {
+        matches!(self.phase, Phase::Loading | Phase::Playing)
+    }
+
     pub(crate) fn clear(&mut self, cx: &mut gpui::App) {
         self.reset(None, cx);
     }
@@ -369,6 +373,11 @@ fn sanitize_error(raw: &str, fallback: String) -> String {
 }
 
 impl Session {
+    pub(super) fn sync_reel_mute(&mut self, cx: &App) {
+        let should_mute = self.reel.occupies_audio() && self.watch_together_controls_playback();
+        self.watch.set_reel_muted(should_mute, cx);
+    }
+
     pub(crate) fn start_movie_trailer(
         &mut self,
         tmdb: Option<u64>,
@@ -397,6 +406,7 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         self.reel.cancel = cancel.clone();
         self.reel.phase = Phase::Loading;
+        self.sync_reel_mute(cx);
         let sources = trailers::Sources {
             servers: self.library.servers(),
             diagnostics: self.tools.trailers.clone(),
@@ -444,6 +454,7 @@ impl Session {
             self.reel.phase = Phase::Error(
                 "Connect a Seerr account in Settings to play a Time Machine trailer reel.".into(),
             );
+            self.sync_reel_mute(cx);
             cx.notify();
             return;
         };
@@ -451,6 +462,7 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         self.reel.cancel = cancel.clone();
         self.reel.phase = Phase::Loading;
+        self.sync_reel_mute(cx);
         let sources = trailers::Sources {
             servers: self.library.servers(),
             diagnostics: self.tools.trailers.clone(),
@@ -702,11 +714,13 @@ impl Session {
                 };
                 self.reel
                     .enter_error(sanitize_error(&message, fallback), Some(w), cx);
+                self.sync_reel_mute(cx);
             }
             trailers::Next::Done(None)
                 if self.reel.current_index == 0 && self.reel.phase == Phase::Loading =>
             {
                 self.reel.phase = Phase::Empty;
+                self.sync_reel_mute(cx);
             }
             trailers::Next::Done(None) => self.stop_year_reel(w, cx),
             trailers::Next::Play(video, retry) => {
@@ -865,6 +879,7 @@ impl Session {
                 return None;
             }
             self.reel.enter_error(msg, Some(w), cx);
+            self.sync_reel_mute(cx);
             cx.notify();
             return None;
         }
@@ -1073,6 +1088,7 @@ impl Session {
         }
         self.cursor.set_hidden(None, false);
         self.reel.reset(Some(w), cx);
+        self.sync_reel_mute(cx);
         if self.shell.overlays().top(cx).is_none() {
             w.focus(&self.shell.focus_handle(cx), cx);
         }

@@ -390,11 +390,23 @@ impl Session {
                     match result {
                         Ok((server, group, socket)) if still_connected => {
                             let group_name = group.group_name.clone();
-                            let room = WatchTogether::connect(server, group, socket);
+                            let mut room = WatchTogether::connect(server, group, socket);
                             if let Some((item_id, pos)) = active_play {
                                 // Align any already-running local player to Watch Together break rules.
                                 v.watch.align_screening_for_watch_together(cx);
-                                room.set_new_queue(vec![item_id], 0, pos);
+                                if v.watch.screening.has_trailers() {
+                                    room.queue_with_trailer_hold(vec![item_id], 0, 0.);
+                                } else {
+                                    let queue_start = if !v.watch.screening.pre_show()
+                                        && !v.watch.screening.is_episode()
+                                        && pos <= 0.
+                                    {
+                                        syncplay::SKIP_CINEMA_SENTINEL_SECS
+                                    } else {
+                                        pos
+                                    };
+                                    room.set_new_queue(vec![item_id], 0, queue_start);
+                                }
                             }
                             v.watch_together.room = Some(room);
                             v.watch_together.error = None;
@@ -511,6 +523,7 @@ impl Session {
             if let Some(engine) = &self.watch.engine {
                 engine.speed(1.0);
             }
+            self.sync_reel_mute(cx);
             self.push_watch_together_toast(
                 format!("Left Watch Together group “{name}”"),
                 ToastTone::Neutral,
@@ -521,13 +534,17 @@ impl Session {
     }
 
     pub(crate) fn queue_current_playback_in_group(&mut self, cx: &mut Context<Self>) {
-        let Some(room) = &self.watch_together.room else {
+        let Some((server_id, item_id)) = self.watch.identity.clone() else {
             return;
         };
-        let Some((server_id, item_id)) = self.watch.identity.as_ref() else {
+        let pos = self.watch.state.position.max(0.);
+        let has_trailers = self.watch.screening.has_trailers();
+        let pre_show = self.watch.screening.pre_show();
+        let is_episode = self.watch.screening.is_episode();
+        let Some(room) = self.watch_together.room.as_mut() else {
             return;
         };
-        if server_id != &room.server.id {
+        if server_id != room.server.id {
             self.push_watch_together_toast(
                 "Current playback is on a different Jellyfin server than your Watch Together group."
                     .into(),
@@ -536,8 +553,16 @@ impl Session {
             );
             return;
         }
-        let pos = self.watch.state.position.max(0.);
-        room.set_new_queue(vec![item_id.clone()], 0, pos);
+        if has_trailers {
+            room.queue_with_trailer_hold(vec![item_id], 0, 0.);
+        } else {
+            let queue_start = if !pre_show && !is_episode && pos <= 0. {
+                syncplay::SKIP_CINEMA_SENTINEL_SECS
+            } else {
+                pos
+            };
+            room.set_new_queue(vec![item_id], 0, queue_start);
+        }
         self.watch.align_screening_for_watch_together(cx);
         self.push_watch_together_toast(
             "Shared current title with the group.".into(),
@@ -626,6 +651,8 @@ impl Session {
             let changed = room.take_state_changed();
             (directives, changed)
         };
+        self.watch.hold_playback =
+            self.watch_together_controls_playback() && self.watch_together_holding_playback();
         for directive in &directives {
             self.apply_sync_directive(directive.clone(), w, cx);
         }
@@ -641,15 +668,20 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         match directive {
+            SyncDirective::FinishPreShow => {
+                if self.watch_together_controls_playback() {
+                    self.watch.finish_pre_show_immediately(w, cx);
+                }
+            }
             SyncDirective::PlayAt { position_secs, .. } => {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
                 if self.watch.screening.pre_show() {
-                    self.watch.skip_programme(true, w, cx);
+                    self.watch.finish_pre_show_immediately(w, cx);
                 }
                 if self.watch.screening.in_break() {
-                    self.watch.resume_feature(cx);
+                    self.watch.finish_break_immediately(cx);
                 }
                 if let Some(engine) = &self.watch.engine {
                     let target = if self.watch.state.duration > 0. {
@@ -684,7 +716,13 @@ impl Session {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
-                self.apply_local_seek_from_sync(position_secs);
+                self.apply_local_seek_from_sync(position_secs, false);
+            }
+            SyncDirective::DriftSeek(position_secs) => {
+                if !self.watch_together_controls_playback() {
+                    return;
+                }
+                self.apply_local_seek_from_sync(position_secs, true);
             }
             SyncDirective::SetSpeed(speed) => {
                 if !self.watch_together_controls_playback() {
@@ -728,8 +766,14 @@ impl Session {
                         room.begin_trailer_hold();
                     }
                     self.watch.align_screening_for_watch_together(cx);
-                    if (self.watch.state.position - start_position_secs).abs() > 1.0 {
-                        self.apply_local_seek_from_sync(start_position_secs);
+                    let effective_start = if syncplay::is_skip_cinema_sentinel(start_position_secs)
+                    {
+                        0.
+                    } else {
+                        start_position_secs.max(0.)
+                    };
+                    if (self.watch.state.position - effective_start).abs() > 1.0 {
+                        self.apply_local_seek_from_sync(effective_start, false);
                     }
                     if let Some(engine) = &self.watch.engine {
                         if autoplay && !self.watch_together_holding_playback() {
@@ -749,7 +793,7 @@ impl Session {
             }
             SyncDirective::ResumeFromIntermission => {
                 if self.watch_together_controls_playback() && self.watch.screening.in_break() {
-                    self.watch.resume_feature(cx);
+                    self.watch.finish_break_immediately(cx);
                 }
             }
             SyncDirective::Toast(message) => {
@@ -762,17 +806,21 @@ impl Session {
                 if let Some(engine) = &self.watch.engine {
                     engine.speed(1.0);
                 }
+                self.sync_reel_mute(cx);
                 self.push_watch_together_toast(reason, ToastTone::Warn, cx);
             }
         }
     }
 
-    fn apply_local_seek_from_sync(&mut self, seconds: f64) {
+    fn apply_local_seek_from_sync(&mut self, seconds: f64, drift: bool) {
         if !seconds.is_finite() || seconds < 0. {
             return;
         }
         if !self.watch.screening.pre_show() && !self.watch.screening.in_break() {
-            self.seek_feature_locally(seconds);
+            if !drift {
+                self.watch.last_seek = Some(Instant::now());
+            }
+            self.seek_feature_locally_with_record(seconds, !drift);
         }
     }
 
@@ -811,6 +859,12 @@ impl Session {
             max_bitrate_bps: jellyfin::max_bitrate_for_mode(mode, estimate),
             allow_conversion: mode != jellyfin::QualityMode::Original,
         };
+        let skip_cinema_sentinel = syncplay::is_skip_cinema_sentinel(start_position_secs);
+        let normalized_resume = if skip_cinema_sentinel {
+            0.
+        } else {
+            start_position_secs.max(0.)
+        };
         let expected_item = item_id.clone();
         let worker = cx.background_executor().clone();
         cx.spawn_in(w, async move |this, cx| {
@@ -826,7 +880,7 @@ impl Session {
             > = worker
                 .spawn(async move {
                     let mut movie = server.item_by_id(&item_id)?;
-                    movie.resume = start_position_secs.max(0.);
+                    movie.resume = normalized_resume;
                     let source =
                         movie.sources.first().cloned().ok_or_else(|| {
                             "No playable copy found for this group title.".to_owned()
@@ -864,7 +918,8 @@ impl Session {
                     match loaded {
                         Ok((server, movie, source, stream, conversion_note)) => {
                             let cinema = v.preferences.snapshot().cinema.enabled
-                                && start_position_secs <= 0.
+                                && !skip_cinema_sentinel
+                                && normalized_resume <= 0.
                                 && !movie.series
                                 && !movie.is_episode();
                             v.watch_together.pending_room_load = true;
@@ -979,22 +1034,24 @@ impl Session {
                     div()
                         .text_size(px(12.))
                         .text_color(t.accent_warn)
-                        .child("Intermission active — click I’m ready when back."),
+                        .child("Ice Cream Break active — anyone can resume for the group."),
                 );
             } else if let IntermissionReady::ReadyWaitingForGroup { .. } = room.intermission {
                 info_card = info_card.child(
                     div()
                         .text_size(px(12.))
                         .text_color(t.accent_ok)
-                        .child("You’re ready — waiting for everyone else…"),
+                        .child("Resuming for the group…"),
                 );
             } else if room.trailer_hold == TrailerHold::ReadyWaitingForGroup {
-                info_card = info_card.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.accent_ok)
-                        .child("Trailers finished — waiting for the group…"),
-                );
+                info_card =
+                    info_card.child(div().text_size(px(12.)).text_color(t.accent_ok).child(
+                        if room.trailer_start_requested {
+                            "Starting when everyone’s ready…"
+                        } else {
+                            "Trailers finished — ready for the feature."
+                        },
+                    ));
             }
             body = body.child(info_card);
             let mut actions = div().flex().items_center().justify_end().gap(px(8.));

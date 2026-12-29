@@ -11,7 +11,6 @@ const SILVER: u32 = 0xd6dae4;
 const GOLD: u32 = 0xe7c78c;
 const GOLDEN_GLOW: u32 = 0xffcf5c;
 const STAMP_RED: u32 = 0xd94848;
-const COMMENT_ICON: &[u8] = include_bytes!("../../../artwork/phosphor/chats.svg");
 
 /// Subtle warm bulb-lit Box Office marquee framing for welcome & empty states.
 pub(crate) fn box_office_marquee(
@@ -674,6 +673,88 @@ impl Ticket {
                 Hsla::from(rgb(0xffffff)).opacity(alpha * 0.9),
             ));
         }
+    }
+
+    fn note_bubble(
+        &self,
+        card_w: f32,
+        card_h: f32,
+        t: &HikTheme,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let note = self.note.trim();
+        if note.is_empty() {
+            return None;
+        }
+
+        let paper = match (self.cinema || self.golden, t.id.is_light()) {
+            (true, true) => rgb(0xffedc9),
+            (true, false) => rgb(0x392e20),
+            (false, true) => rgb(0xe5eaf2),
+            (false, false) => rgb(0x272d38),
+        };
+        let tail_h = 6.;
+        // Tuck the tip into the torn paper's gutter. Even a full-width note
+        // must clear the rating, which ends 2 px above the bottom of the slot.
+        let overlap = (card_h * 0.06).round().min(tail_h + 2.);
+        let tail = canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let tip = bounds.origin + point(px(20.).min(bounds.size.width * 0.5), px(0.));
+                let at = |x, y| tip + point(px(x), px(y));
+                let mut path = PathBuilder::fill();
+                path.move_to(at(-6., tail_h));
+                path.cubic_bezier_to(at(0., 0.), at(-3., tail_h), at(-2., 0.));
+                path.cubic_bezier_to(at(6., tail_h), at(2., 0.), at(3., tail_h));
+                // Overpaint the join to avoid a seam at fractional display scales.
+                path.line_to(at(6., tail_h + 1.));
+                path.line_to(at(-6., tail_h + 1.));
+                path.close();
+                if let Ok(path) = path.build() {
+                    w.paint_path(path, paper);
+                }
+            },
+        )
+        .absolute()
+        .left_0()
+        .top(px(-tail_h))
+        .w_full()
+        .h(px(tail_h + 1.));
+
+        let note_text = gpui::SharedString::from(note.to_owned());
+        Some(
+            HikTooltip::new(note_text.clone()).attach(
+                div()
+                    .id(format!("ticket-note-bubble-{}", self.serial))
+                    .debug_selector(|| "ticket-note-bubble".into())
+                    .relative()
+                    .flex()
+                    .max_w(px(card_w - 24.))
+                    .ml(px(12.))
+                    .mt(px(tail_h - overlap))
+                    .px(px(11.))
+                    .py(px(6.))
+                    .rounded(px(12.))
+                    .bg(paper)
+                    .shadow(vec![gpui::BoxShadow {
+                        color: t.shadow_drop_card,
+                        offset: point(px(0.), px(2.)),
+                        blur_radius: px(6.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
+                    .child(tail)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(card_w - 24.))
+                            .text_role(TextRole::Secondary, t)
+                            .text_color(t.text_primary)
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(note_text),
+                    ),
+            ),
+        )
     }
 
     pub(super) fn render_ticket(
@@ -1715,68 +1796,18 @@ impl Session {
                             ),
                     );
                 }
-                let trimmed_note = ticket.note.trim();
-                let card_item: gpui::AnyElement = if trimmed_note.is_empty() {
-                    slot.into_any_element()
-                } else {
-                    let is_light = t.id.is_light();
-                    let bubble_bg = if is_light {
-                        rgb(0xebe3d3)
-                    } else {
-                        rgb(0x1f1b16)
-                    };
-                    let bubble_ink = if is_light {
-                        rgb(0x3a2f22)
-                    } else {
-                        rgb(0xe8dcc6)
-                    };
-                    let icon_col = if is_light { rgb(0x8a611b) } else { rgb(GOLD) };
-                    let note_text = trimmed_note.to_owned();
-                    let bubble = HikTooltip::new(note_text.clone()).attach(
-                        div()
-                            .id(format!("ticket-note-bubble-{}", ticket.serial))
-                            .debug_selector(|| "ticket-note-bubble".into())
-                            .max_w(px(card_w - 20.))
-                            .ml(px(12.))
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded(px(10.))
-                            .bg(bubble_bg)
-                            .border_1()
-                            .border_color(Hsla::from(rgb(GOLD)).opacity(if is_light {
-                                0.38
-                            } else {
-                                0.28
-                            }))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                gpui::svg()
-                                    .data(COMMENT_ICON)
-                                    .flex_shrink_0()
-                                    .size(px(12.))
-                                    .text_color(icon_col),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_role(TextRole::Caption, t)
-                                    .text_color(bubble_ink)
-                                    .child(note_text),
-                            ),
-                    );
+                let card_item = if let Some(bubble) = ticket.note_bubble(card_w, card_h, t) {
                     div()
                         .w(px(card_w))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
+                        .items_start()
                         .child(slot)
                         .child(bubble)
                         .into_any_element()
+                } else {
+                    slot.into_any_element()
                 };
                 let heading = ticket.month_year();
                 if let Some(last) = month_sections.last_mut()

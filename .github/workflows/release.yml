@@ -462,13 +462,31 @@ jobs:
             shasum -a 256 "FinSeerr-$name" "FinSeerr-$name.update.json" > "SHA256SUMS-${name%.*}.txt"
           done
 
+          # Keep the signed updater names stable and offer shorter manual downloads.
+          cp FinSeerr-windows-x86_64.exe FinSeerr.exe
+          cp FinSeerr-macos-aarch64.dmg FinSeerr.dmg
+          cmp -s FinSeerr-windows-x86_64.exe FinSeerr.exe
+          cmp -s FinSeerr-macos-aarch64.dmg FinSeerr.dmg
+          shasum -a 256 FinSeerr.exe >> SHA256SUMS-windows-x86_64.txt
+          shasum -a 256 FinSeerr.dmg >> SHA256SUMS-macos-aarch64.txt
+
       - name: Publish GitHub Release with all assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          assets=("$RUNNER_TEMP"/release-assets/*)
+          assets_dir="$RUNNER_TEMP/release-assets"
+          assets=(
+            "$assets_dir/FinSeerr.exe#FinSeerr (Windows)"
+            "$assets_dir/FinSeerr.dmg#FinSeerr (macOS)"
+            "$assets_dir/FinSeerr-windows-x86_64.exe#Auto-update package (Windows x64)"
+            "$assets_dir/FinSeerr-macos-aarch64.dmg#Auto-update package (macOS Apple Silicon)"
+            "$assets_dir/FinSeerr-windows-x86_64.exe.update.json#Auto-update manifest (Windows x64)"
+            "$assets_dir/FinSeerr-macos-aarch64.dmg.update.json#Auto-update manifest (macOS Apple Silicon)"
+            "$assets_dir/SHA256SUMS-windows-x86_64.txt#SHA-256 checksums (Windows x64)"
+            "$assets_dir/SHA256SUMS-macos-aarch64.txt#SHA-256 checksums (macOS Apple Silicon)"
+          )
           if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
             if [[ "$draft" != true ]]; then
               echo "::error::Release $TAG is already public. Use a new version."

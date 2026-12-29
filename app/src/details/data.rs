@@ -1,6 +1,9 @@
 //! Immutable page data loaded off the GPUI thread. IDs always travel with their server.
 use super::*;
-use crate::{catalog::Request, seerr::Seerr};
+use crate::{
+    catalog::{Reported, Request},
+    seerr::Seerr,
+};
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -142,6 +145,8 @@ pub(super) struct View {
     pub cast: Vec<Tile>,
     pub tiles: Vec<Tile>,
     pub note: Option<String>,
+    /// Set only when the active Seerr account answered for this title.
+    pub reported: Option<Reported>,
 }
 
 fn join(parts: &[&str]) -> String {
@@ -228,6 +233,7 @@ fn local(
             .collect(),
         tiles: related.into_iter().map(|m| Tile::movie(i, m)).collect(),
         note,
+        reported: None,
     })
 }
 
@@ -237,6 +243,17 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
     } else {
         client.movie(id)?
     };
+    let reported = Some(Reported {
+        id,
+        tv,
+        reserved: info.reserved,
+        seasons: info
+            .seasons
+            .iter()
+            .filter(|season| season.unavailable.is_some())
+            .map(|season| season.number)
+            .collect(),
+    });
     let m = info.movie;
     let mut incomplete = false;
     let mut existing = false;
@@ -254,7 +271,9 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
             match server.by_tmdb(id, &m.title) {
                 Ok(matches) => {
                     if let Some(found) = matches.first() {
-                        return local(i, found, server, Some(info.backdrop.as_str()), Some(client));
+                        let view =
+                            local(i, found, server, Some(info.backdrop.as_str()), Some(client))?;
+                        return Ok(View { reported, ..view });
                     }
                 }
                 Err(_) => incomplete = true,
@@ -313,6 +332,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
         tiles: vec![],
         note: incomplete
             .then(|| "One or more library checks failed. Refresh to check again.".into()),
+        reported,
     })
 }
 
@@ -495,6 +515,7 @@ fn profile(
         cast: vec![],
         tiles: merge_credits(local, remote),
         note: (!notes.is_empty()).then(|| notes.join(" ")),
+        reported: None,
     })
 }
 

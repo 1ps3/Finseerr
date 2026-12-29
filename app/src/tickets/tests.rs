@@ -213,11 +213,55 @@ fn draw(cx: &mut gpui::VisualTestContext) {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn ticket_notes_hug_short_text_and_stay_within_the_card(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = ticket_book_with_film(cx);
+    view.update(cx, |v, _| {
+        let ticket = &mut v.tickets.ledger.issued[0];
+        ticket.rating = 5;
+        ticket.note = "??".into();
+    });
+    draw(cx);
+    draw(cx);
+    let card = cx.debug_bounds("ticket-card-1").unwrap();
+    let short = cx.debug_bounds("ticket-note-bubble").unwrap();
+    assert!(short.size.width > px(0.));
+    assert!(short.size.width < card.size.width * 0.55);
+    assert!(short.right() < card.center().x);
+    cx.simulate_click(short.center(), Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("ticket-inspect-modal").is_none());
+
+    view.update(cx, |v, cx| {
+        v.tickets.ledger.issued[0].note = "A great night!".repeat(10);
+        cx.notify();
+    });
+    draw(cx);
+    let long = cx.debug_bounds("ticket-note-bubble").unwrap();
+    assert!(long.size.width > short.size.width);
+    assert!(long.size.width <= card.size.width);
+    assert!(long.left() >= card.left() && long.right() <= card.right());
+
+    view.update(cx, |v, cx| {
+        v.tickets.ledger.issued[0].note = " \t\n ".into();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("ticket-note-bubble").is_none());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn ticket_hover_lifts_only_the_artwork_and_respects_reduced_motion(cx: &mut gpui::TestAppContext) {
     let (view, cx) = ticket_book_with_film(cx);
+    view.update(cx, |v, _| {
+        let ticket = &mut v.tickets.ledger.issued[0];
+        ticket.rating = 5;
+        ticket.note = "Fattoush".into();
+    });
     draw(cx);
     draw(cx);
     let slot = cx.debug_bounds("ticket-card-1").unwrap();
+    let note = cx.debug_bounds("ticket-note-bubble").unwrap();
     cx.simulate_mouse_move(slot.center(), None, Default::default());
     draw(cx);
     assert!(view.read_with(cx, |v, _| v.tickets.hover_motion[&1].hovered));
@@ -236,6 +280,7 @@ fn ticket_hover_lifts_only_the_artwork_and_respects_reduced_motion(cx: &mut gpui
     assert_eq!(lifted.left(), slot.left());
     assert_eq!(lifted.size, slot.size);
     assert_eq!(cx.debug_bounds("ticket-card-1"), Some(slot));
+    assert_eq!(cx.debug_bounds("ticket-note-bubble"), Some(note));
 
     cx.update(|_, app| HikUiState::set_reduced_motion(app, true));
     let outside = gpui::point(px(1.), px(1.));
@@ -244,6 +289,7 @@ fn ticket_hover_lifts_only_the_artwork_and_respects_reduced_motion(cx: &mut gpui
     cx.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
     draw(cx);
     assert_eq!(cx.debug_bounds("ticket-art-1"), Some(slot));
+    assert_eq!(cx.debug_bounds("ticket-note-bubble"), Some(note));
     assert!(view.read_with(cx, |v, _| v.tickets.hover_motion.is_empty()));
     assert!(cx.debug_bounds("ticket-inspect-modal").is_none());
 }

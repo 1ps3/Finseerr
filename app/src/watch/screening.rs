@@ -396,8 +396,9 @@ pub(super) struct Screening {
     finding_started: Option<Instant>,
     last_loaded_count: usize,
     initial_prefetch_done: bool,
+    is_episode: bool,
+    pending_duration_break: bool,
     intermission_entered_at: Option<f64>,
-    trailers_finished_notify: bool,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
 }
@@ -426,8 +427,20 @@ impl Screening {
         self.intermission_entered_at.take()
     }
 
-    pub(super) fn take_trailers_finished(&mut self) -> bool {
-        std::mem::take(&mut self.trailers_finished_notify)
+    pub(super) fn has_trailers(&self) -> bool {
+        matches!(self.phase, Phase::Finding | Phase::Preview)
+    }
+
+    pub(super) fn is_episode(&self) -> bool {
+        self.is_episode
+    }
+
+    pub(super) fn feature_gain(&self) -> f64 {
+        if self.at.is_some() && self.gain_at.is_some() {
+            self.gain.clamp(0., 1.)
+        } else {
+            1.
+        }
     }
 
     pub(super) fn dismiss_end_card_if_open(&mut self) -> bool {
@@ -667,7 +680,6 @@ impl Screening {
                 if let Some(message) = message {
                     self.notice = Some((message, Instant::now()));
                 }
-                self.trailers_finished_notify = true;
                 self.phase = Phase::Opening;
             }
         }
@@ -689,7 +701,9 @@ impl Session {
             self.watch
                 .seek
                 .update(cx, |s, cx| s.set_intermission(None, cx));
-            self.watch.screening = Screening::default();
+            let mut screening = Screening::default();
+            screening.is_episode = true;
+            self.watch.screening = screening;
             return;
         }
         // A title opened directly from Discovery may never enter the grid cache.
@@ -719,12 +733,10 @@ impl Session {
             .room
             .as_ref()
             .map(|room| room.trailer_seed(movie.tmdb().unwrap_or(0)));
-        let at = if self.watch_together_active() {
+        if self.watch_together_active() {
             options.minutes = 0;
-            syncplay::group_intermission_at(&movie.chapters, movie.duration, movie.resume)
-        } else {
-            cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options)
-        };
+        }
+        let at = cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options);
         self.watch
             .seek
             .update(cx, |s, cx| s.set_intermission(at, cx));
@@ -801,9 +813,14 @@ impl Session {
             && options.ambience
             && (!hik_gpui::backend::system::resident(cx)
                 || self.preferences.snapshot().play_hidden);
-        let volume = self.watch.volume.read(cx).value();
+        let volume = if self.watch.reel_muted {
+            0.
+        } else {
+            self.watch.volume.read(cx).value()
+        };
         screening.options = options;
         screening.at = at;
+        screening.pending_duration_break = !movie.duration.is_finite() || movie.duration <= 0.;
         screening.section_start = movie.resume.max(0.);
         screening.movie_duration = movie.duration;
         screening.gain = 1.;
@@ -816,10 +833,20 @@ impl Session {
         }
         screening.trivia = trivia::TriviaSession::new(uuid::Uuid::new_v4().as_u128());
         self.watch.screening = screening;
-        if find {
-            if let Some(room) = self.watch_together.room.as_mut() {
+        if let Some(room) = self.watch_together.room.as_mut()
+            && room.initiated_trailer_pause_item.is_none()
+            && room
+                .playing_item_id
+                .as_deref()
+                .is_some_and(|id| syncplay::same_id(id, &movie.id))
+        {
+            if self.watch.screening.pre_show() {
                 room.begin_trailer_hold();
+            } else {
+                room.clear_trailer_hold();
             }
+        }
+        if find {
             let client = self.catalog.current().unwrap().client.clone();
             let s = &mut self.watch.screening;
             s.seerr = Some(client.clone());
@@ -836,8 +863,6 @@ impl Session {
                     &client, &movie, &region, count, wt_seed, &cancel, &sources, emit,
                 )
             });
-        } else if let Some(room) = self.watch_together.room.as_mut() {
-            room.clear_trailer_hold();
         }
     }
 }
@@ -862,9 +887,11 @@ impl Playback {
     fn finish_intro(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
         let break_at = s.at;
+        let hidden = s.hidden;
         s.prep.clear_hover();
         s.phase = Phase::Feature;
         s.gain = 1.;
+        s.gain_at = None;
         s.fade = 0.;
         s.started = None;
         s.sound = None;
@@ -886,17 +913,54 @@ impl Playback {
             slider.set_chapters(chapters, cx);
             slider.set_intermission(break_at, cx);
         });
+        let volume = self.effective_volume(cx);
         if let Some(p) = &self.engine {
-            p.volume(self.volume.read(cx).value());
-            if !s.hidden && !self.hold_playback {
+            p.volume(volume);
+            if !hidden && !self.hold_playback {
                 p.resume();
             }
         }
         self.controls_until = Instant::now();
         cx.notify();
     }
+
+    pub(super) fn finish_pre_show_immediately(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Session>,
+    ) {
+        if !self.screening.pre_show() {
+            return;
+        }
+        let s = &mut self.screening;
+        s.sleep_paused = false;
+        s.cancel.store(true, Ordering::Release);
+        s.queue = Default::default();
+        s.trailer = None;
+        s.current_trailer = None;
+        s.failed_trailer = None;
+        s.lobby_slide = None;
+        s.clear_end_card(Some(w), cx);
+        if let Some(i) = s.still.take() {
+            s.light = Default::default();
+            cx.drop_image(i, Some(w));
+        }
+        if let Some(i) = s.trailer_poster.take() {
+            cx.drop_image(i, Some(w));
+        }
+        s.sound = None;
+        s.ticket_rip_sound = None;
+        s.audience_sound = None;
+        s.ticket_rip_started = None;
+        self.finish_intro(cx);
+    }
+
     pub(super) fn advance_programme(&mut self, w: &mut Window, cx: &mut Context<Session>) {
-        let volume = self.volume.read(cx).value();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         let s = &mut self.screening;
         if s.sleep_paused || (s.hidden && hik_gpui::backend::system::resident(cx)) {
             return;
@@ -1101,7 +1165,11 @@ impl Playback {
         }
     }
     fn retry_failed_trailer(&mut self, w: &mut Window, cx: &mut Context<Session>) {
-        let volume = self.volume.read(cx).value();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         let Some((video, _)) = self.screening.failed_trailer.take() else {
             return;
         };
@@ -1113,7 +1181,11 @@ impl Playback {
         cx.notify();
     }
     fn next_after_failed_trailer(&mut self, w: &mut Window, cx: &mut Context<Session>) {
-        let volume = self.volume.read(cx).value();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         self.screening.failed_trailer = None;
         self.screening.next(w, cx, volume);
         self.show();
@@ -1121,6 +1193,11 @@ impl Playback {
     }
     pub(super) fn skip_programme(&mut self, all: bool, w: &mut Window, cx: &mut Context<Session>) {
         let image_ready = self.image.is_some();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         let s = &mut self.screening;
         s.sleep_paused = false;
         s.prep.clear_hover();
@@ -1138,9 +1215,7 @@ impl Playback {
             s.queue = Default::default();
             s.ticket_rip_started = None;
             s.ticket_rip_sound = None;
-            s.trailers_finished_notify = true;
         }
-        let volume = self.volume.read(cx).value();
         s.next(w, cx, volume);
         s.prep.reveal(Instant::now());
         self.show();
@@ -1167,6 +1242,7 @@ impl Playback {
     }
     fn finish_break_resume(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
+        let hidden = s.hidden;
         s.break_start = None;
         s.break_resume = None;
         s.section_start = self.state.position.max(0.);
@@ -1174,11 +1250,29 @@ impl Playback {
         s.gain = 1.;
         s.gain_at = None;
         s.fade = 0.;
+        let volume = self.effective_volume(cx);
         if let Some(player) = &self.engine {
-            player.volume(self.volume.read(cx).value());
-            if !s.hidden && !self.hold_playback {
+            player.volume(volume);
+            if !hidden && !self.hold_playback {
                 player.resume();
             }
+        }
+        self.show();
+        cx.notify();
+    }
+    pub(super) fn finish_break_immediately(&mut self, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
+        s.sleep_paused = false;
+        s.break_start = None;
+        s.break_resume = None;
+        s.section_start = self.state.position.max(0.);
+        s.audience_cue = SectionAudience::Pending;
+        s.gain = 1.;
+        s.gain_at = None;
+        s.fade = 0.;
+        let volume = self.effective_volume(cx);
+        if let Some(player) = &self.engine {
+            player.volume(volume);
         }
         self.show();
         cx.notify();
@@ -1186,18 +1280,30 @@ impl Playback {
     pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
         s.options.minutes = 0;
-        let duration = if self.state.duration.is_finite() && self.state.duration > 0. {
-            self.state.duration
-        } else {
+        if s.is_episode {
+            s.at = None;
+            s.pending_duration_break = false;
+            self.seek
+                .update(cx, |slider, cx| slider.set_intermission(None, cx));
+            return;
+        }
+        let duration = if s.movie_duration.is_finite() && s.movie_duration > 0. {
             s.movie_duration
+        } else {
+            self.state.duration
         };
         if !duration.is_finite() || duration <= 0. {
             // Keep any valid mark computed from metadata until playback reports a duration.
             return;
         }
-        let at =
-            syncplay::group_intermission_at(&self.chapters, duration, self.state.position.max(0.));
+        let at = cinema::intermission(
+            &self.chapters,
+            duration,
+            self.state.position.max(0.),
+            &s.options,
+        );
         s.at = at;
+        s.pending_duration_break = false;
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(at, cx));
     }
@@ -1231,27 +1337,25 @@ impl Playback {
         cx.notify();
     }
     pub(super) fn enter_group_intermission(&mut self, at: f64, cx: &mut Context<Session>) {
-        let s = &mut self.screening;
-        if s.in_break() || s.pre_show() {
+        if self.screening.in_break() || self.screening.pre_show() {
             return;
         }
+        let can_seek = self.can_seek();
+        if let Some(p) = &self.engine {
+            p.pause();
+            if at.is_finite() && at >= 0. && (self.state.position - at).abs() > 1.0 && can_seek {
+                p.seek(at.clamp(0., self.state.duration.max(at)));
+            }
+        }
+        let s = &mut self.screening;
         s.at = None;
         s.break_start = Some(Instant::now());
         s.break_resume = None;
         s.audience_sound = None;
         s.gain = 1.;
+        s.gain_at = None;
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(None, cx));
-        if let Some(p) = &self.engine {
-            p.pause();
-            if at.is_finite()
-                && at >= 0.
-                && (self.state.position - at).abs() > 1.0
-                && self.can_seek()
-            {
-                p.seek(at.clamp(0., self.state.duration.max(at)));
-            }
-        }
         cx.notify();
     }
 
@@ -1295,12 +1399,31 @@ impl Playback {
             }
             return;
         }
+        if s.pending_duration_break
+            && !s.is_episode
+            && s.at.is_none()
+            && !s.in_break()
+            && state.duration.is_finite()
+            && state.duration > 0.
+        {
+            s.pending_duration_break = false;
+            s.movie_duration = state.duration;
+            let at = cinema::intermission(
+                &self.chapters,
+                state.duration,
+                state.position.max(0.),
+                &s.options,
+            );
+            s.at = at;
+            self.seek
+                .update(cx, |slider, cx| slider.set_intermission(at, cx));
+        }
         if let Some(at) = s.at {
             let left = at - state.position;
             if left <= 0. {
                 s.at = None;
                 self.seek.update(cx, |s, cx| s.set_intermission(None, cx));
-                if left >= -1.
+                if left >= -3.0
                     && self.state.position < at
                     && !state.ended
                     && self
@@ -1325,18 +1448,21 @@ impl Playback {
             if (s.gain - gain).abs() > 0.001 {
                 s.gain = gain;
                 s.gain_at = (gain < 1.).then(Instant::now);
+                let effective = self.effective_volume(cx);
                 if let Some(p) = &self.engine {
-                    p.volume(gain * self.volume.read(cx).value());
+                    p.volume(effective);
                 }
                 cx.notify();
             }
         }
+        let s = &mut self.screening;
         // Optional subtle mid-movie theatre audience ambience: at most 1 cue per
         // movie section (50/50 chance of 0 vs 1), never during pause, break, or fade.
         if s.options.audience_during_movie
             && !s.pre_show()
             && !s.in_break()
             && !s.hidden
+            && !self.reel_muted
             && !state.paused
             && !state.buffering
             && !state.ended
@@ -1497,14 +1623,15 @@ impl Session {
             } else {
                 format!("{}  ·  Resumes at {resume_at}", self.watch.title)
             };
-            let wt_intermission = self.watch_together.room.as_ref().map(|r| r.intermission);
+            let wt_intermission = self
+                .watch_together_controls_playback()
+                .then(|| self.watch_together.room.as_ref().map(|r| r.intermission))
+                .flatten();
             let hint_line = match wt_intermission {
                 Some(syncplay::IntermissionReady::ReadyWaitingForGroup { .. }) => {
-                    "You’re ready — waiting for the rest of the group…".into()
+                    "Resuming for the group…".into()
                 }
-                Some(_) => {
-                    "Click I’m ready when you’re back — resumes once everyone is ready".into()
-                }
+                Some(_) => "Paused for the group — anyone can resume when ready".into(),
                 None if s.options.minutes == 0 => "Resume whenever you’re ready".into(),
                 None => format!("Auto-resumes after {} min", s.options.minutes),
             };
@@ -1625,22 +1752,16 @@ impl Session {
                                 )
                                 .child(
                                     div().flex_1().child(
-                                        HikButton::new("resume-anyway", "Resume anyway")
+                                        HikButton::new("resume-anyway", "Resume for everyone")
+                                            .variant(ButtonVariant::PrimaryCta)
                                             .full_width(true)
                                             .on_click(cx.listener(|v, _, _, cx| {
-                                                if let Some(room) = &v.watch_together.room {
-                                                    room.unpause();
+                                                let pos = v.watch.state.position;
+                                                if let Some(room) = v.watch_together.room.as_mut() {
+                                                    room.resume_from_intermission(pos);
                                                 }
                                                 cx.notify();
                                             })),
-                                    ),
-                                )
-                                .child(
-                                    div().flex_1().child(
-                                        HikButton::new("intermission-ready-done", "Ready ✓")
-                                            .variant(ButtonVariant::Active)
-                                            .disabled(true)
-                                            .full_width(true),
                                     ),
                                 ),
                             Some(_) => row
@@ -1655,13 +1776,13 @@ impl Session {
                                 )
                                 .child(
                                     div().flex_1().child(
-                                        HikButton::new("intermission-ready", "I’m ready")
+                                        HikButton::new("intermission-ready", "Resume for everyone")
                                             .variant(ButtonVariant::PrimaryCta)
                                             .full_width(true)
                                             .on_click(cx.listener(|v, _, _, cx| {
                                                 let pos = v.watch.state.position;
                                                 if let Some(room) = v.watch_together.room.as_mut() {
-                                                    room.ensure_intermission_ready(pos);
+                                                    room.resume_from_intermission(pos);
                                                 }
                                                 cx.notify();
                                             })),
@@ -2105,6 +2226,7 @@ impl Session {
                                             .child("Theatrical trailer"),
                                     ),
                             )
+                            .children(self.watch_together_hud_badge())
                             .child(skip_pills);
                         layer = layer.child(
                             div()
@@ -2800,6 +2922,125 @@ mod tests {
                 // Explicit user resume clears sleep_paused.
                 v.watch.resume_feature(cx);
                 assert!(!v.watch.screening.sleep_paused);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn lazy_duration_break_schedules_once_and_never_rearms_after_skip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                // Initial duration unknown (0.0): pending_duration_break fires once when duration arrives.
+                v.watch.screening = Screening::default();
+                v.watch.screening.options.breaks = true;
+                v.watch.screening.options.threshold = 60;
+                v.watch.screening.options.minutes = 0;
+                v.watch.screening.pending_duration_break = true;
+                v.watch.screening.movie_duration = 0.;
+                v.watch.screening.at = None;
+                let state = Snapshot {
+                    position: 1.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                assert!(!v.watch.screening.pending_duration_break);
+                assert_eq!(v.watch.screening.movie_duration, 5400.);
+
+                // Clicking "Skip break" clears `at`; subsequent ticks must NEVER re-arm it.
+                v.watch.screening.at = None;
+                v.watch.intermission_tick(&state, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                // align_screening_for_watch_together respects threshold=60, breaks=false, and episode exclusion.
+                v.watch.state.position = 0.;
+                v.watch.state.duration = 0.;
+                v.watch.screening.options.minutes = 5;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.options.minutes, 0);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                v.watch.screening.options.breaks = false;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                v.watch.screening.options.breaks = true;
+                v.watch.screening.is_episode = true;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn drift_seek_does_not_suppress_break_but_member_seek_does(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.position = 2699.2;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = None;
+
+                // Automatic drift seek does NOT set last_seek.
+                v.seek_feature_locally_with_record(2702.0, false);
+                assert!(v.watch.last_seek.is_none());
+
+                // Crossing `at` within the widened [-3.0, 0.0] window enters break cleanly.
+                let state = Snapshot {
+                    position: 2702.0,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+
+                // finish_break_immediately clears break with NO curtain reopen animation.
+                v.watch.finish_break_immediately(cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(!v.watch.screening.resuming_break());
+
+                // Explicit member seek sets last_seek and suppresses crossing `at`.
+                v.watch.screening.at = Some(2700.);
+                v.watch.state.position = 2699.2;
+                v.watch.last_seek = Some(Instant::now());
+                v.watch.intermission_tick(&state, cx);
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn finish_pre_show_immediately_and_effective_volume_reel_mute(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening.phase = Phase::Preview;
+                assert!(v.watch.screening.pre_show());
+                assert!(v.watch.screening.has_trailers());
+                v.watch.finish_pre_show_immediately(w, cx);
+                assert!(!v.watch.screening.pre_show());
+                assert!(!v.watch.screening.has_trailers());
+                // Idempotent no-op once already in Phase::Feature.
+                v.watch.finish_pre_show_immediately(w, cx);
+                assert!(!v.watch.screening.pre_show());
+
+                v.watch
+                    .volume
+                    .update(cx, |vol, cx| vol.sync(80., 100., true, cx));
+                assert_eq!(v.watch.effective_volume(cx), 80.);
+                v.watch.set_reel_muted(true, cx);
+                assert_eq!(v.watch.effective_volume(cx), 0.);
+                v.watch.set_reel_muted(false, cx);
+                assert_eq!(v.watch.effective_volume(cx), 80.);
             });
         });
     }

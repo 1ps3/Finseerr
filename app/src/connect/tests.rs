@@ -731,7 +731,7 @@ fn failed_final_quit_flush_cleans_unsaved_sessions_and_preserves_saved_bookkeepi
     unsaved_seerr.label = "Unsaved Seerr".into();
     unsaved_seerr.client.saved = false;
     let mut saved_seerr = crate::catalog::Connection::sample();
-    saved_seerr.label = "Saved Seerr".into();
+    saved_seerr.apply_nickname("Saved Seerr".into());
     saved_seerr.client.saved = true;
     let saved_seerr_id = saved_seerr.id;
 
@@ -772,10 +772,10 @@ fn failed_final_quit_flush_cleans_unsaved_sessions_and_preserves_saved_bookkeepi
                 tv: false,
             };
             assert!(v.catalog.requested(&unsaved_req).is_none());
-            assert_eq!(
-                v.catalog.requested(&saved_req).as_deref(),
-                Some("Requested from Saved Seerr")
-            );
+            let saved = v.catalog.requested_summary(&saved_req).unwrap();
+            assert_eq!(saved.label, "Requested");
+            assert_eq!(saved.tooltip, "Requested from Saved Seerr · tester");
+            assert_eq!(saved.first_connection, Some(0));
 
             // Alerts polling refreshed, player navigated away, and error banner surfaced.
             assert!(v.alerts.generation() > alerts_before);

@@ -128,8 +128,11 @@ mod tests {
             config.releases_page_url(),
             "https://github.com/1ps3/Finseerr/releases"
         );
-        for pkg in [Package::WindowsX64, Package::MacArm64] {
-            assert!(config.channel_for(pkg).is_ok());
+        for (pkg, asset_name) in [
+            (Package::WindowsX64, "FinSeerr-windows-x86_64.exe"),
+            (Package::MacArm64, "FinSeerr-macos-aarch64.dmg"),
+        ] {
+            assert_eq!(config.channel_for(pkg).unwrap().asset_name(), asset_name);
             assert!(config.verifier_for(pkg).is_ok());
         }
     }

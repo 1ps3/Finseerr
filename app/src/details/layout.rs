@@ -170,6 +170,7 @@ mod tests {
                 })
                 .collect(),
             note: None,
+            reported: None,
         });
         scene
     }
@@ -280,6 +281,7 @@ mod tests {
                 crew: None,
             }],
             note: Some("One or more library checks failed.".into()),
+            reported: None,
         });
         scene
     }
@@ -423,6 +425,64 @@ mod tests {
         cx.update(|w, _| {
             let tree = w.debug_a11y_tree_json().unwrap();
             assert!(tree.contains("Spin again"));
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn requested_status_keeps_focus_and_opens_requests(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+        // Return from the request dialog, whose trigger tracked the primary focus.
+        let resume = |cx: &mut gpui::VisualTestContext, action: Action| {
+            cx.update(|w, app| {
+                view.update(app, |v, cx| {
+                    let mut scene = movie();
+                    scene.view.as_mut().unwrap().action = action;
+                    scene.focus = Some(v.details.primary.clone());
+                    v.details.pages.clear();
+                    v.details.pages.push(scene);
+                    v.resume_detail(w, cx);
+                })
+            });
+            draw(cx);
+            draw(cx);
+            assert!(cx.debug_bounds("detail-status").is_some());
+            cx.update(|w, app| view.read(app).details.primary.is_focused(w))
+        };
+
+        // Without an account there is no Requests page to open.
+        assert!(!resume(cx, Action::Status("Requested".into())));
+        cx.update(|_, app| {
+            view.update(app, |v, _| {
+                v.catalog
+                    .connections
+                    .push(crate::catalog::Connection::sample());
+                v.catalog.test_mark_sent(0, false, 42);
+            })
+        });
+        assert!(!resume(cx, Action::Status("Available on Seerr".into())));
+        assert!(resume(cx, Action::Status("Requested".into())));
+        assert!(resume(
+            cx,
+            Action::Request(crate::catalog::Request {
+                title: "The Last Tram".into(),
+                id: 42,
+                tv: false,
+            })
+        ));
+        assert!(cx.debug_bounds("detail-request").is_none());
+        // The label is visible text, not an icon-sized button.
+        let status = cx.debug_bounds("detail-status").unwrap();
+        assert!(status.size.width >= px(122.));
+
+        cx.simulate_click(status.center(), Default::default());
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |v, app| {
+            assert!(v.page == PageId::Requests && !v.details.is_open());
+            assert_eq!(v.discovery.nav.read(app).selected(), "requests");
         });
     }
 

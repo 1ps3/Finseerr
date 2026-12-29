@@ -395,7 +395,9 @@ impl Session {
         scene.cards.clear();
         scene.reset_credits();
         let servers = self.library.servers();
-        let client = self.catalog.current().map(|s| s.client.clone());
+        let current = self.catalog.current();
+        let client = current.map(|s| s.client.clone());
+        let source = current.map(|s| (s.id, self.catalog.sent_generation()));
         self.go(PageId::Details, cx);
         let target_focus = if self.shell.is_compact() {
             self.details.back.clone()
@@ -407,7 +409,12 @@ impl Session {
             w,
             cx,
             move || target.load(&servers, client.as_ref()),
-            |v, view, _, cx| {
+            move |v, view, _, cx| {
+                if let Some((connection, generation)) = source
+                    && let Some(reported) = &view.reported
+                {
+                    v.catalog.reconcile_sent(connection, generation, reported);
+                }
                 let scene = v.details.pages.last_mut().unwrap();
                 if matches!(view.action, Action::Profile)
                     && !view.tiles.is_empty()
@@ -449,11 +456,13 @@ impl Session {
             self.reload_detail(w, cx);
             return;
         }
-        // A successful movie request can replace its trigger with a status pill.
+        // A passive status pill has nothing to focus.
         let focus = scene.focus.clone().filter(|handle| {
             handle != &self.details.primary
-                || !matches!(scene.view.as_ref().map(|v| &v.action),
-                    Some(Action::Request(r)) if !r.tv && self.catalog.requested_everywhere(r))
+                || scene
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| self.has_primary_control(&v.action))
         });
         let offset = scene.offset;
         self.go(PageId::Details, cx);
