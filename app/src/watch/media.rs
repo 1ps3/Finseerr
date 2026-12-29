@@ -1210,7 +1210,9 @@ mod tests {
         });
         vcx.update(|w, app| w.draw(app).clear(app));
         // Toggle the streaming quality preference via the UI control.
-        let bounds = vcx.debug_bounds("stream-quality").expect("stream-quality control");
+        let bounds = vcx
+            .debug_bounds("stream-quality")
+            .expect("stream-quality control");
         vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
         vcx.update(|w, app| w.draw(app).clear(app));
         vcx.simulate_keystrokes("down enter");

@@ -39,6 +39,7 @@ pub struct Snapshot {
     /// False until the server honours a byte-range request.
     pub seekable: bool,
     pub paused: bool,
+    pub seeking: bool,
     pub buffering: bool,
     pub ended: bool,
     pub error: Option<String>,
@@ -1155,6 +1156,9 @@ fn control(
         let position = core.number(c"time-pos");
         let duration = core.number(c"duration");
         let paused = core.flag(c"pause");
+        // time-pos can already show the requested time before the new frame
+        // is decoded. SyncPlay must wait for the paused seek to finish.
+        let seeking = paused && core.flag(c"seeking");
         let rendered = surface.rendered.load(Ordering::Acquire);
         let paused_for_cache = rendered && core.flag(c"paused-for-cache");
         let buffering = !rendered || paused_for_cache;
@@ -1186,6 +1190,7 @@ fn control(
                 s.duration = d + offset;
             }
             s.paused = paused;
+            s.seeking = seeking;
             s.buffering = buffering;
             match stats_update {
                 StatsUpdate::Set(telemetry) if surface.stats_enabled.load(Ordering::Acquire) => {
@@ -1202,7 +1207,7 @@ fn control(
         }
         // Render and event callbacks wake us immediately. A delayed first
         // frame is never treated as a failure, even with a zero-length cache.
-        if paused && !buffering {
+        if paused && !buffering && !seeking {
             thread::park();
         } else {
             thread::park_timeout(Duration::from_millis(150));
@@ -1685,16 +1690,20 @@ mod tests {
         let handle = unsafe { (api.create)() };
         assert!(!handle.is_null());
         let _core = Core { api, handle };
-        let set_str = |k: &CStr, v: &CStr| unsafe {
-            (api.set_option_string)(handle, k.as_ptr(), v.as_ptr())
-        };
+        let set_str =
+            |k: &CStr, v: &CStr| unsafe { (api.set_option_string)(handle, k.as_ptr(), v.as_ptr()) };
         assert!(
             set_str(
                 c"stream-lavf-o",
                 c"reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4,protocol_whitelist=\"https,tls,tcp,crypto\"",
             ) >= 0
         );
-        assert!(set_str(c"demuxer-lavf-o", c"protocol_whitelist=\"https,tls,tcp,crypto\"") >= 0);
+        assert!(
+            set_str(
+                c"demuxer-lavf-o",
+                c"protocol_whitelist=\"https,tls,tcp,crypto\""
+            ) >= 0
+        );
         assert!(set_string_list_option(
             api,
             handle,

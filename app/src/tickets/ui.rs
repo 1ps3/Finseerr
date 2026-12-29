@@ -7,6 +7,7 @@ use hik_gpui::foundation::{
 use std::collections::HashMap;
 
 const WHITE: u32 = 0xfff0cc;
+const SILVER: u32 = 0xd6dae4;
 const GOLD: u32 = 0xe7c78c;
 const GOLDEN_GLOW: u32 = 0xffcf5c;
 const STAMP_RED: u32 = 0xd94848;
@@ -89,12 +90,11 @@ pub(crate) fn box_office_marquee(
 
 // Decode off the UI thread and retain plates in Book's persistent cache so
 // opening/closing modals or toggling filters never flickers or drops images.
-#[derive(gpui::IntoElement)]
 struct TicketPlate {
     path: Option<PathBuf>,
     serial: usize,
     cinema: bool,
-    torn: bool,
+    view: PlateView,
     stamps: Vec<StampKind>,
     stamp_seed: u64,
     cache: Rc<std::cell::RefCell<PlateCache>>,
@@ -108,51 +108,147 @@ fn stamps_bitmask(stamps: &[StampKind]) -> u8 {
     mask
 }
 
-impl RenderOnce for TicketPlate {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl TicketPlate {
+    fn image(
+        self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        if !window.content_mask().bounds.intersects(&bounds) {
+            return None;
+        }
         let key = PlateKey {
             serial: self.serial,
-            torn: self.torn,
+            view: self.view,
             stamps_mask: stamps_bitmask(&self.stamps),
             has_file: self.path.is_some(),
         };
+        let torn = self.view != PlateView::Sidebar;
+        let source_width = if torn { plate::TORN_W } else { plate::TICKET_W } * plate::SCALE;
+        let width = (bounds.size.width.as_f32() * window.scale_factor())
+            .round()
+            .clamp(1., source_width) as u32;
         let cached = self.cache.borrow().images.get(&key).cloned();
-        if cached.is_none() {
-            let should_spawn = self.cache.borrow_mut().in_flight.insert(key.clone());
-            if should_spawn {
-                let cache = self.cache.clone();
-                let path = self.path;
-                let serial = self.serial;
-                let cinema = self.cinema;
-                let torn = self.torn;
-                let stamps = self.stamps;
-                let stamp_seed = self.stamp_seed;
-                let work = cx.background_executor().spawn(async move {
-                    if torn {
-                        plate::load_torn(path.as_deref(), serial, cinema, &stamps, stamp_seed)
-                    } else if let Some(path) = path {
-                        plate::load(&path, serial, cinema)
-                    } else {
-                        plate::load_torn(None, serial, cinema, &stamps, stamp_seed)
-                    }
-                });
-                window
-                    .spawn(cx, async move |cx| {
-                        let image = work.await;
-                        let _ = cx.update(|window, _| {
-                            let mut c = cache.borrow_mut();
-                            c.in_flight.remove(&key);
-                            c.images.insert(key, image);
-                            window.refresh();
-                        });
-                    })
-                    .detach();
-            }
+        // Keep displaying the previous fit during resize. Only one job and
+        // one cached texture per placement, even during a continuous drag.
+        if cached
+            .as_ref()
+            .is_some_and(|image| image.size(0).width.0 == width as i32)
+            || !self.cache.borrow_mut().in_flight.insert(key.clone())
+        {
+            return cached;
         }
-        div()
-            .absolute()
-            .inset_0()
-            .when_some(cached, |el, art| el.child(img(art).size_full()))
+        let cache = self.cache;
+        let work = cx.background_executor().spawn(async move {
+            plate::load(
+                self.path.as_deref(),
+                self.serial,
+                self.cinema,
+                torn.then_some((self.stamps.as_slice(), self.stamp_seed)),
+                width,
+            )
+        });
+        window
+            .spawn(cx, async move |cx| {
+                let image = work.await;
+                let _ = cx.update(|window, cx| {
+                    let mut c = cache.borrow_mut();
+                    c.in_flight.remove(&key);
+                    if let Some(old) = c.images.insert(key, image) {
+                        cx.drop_image(old, Some(window));
+                    }
+                    window.refresh();
+                });
+            })
+            .detach();
+        cached
+    }
+}
+
+fn ticket_run(text: &str, serif: bool, color: Hsla) -> TextRun {
+    TextRun {
+        len: text.len(),
+        font: font(if serif { "Georgia" } else { "Arial" }).bold(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+// Trace both pieces in the same coordinates as the paper and lettering.
+// Mirror the outside corners and punch, but keep the shared torn edge.
+fn paint_ticket_highlight(
+    serial: usize,
+    pose: plate::TearPose,
+    offset: gpui::Point<Pixels>,
+    scale: f32,
+    color: Hsla,
+    w: &mut Window,
+) {
+    use plate::{
+        CORNER_RADIUS, Piece, SIDE_NOTCH, TEAR_NOTCH, TEAR_PITCH, TEAR_X, TICKET_H, TICKET_W,
+    };
+
+    let arc = |path: &mut PathBuilder, radius: f32, sweep, to| {
+        let r = px(radius * scale);
+        path.arc_to(point(r, r), px(0.), false, sweep, to);
+    };
+    let mid = TICKET_H * 0.5;
+    // Light catches the top of the raised paper and fades across the poster.
+    // The fine edge stays the same width when the grid changes columns.
+    for (mut path, top, bottom) in [
+        (PathBuilder::fill(), 0.13, 0.),
+        (PathBuilder::stroke(px(4.)), 0.17, 0.035),
+        (PathBuilder::stroke(px(1.15)), 0.80, 0.25),
+    ] {
+        for piece in [Piece::Main, Piece::Stub] {
+            let main = piece == Piece::Main;
+            let at = |x, y| {
+                let (x, y) = pose.map_point(piece, x, y);
+                offset + point(px(x * scale), px(y * scale))
+            };
+            let outer = |inset, y| at(if main { inset } else { TICKET_W - inset }, y);
+            let notch_x = if main {
+                TEAR_X - TEAR_NOTCH
+            } else {
+                TEAR_X + TEAR_NOTCH
+            };
+            path.move_to(outer(CORNER_RADIUS, 0.));
+            path.line_to(at(notch_x, 0.));
+            arc(&mut path, TEAR_NOTCH, !main, at(TEAR_X, TEAR_NOTCH));
+            for y in (0..TICKET_H as usize).step_by(TEAR_PITCH) {
+                let y = y as f32;
+                if y > TEAR_NOTCH && y < TICKET_H - TEAR_NOTCH {
+                    path.line_to(at(plate::tear_x(serial, y), y));
+                }
+            }
+            path.line_to(at(TEAR_X, TICKET_H - TEAR_NOTCH));
+            arc(&mut path, TEAR_NOTCH, !main, at(notch_x, TICKET_H));
+            path.line_to(outer(CORNER_RADIUS, TICKET_H));
+            arc(
+                &mut path,
+                CORNER_RADIUS,
+                main,
+                outer(0., TICKET_H - CORNER_RADIUS),
+            );
+            path.line_to(outer(0., mid + SIDE_NOTCH));
+            arc(&mut path, SIDE_NOTCH, !main, outer(0., mid - SIDE_NOTCH));
+            path.line_to(outer(0., CORNER_RADIUS));
+            arc(&mut path, CORNER_RADIUS, main, outer(CORNER_RADIUS, 0.));
+            path.close();
+        }
+        if let Ok(path) = path.build() {
+            w.paint_path(
+                path,
+                gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(color.opacity(top), 0.),
+                    gpui::linear_color_stop(color.opacity(bottom), 1.),
+                ),
+            );
+        }
     }
 }
 
@@ -177,11 +273,62 @@ impl Ticket {
         )
     }
 
+    // Keep short titles on a single line. Give longer ones two rows before
+    // reducing the type, and keep the complete title in the accessible caption.
+    pub(super) fn title_layout(&self, scale: f32, w: &Window) -> Option<gpui::WrappedLine> {
+        let mut title = self.title.replace(['\n', '\r'], " ");
+        if self.cinema {
+            title = title.to_uppercase();
+        }
+        let text: gpui::SharedString = title.into();
+        let color = rgb(if self.cinema { WHITE } else { 0xffffff }).into();
+        let runs = [ticket_run(&text, true, color)];
+        let system = w.text_system();
+        let width = px(if self.cinema { 440. } else { 416. } * scale);
+        let large = (46. * scale).max(13.);
+        let min = (26. * scale).max(12.).min(38. * scale);
+        let measured = system
+            .shape_line(text.clone(), px(large), &runs, None)
+            .width;
+        let fit = large * (width / measured.max(px(1.)));
+        let single_line = fit >= large * 0.8;
+        let mut size = if single_line {
+            fit.min(large)
+        } else {
+            (fit * 2.).min(38. * scale)
+        }
+        .max(min);
+        loop {
+            let line = system
+                .shape_text(text.clone(), px(size), &runs, Some(width), Some(2))
+                .ok()?
+                .pop()?;
+            // Fractional advances can push the final word onto a new row
+            // after resizing. Retry one step down before accepting the wrap.
+            if line.content_width() <= width
+                && (!single_line || line.row_count() == 1 || size <= min)
+            {
+                return Some(line);
+            }
+            if size <= min {
+                let (short, styles) = system
+                    .line_wrapper(runs[0].font.clone(), px(min))
+                    .truncate_wrapped_line(text, width, 2, "…", &runs, gpui::TruncateFrom::End);
+                return system
+                    .shape_text(short, px(min), &styles, Some(width), Some(2))
+                    .ok()?
+                    .pop();
+            }
+            size = (size - 1.).max(min);
+        }
+    }
+
     fn paint(
         &self,
         bounds: Bounds<Pixels>,
         shimmer: f32,
         torn: bool,
+        highlight: Option<Hsla>,
         w: &mut Window,
         cx: &mut App,
     ) {
@@ -200,6 +347,9 @@ impl Ticket {
             bounds.origin.x + px((bounds.size.width.as_f32() - canvas_w * scale) * 0.5),
             bounds.origin.y + px((bounds.size.height.as_f32() - canvas_h * scale) * 0.5),
         );
+        if let (Some(pose), Some(color)) = (pose, highlight) {
+            paint_ticket_highlight(self.serial, pose, offset, scale, color, w);
+        }
         self.paint_piece(None, offset, scale, pose, shimmer, w, cx);
     }
 
@@ -217,6 +367,40 @@ impl Ticket {
         if scale <= 0. {
             return;
         }
+        if self.golden {
+            self.paint_sparkles(only, offset, scale, pose, shimmer, w);
+        }
+        let shadow = gpui::black().opacity(0.85);
+        let shadow_offset = point(px(0.), px(1.));
+        if only != Some(plate::Piece::Stub)
+            && let Some(title) = self.title_layout(scale, w)
+        {
+            let (x, y, align) = if self.cinema {
+                (270., 118., TextAlign::Center)
+            } else {
+                (31. + 208., 78., TextAlign::Left)
+            };
+            let (x, y) = pose.map_or((x, y), |p| p.map_point(plate::Piece::Main, x, y));
+            let line_height = title.font_size() * 1.08;
+            let origin = offset
+                + point(
+                    px(x * scale) - title.wrap_width.unwrap_or_default() * 0.5,
+                    px(y * scale) - title.size(line_height).height * 0.5,
+                );
+            // Reuse GPUI's shaped layout for a dark ink shadow over bright posters.
+            if let Ok(lines) = w.text_system().shape_text(
+                title.text.clone(),
+                title.font_size(),
+                &[ticket_run(&title.text, true, shadow)],
+                title.wrap_width,
+                Some(2),
+            ) && let Some(ink) = lines.first()
+            {
+                let _ = ink.paint(origin + shadow_offset, line_height, align, None, w, cx);
+            }
+            let _ = title.paint(origin, line_height, align, None, w, cx);
+        }
+
         let mut label = |text: &str,
                          x: f32,
                          y: f32,
@@ -236,17 +420,8 @@ impl Ticket {
                 return;
             }
             let text: gpui::SharedString = text.replace(['\n', '\r'], " ").into();
-            let hsla: Hsla = rgb(color).into();
-            let run = TextRun {
-                len: text.len(),
-                font: font(if serif { "Georgia" } else { "Arial" }).bold(),
-                color: hsla,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let runs = [run];
-            let mut height = size * scale;
+            let runs = [ticket_run(&text, serif, rgb(color).into())];
+            let mut height = size;
             let mut line = w
                 .text_system()
                 .shape_line(text.clone(), px(height), &runs, None);
@@ -272,87 +447,124 @@ impl Ticket {
                         px(y * scale - height * 0.65),
                     )
             };
+            let ink = w.text_system().shape_line(
+                line.text.clone(),
+                px(height),
+                &[ticket_run(&line.text, serif, shadow)],
+                None,
+            );
+            let _ = ink.paint(
+                origin + shadow_offset,
+                px(height * 1.30),
+                TextAlign::Left,
+                None,
+                w,
+                cx,
+            );
             let _ = line.paint(origin, px(height * 1.30), TextAlign::Left, None, w, cx);
         };
+        // The engraving scales with the paper, but the small print needs
+        // optical sizes of its own. Use shorter legends on the narrow rail.
+        let compact = scale < 0.55;
+        let small = (16. * scale).max(10.).min(32. * scale);
+        let body = (19. * scale).max(12.).min(35. * scale);
+        let number = (25. * scale).max(13.).min(36. * scale);
         let cinema_num = format!("{:02}", self.display_cinema_number());
         if self.cinema {
             label(
                 if self.golden {
-                    "G O L D E N   E D I T I O N"
+                    "GOLDEN EDITION"
                 } else {
-                    "C I N E M A   E D I T I O N"
+                    "CINEMA EDITION"
                 },
                 270.,
                 45.,
-                13.,
-                184.,
+                (18. * scale).max(small),
+                if scale < 0.40 { 310. } else { 204. },
                 false,
                 if self.golden { 0xffdf78 } else { WHITE },
                 false,
             );
             label(
-                &self.title.to_uppercase(),
-                270.,
-                117.,
-                44.,
-                418.,
-                true,
-                WHITE,
-                false,
-            );
-            label(
-                &format!("{}     ✦     {}", self.date, self.time),
+                &format!("{}   ✦   {}", self.date, self.time),
                 270.,
                 193.,
-                15.,
-                381.,
+                body,
+                398.,
                 false,
                 WHITE,
                 false,
             );
-            label("CINEMA", 628., 49., 13., 108., false, GOLD, false);
-            label(&cinema_num, 628., 83., 52., 103., true, WHITE, false);
-            label("✦", 628., 121., 17., 28., false, GOLD, false);
-            label("TICKET", 628., 148., 13., 100., false, GOLD, false);
+            label("CINEMA", 628., 45., small, 117., false, GOLD, false);
             label(
-                &format!("{:05}", self.serial),
+                &cinema_num,
                 628.,
-                168.,
-                21.,
-                105.,
-                false,
+                83.,
+                52. * scale,
+                103.,
+                true,
                 WHITE,
                 false,
             );
-            label(&self.quality, 628., 199., 14., 100., false, GOLD, false);
+            label("✦", 628., 121., 20. * scale, 28., false, GOLD, false);
+            if compact {
+                label(
+                    &format!("#{:05}", self.serial),
+                    628.,
+                    156.,
+                    body,
+                    118.,
+                    false,
+                    WHITE,
+                    false,
+                );
+            } else {
+                label("TICKET", 628., 142., small, 116., false, GOLD, false);
+                label(
+                    &format!("{:05}", self.serial),
+                    628.,
+                    168.,
+                    number,
+                    116.,
+                    false,
+                    WHITE,
+                    false,
+                );
+            }
+            label(&self.quality, 628., 197., small, 116., false, GOLD, false);
         } else {
-            label(&self.title, 31., 87., 48., 386., true, 0xffffff, true);
-            label(&self.quality, 33., 134., 17., 229., false, 0xdce4ef, true);
+            label(&self.quality, 33., 136., body, 229., false, 0xdce4ef, true);
             label(
-                &format!("{}     {}", self.date, self.time),
+                &format!("{}   {}", self.date, self.time),
                 33.,
-                193.,
-                18.,
-                328.,
+                195.,
+                body,
+                405.,
                 false,
                 0xffffff,
                 true,
             );
-            label("CINEMA", 630., 39., 14., 127., false, 0xe4dcd2, false);
-            label(&cinema_num, 630., 91., 74., 130., false, 0xffffff, false);
+            label("CINEMA", 630., 39., small, 135., false, 0xe4dcd2, false);
             label(
-                &format!("Nº  {:05}", self.serial),
+                &cinema_num,
                 630.,
-                201.,
-                16.,
-                138.,
+                91.,
+                74. * scale,
+                130.,
                 false,
                 0xffffff,
                 false,
             );
-        }
-        if self.golden {
-            self.paint_sparkles(only, offset, scale, pose, shimmer, w);
+            label(
+                &format!("Nº {:05}", self.serial),
+                630.,
+                204.,
+                body,
+                146.,
+                false,
+                0xffffff,
+                false,
+            );
         }
     }
 
@@ -411,7 +623,15 @@ impl Ticket {
                 let wave = (shimmer * speed + phase).sin() * 0.5 + 0.5;
                 wave * wave * wave
             };
-            let alpha = (twinkle * 0.92).clamp(0., 0.94);
+            // Keep the shine on the artwork without whitening the small print.
+            let near_label = match piece {
+                plate::Piece::Main => {
+                    (sy > 165. && (sx - 270.).abs() < 203.)
+                        || (sy < 68. && (sx - 270.).abs() < 117.)
+                }
+                plate::Piece::Stub => (sx - 628.).abs() < 62.,
+            };
+            let alpha = twinkle * if near_label { 0.16 } else { 0.92 };
             if alpha < 0.04 {
                 continue;
             }
@@ -456,34 +676,16 @@ impl Ticket {
         }
     }
 
-    pub(super) fn element(
+    pub(super) fn render_ticket(
         &self,
         dir: Option<&Path>,
         sparkle_epoch: Instant,
-        cache: Rc<std::cell::RefCell<PlateCache>>,
-    ) -> impl IntoElement + use<> {
-        let stamps: Vec<StampKind> = self.stamps(1).into_iter().map(|s| s.kind).collect();
-        self.render_ticket(dir, sparkle_epoch, false, stamps, cache)
-    }
-
-    pub(super) fn torn_element(
-        &self,
-        dir: Option<&Path>,
-        sparkle_epoch: Instant,
+        view: PlateView,
+        highlight: Option<Hsla>,
         stamps: Vec<StampKind>,
         cache: Rc<std::cell::RefCell<PlateCache>>,
     ) -> impl IntoElement + use<> {
-        self.render_ticket(dir, sparkle_epoch, true, stamps, cache)
-    }
-
-    fn render_ticket(
-        &self,
-        dir: Option<&Path>,
-        sparkle_epoch: Instant,
-        torn: bool,
-        stamps: Vec<StampKind>,
-        cache: Rc<std::cell::RefCell<PlateCache>>,
-    ) -> impl IntoElement + use<> {
+        let torn = view != PlateView::Sidebar;
         let ticket = self.clone();
         let path = dir.map(|d| plate::path(d, self.serial));
         let stamp_seed = self.effective_stamp_seed();
@@ -509,41 +711,44 @@ impl Ticket {
                         .rounded(px(6.)),
                 )
             });
-        surface
-            .when(torn || path.is_some(), |el| {
-                el.child(TicketPlate {
-                    path,
-                    serial: ticket.serial,
-                    cinema: ticket.cinema,
-                    torn,
-                    stamps,
-                    stamp_seed,
-                    cache,
-                })
-            })
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, cx| {
-                        let reduced = HikUiState::window_snapshot(w, cx).reduced_motion;
-                        let shimmer = if ticket.golden && !reduced {
-                            sparkle_epoch.elapsed().as_secs_f32()
-                        } else {
-                            0.
-                        };
-                        ticket.paint(bounds, shimmer, torn, w, cx);
-                        if ticket.golden
-                            && !reduced
-                            && w.is_visible()
-                            && !hik_gpui::backend::system::resident(cx)
-                        {
-                            w.request_animation_frame();
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
+        let plate = TicketPlate {
+            path,
+            serial: ticket.serial,
+            cinema: ticket.cinema,
+            view,
+            stamps,
+            stamp_seed,
+            cache,
+        };
+        surface.child(
+            canvas(
+                move |bounds, w, cx| plate.image(bounds, w, cx),
+                move |bounds, image, w, cx| {
+                    if !w.content_mask().bounds.intersects(&bounds) {
+                        return;
+                    }
+                    if let Some(image) = image {
+                        let _ = w.paint_image(bounds, bounds, Default::default(), image, 0, false);
+                    }
+                    let reduced = HikUiState::window_snapshot(w, cx).reduced_motion;
+                    let shimmer = if ticket.golden && !reduced {
+                        sparkle_epoch.elapsed().as_secs_f32()
+                    } else {
+                        0.
+                    };
+                    ticket.paint(bounds, shimmer, torn, highlight, w, cx);
+                    if ticket.golden
+                        && !reduced
+                        && w.is_visible()
+                        && !hik_gpui::backend::system::resident(cx)
+                    {
+                        w.request_animation_frame();
+                    }
+                },
             )
+            .absolute()
+            .inset_0(),
+        )
     }
 }
 
@@ -572,13 +777,24 @@ impl RenderOnce for RipTicketElement {
             .map(|s| s.kind)
             .collect();
         let rip_seed = self.preview.ticket.effective_stamp_seed();
-        let key = gpui::SharedString::from(format!("ticket-rip-halves-{serial}-{art_rev}"));
+        let scale = 378. / plate::TICKET_W;
+        let display_scale = scale * window.scale_factor();
+        let key = gpui::SharedString::from(format!(
+            "ticket-rip-halves-{serial}-{art_rev}-{display_scale}"
+        ));
         let halves = window.use_keyed_state(
             key,
             cx,
             |window, cx: &mut Context<Option<plate::RipHalves>>| {
                 let work = cx.background_executor().spawn(async move {
-                    plate::render_rip_halves(serial, cinema, art.as_ref(), &rip_stamps, rip_seed)
+                    plate::render_rip_halves(
+                        serial,
+                        cinema,
+                        art.as_ref(),
+                        &rip_stamps,
+                        rip_seed,
+                        display_scale,
+                    )
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let rendered = work.await;
@@ -601,7 +817,6 @@ impl RenderOnce for RipTicketElement {
                 None
             },
         );
-        let scale = 378. / plate::TICKET_W;
         let total_w = plate::RIP_TOTAL_W * scale;
         let total_h = plate::RIP_TOTAL_H * scale;
         let main_w = plate::RIP_MAIN_W * scale;
@@ -794,11 +1009,18 @@ impl Session {
             .glow_accent(glow)
             .aria_label(format!("Latest ticket: {}", ticket.caption()))
             .media(
-                CardMedia::element(ticket.element(dir, book.sparkle_epoch, book.plates.clone()))
-                    .height(px(height))
-                    .inset(px(0.))
-                    .radius(px(8.))
-                    .fade(0.),
+                CardMedia::element(ticket.render_ticket(
+                    dir,
+                    book.sparkle_epoch,
+                    PlateView::Sidebar,
+                    None,
+                    Vec::new(),
+                    book.plates.clone(),
+                ))
+                .height(px(height))
+                .inset(px(0.))
+                .radius(px(8.))
+                .fade(0.),
             )
             .on_click(cx.listener(|v, _, _, cx| {
                 v.discovery
@@ -833,35 +1055,32 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> ShellContent<'static> {
-        let reduced = HikUiState::window_snapshot(w, cx).reduced_motion;
+        let ui = HikUiState::window_snapshot(w, cx);
         let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.tickets.hover_last)
-            .as_secs_f32()
-            .clamp(0.0, 0.05);
-        self.tickets.hover_last = now;
         let hovered = self.tickets.hovered_serial;
-        let mut animating = false;
         if let Some(serial) = hovered {
-            self.tickets.hover_t.entry(serial).or_insert(0.0);
+            self.tickets
+                .hover_motion
+                .entry(serial)
+                .or_insert_with(|| CardTiltMotion::new(ui.motion.card_motion));
         }
-        let speed = 7.5_f32;
-        self.tickets.hover_t.retain(|&serial, value| {
-            let target = if hovered == Some(serial) { 1.0 } else { 0.0 };
-            if reduced {
-                *value = target;
-            } else if (*value - target).abs() > 0.005 {
-                if *value < target {
-                    *value = (*value + dt * speed).min(1.0);
-                } else {
-                    *value = (*value - dt * speed).max(0.0);
-                }
-                animating = true;
+        let mut samples = HashMap::new();
+        self.tickets.hover_motion.retain(|&serial, motion| {
+            motion.set_hovered(hovered == Some(serial));
+            let sample = motion.sample(
+                CardHoverStyle::Lift,
+                ui.motion.card_motion,
+                ui.reduced_motion,
+                now,
+            );
+            if motion.hovered || sample.running {
+                samples.insert(serial, sample);
+                true
             } else {
-                *value = target;
+                false
             }
-            *value > 0.001 || hovered == Some(serial)
         });
+        let animating = samples.values().any(|s| s.running);
         let writing = self
             .tickets
             .writer
@@ -873,7 +1092,7 @@ impl Session {
                 let _ = owner.update(cx, |_, cx| cx.notify());
             });
         }
-        ShellContent::new(self.ticket_body(t, cx))
+        ShellContent::new(self.ticket_body(t, &samples, cx))
     }
 
     fn open_ticket_modal(
@@ -1139,9 +1358,11 @@ impl Session {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(ticket.torn_element(
+                .child(ticket.render_ticket(
                     dir,
                     self.tickets.sparkle_epoch,
+                    PlateView::Detail,
+                    None,
                     stamp_kinds,
                     self.tickets.plates.clone(),
                 ))
@@ -1219,7 +1440,12 @@ impl Session {
         Panel::new(card, FocusTrap::new(ring))
     }
 
-    pub(crate) fn ticket_body(&self, t: &HikTheme, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn ticket_body(
+        &self,
+        t: &HikTheme,
+        samples: &HashMap<usize, CardMotionSample>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let book = &self.tickets;
         let accounts = self.library.servers();
         let mut same_day_counts: HashMap<&str, usize> = HashMap::new();
@@ -1358,7 +1584,8 @@ impl Session {
         let inner_width = (current_width - 44.).max(240.);
         let writing = book.writer.as_ref().is_some_and(|j| !j.is_finished());
         let gap = 16.;
-        let (cols, raw_card_w) = crate::browse::dynamic_grid(inner_width, 301., 240., 460., gap);
+        // Leave room for two lines of title and the screening date at 1×.
+        let (cols, raw_card_w) = crate::browse::dynamic_grid(inner_width, 344., 240., 524., gap);
         let card_w = if cols == 1 && inner_width.is_finite() && inner_width > 0. {
             inner_width.floor().max(240.)
         } else {
@@ -1392,17 +1619,22 @@ impl Session {
                     .as_deref()
                     .filter(|d| !writing || plate::path(d, ticket.serial).is_file());
                 let serial = ticket.serial;
-                let hover_t = book.hover_t.get(&serial).copied().unwrap_or(0.0);
-                let lift_y = -4.5 * hover_t;
-                let glow_color = if ticket.golden {
-                    Hsla::from(rgb(GOLDEN_GLOW))
-                } else if ticket.cinema {
-                    Hsla::from(rgb(GOLD))
-                } else {
-                    t.slider_accent
-                };
-                let mut slot = div()
+                let sample = samples.get(&serial);
+                let lift_y = sample.map_or(0., |s| s.translate_y);
+                let highlight = sample.filter(|s| s.glow_t > 0.).map(|s| {
+                    let color = if ticket.golden {
+                        GOLDEN_GLOW
+                    } else if ticket.cinema {
+                        GOLD
+                    } else {
+                        SILVER
+                    };
+                    Hsla::from(rgb(color)).opacity(s.glow_t)
+                });
+                // Keep the pointer target stationary while the entire printed stub lifts.
+                let slot = div()
                     .id(format!("ticket-card-{}", ticket.serial))
+                    .debug_selector(move || format!("ticket-card-{serial}"))
                     .relative()
                     .w(px(card_w))
                     .h(px(card_h))
@@ -1411,43 +1643,33 @@ impl Session {
                     .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
                         if *hovered {
                             v.tickets.hovered_serial = Some(serial);
-                            v.tickets.hover_last = Instant::now();
                         } else if v.tickets.hovered_serial == Some(serial) {
                             v.tickets.hovered_serial = None;
-                            v.tickets.hover_last = Instant::now();
                         }
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.open_ticket_modal(serial, same_day, w, cx);
-                    }))
-                    .when(hover_t > 0.01, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(14.))
-                                .right(px(14.))
-                                .top(px(12.))
-                                .bottom(px(12.))
-                                .rounded(px(12.))
-                                .bg(glow_color.opacity(0.11 * hover_t))
-                                .border_1()
-                                .border_color(glow_color.opacity(0.32 * hover_t)),
-                        )
-                    })
-                    .child(div().relative().w_full().h_full().mt(px(lift_y)).child(
-                        ticket.torn_element(
-                            dir,
-                            book.sparkle_epoch,
-                            stamp_kinds,
-                            book.plates.clone(),
-                        ),
+                    }));
+                let mut artwork = div()
+                    .absolute()
+                    .left_0()
+                    .top(px(lift_y))
+                    .size_full()
+                    .debug_selector(move || format!("ticket-art-{serial}"))
+                    .child(ticket.render_ticket(
+                        dir,
+                        book.sparkle_epoch,
+                        PlateView::Book,
+                        highlight,
+                        stamp_kinds,
+                        book.plates.clone(),
                     ));
                 if ticket.rating > 0 {
-                    slot = slot.child(
+                    artwork = artwork.child(
                         div()
                             .absolute()
-                            .bottom(px(8. - lift_y))
+                            .bottom(px(2.))
                             .right(px(12.))
                             .px(px(6.))
                             .py(px(1.))
@@ -1460,6 +1682,7 @@ impl Session {
                             .child(format!("★ {}", ticket.rating)),
                     );
                 }
+                let mut slot = slot.child(artwork);
                 if total_screenings > 1 && idx == 0 {
                     let badge_label = if open {
                         format!("{total_screenings}× · Hide")

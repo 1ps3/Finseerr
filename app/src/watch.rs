@@ -1615,6 +1615,7 @@ impl Session {
         }
         if self.watch_together_controls_playback()
             && let Some(room) = &self.watch_together.room
+            && !room.playlist_item_id.is_empty()
         {
             if seconds.is_finite() && seconds >= 0. {
                 let dur = self.watch.state.duration;
@@ -1629,6 +1630,12 @@ impl Session {
             }
             return;
         }
+        self.seek_feature_locally(seconds);
+    }
+
+    // Both local and server-ordered seeks must follow an in-flight quality
+    // change onto the replacement stream without sending a second room seek.
+    fn seek_feature_locally(&mut self, seconds: f64) {
         if self.watch.can_seek() {
             self.watch.seek_to(seconds);
             if self.media.switching_quality
@@ -1901,7 +1908,16 @@ impl Session {
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(self.player_footer(compact, w, cx)),
                 );
-            if watch.state.buffering && !watch.state.paused {
+            let sync_status = self
+                .watch_together
+                .room
+                .as_ref()
+                .filter(|_| self.watch_together_controls_playback())
+                .and_then(syncplay::WatchTogether::sync_status);
+            let buffering = (watch.state.buffering && !watch.state.paused).then_some("Buffering…");
+            if let Some(message) = sync_status.or(buffering)
+                && watch.toggle_pulse.is_none()
+            {
                 video = video.child(
                     div()
                         .absolute()
@@ -1914,8 +1930,11 @@ impl Session {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(HikSpinner::new("buffer", "Buffering movie"))
-                                .child("Buffering…"),
+                                .child(
+                                    HikSpinner::new("buffer", message)
+                                        .accent(sync_status.is_some()),
+                                )
+                                .child(message),
                         ),
                 );
             }

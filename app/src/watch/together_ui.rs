@@ -29,6 +29,7 @@ pub(crate) struct WatchTogetherUi {
     error: Option<String>,
     group_name: Entity<HikTextInput>,
     close_focus: FocusHandle,
+    settings_focus: FocusHandle,
     create_focus: FocusHandle,
     refresh_focus: FocusHandle,
     share_focus: FocusHandle,
@@ -64,6 +65,7 @@ impl WatchTogetherUi {
             error: None,
             group_name,
             close_focus: cx.focus_handle().tab_stop(true),
+            settings_focus: cx.focus_handle().tab_stop(true),
             create_focus: cx.focus_handle().tab_stop(true),
             refresh_focus: cx.focus_handle().tab_stop(true),
             share_focus: cx.focus_handle().tab_stop(true),
@@ -153,7 +155,7 @@ impl Session {
         }
         room.playing_item_id
             .as_deref()
-            .is_none_or(|queued| queued.eq_ignore_ascii_case(item_id))
+            .is_none_or(|queued| syncplay::same_id(queued, item_id))
     }
 
     pub(crate) fn watch_together_holding_playback(&self) -> bool {
@@ -557,6 +559,9 @@ impl Session {
     }
 
     pub(crate) fn start_watch_together_poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(room) = &mut self.watch_together.room {
+            room.set_settings(self.preferences.snapshot().syncplay);
+        }
         let timer = cx.background_executor().clone();
         self.watch_together.poll_task = Some(cx.spawn_in(w, async move |this, cx| {
             loop {
@@ -596,6 +601,7 @@ impl Session {
                 && !self.watch.state.ended
                 && (self.watch.engine.is_none()
                     || self.watch.state.buffering
+                    || self.watch.state.seeking
                     || self.media.switching_quality
                     || self.watch.pending_transcode_seek.is_some()
                     || self.watch.screening.pre_show()));
@@ -655,6 +661,7 @@ impl Session {
                         engine.seek(target);
                     }
                     engine.resume();
+                    self.watch.pending_switch_paused = Some(false);
                 }
             }
             SyncDirective::PauseAt(position_secs) => {
@@ -663,6 +670,7 @@ impl Session {
                 }
                 if let Some(engine) = &self.watch.engine {
                     engine.pause();
+                    self.watch.pending_switch_paused = Some(true);
                     if (self.watch.state.position - position_secs).abs() > 0.5
                         && self.watch.can_seek()
                     {
@@ -706,7 +714,7 @@ impl Session {
                         .room
                         .as_ref()
                         .is_some_and(|r| &r.server.id == sid)
-                        && id.eq_ignore_ascii_case(&item_id)
+                        && syncplay::same_id(id, &item_id)
                 }) && self.watch.engine.is_some()
                     && !self.watch.state.ended
                     && self.watch.state.error.is_none();
@@ -763,15 +771,8 @@ impl Session {
         if !seconds.is_finite() || seconds < 0. {
             return;
         }
-        if self.watch.can_seek() {
-            self.watch.seek_to(seconds);
-        } else if !self.watch.screening.pre_show()
-            && !self.watch.screening.in_break()
-            && self.watch.state.duration > 0.
-            && self.watch.retry.active_target().is_some()
-        {
-            self.watch.pending_transcode_seek = Some(seconds.clamp(0., self.watch.state.duration));
-            self.watch.last_seek = Some(Instant::now());
+        if !self.watch.screening.pre_show() && !self.watch.screening.in_break() {
+            self.seek_feature_locally(seconds);
         }
     }
 
@@ -852,7 +853,7 @@ impl Session {
                                 || r.playlist_item_id == playlist_item_id)
                             && r.playing_item_id
                                 .as_deref()
-                                .is_none_or(|id| id.eq_ignore_ascii_case(&expected_item))
+                                .is_none_or(|id| syncplay::same_id(id, &expected_item))
                     });
                     let server_exists = v.library.servers().iter().any(|s| s.id == server_id);
                     if !room_matches || !server_exists {
@@ -918,7 +919,10 @@ impl Session {
         } else {
             t.bg_card
         };
-        let mut order = vec![self.watch_together.close_focus.clone()];
+        let mut order = vec![
+            self.watch_together.settings_focus.clone(),
+            self.watch_together.close_focus.clone(),
+        ];
 
         let mut body = div().flex().flex_col().gap(px(14.));
         if let Some(err) = &self.watch_together.error {
@@ -1241,10 +1245,28 @@ impl Session {
                             ),
                     )
                     .child(
-                        HikButton::new("close-watch-together", "Close")
-                            .track_focus(&self.watch_together.close_focus)
-                            .on_click(
-                                cx.listener(|v, _, w, cx| v.close_watch_together_dialog(w, cx)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                HikButton::new("wt-settings", "SyncPlay settings")
+                                    .track_focus(&self.watch_together.settings_focus)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.close_watch_together_dialog(w, cx);
+                                        if v.dispatch_shell_action(ShellAction::Settings, w, cx) {
+                                            v.settings.update(cx, |sheet, cx| {
+                                                sheet.select("syncplay", w, cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                            .child(
+                                HikButton::new("close-watch-together", "Close")
+                                    .track_focus(&self.watch_together.close_focus)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.close_watch_together_dialog(w, cx)
+                                    })),
                             ),
                     ),
             )

@@ -519,11 +519,7 @@ impl Session {
                     .iter()
                     .position(|conn| conn.id == target_id)
                 {
-                    let sent = v
-                        .catalog
-                        .sent
-                        .entry((current_idx, r.tv, r.id))
-                        .or_default();
+                    let sent = v.catalog.sent.entry((current_idx, r.tv, r.id)).or_default();
                     sent.extend(selected.unwrap_or_default());
                     sent.sort_unstable();
                 }

@@ -11,6 +11,8 @@ use hik_gpui::{
 };
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
+mod syncplay;
+pub(crate) use syncplay::SyncPlaySettings;
 mod tools;
 pub(crate) use tools::Tools;
 
@@ -110,6 +112,8 @@ pub struct Choices {
     pub volume_levelling: bool,
     pub last_update_check: u64,
     pub next_episode_seconds: u16,
+    #[serde(skip_serializing_if = "SyncPlaySettings::is_default")]
+    pub syncplay: SyncPlaySettings,
     pub cinema: cinema::Options,
     pub rotten_tomatoes: bool,
     pub disable_rotation: bool,
@@ -147,6 +151,7 @@ impl Default for Choices {
             volume_levelling: false,
             last_update_check: 0,
             next_episode_seconds: 10,
+            syncplay: SyncPlaySettings::default(),
             cinema: cinema::Options::default(),
             rotten_tomatoes: false,
             disable_rotation: false,
@@ -170,6 +175,7 @@ impl Choices {
 impl Preferences for Choices {
     const APP_ID: &'static str = ID.settings;
     fn validate(&self) -> io::Result<()> {
+        self.syncplay.validate()?;
         if ![0, 5, 10, 15, 30].contains(&self.next_episode_seconds) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -635,6 +641,7 @@ pub fn configure(
             .row(tools::stats(&choices, cx))
             .row(option("rewind-resume","Rewind five seconds on resume",|s|&mut s.disable_resume_rewind,&choices,cx).description("Retries always return to the exact position."))
             .row(SettingsRow::new("volume-levelling","Volume levelling",move |_,_,cx|SettingsControl::focusable(levelling.clone(),cx)).description("Balance quiet and loud audio in trailers and features from the next playback.")),
+        syncplay::category(choices.syncplay, cx),
         SettingsCategory::new("television","TV")
             .row(select_row("next-episode","Next episode",next).description("Choose how long to wait before playing the next episode."))
             .row(

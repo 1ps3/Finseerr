@@ -104,7 +104,8 @@ fn os_vault_is_blocked_during_tests_and_keys_are_validated() {
     assert!(mem.save_token(&key, "Alex", "not a valid token!").is_err());
     // Bare unbound tokens must be rejected; Jellyfin tokens must be server-address-bound.
     assert!(mem.save_token(&key, "Alex", "valid-token-123").is_err());
-    let bound = vault::encode_jellyfin_secret("https://jellyfin.example", "valid-token-123").unwrap();
+    let bound =
+        vault::encode_jellyfin_secret("https://jellyfin.example", "valid-token-123").unwrap();
     mem.save_token(&key, "Alex", &bound).unwrap();
     assert_eq!(
         mem.load_token(&key).unwrap().as_deref(),
@@ -164,9 +165,7 @@ fn metadata_stores_addresses_and_account_ids_never_passwords_or_tokens() {
 
     let key = VaultKey::new(server.server_id(), server.user_id()).unwrap();
     let secret = vault::encode_jellyfin_secret(&server.address(), server.token()).unwrap();
-    vault
-        .save_token(&key, server.username(), &secret)
-        .unwrap();
+    vault.save_token(&key, server.username(), &secret).unwrap();
     let mut store = AuthStore::open_at(Some(dir.path()), vault.clone());
     store.commit_saved_connection(&server).unwrap();
 
@@ -699,7 +698,6 @@ fn forget_all_clears_unindexed_os_vault_jellyfin_keys(cx: &mut TestAppContext) {
     assert_eq!(vault.len(), 0);
 }
 
-
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn failed_final_quit_flush_cleans_unsaved_sessions_and_preserves_saved_bookkeeping(
@@ -972,9 +970,7 @@ fn cancelled_saved_login_preserves_unindexed_vault_credential() {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn startup_forget_does_not_silently_cancel_restore_while_mutation_active(
-    cx: &mut TestAppContext,
-) {
+fn startup_forget_does_not_silently_cancel_restore_while_mutation_active(cx: &mut TestAppContext) {
     let (view, vcx) = crate::tests::setup(cx);
     vcx.update(|w, app| {
         view.update(app, |v, cx| {
@@ -1017,9 +1013,7 @@ fn orderly_quit_waits_for_active_credential_mutation_and_rollback(cx: &mut TestA
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn orderly_quit_waits_for_delayed_logout_of_newly_authenticated_sessions(
-    cx: &mut TestAppContext,
-) {
+fn orderly_quit_waits_for_delayed_logout_of_newly_authenticated_sessions(cx: &mut TestAppContext) {
     // Mock Jellyfin server that blocks `/Sessions/Logout` on a barrier so we can prove
     // `prepare_quit` does NOT mark `ready_to_quit` until logout actually completes.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1031,7 +1025,10 @@ fn orderly_quit_waits_for_delayed_logout_of_newly_authenticated_sessions(
     let logout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let logout_done_bg = logout_done.clone();
     let worker = std::thread::spawn(move || {
-        let handle = |body: String, wait_rx: Option<std::sync::mpsc::Receiver<()>>, hit_tx: Option<std::sync::mpsc::Sender<()>>, mark_done: bool| {
+        let handle = |body: String,
+                      wait_rx: Option<std::sync::mpsc::Receiver<()>>,
+                      hit_tx: Option<std::sync::mpsc::Sender<()>>,
+                      mark_done: bool| {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = std::io::Read::read(&mut stream, &mut buf);
@@ -1051,13 +1048,24 @@ fn orderly_quit_waits_for_delayed_logout_of_newly_authenticated_sessions(
             }
         };
         handle(
-            json!({"User":{"Id":"u-q","Name":"QuitTest"},"ServerId":"srv-q","AccessToken":"tok-q"}).to_string(),
+            json!({"User":{"Id":"u-q","Name":"QuitTest"},"ServerId":"srv-q","AccessToken":"tok-q"})
+                .to_string(),
             Some(allow_auth_rx),
             Some(auth_hit_tx),
             false,
         );
-        handle(json!({"Id":"srv-q","ServerName":"QuitSrv"}).to_string(), None, None, false);
-        handle(String::new(), Some(allow_logout_rx), Some(logout_hit_tx), true);
+        handle(
+            json!({"Id":"srv-q","ServerName":"QuitSrv"}).to_string(),
+            None,
+            None,
+            false,
+        );
+        handle(
+            String::new(),
+            Some(allow_logout_rx),
+            Some(logout_hit_tx),
+            true,
+        );
     });
 
     let (view, vcx) = crate::tests::setup(cx);
@@ -1254,7 +1262,11 @@ fn detached_logout_completion_notifies_surviving_view_and_reenables_controls(
             Some(auth_hit_tx),
             Some(allow_auth_rx),
         );
-        handle(json!({"Id":"srv-not","ServerName":"NotifySrv"}).to_string(), None, None);
+        handle(
+            json!({"Id":"srv-not","ServerName":"NotifySrv"}).to_string(),
+            None,
+            None,
+        );
         handle(String::new(), Some(logout_hit_tx), Some(allow_logout_rx));
     });
 
@@ -1458,7 +1470,14 @@ fn orderly_quit_waits_for_superseded_jellyfin_relogin_and_unsaved_disconnect_log
                 let _ = t.join();
             }
         });
-        (addr, logout_hit_rx, allow_logout_tx, logout_done, stop, worker)
+        (
+            addr,
+            logout_hit_rx,
+            allow_logout_tx,
+            logout_done,
+            stop,
+            worker,
+        )
     };
 
     // Part 1: Normal Jellyfin replacement re-login (`connected_batch`) tracks old session logout.

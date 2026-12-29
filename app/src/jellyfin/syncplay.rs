@@ -172,6 +172,7 @@ pub(crate) fn utc_now_ms() -> i64 {
         .as_millis() as i64
 }
 
+#[cfg(test)]
 pub(crate) fn format_utc_now() -> String {
     format_utc_millis(utc_now_ms())
 }
