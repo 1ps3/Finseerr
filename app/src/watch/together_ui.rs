@@ -760,14 +760,24 @@ impl Session {
                     // Cancel any superseded in-flight negotiation.
                     self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
                     self.watch_together.loading_item = None;
-                    if self.watch.screening.pre_show()
+                    let skip_cinema = syncplay::is_skip_cinema_sentinel(start_position_secs);
+                    let group_started = self
+                        .watch_together
+                        .room
+                        .as_ref()
+                        .is_some_and(|r| r.has_authoritative_start());
+                    if (skip_cinema || group_started) && self.watch.screening.pre_show() {
+                        self.watch.finish_pre_show_immediately(w, cx);
+                        if let Some(room) = self.watch_together.room.as_mut() {
+                            room.clear_trailer_hold();
+                        }
+                    } else if self.watch.screening.pre_show()
                         && let Some(room) = self.watch_together.room.as_mut()
                     {
                         room.begin_trailer_hold();
                     }
                     self.watch.align_screening_for_watch_together(cx);
-                    let effective_start = if syncplay::is_skip_cinema_sentinel(start_position_secs)
-                    {
+                    let effective_start = if skip_cinema {
                         0.
                     } else {
                         start_position_secs.max(0.)
@@ -917,8 +927,14 @@ impl Session {
                     v.watch_together.loading_item = None;
                     match loaded {
                         Ok((server, movie, source, stream, conversion_note)) => {
+                            let group_started = v
+                                .watch_together
+                                .room
+                                .as_ref()
+                                .is_some_and(|r| r.has_authoritative_start());
                             let cinema = v.preferences.snapshot().cinema.enabled
                                 && !skip_cinema_sentinel
+                                && !group_started
                                 && normalized_resume <= 0.
                                 && !movie.series
                                 && !movie.is_episode();
@@ -1404,5 +1420,57 @@ mod tests {
                 assert_eq!(v.watch.screening.intermission_mark(), Some(4500.));
             });
         });
+    }
+
+    #[gpui::test]
+    fn already_loaded_skip_cinema_sentinel_finishes_existing_pre_show(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let server_id = server.id.clone();
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.screening.enter_opening_for_test();
+                assert!(v.watch.screening.pre_show());
+
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: syncplay::SKIP_CINEMA_SENTINEL_SECS,
+                        autoplay: true,
+                    },
+                    w,
+                    cx,
+                );
+
+                assert!(!v.watch.screening.pre_show());
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().trailer_hold,
+                    syncplay::TrailerHold::Inactive
+                );
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
     }
 }

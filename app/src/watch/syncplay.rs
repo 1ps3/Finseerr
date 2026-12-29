@@ -189,7 +189,7 @@ type Job = Box<dyn FnOnce(&Server) -> Result<(), String> + Send>;
 enum Request {
     Run(Job),
     SampleTime,
-    RefreshGroup(String),
+    RefreshGroup(String, u64),
     Rejoin(String),
     Leave,
 }
@@ -197,7 +197,7 @@ enum Reply {
     Failed(String),
     RejoinFailed(String),
     Sample { rtt: u64, server: i64, local: i64 },
-    GroupState(GroupState),
+    GroupState { state: GroupState, generation: u64 },
 }
 
 #[derive(Default)]
@@ -240,12 +240,15 @@ fn worker(
                 }
                 flags.ping_in_flight.store(false, Ordering::Release);
             }
-            Request::RefreshGroup(group_id) => {
+            Request::RefreshGroup(group_id, generation) => {
                 if let Ok(groups) = server.syncplay_list()
                     && let Some(group) =
                         groups.into_iter().find(|g| same_id(&g.group_id, &group_id))
                 {
-                    let _ = replies.send(Reply::GroupState(group.state));
+                    let _ = replies.send(Reply::GroupState {
+                        state: group.state,
+                        generation,
+                    });
                 }
             }
         }
@@ -298,6 +301,8 @@ pub(crate) struct WatchTogether {
     pub(crate) trailer_start_requested: bool,
     last_pause_pos: Option<f64>,
     ready_reconcile_at: Option<Instant>,
+    authoritative_unpause: bool,
+    state_generation: u64,
 }
 
 impl WatchTogether {
@@ -338,6 +343,8 @@ impl WatchTogether {
             trailer_start_requested: false,
             last_pause_pos: None,
             ready_reconcile_at: None,
+            authoritative_unpause: false,
+            state_generation: 0,
         };
         let client = room.server.clone();
         let flags = room.worker_flags.clone();
@@ -611,10 +618,17 @@ impl WatchTogether {
         self.unpause();
     }
 
+    pub(crate) fn has_authoritative_start(&self) -> bool {
+        self.authoritative_unpause
+            || self.scheduled_play.is_some()
+            || self.expected_anchor.is_some()
+    }
+
     pub(crate) fn begin_trailer_hold(&mut self) {
         if self.ended
             || self.trailer_hold != TrailerHold::Inactive
             || self.intermission != IntermissionReady::Inactive
+            || self.has_authoritative_start()
         {
             return;
         }
@@ -634,6 +648,7 @@ impl WatchTogether {
     pub(crate) fn mark_trailers_ready(&mut self) {
         if self.trailer_hold == TrailerHold::PlayingTrailers {
             self.trailer_hold = TrailerHold::ReadyWaitingForGroup;
+            self.state_generation = self.state_generation.wrapping_add(1);
             self.state_changed = true;
             self.seek_wait = None;
             self.local_buffering = false;
@@ -654,6 +669,7 @@ impl WatchTogether {
             self.seek(self.start_position);
         }
         self.trailer_start_requested = true;
+        self.state_generation = self.state_generation.wrapping_add(1);
         self.state_changed = true;
         self.unpause();
     }
@@ -689,6 +705,8 @@ impl WatchTogether {
         self.trailer_start_requested = false;
         self.last_pause_pos = None;
         self.ready_reconcile_at = None;
+        self.authoritative_unpause = false;
+        self.state_generation = self.state_generation.wrapping_add(1);
         self.drift.reset();
     }
 
@@ -774,16 +792,14 @@ impl WatchTogether {
                 return;
             }
             if self.trailer_hold != TrailerHold::Inactive {
-                if !self.paused_for_trailers {
-                    match self.trailer_hold {
-                        TrailerHold::PlayingTrailers => {
-                            self.status(true, self.start_position, false);
-                        }
-                        TrailerHold::ReadyWaitingForGroup => {
-                            self.status(false, self.start_position, false);
-                        }
-                        TrailerHold::Inactive => {}
+                match self.trailer_hold {
+                    TrailerHold::PlayingTrailers if !self.paused_for_trailers => {
+                        self.status(true, self.start_position, false);
                     }
+                    TrailerHold::ReadyWaitingForGroup => {
+                        self.status(false, self.start_position, false);
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -813,6 +829,7 @@ impl WatchTogether {
                 if same_id(&group.group_id, &self.group.group_id) {
                     self.joined();
                     self.group = group;
+                    self.state_generation = self.state_generation.wrapping_add(1);
                 }
             }
             GroupUpdate::UserJoined(user) => {
@@ -823,6 +840,7 @@ impl WatchTogether {
             GroupUpdate::UserLeft(user) => self.group.participants.retain(|u| u != &user),
             GroupUpdate::StateUpdate { state, .. } => {
                 self.group.state = state;
+                self.state_generation = self.state_generation.wrapping_add(1);
                 if matches!(state, GroupState::Idle | GroupState::Paused) {
                     self.seek_wait = None;
                 }
@@ -873,6 +891,7 @@ impl WatchTogether {
         }
         let pos = c.position_secs.unwrap_or(current);
         self.state_changed = true;
+        self.state_generation = self.state_generation.wrapping_add(1);
         self.reset_playback(out);
         match c.command {
             CommandKind::Stop => {
@@ -956,6 +975,7 @@ impl WatchTogether {
                 self.pending_break_pause = None;
                 self.last_pause_pos = None;
                 self.ready_reconcile_at = None;
+                self.authoritative_unpause = true;
                 // Honor every authoritative Unpause matching the active item, even if
                 // this member is still watching trailers or opening curtains.
                 if self.trailer_hold != TrailerHold::Inactive {
@@ -1081,12 +1101,17 @@ impl WatchTogether {
                     let median = self.clock.rtt_ms();
                     self.send(move |s| s.syncplay_ping(median));
                 }
-                Reply::GroupState(state) => {
+                Reply::GroupState { state, generation } => {
+                    if generation != self.state_generation
+                        || self.trailer_hold != TrailerHold::ReadyWaitingForGroup
+                    {
+                        continue;
+                    }
                     if self.group.state != state {
                         self.group.state = state;
                         self.state_changed = true;
                     }
-                    if state == GroupState::Paused && self.trailer_hold != TrailerHold::Inactive {
+                    if state == GroupState::Paused {
                         self.paused_for_trailers = true;
                         self.state_changed = true;
                     }
@@ -1174,9 +1199,10 @@ impl WatchTogether {
                 && self.ready_reconcile_at.is_some_and(|at| now >= at)
             {
                 self.ready_reconcile_at = None;
-                let _ = self
-                    .requests
-                    .send(Request::RefreshGroup(self.group.group_id.clone()));
+                let _ = self.requests.send(Request::RefreshGroup(
+                    self.group.group_id.clone(),
+                    self.state_generation,
+                ));
             }
             return;
         }
@@ -2787,11 +2813,15 @@ mod tests {
             room.trailer_waiting_banner(),
             Some(("Starting when everyone’s ready…", "Start now anyway"))
         );
-        // Bounded state reconciliation reply marks the room Paused.
+        // Bounded state reconciliation reply marks the room Paused when generation matches.
         let (reply_tx, reply_rx) = mpsc::channel();
         room.replies = reply_rx;
+        let current_gen = room.state_generation;
         reply_tx
-            .send(Reply::GroupState(GroupState::Paused))
+            .send(Reply::GroupState {
+                state: GroupState::Paused,
+                generation: current_gen,
+            })
             .unwrap();
         assert!(room.poll_events(0., true, false, true, None).is_empty());
         assert_eq!(room.group.state, GroupState::Paused);
@@ -2803,5 +2833,110 @@ mod tests {
             requests,
             &["Buffering", "Ready", "Seek", "Unpause", "Leave"],
         );
+    }
+
+    #[test]
+    fn delayed_group_state_reply_cannot_overwrite_newer_unpause_or_item() {
+        let (mut room, tx, requests) = room(3);
+        room.group.state = GroupState::Waiting;
+        room.begin_trailer_hold();
+        room.mark_trailers_ready();
+        let stale_gen = room.state_generation;
+
+        // Authoritative Unpause arrives before the delayed RefreshGroup reply returns.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: None,
+            command: CommandKind::Unpause,
+            position_secs: Some(0.),
+            when_utc_ms: None,
+            emitted_at_ms: None,
+        }))
+        .unwrap();
+        let directives = room.poll_events(0., true, false, true, None);
+        assert_eq!(directives[0], SyncDirective::FinishPreShow);
+        assert!(matches!(directives[1], SyncDirective::PlayAt { .. }));
+        assert_eq!(room.group.state, GroupState::Playing);
+        assert_ne!(room.state_generation, stale_gen);
+
+        // Stale Paused reply from the pre-Unpause RefreshGroup must be rejected.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        room.replies = reply_rx;
+        reply_tx
+            .send(Reply::GroupState {
+                state: GroupState::Paused,
+                generation: stale_gen,
+            })
+            .unwrap();
+        assert!(room.poll_events(0., false, false, true, None).is_empty());
+        assert_eq!(room.group.state, GroupState::Playing);
+        assert!(!room.paused_for_trailers);
+
+        flush(&room);
+        room.leave();
+        check(requests, &["Buffering", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn begin_trailer_hold_preserves_authoritative_unpause_received_during_guest_load() {
+        let (mut room, tx, requests) = room(1);
+        room.group.state = GroupState::Waiting;
+        // Guest is still negotiating stream (buffering=true) when Unpause arrives.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: None,
+            command: CommandKind::Unpause,
+            position_secs: Some(4.),
+            when_utc_ms: None,
+            emitted_at_ms: None,
+        }))
+        .unwrap();
+        assert!(room.poll_events(0., true, true, true, None).is_empty());
+        assert!(room.has_authoritative_start());
+        assert_eq!(room.group.state, GroupState::Playing);
+
+        // Calling begin_trailer_hold after Unpause must be a no-op and preserve scheduled_play.
+        room.begin_trailer_hold();
+        assert_eq!(room.trailer_hold, TrailerHold::Inactive);
+        assert!(room.has_authoritative_start());
+
+        // Once guest finishes buffering, PlayAt fires immediately without entering trailers.
+        let directives = room.poll_events(0., true, false, true, None);
+        assert!(matches!(
+            directives.as_slice(),
+            [SyncDirective::PlayAt { position_secs, .. }] if *position_secs >= 4.
+        ));
+
+        room.leave();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn reconnecting_while_ready_and_paused_still_resends_ready() {
+        let (mut room, tx, requests) = room(3);
+        room.group.state = GroupState::Paused;
+        room.begin_trailer_hold();
+        assert!(room.paused_for_trailers);
+        room.mark_trailers_ready();
+        assert_eq!(room.trailer_hold, TrailerHold::ReadyWaitingForGroup);
+
+        // Simulate reconnect reconciliation for the same item while paused_for_trailers is true.
+        room.force_queue_reconcile = true;
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "NewPlaylist".into(),
+            playlist: vec![PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: 0.,
+            is_playing: false,
+        })))
+        .unwrap();
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+
+        flush(&room);
+        room.leave();
+        check(requests, &["Ready", "Ready", "Leave"]);
     }
 }

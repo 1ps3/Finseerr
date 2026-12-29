@@ -398,6 +398,7 @@ pub(super) struct Screening {
     initial_prefetch_done: bool,
     is_episode: bool,
     pending_duration_break: bool,
+    break_dismissed: bool,
     intermission_entered_at: Option<f64>,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
@@ -421,6 +422,11 @@ impl Screening {
     pub(super) fn set_metadata_intermission_for_test(&mut self, duration: f64, at: Option<f64>) {
         self.movie_duration = duration;
         self.at = at;
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter_opening_for_test(&mut self) {
+        self.phase = Phase::Opening;
     }
 
     pub(super) fn take_intermission_entered(&mut self) -> Option<f64> {
@@ -1245,6 +1251,7 @@ impl Playback {
         let hidden = s.hidden;
         s.break_start = None;
         s.break_resume = None;
+        s.break_dismissed = true;
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
@@ -1265,6 +1272,7 @@ impl Playback {
         s.sleep_paused = false;
         s.break_start = None;
         s.break_resume = None;
+        s.break_dismissed = true;
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
@@ -1277,14 +1285,25 @@ impl Playback {
         self.show();
         cx.notify();
     }
+    pub(super) fn dismiss_intermission(&mut self, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
+        s.at = None;
+        s.pending_duration_break = false;
+        s.break_dismissed = true;
+        self.seek
+            .update(cx, |slider, cx| slider.set_intermission(None, cx));
+        cx.notify();
+    }
     pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
         s.options.minutes = 0;
-        if s.is_episode {
-            s.at = None;
-            s.pending_duration_break = false;
-            self.seek
-                .update(cx, |slider, cx| slider.set_intermission(None, cx));
+        if s.is_episode || s.break_dismissed || s.in_break() {
+            if s.is_episode || s.break_dismissed {
+                s.at = None;
+                s.pending_duration_break = false;
+                self.seek
+                    .update(cx, |slider, cx| slider.set_intermission(None, cx));
+            }
             return;
         }
         let duration = if s.movie_duration.is_finite() && s.movie_duration > 0. {
@@ -1349,6 +1368,7 @@ impl Playback {
         }
         let s = &mut self.screening;
         s.at = None;
+        s.break_dismissed = true;
         s.break_start = Some(Instant::now());
         s.break_resume = None;
         s.audience_sound = None;
@@ -1401,6 +1421,7 @@ impl Playback {
         }
         if s.pending_duration_break
             && !s.is_episode
+            && !s.break_dismissed
             && s.at.is_none()
             && !s.in_break()
             && state.duration.is_finite()
@@ -1422,6 +1443,7 @@ impl Playback {
             let left = at - state.position;
             if left <= 0. {
                 s.at = None;
+                s.break_dismissed = true;
                 self.seek.update(cx, |s, cx| s.set_intermission(None, cx));
                 if left >= -3.0
                     && self.state.position < at
@@ -2492,11 +2514,7 @@ impl Session {
                             HikButton::new("skip-break", "Skip break")
                                 .small(true)
                                 .on_click(cx.listener(|v, _, _, cx| {
-                                    v.watch.screening.at = None;
-                                    v.watch
-                                        .seek
-                                        .update(cx, |s, cx| s.set_intermission(None, cx));
-                                    cx.notify();
+                                    v.watch.dismiss_intermission(cx);
                                 })),
                         ),
                 );
@@ -2951,15 +2969,25 @@ mod tests {
                 assert!(!v.watch.screening.pending_duration_break);
                 assert_eq!(v.watch.screening.movie_duration, 5400.);
 
-                // Clicking "Skip break" clears `at`; subsequent ticks must NEVER re-arm it.
-                v.watch.screening.at = None;
+                // Clicking "Skip break" dismisses the break for the screening's lifetime:
+                // neither subsequent ticks nor SyncPlay reconnect alignment may re-arm it.
+                v.watch.dismiss_intermission(cx);
                 v.watch.intermission_tick(&state, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), None);
-
-                // align_screening_for_watch_together respects threshold=60, breaks=false, and episode exclusion.
                 v.watch.state.position = 0.;
                 v.watch.state.duration = 0.;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                // In a fresh non-dismissed screening, align_screening_for_watch_together
+                // respects threshold=60, breaks=false, and episode exclusion.
+                v.watch.screening = Screening::default();
+                v.watch.screening.options.breaks = true;
+                v.watch.screening.options.threshold = 60;
                 v.watch.screening.options.minutes = 5;
+                v.watch.screening.movie_duration = 5400.;
+                v.watch.state.position = 0.;
+                v.watch.state.duration = 0.;
                 v.watch.align_screening_for_watch_together(cx);
                 assert_eq!(v.watch.screening.options.minutes, 0);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
