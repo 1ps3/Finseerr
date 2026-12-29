@@ -3,6 +3,8 @@ use super::*;
 
 pub(crate) struct DecimalStepper {
     input: Entity<HikTextInput>,
+    minus_focus: FocusHandle,
+    plus_focus: FocusHandle,
     max: u32,
 }
 fn parse(text: &str, max: u32) -> Result<Option<u32>, String> {
@@ -44,11 +46,17 @@ impl DecimalStepper {
     ) -> Self {
         Self {
             input: cx.new(|cx| HikTextInput::new(id, label, "", "Any", cx)),
+            minus_focus: cx.focus_handle().tab_stop(true),
+            plus_focus: cx.focus_handle().tab_stop(true),
             max,
         }
     }
-    pub(crate) fn input(&self) -> &Entity<HikTextInput> {
-        &self.input
+    pub(crate) fn focus_stops(&self, cx: &App) -> [FocusHandle; 3] {
+        [
+            self.minus_focus.clone(),
+            self.input.focus_handle(cx),
+            self.plus_focus.clone(),
+        ]
     }
     pub(crate) fn read(&self, cx: &App) -> Result<Option<u32>, String> {
         parse(self.input.read(cx).text(), self.max)
@@ -65,6 +73,11 @@ impl DecimalStepper {
         let max = self.max;
         let button = |up: bool| {
             let field = self.input.clone();
+            let focus = if up {
+                &self.plus_focus
+            } else {
+                &self.minus_focus
+            };
             let (suffix, symbol, action) = if up {
                 ("plus", "+", "Increase")
             } else {
@@ -72,7 +85,8 @@ impl DecimalStepper {
             };
             HikButton::new(format!("{id}-{suffix}"), symbol)
                 .aria_label(format!("{action} {label} by one"))
-                .on_click(cx.listener(move |v, _, w, cx| {
+                .track_focus(focus)
+                .on_click(cx.listener(move |_, _, _, cx| {
                     field.update(cx, |input, cx| {
                         let Ok(value) = parse(input.text(), max) else {
                             return;
@@ -85,7 +99,6 @@ impl DecimalStepper {
                         };
                         input.set_text((next as f64 / 100.).to_string(), cx);
                     });
-                    v.schedule_filter_auto_apply(w, cx);
                     cx.notify();
                 }))
         };

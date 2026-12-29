@@ -166,16 +166,7 @@ impl Session {
             "Genres and filters",
             FILTER,
         )
-        .on_click(cx.listener(move |v, _, _, cx| {
-            if library {
-                v.discovery.local_editing = !v.discovery.local_editing;
-            } else {
-                v.discovery.editing = !v.discovery.editing;
-                v.discovery_art(cx);
-            }
-            v.error = None;
-            cx.notify();
-        }));
+        .on_click(cx.listener(|v, _, w, cx| v.open_filter_modal(w, cx)));
         if filters.active() || open {
             trigger = trigger.variant(ButtonVariant::Active);
         }
@@ -195,14 +186,193 @@ impl Session {
                     .child(self.library.kind_filter.clone()),
             );
         }
-        right = right.child(self.filter_trigger(trigger, t, w, cx)).child(
+        let applied_chips = filters.chips();
+        let search_area = if applied_chips.is_empty() {
             div()
                 .min_w_0()
                 .w(px(if narrow { 170. } else { 222. }))
                 .debug_selector(|| "browse-search-container".into())
                 .when(stack, |el| el.flex_1())
-                .child(search),
-        );
+                .child(search)
+        } else {
+            let max_visible = if stack || narrow {
+                1
+            } else if library {
+                if width >= 1040. { 2 } else { 1 }
+            } else if multiple {
+                if width >= 1120. { 2 } else { 1 }
+            } else if width >= 1020. {
+                3
+            } else {
+                2
+            };
+            let overflow = applied_chips.len().saturating_sub(max_visible);
+            let light = t.id.is_light();
+            let base = if light { t.bg_card } else { t.bg_panel };
+            let mut strip = div()
+                .id("applied-filter-strip")
+                .debug_selector(|| "applied-filter-strip".into())
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .flex_none();
+
+            for (idx, chip) in applied_chips.iter().take(max_visible).enumerate() {
+                let (bg, border, fg, prefix) = match chip.role {
+                    genre::Choice::Must => {
+                        let accent = t.accent_warn;
+                        (
+                            hik_gpui::tokens::mix_srgb(
+                                accent,
+                                base,
+                                if light { 0.14 } else { 0.20 },
+                            ),
+                            hik_gpui::tokens::with_alpha(accent, 0.50),
+                            t.text_primary,
+                            Some("★"),
+                        )
+                    }
+                    genre::Choice::Can => {
+                        let accent = hik_gpui::tokens::mix_srgb(t.glow_teal, t.glow_cyan, 0.5);
+                        (
+                            hik_gpui::tokens::mix_srgb(
+                                accent,
+                                base,
+                                if light { 0.14 } else { 0.18 },
+                            ),
+                            hik_gpui::tokens::with_alpha(accent, 0.48),
+                            t.text_primary,
+                            Some("✓"),
+                        )
+                    }
+                    genre::Choice::Exclude => {
+                        let accent = if light { t.accent_danger } else { t.glow_red };
+                        (
+                            hik_gpui::tokens::mix_srgb(
+                                t.accent_danger,
+                                base,
+                                if light { 0.13 } else { 0.22 },
+                            ),
+                            hik_gpui::tokens::with_alpha(accent, 0.48),
+                            t.text_primary,
+                            Some("×"),
+                        )
+                    }
+                    genre::Choice::Off => (t.ctrl_bg, t.border, t.text_primary, None),
+                };
+                let kind = chip.kind.clone();
+                let label = chip.label.clone();
+                let tip = format!("Remove {label}");
+                strip = strip.child(
+                    HikTooltip::new(tip.clone()).attach(
+                        div()
+                            .id(("applied-chip", idx))
+                            .debug_selector(move || format!("applied-chip-{idx}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(tip)
+                            .cursor_pointer()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .hover(move |s| s.border_color(t.border_strong))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.remove_applied_filter_chip(library, kind.clone(), w, cx);
+                            }))
+                            .when_some(prefix, |el, sym| el.child(sym))
+                            .child(label)
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(fg.opacity(0.65))
+                                    .child("×"),
+                            ),
+                    ),
+                );
+            }
+
+            if overflow > 0 {
+                let full_summary = filters.summary();
+                strip = strip.child(
+                    HikTooltip::new(full_summary).attach(
+                        div()
+                            .id("applied-filters-more")
+                            .debug_selector(|| "applied-filters-more".into())
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("{overflow} more active filters"))
+                            .cursor_pointer()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .bg(t.ctrl_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .flex()
+                            .items_center()
+                            .hover(move |s| {
+                                s.border_color(t.border_strong).text_color(t.text_primary)
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| v.open_filter_modal(w, cx)))
+                            .child(format!("+{overflow}")),
+                    ),
+                );
+            }
+
+            if applied_chips.len() >= 2 {
+                strip = strip.child(
+                    HikTooltip::new("Clear all filters").attach(
+                        div()
+                            .id("applied-filters-clear")
+                            .debug_selector(|| "applied-filters-clear".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Clear all filters")
+                            .cursor_pointer()
+                            .h(px(26.))
+                            .px(px(7.))
+                            .rounded_full()
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .flex()
+                            .items_center()
+                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.clear_applied_filters(library, w, cx);
+                            }))
+                            .child("Clear"),
+                    ),
+                );
+            }
+
+            div()
+                .min_w_0()
+                .debug_selector(|| "browse-search-container".into())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when(stack, |el| el.flex_1())
+                .child(strip)
+                .child(
+                    div()
+                        .min_w_0()
+                        .w(px(if narrow { 154. } else { 196. }))
+                        .when(stack, |el| el.flex_1())
+                        .child(search),
+                )
+        };
+        right = right
+            .child(self.filter_trigger(trigger, t, w, cx))
+            .child(search_area);
         let bar = div()
             .w_full()
             .flex()

@@ -1246,6 +1246,7 @@ impl Render for Session {
             self.finish_request_review(window, cx);
         }
         let displayed = self.displayed_page();
+        self.sync_filter_modal_dismissal(cx);
         self.refresh_watchlist_view_if_stale(displayed, window, cx);
         self.refresh_ratings(displayed, window, cx);
         self.sync_video_cursor(window, cx);

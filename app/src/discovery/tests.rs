@@ -237,14 +237,21 @@ fn library_and_discovery_keep_independent_choices(cx: &mut gpui::TestAppContext)
         })
     });
     draw(cx);
-    for id in ["library-filters", "genre-10", "genre-10"] {
-        let p = cx
-            .debug_bounds(id)
-            .unwrap_or_else(|| panic!("Missing {id}"))
-            .center();
-        cx.simulate_click(p, Default::default());
-        draw(cx);
-    }
+    let p = cx.debug_bounds("library-filters").unwrap().center();
+    cx.simulate_click(p, Default::default());
+    draw(cx);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.discovery
+                .menu
+                .mode_control
+                .update(cx, |seg, cx| seg.set_selected("must", cx));
+        })
+    });
+    draw(cx);
+    let p = cx.debug_bounds("genre-10").unwrap().center();
+    cx.simulate_click(p, Default::default());
+    draw(cx);
     cx.update(|_,app|view.update(app,|v,cx|{
         let local=v.discovery.local_controls.read(cx).unwrap();
         assert_eq!(local.genres[10],genre::Choice::Must);

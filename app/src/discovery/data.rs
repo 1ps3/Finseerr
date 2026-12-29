@@ -281,8 +281,8 @@ fn sort_items(items: &mut [Item], f: &Filters) {
     });
 }
 
-// People-only pages and local filters can leave a page empty. Bound remote
-// work per request so restrictive filters cannot scan an entire catalogue.
+// People-only pages and local filters can leave a page sparse or empty.
+// Bound remote work per request so restrictive filters cannot scan an entire catalogue.
 pub(super) fn batch(
     text: &str,
     start: u32,
@@ -291,14 +291,39 @@ pub(super) fn batch(
     accounts: &Accounts,
 ) -> Result<(Shelf, u32), String> {
     let mut page = start;
+    let mut combined: Option<Shelf> = None;
+    let mut seen = HashSet::new();
+    let max_pages = if f.active() { 5 } else { 3 };
+    let target = if f.active() && text.is_empty() { 12 } else { 1 };
     loop {
-        let row = if text.is_empty() {
+        let next = if text.is_empty() {
             fetch(0, page, f, seerr, accounts)?
         } else {
             search(text, page, f, seerr, accounts)?
         };
-        if !row.more || !row.entries.is_empty() || page - start >= 3 || page == u32::MAX {
-            return Ok((row, page));
+        let more = next.more;
+        match &mut combined {
+            None => {
+                for entry in &next.entries {
+                    seen.insert(entry.key());
+                }
+                combined = Some(next);
+            }
+            Some(row) => {
+                row.more = more;
+                if row.note.is_none() {
+                    row.note = next.note;
+                }
+                for entry in next.entries {
+                    if seen.insert(entry.key()) {
+                        row.entries.push(entry);
+                    }
+                }
+            }
+        }
+        let count = combined.as_ref().map_or(0, |r| r.entries.len());
+        if !more || count >= target || page - start >= max_pages || page == u32::MAX {
+            return Ok((combined.unwrap(), page));
         }
         page += 1;
     }
@@ -412,7 +437,11 @@ pub(super) fn fetch(
         let mut errors = vec![];
         let queries: Vec<_> = [false, true]
             .into_iter()
-            .filter_map(|tv| Some((tv, f.query(tv, page)?)))
+            .flat_map(|tv| {
+                f.queries(tv, page)
+                    .into_iter()
+                    .map(move |query| (tv, query))
+            })
             .collect();
         let outcomes: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = queries
