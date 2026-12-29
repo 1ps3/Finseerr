@@ -303,7 +303,9 @@ impl Discovery {
         }
     }
     pub fn invalidate(&mut self, cx: &mut App) {
-        self.showdown = None;
+        if let Some(mut game) = self.showdown.take() {
+            game.release_cache(cx);
+        }
         self.results = Default::default();
         self.deck = deck::Deck::default();
         self.scroll.set_offset(Default::default());
@@ -743,7 +745,7 @@ impl Session {
         }
         if let Some(game) = &d.showdown {
             artwork.extend(
-                game.visible()
+                game.artwork_positions()
                     .into_iter()
                     .filter_map(|pos| d.entry(pos)?.poster()),
             );
@@ -874,6 +876,7 @@ impl Session {
                         let _ = this.update(cx, |v, cx| {
                             if v.discovery.art_generation == art_gen {
                                 v.discovery.images.insert(art, image);
+                                v.ensure_defeated_monochrome(cx);
                                 cx.notify();
                             } else {
                                 image.release(cx);

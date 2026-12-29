@@ -184,14 +184,85 @@ fn showdown_respects_scope_undo_and_only_opens_details_on_command(cx: &mut gpui:
         click(cx, "showdown-first");
     }
     assert_eq!(pair(cx), vec![first]);
-    assert!(cx.debug_bounds("showdown-details").is_some());
+    assert!(cx.debug_bounds("showdown-details").is_none());
+    assert!(cx.debug_bounds("showdown-winner").is_some());
+    for id in [
+        "showdown-defeated-left-0",
+        "showdown-defeated-left-1",
+        "showdown-defeated-left-2",
+        "showdown-defeated-right-0",
+        "showdown-defeated-right-1",
+        "showdown-defeated-right-2",
+    ] {
+        assert!(cx.debug_bounds(id).is_some(), "missing {id}");
+    }
+    assert!(view.read_with(cx, |v, _| {
+        let game = v.discovery.showdown.as_ref().unwrap();
+        game.defeated_count() == 7 && game.crown_t().is_some_and(|t| (0.04..=0.96).contains(&t))
+    }));
+    // Defeated stack cards are decorative and non-interactive.
+    click(cx, "showdown-defeated-left-0");
+    assert_eq!(pair(cx), vec![first]);
     assert!(view.read_with(cx, |v, _| v.page == PageId::Discovery && !v.reel.active()));
     click(cx, "showdown-undo");
     assert_eq!(pair(cx).len(), 2);
+    assert!(view.read_with(cx, |v, _| {
+        let game = v.discovery.showdown.as_ref().unwrap();
+        game.defeated_count() == 6 && game.crown_t().is_none()
+    }));
     cx.simulate_keystrokes("escape");
     draw(cx);
     assert!(cx.debug_bounds("movie-showdown").is_some());
     assert!(view.read_with(cx, |v, _| v.discovery.showdown.is_none()));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn showdown_intro_skips_and_winner_poster_clicks_through_overlays(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = populated(cx);
+    cx.update(|_, app| {
+        HikUiState::set_reduced_motion(app, false);
+        app.global_mut::<HikUiState>().os_reduced_motion = false;
+    });
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let size = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(size.center(), Default::default());
+        draw(cx);
+    };
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "movie-showdown");
+    // Intro animation plays first when motion is enabled.
+    assert!(cx.debug_bounds("showdown-intro").is_some());
+    assert!(cx.debug_bounds("showdown-first").is_none());
+    // Pressing Space skips straight to Match 1.
+    cx.simulate_keystrokes("space");
+    draw(cx);
+    assert!(cx.debug_bounds("showdown-intro").is_none());
+    assert!(cx.debug_bounds("showdown-first").is_some());
+    assert!(cx.debug_bounds("showdown-second").is_some());
+
+    // Clicking New matchup replays the intro; clicking the intro skips it cleanly.
+    click(cx, "showdown-new");
+    assert!(cx.debug_bounds("showdown-intro").is_some());
+    click(cx, "showdown-intro");
+    assert!(cx.debug_bounds("showdown-intro").is_none());
+    assert!(cx.debug_bounds("showdown-first").is_some());
+
+    // Finish the 8-movie bracket to reach the Editorial Gallery winner stage.
+    for _ in 0..7 {
+        click(cx, "showdown-first");
+    }
+    assert!(cx.debug_bounds("showdown-details").is_none());
+    let winner_bounds = cx.debug_bounds("showdown-winner").unwrap();
+    // Clicking the winner poster opens Details directly through crown & confetti overlays.
+    cx.simulate_click(winner_bounds.center(), Default::default());
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Details));
 }
 
 #[cfg(debug_assertions)]

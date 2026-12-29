@@ -66,6 +66,35 @@ impl Artwork {
         ])))
     }
 
+    /// Generate a subtle gallery monochrome print (88% desaturated, gently toned)
+    /// for recessed defeated cards behind the Showdown champion.
+    pub fn monochrome(&self) -> Option<Arc<RenderImage>> {
+        let size = self.image.size(0);
+        let w = u32::try_from(size.width.0).ok()?;
+        let h = u32::try_from(size.height.0).ok()?;
+        let raw = self.image.as_bytes(0)?;
+        if w == 0 || h == 0 || raw.len() != (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for &[b, g, r, a] in raw.as_chunks::<4>().0 {
+            let luma =
+                (29_u32 * u32::from(b) + 150_u32 * u32::from(g) + 77_u32 * u32::from(r)) >> 8;
+            let tone = |c: u8| -> u8 {
+                let desat = (u32::from(c) * 12 + luma * 88) / 100;
+                ((desat * 78) / 100).min(255) as u8
+            };
+            out.push(tone(b));
+            out.push(tone(g));
+            out.push(tone(r));
+            out.push(a);
+        }
+        let pic = image::RgbaImage::from_raw(w, h, out)?;
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(pic)
+        ])))
+    }
+
     fn decode_image(bytes: Vec<u8>, _renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
         // Decode a single static frame with strict dimension and allocation limits so
         // untrusted artwork endpoints cannot trigger animated-WebP or decompression OOMs.
@@ -508,5 +537,26 @@ mod tests {
         let plain = caption_colors(&plain_choices, Some(&make_art(true)), &theme);
         assert_eq!(plain.light_surface, theme.id.is_light());
         assert_eq!(plain.title, theme.text_primary);
+    }
+
+    #[test]
+    fn monochrome_desaturates_and_preserves_bgra_layout() {
+        // Pure red in BGRA is [0, 0, 255, 255].
+        let raw = image::RgbaImage::from_raw(2, 2, [0, 0, 255, 255].repeat(4)).unwrap();
+        let art = Artwork {
+            image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                raw
+            )])),
+            accent: None,
+            bottom_light: false,
+        };
+        let mono = art.monochrome().unwrap();
+        let px = mono.as_bytes(0).unwrap();
+        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+        assert_eq!(a, 255);
+        // Almost neutral gray (small red tint remaining from 12% color preservation) and toned down.
+        assert!(r > b && (r - b) <= 28);
+        assert_eq!(b, g);
+        assert!(r < 90);
     }
 }

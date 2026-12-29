@@ -555,6 +555,9 @@ impl Session {
                     .and_then(|(i, m)| self.library.watch_progress(*i, m)),
             )
         };
+        if let Some(accent) = self.showdown_card_accent(pos, t) {
+            card = card.glow_accent(accent);
+        }
         if let Some((focus, _)) = d.focus.get(&pos) {
             card = card.track_focus(focus);
         }
@@ -569,9 +572,7 @@ impl Session {
                 .debug_selector(move || format!("poster-{}-{}", pos.0, pos.1))
                 .on_hover(cx.listener(move |v, hovered: &bool, _w, cx| {
                     if v.discovery.showdown.is_some() {
-                        if *hovered {
-                            v.preview_contender(pos, cx);
-                        }
+                        v.hover_contender(pos, *hovered, cx);
                     } else {
                         v.hover_discovery(pos, *hovered, cx);
                     }
@@ -777,7 +778,7 @@ impl Session {
         }
         if let Some(game) = &d.showdown {
             return self.browse_frame(
-                self.showdown_body(game, t, cx),
+                self.showdown_body(game, t, w, cx),
                 Some(&game.scroll),
                 t,
                 w,
