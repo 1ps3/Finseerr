@@ -10,11 +10,12 @@ use crate::{
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -38,9 +39,21 @@ mod tests;
 
 use dates::Day;
 
+/// The most trailers any programme or reel prefetches.
+const MAX_CLIPS: usize = 8;
+/// Films resolved and downloaded at the same time.
+const MAX_WORKERS: usize = 3;
+/// Longest wait for the next playable cut before giving up on the rest.
+const CLIP_TIMEOUT: Duration = Duration::from_secs(75);
+
 #[derive(Clone)]
 pub struct Trailer {
     pub title: String,
+    /// The film being advertised, never the feature about to play.
+    #[allow(dead_code)] // For Watch Together and the trailer watchlist action.
+    pub tmdb: Option<u64>,
+    #[allow(dead_code)]
+    pub year: Option<i32>,
     pub(crate) media: Media,
     retry: Option<Arc<resolver::Retry>>,
 }
@@ -63,8 +76,23 @@ impl Trailer {
     pub(crate) fn new(title: String, media: Media) -> Self {
         Self {
             title,
+            tmdb: None,
+            year: None,
             media,
             retry: None,
+        }
+    }
+
+    pub(crate) fn with_metadata(
+        title: String,
+        tmdb: Option<u64>,
+        year: Option<i32>,
+        media: Media,
+    ) -> Self {
+        Self {
+            tmdb,
+            year,
+            ..Self::new(title, media)
         }
     }
 
@@ -115,19 +143,57 @@ struct Film {
     cuts: Vec<Cut>,
 }
 
+impl Film {
+    fn trailer(&self, media: Media) -> Trailer {
+        Trailer::with_metadata(
+            self.title.clone(),
+            Some(self.tmdb),
+            Some(self.release.year),
+            media,
+        )
+    }
+}
+
+/// Time left to find the next playable cut. Shared by every worker of a
+/// programme, so one success gives the clips still in flight more time too.
+#[derive(Clone)]
+struct Deadline(Arc<Mutex<Instant>>);
+
+impl From<Instant> for Deadline {
+    fn from(at: Instant) -> Self {
+        Self(Arc::new(Mutex::new(at)))
+    }
+}
+
+impl Deadline {
+    fn after(wait: Duration) -> Self {
+        (Instant::now() + wait).into()
+    }
+
+    fn passed(&self) -> bool {
+        self.0.lock().map_or(true, |at| Instant::now() >= *at)
+    }
+
+    fn extend(&self) {
+        if let Ok(mut at) = self.0.lock() {
+            *at = Instant::now() + CLIP_TIMEOUT;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Screening<'a> {
     verification_required: Arc<AtomicBool>,
     region: &'a str,
     opening: Day,
     until: Day,
-    deadline: Instant,
+    deadline: Deadline,
     cancel: &'a AtomicBool,
 }
 
 impl Screening<'_> {
     fn stopped(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.cancel.load(Ordering::Relaxed) || self.deadline.passed()
     }
 
     fn candidate(&self, raw: &Value) -> Option<Film> {
@@ -216,6 +282,7 @@ pub(crate) fn movie_trailer(
     let Some(tmdb_id) = tmdb.filter(|&id| id > 0) else {
         return Err("No verified TMDB identifier is available for this movie’s trailer.".into());
     };
+    let mut dated = year.is_some();
     let mut film = Film {
         tmdb: tmdb_id,
         title: trimmed.to_owned(),
@@ -240,6 +307,7 @@ pub(crate) fn movie_trailer(
             .or_else(|| raw["releaseDate"].as_str().and_then(Day::parse))
         {
             film.release = day;
+            dated = true;
         }
         let mut seen = HashSet::new();
         for video in raw["relatedVideos"].as_array().into_iter().flatten() {
@@ -278,10 +346,13 @@ pub(crate) fn movie_trailer(
         // official uploads as well as contemporary cuts.
         opening: Day::parse("9998-12-31").unwrap(),
         until: Day::parse("9998-12-31").unwrap(),
-        deadline: Instant::now() + Duration::from_secs(60),
+        deadline: Deadline::after(Duration::from_secs(60)),
         cancel,
     };
-    if let Some((_, clip)) = resolver::resolve(sources, &screening, &film, false) {
+    // Playback starts straight away, so warming the stream first only adds delay.
+    if let Some((_, mut clip)) = resolver::resolve(sources, &screening, &film, false) {
+        // The placeholder release date is only for ranking cuts.
+        clip.year = clip.year.filter(|_| dated);
         if !cancel.load(Ordering::Relaxed) {
             emit(clip);
         }
@@ -295,11 +366,28 @@ pub(crate) fn movie_trailer(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn programme(
     client: &Seerr,
     movie: &Movie,
     region: &str,
     count: usize,
+    cancel: &AtomicBool,
+    sources: &Sources,
+    emit: &mut dyn FnMut(Trailer),
+) -> Result<(), String> {
+    programme_seeded(client, movie, region, count, None, cancel, sources, emit)
+}
+
+/// With a seed, everyone in a Watch Together group tries the same films in the
+/// same order. Personal trailer history is neither read nor updated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn programme_seeded(
+    client: &Seerr,
+    movie: &Movie,
+    region: &str,
+    count: usize,
+    seed: Option<u64>,
     cancel: &AtomicBool,
     sources: &Sources,
     emit: &mut dyn FnMut(Trailer),
@@ -315,36 +403,51 @@ pub(crate) fn programme(
         client,
         id,
         region,
-        count.min(8),
+        count.min(MAX_CLIPS),
+        seed,
         cancel,
-        |screening, film| resolver::resolve(sources, screening, film, false),
+        |screening, film| resolver::prefetch(sources, screening, film, false),
         emit,
     )
 }
 
 // Retain only the last programme's public IDs for each feature in this process.
-static RECENT: std::sync::Mutex<std::collections::VecDeque<(u64, Vec<u64>)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static RECENT: Mutex<VecDeque<(u64, Vec<u64>)>> = Mutex::new(VecDeque::new());
 
-fn rotate(ids: &mut [u64], previous: &[u64]) {
-    ids.sort_by_cached_key(|id| (previous.contains(id), uuid::Uuid::new_v4()));
+/// SplitMix64 finalizer. Its output is part of the Watch Together contract:
+/// changing it gives groups on different app versions different programmes.
+fn shuffle_key(seed: u64, id: u64) -> u64 {
+    let mut z = seed ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
+fn rotate(ids: &mut [u64], previous: &[u64], seed: Option<u64>) {
+    if let Some(seed) = seed {
+        ids.sort_by_key(|id| (shuffle_key(seed, *id), *id));
+    } else {
+        ids.sort_by_cached_key(|id| (previous.contains(id), uuid::Uuid::new_v4()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn select(
     client: &Seerr,
     id: u64,
     region: &str,
     count: usize,
+    seed: Option<u64>,
     cancel: &AtomicBool,
-    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
     emit: &mut dyn FnMut(Trailer),
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(75);
+    let deadline = Deadline::after(CLIP_TIMEOUT);
     let feature = client.cinema_movie(id)?;
     let opening = dates::theatrical(&feature, region)
         .ok_or("No original theatrical date for the selected region.")?;
     let until = opening.offset(120);
-    let mut screening = Screening {
+    let screening = Screening {
         verification_required: Arc::default(),
         region,
         opening,
@@ -359,9 +462,10 @@ fn select(
     // dates on each detail record, never substitute the primary date.
     // Lazily scan up to 4 pages of Discover results so larger trailer counts
     // and YouTube challenges still have enough regional candidates.
-    let previous = RECENT
-        .lock()
-        .ok()
+    let previous = seed
+        .is_none()
+        .then(|| RECENT.lock().ok())
+        .flatten()
         .and_then(|history| {
             history
                 .iter()
@@ -396,10 +500,10 @@ fn select(
             .map(|item| item.credit.tmdb)
             .filter(|other| seen_ids.insert(*other))
             .collect();
-        rotate(&mut pool, &previous);
+        rotate(&mut pool, &previous, seed);
         fill_into(
             client,
-            &mut screening,
+            &screening,
             pool.into_iter(),
             count,
             false,
@@ -426,7 +530,9 @@ fn select(
         }
         .into());
     }
-    if let Ok(mut history) = RECENT.lock() {
+    if seed.is_none()
+        && let Ok(mut history) = RECENT.lock()
+    {
         history.retain(|(feature, _)| *feature != id);
         while history.len() >= 64 {
             history.pop_front();
@@ -436,15 +542,13 @@ fn select(
     Ok(())
 }
 
-// Bound time to the next playable cut, excluding time spent waiting for
-// playback to consume the previous one. Never race uploads or candidates.
 fn fill(
     client: &Seerr,
-    screening: &mut Screening<'_>,
+    screening: &Screening<'_>,
     ids: impl Iterator<Item = u64>,
     count: usize,
     reel: bool,
-    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    resolve: impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync,
     emit: &mut dyn FnMut(Trailer),
 ) -> (Vec<u64>, usize) {
     let mut results = Vec::new();
@@ -465,66 +569,188 @@ fn fill(
     (results, tried)
 }
 
+enum Slot {
+    Running,
+    Ready(Trailer),
+    Empty,
+}
+
+/// Reports back even if its worker panics, so the programme never waits on it.
+struct Job {
+    index: usize,
+    clip: Option<Trailer>,
+    done: mpsc::Sender<(usize, Option<Trailer>)>,
+}
+
+impl Job {
+    fn finish(mut self, clip: Option<Trailer>) {
+        self.clip = clip;
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = self.done.send((self.index, self.clip.take()));
+    }
+}
+
+/// Films being prefetched, held in candidate order until everything before
+/// them has settled.
+#[derive(Default)]
+struct Flight {
+    slots: VecDeque<(u64, Slot)>,
+    launched: usize,
+    running: usize,
+}
+
+impl Flight {
+    fn launch(&mut self, tmdb: u64) -> usize {
+        self.slots.push_back((tmdb, Slot::Running));
+        self.running += 1;
+        self.launched += 1;
+        self.launched - 1
+    }
+
+    fn land(&mut self, (index, clip): (usize, Option<Trailer>)) {
+        let first = self.launched - self.slots.len();
+        self.slots[index - first].1 = clip.map_or(Slot::Empty, Slot::Ready);
+        self.running -= 1;
+    }
+
+    /// Emit every settled clip at the front, in candidate order.
+    fn flush(
+        &mut self,
+        cancel: &AtomicBool,
+        results: &mut Vec<u64>,
+        emit: &mut dyn FnMut(Trailer),
+    ) {
+        while let Some((tmdb, slot)) = self
+            .slots
+            .pop_front_if(|(_, slot)| !matches!(slot, Slot::Running))
+        {
+            if let Slot::Ready(clip) = slot
+                && !cancel.load(Ordering::Relaxed)
+            {
+                emit(clip);
+                results.push(tmdb);
+            }
+        }
+    }
+
+    /// Clips that are ready or could still become ready.
+    fn claimed(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| !matches!(slot, Slot::Empty))
+            .count()
+    }
+}
+
+// Candidates are admitted one at a time and in order, then resolved in
+// parallel. A film only starts if there is still an unclaimed place for it, so
+// no finished download is discarded and the programme is the same one a
+// sequential search would pick, whichever worker happens to finish first.
 #[allow(clippy::too_many_arguments)]
 fn fill_into(
     client: &Seerr,
-    screening: &mut Screening<'_>,
+    screening: &Screening<'_>,
     ids: impl Iterator<Item = u64>,
     count: usize,
     reel: bool,
     results: &mut Vec<u64>,
     used_keys: &mut HashSet<(Site, String)>,
     tried: &mut usize,
-    resolve: &impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)>,
+    resolve: &(impl Fn(&Screening<'_>, &Film) -> Option<((u8, u64), Trailer)> + Sync),
     emit: &mut dyn FnMut(Trailer),
 ) {
     let normal_budget = (count + 3).max(count.saturating_mul(3).saturating_sub(2));
-    for tmdb in ids {
-        // Once YouTube is disabled, keep looking for independent sources
-        // within the existing candidate pool and time limit.
-        let blocked = screening.verification_required.load(Ordering::Acquire);
-        if screening.stopped() || results.len() >= count || (!blocked && *tried >= normal_budget) {
-            break;
-        }
-        let Ok(meta) = client.cinema_movie(tmdb) else {
-            continue;
-        };
-        let Some(mut film) = (if reel {
-            reel::candidate(screening, &meta)
-        } else {
-            screening.candidate(&meta)
-        }) else {
-            continue;
-        };
-        let had_cuts = !film.cuts.is_empty();
-        film.cuts
-            .retain(|cut| used_keys.insert((cut.site, cut.key.clone())));
-        // Shared video links don't rule out a distinct Jellyfin or Apple
-        // trailer. With YouTube disabled this cannot trigger a new search.
-        if !blocked && had_cuts && film.cuts.is_empty() {
-            continue;
-        }
-        *tried += 1;
-        if screening.stopped() {
-            break;
-        }
-        let result = if reel {
-            // Upload timing is relative to the film itself in Time Machine.
-            let cut_window = Screening {
-                opening: film.release,
-                ..screening.clone()
+    let blocked = || screening.verification_required.load(Ordering::Acquire);
+    let (done, landed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut flight = Flight::default();
+        for tmdb in ids {
+            loop {
+                landed.try_iter().for_each(|clip| flight.land(clip));
+                flight.flush(screening.cancel, results, emit);
+                // Once YouTube is disabled, keep looking for independent sources
+                // within the existing candidate pool and time limit. A worker
+                // still running may yet report that, so let it finish first.
+                let full = flight.running >= MAX_WORKERS
+                    || results.len() + flight.claimed() >= count
+                    || (!blocked() && *tried >= normal_budget);
+                if !full || flight.running == 0 || screening.stopped() {
+                    break;
+                }
+                if let Ok(clip) = landed.recv() {
+                    flight.land(clip);
+                }
+            }
+            if screening.stopped()
+                || results.len() >= count
+                || (!blocked() && *tried >= normal_budget)
+            {
+                break;
+            }
+            let Ok(meta) = client.cinema_movie(tmdb) else {
+                continue;
             };
-            resolve(&cut_window, &film)
-        } else {
-            resolve(screening, &film)
-        };
-        if let Some(((tier, _), clip)) = result
-            && (!reel || tier >= 2)
-            && !screening.cancel.load(Ordering::Relaxed)
-        {
-            emit(clip);
-            results.push(tmdb);
-            screening.deadline = Instant::now() + Duration::from_secs(75);
+            let Some(mut film) = (if reel {
+                reel::candidate(screening, &meta)
+            } else {
+                screening.candidate(&meta)
+            }) else {
+                continue;
+            };
+            let had_cuts = !film.cuts.is_empty();
+            film.cuts
+                .retain(|cut| used_keys.insert((cut.site, cut.key.clone())));
+            // Shared video links don't rule out a distinct Jellyfin or Apple
+            // trailer. With YouTube disabled this cannot trigger a new search.
+            if had_cuts && film.cuts.is_empty() {
+                while flight.running > 0
+                    && !blocked()
+                    && let Ok(clip) = landed.recv()
+                {
+                    flight.land(clip);
+                }
+                if !blocked() {
+                    continue;
+                }
+            }
+            *tried += 1;
+            if screening.stopped() {
+                break;
+            }
+            let job = Job {
+                index: flight.launch(tmdb),
+                clip: None,
+                done: done.clone(),
+            };
+            scope.spawn(move || {
+                // Upload timing is relative to the film itself in Time Machine.
+                let window = Screening {
+                    opening: if reel {
+                        film.release
+                    } else {
+                        screening.opening
+                    },
+                    ..screening.clone()
+                };
+                let clip = resolve(&window, &film)
+                    .filter(|((tier, _), _)| !reel || *tier >= 2)
+                    .map(|(_, clip)| clip);
+                if clip.is_some() {
+                    screening.deadline.extend();
+                }
+                job.finish(clip);
+            });
         }
-    }
+        while flight.running > 0
+            && let Ok(clip) = landed.recv()
+        {
+            flight.land(clip);
+            flight.flush(screening.cancel, results, emit);
+        }
+        flight.flush(screening.cancel, results, emit);
+    });
 }

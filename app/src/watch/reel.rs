@@ -12,6 +12,10 @@ const PLAY_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg
 const SPEAKER_HIGH: &[u8] = include_bytes!("../../../artwork/phosphor/speaker-high.svg");
 const SPEAKER_SLASH: &[u8] = include_bytes!("../../../artwork/phosphor/speaker-slash.svg");
 const VIDEO_CAMERA: &[u8] = include_bytes!("../../../artwork/phosphor/video-camera.svg");
+const WATCHLIST_ADD: &[u8] = include_bytes!("../../../artwork/phosphor/plus.svg");
+const WATCHLIST_SAVED: &[u8] = include_bytes!("../../../artwork/phosphor/check-circle.svg");
+
+const END_CARD_SECS: f32 = 3.2;
 
 const DEFAULT_REEL_COUNT: usize = 3;
 const MAX_REEL_COUNT: usize = 8;
@@ -29,6 +33,15 @@ enum Phase {
     Error(String),
 }
 
+#[derive(Clone)]
+struct ReelEndCard {
+    title: String,
+    tmdb: Option<u64>,
+    year: Option<i32>,
+    started: Instant,
+    hovered: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Reel {
     phase: Phase,
@@ -42,6 +55,7 @@ pub(crate) struct Reel {
     levelling: bool,
     queue: trailers::Queue,
     current_trailer: Option<trailers::Trailer>,
+    end_card: Option<ReelEndCard>,
     failed_trailer: Option<(trailers::Trailer, String)>,
     consecutive_failures: u32,
     total: usize,
@@ -562,6 +576,7 @@ impl Session {
         self.reel.clear_media(Some(w), cx);
         self.reel.failed_trailer = None;
         self.reel.current_trailer = None;
+        self.reel.end_card = None;
         let next = self.reel.queue.next();
         self.apply_reel_item(next, w, cx)
     }
@@ -657,6 +672,21 @@ impl Session {
         }
         let visible = w.is_visible();
         let resident = hik_gpui::backend::system::resident(cx);
+        if let Some(card) = &self.reel.end_card {
+            let dur = if HikUiState::snapshot(cx).reduced_motion {
+                END_CARD_SECS + 0.5
+            } else {
+                END_CARD_SECS
+            };
+            if !card.hovered && card.started.elapsed().as_secs_f32() >= dur {
+                self.reel.end_card = None;
+                let keep = self.advance_reel_inner(w, cx) && !self.reel.paused;
+                cx.notify();
+                return keep.then_some(poll_interval(visible, resident));
+            }
+            cx.notify();
+            return Some(Duration::from_millis(80));
+        }
         let state = self.reel.engine.as_ref()?.poll();
         let delay = self.apply_reel_snapshot(state, visible, resident, w, cx);
         if let Some(hud) = self.reel.seek_hud {
@@ -724,6 +754,31 @@ impl Session {
             return None;
         }
         if state.ended {
+            let finished = self.reel.current_trailer.take();
+            let finished_title = finished
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| self.reel.title.clone());
+            let finished_tmdb = finished
+                .as_ref()
+                .and_then(|t| t.tmdb)
+                .or_else(|| self.reel.movie_target.as_ref().and_then(|(id, _, _)| *id));
+            let finished_year = finished
+                .as_ref()
+                .and_then(|t| t.year)
+                .or_else(|| self.reel.movie_target.as_ref().and_then(|(_, _, y)| *y));
+            if !finished_title.trim().is_empty() {
+                self.reel.clear_media(Some(w), cx);
+                self.reel.end_card = Some(ReelEndCard {
+                    title: finished_title,
+                    tmdb: finished_tmdb,
+                    year: finished_year,
+                    started: Instant::now(),
+                    hovered: false,
+                });
+                cx.notify();
+                return Some(Duration::from_millis(80));
+            }
             let keep = self.advance_reel_inner(w, cx) && !self.reel.paused;
             cx.notify();
             return keep.then_some(poll_interval(visible, resident));
@@ -1300,6 +1355,13 @@ impl Session {
             format!("{context_label}  ·  {count_label}")
         };
 
+        let watchlist_entry = self.reel.current_trailer.as_ref().map(|tr| {
+            crate::watchlist::WatchlistEntry::from_trailer(
+                tr.title.clone(),
+                tr.tmdb
+                    .or_else(|| self.reel.movie_target.as_ref().and_then(|(id, _, _)| *id)),
+            )
+        });
         let header = div()
             .flex_none()
             .w_full()
@@ -1340,7 +1402,26 @@ impl Session {
                             .text_color(white())
                             .child(title.clone()),
                     ),
-            );
+            )
+            .when_some(watchlist_entry, |row, entry| {
+                let saved = self.watchlist.contains_entry(&entry);
+                row.child(
+                    HikButton::new(
+                        "reel-watchlist",
+                        if saved { "In watchlist" } else { "Watchlist" },
+                    )
+                    .small(true)
+                    .icon(if saved {
+                        WATCHLIST_SAVED
+                    } else {
+                        WATCHLIST_ADD
+                    })
+                    .when(saved, |b| b.variant(ButtonVariant::Active))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.toggle_watchlist_entry(entry.clone(), cx);
+                    })),
+                )
+            });
 
         let mut stage = div()
             .id("reel-video")
@@ -1372,7 +1453,106 @@ impl Session {
             .items_center()
             .justify_center();
 
-        if let Some((ref failed, ref message)) = self.reel.failed_trailer {
+        if let Some(ref card) = self.reel.end_card {
+            let t = &HikUiState::snapshot(cx).theme;
+            let entry =
+                crate::watchlist::WatchlistEntry::from_trailer(card.title.clone(), card.tmdb);
+            let saved = self.watchlist.contains_entry(&entry);
+            let year_line = card.year.map(|y| y.to_string()).unwrap_or_default();
+            let mut end_box = div()
+                .id("reel-end-card")
+                .debug_selector(|| "reel-end-card".into())
+                .on_hover(cx.listener(|v, over: &bool, _, _| {
+                    if let Some(c) = &mut v.reel.end_card {
+                        c.hovered = *over;
+                    }
+                }))
+                .w(px(380.))
+                .max_w(gpui::relative(0.9))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(18.))
+                .bg(gpui::rgba(0x121118e0))
+                .border_1()
+                .border_color(white().opacity(0.16))
+                .shadow(t.float_shadows())
+                .px(px(24.))
+                .py(px(22.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(gpui::rgb(0xf6c453))
+                        .child("THEATRICAL TRAILER"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white())
+                        .child(card.title.clone()),
+                );
+            if !year_line.is_empty() {
+                end_box = end_box.child(
+                    div()
+                        .font_family("Geist Mono")
+                        .text_size(px(12.))
+                        .text_color(white().opacity(0.64))
+                        .child(year_line),
+                );
+            }
+            end_box = end_box.child(
+                div()
+                    .w_full()
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().child(
+                            HikButton::new(
+                                "reel-end-card-watchlist",
+                                if saved {
+                                    "In watchlist"
+                                } else {
+                                    "Add to watchlist"
+                                },
+                            )
+                            .icon(if saved {
+                                WATCHLIST_SAVED
+                            } else {
+                                WATCHLIST_ADD
+                            })
+                            .when(saved, |b| b.variant(ButtonVariant::Active))
+                            .full_width(true)
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.toggle_watchlist_entry(entry.clone(), cx);
+                                },
+                            )),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            HikButton::new(
+                                "reel-end-card-next",
+                                if single_movie { "Done" } else { "Next" },
+                            )
+                            .variant(ButtonVariant::PrimaryCta)
+                            .full_width(true)
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.reel.end_card = None;
+                                v.skip_reel_trailer(w, cx);
+                            })),
+                        ),
+                    ),
+            );
+            stage = stage.child(end_box);
+        } else if let Some((ref failed, ref message)) = self.reel.failed_trailer {
             let t = &HikUiState::snapshot(cx).theme;
             let recommend_skip = self.reel.consecutive_failures >= 3;
             let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
@@ -1875,8 +2055,10 @@ mod tests {
                         w,
                         cx,
                     ),
-                    None
+                    Some(Duration::from_millis(80))
                 );
+                assert!(v.reel.end_card.is_some());
+                v.skip_reel_trailer(w, cx);
                 assert!(!v.reel.active() && v.reel.frame.is_none() && v.reel.poll_task.is_none());
                 assert!(v.page == PageId::Discovery);
                 assert_eq!(v.watch.title, "Arrival");

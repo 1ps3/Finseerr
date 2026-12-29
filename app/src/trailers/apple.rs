@@ -299,14 +299,11 @@ pub(super) fn resolve(
         }
         None => return None,
     };
-    Some(Trailer::new(
-        film.title.clone(),
-        Media::Public {
-            url,
-            audio: None,
-            headers: vec![],
-        },
-    ))
+    Some(film.trailer(Media::Public {
+        url,
+        audio: None,
+        headers: vec![],
+    }))
 }
 
 #[test]

@@ -1325,7 +1325,8 @@ impl Session {
                 };
 
                 let evicted = view.library.remap_artwork(&new_titles);
-                view.library.remap_continue_focus(&new_titles, &new_continuing);
+                view.library
+                    .remap_continue_focus(&new_titles, &new_continuing);
 
                 let compact = view.shell.is_compact();
                 let sidebar_collapsed = view.preferences.snapshot().sidebar_collapsed;
@@ -1363,6 +1364,12 @@ impl Session {
 
                 if !summary.errors.is_empty() {
                     view.fail(summary.errors.join("  ·  "), cx);
+                }
+                if !cfg!(test)
+                    && (fetch_resumes || kind == LibraryKind::Watchlist)
+                    && !succeeded.is_empty()
+                {
+                    view.sync_watchlist_from_servers(cx);
                 }
                 view.sync_after_data_change(w, cx);
                 // Edits may have arrived while a new account or filter was loading.
@@ -3245,7 +3252,13 @@ impl Session {
                                     if v.library.restart_from_beginning {
                                         movie.resume = 0.;
                                     }
-                                    v.begin_playback(*stream, (server, movie, source), cinema, w, cx);
+                                    v.begin_playback(
+                                        *stream,
+                                        (server, movie, source),
+                                        cinema,
+                                        w,
+                                        cx,
+                                    );
                                 }
                             })),
                         );

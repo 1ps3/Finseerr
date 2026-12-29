@@ -1721,6 +1721,7 @@ impl Session {
             self.catalog.jf_rename_id = None;
         }
         let active_detail_removed = self.details.on_jellyfin_account_removed(removed_pos, cx);
+        self.watch_together.on_server_removed(&removed.id);
         self.history
             .on_jellyfin_account_removed(removed_pos, &removed.id);
         let active_series_removed = self.tv.active_account() == Some(removed.id.as_str());

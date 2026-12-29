@@ -1,7 +1,8 @@
 //! Library playback stays on the authenticated Jellyfin callback. External
 //! services receive only public film metadata, never a private client.
 use super::*;
-use std::{collections::VecDeque, sync::Mutex};
+use reqwest::{Url, blocking::Client, header, redirect::Policy};
+use std::io::Read;
 
 type Ranked = ((u8, u64), Trailer);
 
@@ -36,7 +37,7 @@ impl Retry {
             region: &self.region,
             opening: self.opening,
             until: self.film.release,
-            deadline: Instant::now() + Duration::from_secs(45),
+            deadline: Deadline::after(Duration::from_secs(45)),
             cancel,
         };
         // A single fresh attempt, without cached results or the failed
@@ -53,6 +54,19 @@ impl Retry {
     }
 }
 
+/// Resolve a clip for a programme and warm the start of it when it streams.
+/// Files from yt-dlp are already complete on disk.
+pub(super) fn prefetch(
+    sources: &Sources,
+    screen: &Screening<'_>,
+    film: &Film,
+    reel: bool,
+) -> Option<Ranked> {
+    let clip = resolve(sources, screen, film, reel)?;
+    warm(&clip.1.media, screen);
+    Some(clip)
+}
+
 pub(super) fn resolve(
     sources: &Sources,
     screen: &Screening<'_>,
@@ -65,10 +79,7 @@ pub(super) fn resolve(
         .take_while(|_| !screen.stopped())
         .find_map(|server| server.local_trailer(film.tmdb, &film.title));
     let (rank, mut video) = if let Some(stream) = local {
-        (
-            (3, 0),
-            Trailer::new(film.title.clone(), Media::Jellyfin(stream)),
-        )
+        ((3, 0), film.trailer(Media::Jellyfin(stream)))
     } else {
         public(screen, film, reel, &sources.diagnostics, false, false)?
     };
@@ -108,6 +119,7 @@ fn public(
                     && helper::cached(&e.result.1.media)
             })
         {
+            helper::touch(&entry.result.1.media);
             return Some(entry.result.clone());
         }
         if cut.site == Site::Youtube && screen.verification_required.load(Ordering::Acquire) {
@@ -163,6 +175,317 @@ fn public(
     let found = helper::search(helper.as_ref()?, film, screen, diagnostics)?;
     search_cuts(&found, film).first().and_then(attempt)
 }
+
+const WARM_TIME: Duration = Duration::from_secs(5);
+const WARM_BYTES: usize = 4 << 20;
+const WARM_AUDIO_BYTES: usize = 1 << 20;
+const PLAYLIST_BYTES: usize = 512 << 10;
+const WARM_SECONDS: f64 = 10.;
+
+/// Best effort. Reads and discards the start of a stream so that DNS, the CDN
+/// edge or the Jellyfin disk cache is ready when mpv opens it. A failure or
+/// timeout never rejects the clip. Nothing is stored, logged or recorded.
+fn warm(media: &Media, screen: &Screening<'_>) {
+    if matches!(media, Media::Files { .. }) {
+        return;
+    }
+    let media = media.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, finished) = mpsc::sync_channel::<()>(1);
+    let until = Instant::now() + WARM_TIME;
+    let flag = stop.clone();
+    // A blocked read cannot be interrupted, so wait for it from here and leave
+    // at once on cancel. The thread then ends within one short read timeout.
+    let worker = std::thread::Builder::new()
+        .name("trailer-warm-up".into())
+        .spawn(move || {
+            let _done = done;
+            if let Some(mut head) = Head::new(&media, until, flag) {
+                head.run(&media);
+            }
+        });
+    while worker.is_ok() && !screen.stopped() && Instant::now() < until {
+        // Disconnects when the thread ends, however it ends.
+        if finished.recv_timeout(Duration::from_millis(25)) != Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            break;
+        }
+    }
+    stop.store(true, Ordering::Release);
+}
+
+type Range = Option<(u64, u64)>;
+
+struct Head {
+    client: Client,
+    headers: header::HeaderMap,
+    left: usize,
+    until: Instant,
+    stop: Arc<AtomicBool>,
+}
+
+impl Head {
+    fn new(media: &Media, until: Instant, stop: Arc<AtomicBool>) -> Option<Self> {
+        let mut headers = header::HeaderMap::new();
+        match media {
+            Media::Files { .. } => return None,
+            Media::Jellyfin(stream) => {
+                let mut value = header::HeaderValue::from_str(&stream.authorization).ok()?;
+                value.set_sensitive(true);
+                headers.insert(header::AUTHORIZATION, value);
+            }
+            // Already reduced to public playback fields by the selection.
+            Media::Public {
+                headers: fields, ..
+            } => {
+                for (name, value) in fields {
+                    headers.insert(
+                        header::HeaderName::from_bytes(name.as_bytes()).ok()?,
+                        header::HeaderValue::from_str(value).ok()?,
+                    );
+                }
+            }
+        }
+        // Without compression the byte limit also bounds what is held in memory.
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            header::HeaderValue::from_static("identity"),
+        );
+        Some(Self {
+            client: Client::builder()
+                .redirect(Policy::none())
+                .referer(false)
+                .no_gzip()
+                .no_deflate()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .ok()?,
+            headers,
+            left: WARM_BYTES,
+            until,
+            stop,
+        })
+    }
+
+    fn run(&mut self, media: &Media) {
+        match media {
+            Media::Files { .. } => {}
+            // Only ever this one URL. The header must not reach another address.
+            Media::Jellyfin(stream) => {
+                if let Ok(url) = Url::parse(&stream.url) {
+                    self.skim(&url, None, WARM_BYTES);
+                }
+            }
+            Media::Public { url, audio, .. } => {
+                if let Some(audio) = audio.as_ref().and_then(|a| Url::parse(a).ok()) {
+                    self.stream(&audio, WARM_AUDIO_BYTES);
+                }
+                if let Ok(url) = Url::parse(url) {
+                    self.stream(&url, WARM_BYTES);
+                }
+            }
+        }
+    }
+
+    fn stream(&mut self, url: &Url, limit: usize) {
+        if !url.path().ends_with(".m3u8") {
+            self.skim(url, None, limit);
+            return;
+        }
+        let Some(text) = self.playlist(url) else {
+            return;
+        };
+        let lists = renditions(&text, url);
+        if lists.is_empty() {
+            self.segments(&text, url, limit);
+        }
+        for (list, limit) in lists {
+            if let Some(text) = self.playlist(&list) {
+                self.segments(&text, &list, limit);
+            }
+        }
+    }
+
+    fn segments(&mut self, text: &str, base: &Url, limit: usize) {
+        let floor = self.left.saturating_sub(limit);
+        for (url, range) in first_segments(text, base) {
+            self.skim(&url, range, self.left.saturating_sub(floor));
+        }
+    }
+
+    fn playlist(&mut self, url: &Url) -> Option<String> {
+        let mut body = Vec::new();
+        self.read(url, None, PLAYLIST_BYTES, |bytes| {
+            body.extend_from_slice(bytes);
+        });
+        String::from_utf8(body)
+            .ok()
+            .filter(|text| text.starts_with("#EXTM3U"))
+    }
+
+    fn skim(&mut self, url: &Url, range: Range, limit: usize) {
+        let limit = limit.min(self.left);
+        let (from, len) = range.unwrap_or((0, limit as u64));
+        let len = len.min(limit as u64);
+        if len > 0 {
+            self.read(url, Some((from, len)), len as usize, |_| {});
+        }
+    }
+
+    fn read(&mut self, url: &Url, range: Range, limit: usize, mut sink: impl FnMut(&[u8])) {
+        let mut limit = limit.min(self.left);
+        if limit == 0 || self.stopped() {
+            return;
+        }
+        let mut request = self.client.get(url.clone()).headers(self.headers.clone());
+        if let Some((from, len)) = range {
+            let last = from.saturating_add(len - 1);
+            request = request.header(header::RANGE, format!("bytes={from}-{last}"));
+        }
+        let Ok(mut response) = request.send() else {
+            return;
+        };
+        // Never follow a redirect, even one the player would accept.
+        if !matches!(response.status().as_u16(), 200 | 206) {
+            return;
+        }
+        let mut buffer = [0; 16 << 10];
+        while limit > 0 && !self.stopped() {
+            let size = limit.min(buffer.len());
+            match response.read(&mut buffer[..size]) {
+                Ok(n) if n > 0 => {
+                    sink(&buffer[..n]);
+                    limit -= n;
+                    self.left -= n;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || Instant::now() >= self.until
+    }
+}
+
+/// Resolve a playlist entry, staying on the playlist's origin or its provider.
+fn entry(base: &Url, raw: &str) -> Option<Url> {
+    const PROVIDERS: [&str; 3] = [".apple.com", ".googlevideo.com", ".vimeocdn.com"];
+    let url = base.join(raw.trim()).ok()?;
+    let sibling = || {
+        base.scheme() == "https"
+            && url.scheme() == "https"
+            && url.port().is_none()
+            && PROVIDERS.iter().any(|provider| {
+                [base, &url]
+                    .iter()
+                    .all(|u| u.host_str().is_some_and(|host| host.ends_with(provider)))
+            })
+    };
+    (url.username().is_empty()
+        && url.password().is_none()
+        && (url.origin() == base.origin() || sibling()))
+    .then_some(url)
+}
+
+/// An HLS attribute, allowing commas inside quoted values.
+fn attribute<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = line.split_once(':')?.1;
+    while let Some((key, tail)) = rest.split_once('=') {
+        let (value, next) = if let Some(quoted) = tail.strip_prefix('"') {
+            quoted.split_once('"')?
+        } else {
+            tail.find(',').map_or((tail, ""), |at| tail.split_at(at))
+        };
+        if key.trim() == name {
+            return Some(value.trim());
+        }
+        rest = next.trim_start_matches(',');
+    }
+    None
+}
+
+/// The audio and video playlists mpv opens from a master playlist: the highest
+/// bitrate, with its English or default soundtrack. Empty for a media playlist.
+fn renditions(text: &str, base: &Url) -> Vec<(Url, usize)> {
+    let mut lines = text.lines().map(str::trim);
+    let mut best: Option<(u64, &str, Option<&str>)> = None;
+    while let Some(line) = lines.next() {
+        if line.starts_with("#EXT-X-STREAM-INF:")
+            && let Some(uri) = lines.find(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let rate = attribute(line, "BANDWIDTH")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            if best.is_none_or(|(top, ..)| rate > top) {
+                best = Some((rate, uri, attribute(line, "AUDIO")));
+            }
+        }
+    }
+    let Some((_, video, group)) = best else {
+        return Vec::new();
+    };
+    let audio = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("#EXT-X-MEDIA:")
+                && attribute(line, "TYPE") == Some("AUDIO")
+                && group.is_some()
+                && attribute(line, "GROUP-ID") == group
+        })
+        .filter_map(|line| Some((line, attribute(line, "URI")?)))
+        .max_by_key(|(line, _)| {
+            (
+                attribute(line, "LANGUAGE").is_some_and(|lang| lang.starts_with("en")),
+                attribute(line, "DEFAULT") == Some("YES"),
+            )
+        })
+        .and_then(|(_, uri)| entry(base, uri));
+    // Audio is small, so warm it before video can use up the byte limit.
+    let audio = audio.map(|url| (url, WARM_AUDIO_BYTES));
+    let video = entry(base, video).map(|url| (url, WARM_BYTES));
+    audio.into_iter().chain(video).collect()
+}
+
+/// The initialisation section and about ten seconds of media.
+fn first_segments(text: &str, base: &Url) -> Vec<(Url, Range)> {
+    let bytes = |value: &str, next: u64| {
+        let (len, from) = value.split_once('@').unwrap_or((value, ""));
+        let len = len.trim().parse::<u64>().ok().filter(|n| *n > 0)?;
+        Some((from.trim().parse().unwrap_or(next), len))
+    };
+    let mut found = Vec::new();
+    let (mut seconds, mut length, mut range, mut next) = (0., 0., None, 0);
+    for line in text.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("#EXTINF:") {
+            length = value
+                .split(',')
+                .next()
+                .and_then(|n| n.trim().parse::<f64>().ok())
+                .filter(|n| n.is_finite() && *n > 0.)
+                .unwrap_or(WARM_SECONDS);
+        } else if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            range = bytes(value, next);
+        } else if line.starts_with("#EXT-X-MAP:") {
+            if let Some(url) = attribute(line, "URI").and_then(|uri| entry(base, uri)) {
+                let part = attribute(line, "BYTERANGE").and_then(|value| bytes(value, 0));
+                found.push((url, part));
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let Some(url) = entry(base, line) else {
+                break;
+            };
+            next = range.map_or(0, |(from, len): (u64, u64)| from.saturating_add(len));
+            found.push((url, range.take()));
+            seconds += length;
+            if seconds >= WARM_SECONDS || found.len() >= 16 {
+                break;
+            }
+        }
+    }
+    found
+}
+
 fn search_cuts(raw: &Value, film: &Film) -> Vec<Cut> {
     let mut seen: HashSet<_> = film
         .cuts
@@ -262,4 +585,185 @@ fn retry_after_a_challenge_never_reuses_the_expired_stream() {
     let mut queue = Queue::fixture([Ok(Trailer::fixture("Next"))]);
     queue.retry(failed, Arc::default(), Diagnostics::default());
     assert!(matches!(queue.wait(), Next::Play(video, false) if video.title == "Next"));
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
+    type Reply = (u16, &'static str, Vec<u8>);
+
+    /// Serves replies in order, returning each request head. A client may hang
+    /// up as soon as it has read enough.
+    fn serve(replies: Vec<Reply>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for (code, headers, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                heads.push(head.to_ascii_lowercase());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} Mock\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+            heads
+        });
+        (address, worker)
+    }
+
+    fn head(media: &Media) -> Head {
+        Head::new(media, Instant::now() + WARM_TIME, Arc::default()).unwrap()
+    }
+
+    fn private(url: String) -> Media {
+        Media::Jellyfin(crate::jellyfin::LocalTrailer {
+            url,
+            authorization: "MediaBrowser Token=private".into(),
+        })
+    }
+
+    #[test]
+    fn jellyfin_warm_up_is_capped_and_never_follows_a_redirect_with_the_token() {
+        let (address, server) = serve(vec![(200, "", vec![0; WARM_BYTES + (1 << 20)])]);
+        let media = private(format!("{address}/Videos/clip/stream?Static=true"));
+        let mut job = head(&media);
+        job.run(&media);
+        assert_eq!(job.left, 0);
+        let heads = server.join().unwrap();
+        assert!(heads[0].contains("authorization: mediabrowser token=private"));
+        assert!(heads[0].contains(&format!("range: bytes=0-{}", WARM_BYTES - 1)));
+
+        let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let location: &'static str = Box::leak(
+            format!("Location: http://{}/steal\r\n", trap.local_addr().unwrap()).into_boxed_str(),
+        );
+        let (address, server) = serve(vec![(302, location, vec![1; 64])]);
+        let media = private(format!("{address}/Videos/clip/stream"));
+        let mut job = head(&media);
+        job.run(&media);
+        assert_eq!(job.left, WARM_BYTES);
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(trap.accept().is_err(), "the redirect target was contacted");
+    }
+
+    #[test]
+    fn hls_warm_up_reads_the_best_variant_with_its_soundtrack() {
+        let master = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",LANGUAGE=\"fr\",DEFAULT=YES,URI=\"fr.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",NAME=\"A, B\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900,CODECS=\"avc1,mp4a\",AUDIO=\"lo\"\nlow.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=9000,CODECS=\"avc1,mp4a\",AUDIO=\"hi\"\nhigh.m3u8\n";
+        let list = |name: &str| {
+            format!("#EXTM3U\n#EXTINF:6,\n{name}1\n#EXTINF:6,\n{name}2\n#EXTINF:6,\n{name}3\n")
+                .into_bytes()
+        };
+        let ok = |body: Vec<u8>| (200, "", body);
+        let (address, server) = serve(vec![
+            ok(master.into()),
+            ok(list("a")),
+            ok(vec![0; 10]),
+            ok(vec![0; 10]),
+            ok(list("v")),
+            ok(vec![0; 10]),
+            ok(vec![0; 10]),
+        ]);
+        let media = Media::Public {
+            url: format!("{address}/clip/master.m3u8"),
+            audio: None,
+            headers: vec![("user-agent".into(), "Player".into())],
+        };
+        head(&media).run(&media);
+        let heads = server.join().unwrap();
+        let paths: Vec<_> = heads
+            .iter()
+            .map(|head| head.split(' ').nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/clip/master.m3u8",
+                "/clip/en.m3u8",
+                "/clip/a1",
+                "/clip/a2",
+                "/clip/high.m3u8",
+                "/clip/v1",
+                "/clip/v2"
+            ]
+        );
+        assert!(heads.iter().all(|head| head.contains("user-agent: player")
+            && head.contains("accept-encoding: identity")
+            && !head.contains("authorization")));
+    }
+
+    #[test]
+    fn hls_entries_stay_with_the_provider_and_byte_ranges_are_contiguous() {
+        let base = Url::parse("https://play-edge.itunes.apple.com/a/list.m3u8").unwrap();
+        assert!(entry(&base, "seg.m4s").is_some());
+        assert!(entry(&base, "https://cdn.apple.com/seg.m4s").is_some());
+        for bad in [
+            "https://apple.com.invalid/seg",
+            "http://cdn.apple.com/seg",
+            "https://user@cdn.apple.com/seg",
+            "https://cdn.apple.com:8443/seg",
+            "https://rr1.googlevideo.com/seg",
+            "http://127.0.0.1/seg",
+            "file:///etc/hosts",
+        ] {
+            assert!(entry(&base, bad).is_none(), "{bad}");
+        }
+        let text = "#EXTM3U\n#EXT-X-MAP:URI=\"clip.mp4\",BYTERANGE=\"700@0\"\n\
+            #EXTINF:5.5,\n#EXT-X-BYTERANGE:1000@700\nclip.mp4\n\
+            #EXTINF:5.5,\n#EXT-X-BYTERANGE:2000\nclip.mp4\n\
+            #EXTINF:5.5,\n#EXT-X-BYTERANGE:3000\nclip.mp4\n";
+        let ranges: Vec<_> = first_segments(text, &base)
+            .into_iter()
+            .map(|(_, range)| range.unwrap())
+            .collect();
+        assert_eq!(ranges, [(0, 700), (700, 1000), (1700, 2000)]);
+        assert!(first_segments("#EXTM3U\n#EXTINF:4,\nhttps://bad.invalid/a\n", &base).is_empty());
+        let single = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nonly.m3u8\n";
+        assert_eq!(renditions(single, &base)[0].1, WARM_BYTES);
+    }
+
+    #[test]
+    fn a_stalled_warm_up_ends_as_soon_as_the_programme_is_cancelled() {
+        // The backlog accepts the connection, but nothing ever answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let media = private(format!("http://{}/stream", listener.local_addr().unwrap()));
+        let cancel = AtomicBool::new(false);
+        let day = Day::parse("2024-01-01").unwrap();
+        let screen = Screening {
+            verification_required: Arc::default(),
+            region: "AU",
+            opening: day,
+            until: day,
+            deadline: Deadline::after(Duration::from_secs(30)),
+            cancel: &cancel,
+        };
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let start = Instant::now();
+                warm(&media, &screen);
+                start.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::Release);
+            let waited = job.join().unwrap();
+            assert!(waited < Duration::from_millis(1500), "{waited:?}");
+        });
+    }
 }

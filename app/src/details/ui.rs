@@ -313,32 +313,7 @@ impl Session {
                 })
                 .when(saved, |b| b.variant(ButtonVariant::Active))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    let added = match v.watchlist.toggle(entry.clone()) {
-                        Ok(added) => added,
-                        Err(msg) => {
-                            v.fail(msg, cx);
-                            return;
-                        }
-                    };
-                    let msg = if added {
-                        format!("Added {} to Watchlist", entry.title)
-                    } else {
-                        format!("Removed {} from Watchlist", entry.title)
-                    };
-                    v.alerts.host.update(cx, |h, cx| {
-                        h.push_with_options(
-                            Some("watchlist".into()),
-                            msg,
-                            if added {
-                                ToastTone::Ok
-                            } else {
-                                ToastTone::Neutral
-                            },
-                            3200,
-                            cx,
-                        )
-                    });
-                    cx.notify();
+                    v.toggle_watchlist_entry(entry.clone(), cx);
                 })),
         )
     }
