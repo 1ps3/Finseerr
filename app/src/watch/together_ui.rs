@@ -16,9 +16,32 @@ use std::rc::Rc;
 
 const USERS_THREE: &[u8] = include_bytes!("../../../artwork/phosphor/users-three.svg");
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingRoomLoad {
+    pub(crate) item_id: String,
+    pub(crate) playlist_item_id: String,
+    pub(crate) skip_cinema: bool,
+    pub(crate) start_secs: f64,
+}
+
+impl PendingRoomLoad {
+    fn matches(
+        &self,
+        item_id: &str,
+        playlist_item_id: &str,
+        skip_cinema: bool,
+        start_secs: f64,
+    ) -> bool {
+        syncplay::same_id(&self.item_id, item_id)
+            && syncplay::same_id(&self.playlist_item_id, playlist_item_id)
+            && self.skip_cinema == skip_cinema
+            && (self.start_secs - start_secs).abs() <= 0.5
+    }
+}
+
 pub(crate) struct WatchTogetherUi {
     pub(crate) room: Option<WatchTogether>,
-    pub(crate) loading_item: Option<(String, String)>,
+    pub(crate) loading_item: Option<PendingRoomLoad>,
     pub(crate) pending_room_load: bool,
     pending_server_id: Option<String>,
     layer: std::rc::Weak<()>,
@@ -611,6 +634,7 @@ impl Session {
     }
 
     pub(crate) fn poll_watch_together_once(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_sync_seek();
         let matched = self.watch_together_controls_playback();
         let current_pos = if matched {
             self.watch.state.position
@@ -629,6 +653,7 @@ impl Session {
                     || self.watch.state.seeking
                     || self.media.switching_quality
                     || self.watch.pending_transcode_seek.is_some()
+                    || self.watch.pending_sync_seek.is_some()
                     || self.watch.screening.pre_show()));
         let is_direct_play = self.watch.active_direct_play;
         let intermission_at = if matched {
@@ -735,6 +760,7 @@ impl Session {
             SyncDirective::Stop => {
                 self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
                 self.watch_together.loading_item = None;
+                self.watch.pending_sync_seek = None;
                 if self.watch_together_controls_playback() {
                     self.watch.cancel_screening_for_group_stop(w, cx);
                     if let Some(engine) = &self.watch.engine {
@@ -815,6 +841,7 @@ impl Session {
                 self.watch_together.poll_task = None;
                 self.watch_together.cancel_in_flight();
                 self.watch_together.room = None;
+                self.watch.pending_sync_seek = None;
                 if let Some(engine) = &self.watch.engine {
                     engine.speed(1.0);
                 }
@@ -855,13 +882,34 @@ impl Session {
         else {
             return;
         };
-        if self.watch_together.loading_item.as_ref()
-            == Some(&(item_id.clone(), playlist_item_id.clone()))
+        let skip_cinema_sentinel = syncplay::is_skip_cinema_sentinel(start_position_secs);
+        let normalized_resume = if skip_cinema_sentinel {
+            0.
+        } else {
+            start_position_secs.max(0.)
+        };
+        if self
+            .watch_together
+            .loading_item
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.matches(
+                    &item_id,
+                    &playlist_item_id,
+                    skip_cinema_sentinel,
+                    normalized_resume,
+                )
+            })
         {
             return;
         }
         let server_id = server.id.clone();
-        self.watch_together.loading_item = Some((item_id.clone(), playlist_item_id.clone()));
+        self.watch_together.loading_item = Some(PendingRoomLoad {
+            item_id: item_id.clone(),
+            playlist_item_id: playlist_item_id.clone(),
+            skip_cinema: skip_cinema_sentinel,
+            start_secs: normalized_resume,
+        });
         self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
         let load_gen = self.watch_together.load_gen;
         let mode = self.active_quality_mode();
@@ -870,12 +918,6 @@ impl Session {
             mode,
             max_bitrate_bps: jellyfin::max_bitrate_for_mode(mode, estimate),
             allow_conversion: mode != jellyfin::QualityMode::Original,
-        };
-        let skip_cinema_sentinel = syncplay::is_skip_cinema_sentinel(start_position_secs);
-        let normalized_resume = if skip_cinema_sentinel {
-            0.
-        } else {
-            start_position_secs.max(0.)
         };
         let expected_item = item_id.clone();
         let worker = cx.background_executor().clone();
@@ -1382,7 +1424,12 @@ mod tests {
                 let before_load = v.watch_together.load_gen;
                 let before_sess = v.watch_together.session_gen;
                 v.watch_together.room = Some(WatchTogether::connect(server, group, socket));
-                v.watch_together.loading_item = Some(("movie-1".into(), "pl-1".into()));
+                v.watch_together.loading_item = Some(PendingRoomLoad {
+                    item_id: "movie-1".into(),
+                    playlist_item_id: "pl-1".into(),
+                    skip_cinema: false,
+                    start_secs: 0.,
+                });
                 assert!(v.watch_together_active());
                 assert!(v.watch_together_controls_playback());
                 // Removing an unrelated server must not cancel an active room's load.
@@ -1496,7 +1543,76 @@ mod tests {
                     v.watch_together.room.as_ref().unwrap().trailer_hold,
                     syncplay::TrailerHold::Inactive
                 );
+                // Because player duration is still 0.0, the 1800s seek must be deferred
+                // rather than silently dropped, and applied once duration becomes seekable.
+                assert_eq!(v.watch.pending_sync_seek, Some((1800., true)));
+                v.watch.state.duration = 5400.;
+                v.watch.state.seekable = true;
+                v.watch.last_seek = None;
+                v.flush_pending_sync_seek();
+                assert_eq!(v.watch.pending_sync_seek, None);
+                assert!(v.watch.last_seek.is_some());
+
                 v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn pending_load_is_superseded_when_start_position_or_cinema_intent_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        let (server, worker) = mock_room_server(1);
+        let (socket, _tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch_together.loading_item = Some(PendingRoomLoad {
+                    item_id: "movie-1".into(),
+                    playlist_item_id: "pl-1".into(),
+                    skip_cinema: false,
+                    start_secs: 0.,
+                });
+                let initial_gen = v.watch_together.load_gen;
+
+                // Identical in-flight load is deduplicated.
+                v.load_watch_together_item("movie-1".into(), 0., true, w, cx);
+                assert_eq!(v.watch_together.load_gen, initial_gen);
+
+                // Changing cinema intent via the skip-cinema sentinel supersedes the pending load.
+                v.load_watch_together_item(
+                    "movie-1".into(),
+                    syncplay::SKIP_CINEMA_SENTINEL_SECS,
+                    true,
+                    w,
+                    cx,
+                );
+                let after_sentinel = v.watch_together.load_gen;
+                assert_ne!(after_sentinel, initial_gen);
+                let pending = v.watch_together.loading_item.as_ref().unwrap();
+                assert!(pending.skip_cinema);
+                assert_eq!(pending.start_secs, 0.);
+
+                // Changing to a mid-movie start position supersedes the pending load again.
+                v.load_watch_together_item("movie-1".into(), 1800., false, w, cx);
+                assert_ne!(v.watch_together.load_gen, after_sentinel);
+                let pending = v.watch_together.loading_item.as_ref().unwrap();
+                assert!(!pending.skip_cinema);
+                assert_eq!(pending.start_secs, 1800.);
+
                 v.leave_watch_together_group(cx);
             });
         });

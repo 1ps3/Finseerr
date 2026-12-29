@@ -350,6 +350,7 @@ pub struct Playback {
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
     pending_transcode_seek: Option<f64>,
+    pub(super) pending_sync_seek: Option<(f64, bool)>,
     pub(super) pending_switch_speed: Option<f64>,
     pending_switch_paused: Option<bool>,
     pub(crate) monitor_running: bool,
@@ -477,6 +478,7 @@ impl Playback {
             seek_hud: None,
             toggle_pulse: None,
             pending_transcode_seek: None,
+            pending_sync_seek: None,
             pending_switch_speed: None,
             pending_switch_paused: None,
             monitor_running: false,
@@ -508,6 +510,7 @@ impl Playback {
         self.seek_hud = None;
         self.toggle_pulse = None;
         self.pending_transcode_seek = None;
+        self.pending_sync_seek = None;
         self.pending_switch_speed = None;
         self.pending_switch_paused = None;
         self.monitor_generation = self.monitor_generation.wrapping_add(1);
@@ -1042,6 +1045,7 @@ impl Session {
                         }
                         let previous = v.media.open().then(|| v.watch.active_tracks().clone());
                         let playing = v.watch.tick(w, cx);
+                        v.flush_pending_sync_seek();
                         if let Some(at) = v.watch.screening.take_intermission_entered()
                             && v.watch_together_controls_playback()
                             && let Some(room) = v.watch_together.room.as_mut()
@@ -1052,6 +1056,7 @@ impl Session {
                             && !v.watch.screening.pre_show()
                             && !v.watch.state.buffering
                             && !v.watch.state.seeking
+                            && v.watch.pending_sync_seek.is_none()
                             && v.watch_together_controls_playback()
                             && let Some(room) = v.watch_together.room.as_mut()
                         {
@@ -1199,6 +1204,7 @@ impl Session {
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
+        self.watch.pending_sync_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -1246,6 +1252,7 @@ impl Session {
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
+        self.watch.pending_sync_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -1677,12 +1684,23 @@ impl Session {
         self.seek_feature_locally_with_record(seconds, true);
     }
 
+    pub(super) fn flush_pending_sync_seek(&mut self) {
+        if self.watch.state.duration > 0.
+            && !self.watch.screening.pre_show()
+            && !self.watch.screening.in_break()
+            && let Some((target, record_user_seek)) = self.watch.pending_sync_seek.take()
+        {
+            self.seek_feature_locally_with_record(target, record_user_seek);
+        }
+    }
+
     pub(super) fn seek_feature_locally_with_record(
         &mut self,
         seconds: f64,
         record_user_seek: bool,
     ) {
         if self.watch.can_seek() {
+            self.watch.pending_sync_seek = None;
             if record_user_seek {
                 self.watch.seek_to(seconds);
             } else {
@@ -1703,11 +1721,20 @@ impl Session {
             && self.watch.state.duration > 0.
             && self.watch.retry.active_target().is_some()
         {
+            self.watch.pending_sync_seek = None;
             self.watch.pending_transcode_seek = Some(seconds.clamp(0., self.watch.state.duration));
             if record_user_seek {
                 self.watch.last_seek = Some(Instant::now());
                 self.watch.show();
             }
+        } else if !self.watch.screening.pre_show()
+            && !self.watch.screening.in_break()
+            && seconds.is_finite()
+            && seconds >= 0.
+            && self.watch.engine.is_some()
+            && self.watch.state.duration <= 0.
+        {
+            self.watch.pending_sync_seek = Some((seconds, record_user_seek));
         }
     }
 
