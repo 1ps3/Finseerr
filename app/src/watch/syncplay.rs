@@ -303,6 +303,7 @@ pub(crate) struct WatchTogether {
     ready_reconcile_at: Option<Instant>,
     authoritative_unpause: bool,
     state_generation: u64,
+    last_queue_skip_cinema: bool,
 }
 
 impl WatchTogether {
@@ -345,6 +346,7 @@ impl WatchTogether {
             ready_reconcile_at: None,
             authoritative_unpause: false,
             state_generation: 0,
+            last_queue_skip_cinema: false,
         };
         let client = room.server.clone();
         let flags = room.worker_flags.clone();
@@ -706,6 +708,7 @@ impl WatchTogether {
         self.last_pause_pos = None;
         self.ready_reconcile_at = None;
         self.authoritative_unpause = false;
+        self.last_queue_skip_cinema = false;
         self.state_generation = self.state_generation.wrapping_add(1);
         self.drift.reset();
     }
@@ -734,11 +737,8 @@ impl WatchTogether {
             return;
         };
         let raw_start = queue.start_position_secs;
-        let normalized_start = if is_skip_cinema_sentinel(raw_start) {
-            0.
-        } else {
-            raw_start
-        };
+        let skip_cinema = is_skip_cinema_sentinel(raw_start);
+        let normalized_start = if skip_cinema { 0. } else { raw_start };
         let initiate_trailer_pause = self
             .initiated_trailer_pause_item
             .as_deref()
@@ -754,7 +754,8 @@ impl WatchTogether {
                     queue.reason.as_str(),
                     "SetCurrentItem" | "NextItem" | "PreviousItem"
                 ) || (queue.reason == "NewPlaylist"
-                    && (normalized_start - self.start_position).abs() > 0.5)));
+                    && ((normalized_start - self.start_position).abs() > 0.5
+                        || skip_cinema != self.last_queue_skip_cinema))));
         if unchanged && !reconcile && !restart {
             return;
         }
@@ -769,6 +770,7 @@ impl WatchTogether {
         }
         self.initiated_trailer_pause_item = None;
         self.start_position = normalized_start;
+        self.last_queue_skip_cinema = skip_cinema;
         if initiate_trailer_pause {
             self.paused_for_trailers = true;
             self.trailer_hold = TrailerHold::PlayingTrailers;
@@ -2992,5 +2994,64 @@ mod tests {
             requests,
             &["Buffering", "Ready", "Buffering", "Ready", "Leave"],
         );
+    }
+
+    #[test]
+    fn same_item_new_playlist_sentinel_change_restarts_and_emits_load_item() {
+        let (mut room, tx, requests) = room(4);
+        room.playlist_item_id.clear();
+        room.playing_item_id = None;
+
+        // Initial NewPlaylist at 0.0 (cinema eligible).
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "NewPlaylist".into(),
+            playlist: vec![PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: 0.,
+            is_playing: true,
+        })))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, true, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "item".into(),
+                start_position_secs: 0.,
+                autoplay: true,
+            }]
+        );
+
+        // Same-item NewPlaylist changing from 0.0 to SKIP_CINEMA_SENTINEL_SECS must NOT
+        // early-return despite both normalizing to 0.0; it must emit LoadItem with the sentinel.
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "NewPlaylist".into(),
+            playlist: vec![PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: SKIP_CINEMA_SENTINEL_SECS,
+            is_playing: true,
+        })))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, true, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "item".into(),
+                start_position_secs: SKIP_CINEMA_SENTINEL_SECS,
+                autoplay: true,
+            }]
+        );
+        assert_eq!(room.start_position, 0.);
+        assert!(room.last_queue_skip_cinema);
+
+        // Ready is still reported once buffering completes.
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+
+        flush(&room);
+        room.leave();
+        check(requests, &["Buffering", "Buffering", "Ready", "Leave"]);
     }
 }

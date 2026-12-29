@@ -304,6 +304,19 @@ pub(super) fn toggle_pulse_overlay(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PendingSyncSeek {
+    WaitingForDuration {
+        target: f64,
+        record_user_seek: bool,
+        since: Instant,
+    },
+    WaitingForConfirm {
+        target: f64,
+        since: Instant,
+    },
+}
+
 pub struct Playback {
     caption: caption::Caption,
     episodes: episodes::Episodes,
@@ -350,7 +363,7 @@ pub struct Playback {
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
     pending_transcode_seek: Option<f64>,
-    pub(super) pending_sync_seek: Option<(f64, bool)>,
+    pub(super) pending_sync_seek: Option<PendingSyncSeek>,
     pub(super) pending_switch_speed: Option<f64>,
     pending_switch_paused: Option<bool>,
     pub(crate) monitor_running: bool,
@@ -1057,6 +1070,7 @@ impl Session {
                             && !v.watch.state.buffering
                             && !v.watch.state.seeking
                             && v.watch.pending_sync_seek.is_none()
+                            && v.watch.pending_transcode_seek.is_none()
                             && v.watch_together_controls_playback()
                             && let Some(room) = v.watch_together.room.as_mut()
                         {
@@ -1669,6 +1683,7 @@ impl Session {
                 } else {
                     seconds.max(0.)
                 };
+                self.watch.pending_sync_seek = None;
                 room.seek(clamped);
                 self.watch.last_seek = Some(Instant::now());
                 self.watch.show();
@@ -1685,12 +1700,45 @@ impl Session {
     }
 
     pub(super) fn flush_pending_sync_seek(&mut self) {
-        if self.watch.state.duration > 0.
-            && !self.watch.screening.pre_show()
-            && !self.watch.screening.in_break()
-            && let Some((target, record_user_seek)) = self.watch.pending_sync_seek.take()
-        {
-            self.seek_feature_locally_with_record(target, record_user_seek);
+        if !self.watch_together_controls_playback() {
+            self.watch.pending_sync_seek = None;
+            return;
+        }
+        match self.watch.pending_sync_seek {
+            Some(PendingSyncSeek::WaitingForDuration {
+                target,
+                record_user_seek,
+                since,
+            }) => {
+                if self.watch.screening.pre_show() || self.watch.screening.in_break() {
+                    return;
+                }
+                if self.watch.state.duration > 0. {
+                    self.watch.pending_sync_seek = None;
+                    let clamped = target.clamp(0., self.watch.state.duration);
+                    let can_seek = self.watch.can_seek();
+                    self.seek_feature_locally_with_record(clamped, record_user_seek);
+                    if can_seek
+                        && !self.media.switching_quality
+                        && (self.watch.state.position - clamped).abs() > 0.5
+                    {
+                        self.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                            target: clamped,
+                            since: Instant::now(),
+                        });
+                    }
+                } else if since.elapsed() >= Duration::from_secs(6) {
+                    // Bounded fallback for streams that never report duration.
+                    self.watch.pending_sync_seek = None;
+                }
+            }
+            Some(PendingSyncSeek::WaitingForConfirm { target, since })
+                if (self.watch.state.position - target).abs() <= 1.0
+                    || since.elapsed() >= Duration::from_secs(6) =>
+            {
+                self.watch.pending_sync_seek = None;
+            }
+            _ => {}
         }
     }
 
@@ -1734,7 +1782,11 @@ impl Session {
             && self.watch.engine.is_some()
             && self.watch.state.duration <= 0.
         {
-            self.watch.pending_sync_seek = Some((seconds, record_user_seek));
+            self.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForDuration {
+                target: seconds,
+                record_user_seek,
+                since: Instant::now(),
+            });
         }
     }
 
