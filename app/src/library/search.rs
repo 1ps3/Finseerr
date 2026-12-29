@@ -182,6 +182,8 @@ impl Session {
         {
             return;
         }
+        self.on_search_applied(w, cx);
+        let library = &mut self.library;
         if query.is_empty()
             && let Some(original) = library.lookup.original.take()
         {

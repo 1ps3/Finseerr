@@ -47,6 +47,9 @@ impl DecimalStepper {
             max,
         }
     }
+    pub(crate) fn input(&self) -> &Entity<HikTextInput> {
+        &self.input
+    }
     pub(crate) fn read(&self, cx: &App) -> Result<Option<u32>, String> {
         parse(self.input.read(cx).text(), self.max)
     }
@@ -69,7 +72,7 @@ impl DecimalStepper {
             };
             HikButton::new(format!("{id}-{suffix}"), symbol)
                 .aria_label(format!("{action} {label} by one"))
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_click(cx.listener(move |v, _, w, cx| {
                     field.update(cx, |input, cx| {
                         let Ok(value) = parse(input.text(), max) else {
                             return;
@@ -82,6 +85,7 @@ impl DecimalStepper {
                         };
                         input.set_text((next as f64 / 100.).to_string(), cx);
                     });
+                    v.schedule_filter_auto_apply(w, cx);
                     cx.notify();
                 }))
         };

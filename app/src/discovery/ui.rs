@@ -4,6 +4,7 @@ pub(super) const PREV: &[u8] = include_bytes!("../../../artwork/phosphor/caret-l
 pub(super) const NEXT: &[u8] = include_bytes!("../../../artwork/phosphor/caret-right.svg");
 const SPIN: &[u8] = include_bytes!("../../../artwork/phosphor/dice-five.svg");
 const SHOWDOWN: &[u8] = include_bytes!("../../../artwork/phosphor/sword.svg");
+const GRID: &[u8] = include_bytes!("../../../artwork/phosphor/squares-four.svg");
 const TIME: &[u8] = include_bytes!("../../../artwork/phosphor/clock.svg");
 const FILTER: &[u8] = include_bytes!("../../../artwork/phosphor/sliders-horizontal.svg");
 pub(super) const PAUSE: &[u8] = include_bytes!("../../../artwork/phosphor/pause-fill.svg");
@@ -113,15 +114,15 @@ impl Session {
         if !library {
             right = right
                 .child(
-                    HikButton::new(
+                    icon(
                         "discovery-grid",
                         if d.grid() {
                             "Show Discovery"
                         } else {
                             "Show Grid"
                         },
+                        GRID,
                     )
-                    .small(true)
                     .when(d.grid(), |b| b.variant(ButtonVariant::Active))
                     .aria_toggled(if d.grid() {
                         gpui::Toggled::True

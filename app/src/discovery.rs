@@ -225,6 +225,18 @@ impl Discovery {
             })
             .detach();
         }
+        for (_, field) in controls.bounds.iter().chain(&local_controls.bounds) {
+            cx.subscribe_in(field, window, |v, _, _: &TextInputChanged, w, cx| {
+                v.schedule_filter_auto_apply(w, cx);
+            })
+            .detach();
+        }
+        for rating in [controls.rating.input(), local_controls.rating.input()] {
+            cx.subscribe_in(rating, window, |v, _, _: &TextInputChanged, w, cx| {
+                v.schedule_filter_auto_apply(w, cx);
+            })
+            .detach();
+        }
         Self {
             scroll: gpui::ScrollHandle::new(),
             height: 630.,
@@ -477,18 +489,30 @@ impl Session {
         self.fetch_discovery(1, false, w, cx);
     }
 
-    pub(super) fn schedule_filter_auto_apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_search_applied(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.filters_open() && self.discovery.menu.has_pending_auto_apply() {
+            self.schedule_filter_auto_apply(w, cx);
+        } else {
+            self.discovery.menu.cancel_auto_apply();
+        }
+    }
+
+    pub(crate) fn schedule_filter_auto_apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.filters_open() {
             return;
         }
         let seq = self.discovery.menu.bump_auto_apply();
-        let delay = cx.background_executor().timer(Duration::from_millis(400));
+        let delay = cx.background_executor().timer(Duration::from_secs(2));
         cx.spawn_in(w, async move |this, cx| {
             delay.await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
                     if v.discovery.menu.auto_apply_seq() == seq {
-                        v.apply_filters_in_place(false, w, cx);
+                        if v.shell.overlays().top(cx).is_some() {
+                            v.schedule_filter_auto_apply(w, cx);
+                        } else {
+                            v.apply_filters_in_place(false, w, cx);
+                        }
                     }
                 });
             });
@@ -537,8 +561,15 @@ impl Session {
     }
 
     fn fetch_discovery(&mut self, page: u32, spin: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let preserve_filters = self.page == PageId::Discovery && self.discovery.editing;
         self.go(PageId::Discovery, cx);
+        if preserve_filters {
+            self.discovery.editing = true;
+        }
         self.discovery.invalidate(cx);
+        if preserve_filters {
+            self.discovery_art(cx);
+        }
         if self.catalog.current().is_none() {
             return;
         }

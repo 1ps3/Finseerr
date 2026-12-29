@@ -59,6 +59,7 @@ impl Session {
         if self.page != PageId::Discovery {
             return;
         }
+        self.on_search_applied(w, cx);
         if self.reel.active() {
             self.reel.clear(cx);
         }

@@ -565,7 +565,8 @@ impl Session {
                 } else {
                     v.discovery.controls.reset(cx);
                 }
-                v.apply_from_menu(false, w, cx);
+                v.schedule_filter_auto_apply(w, cx);
+                cx.notify();
             }));
         let genres = GENRES
             .iter()
@@ -591,7 +592,7 @@ impl Session {
                     .text_color(t.text_secondary)
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .child("Click once for Can have, twice for Must have. Right-click or Shift+Space to exclude. Dropdowns and genres apply automatically; press Enter in number fields."),
+                    .child("Click once for Can have, twice for Must have. Right-click or Shift+Space to exclude. Filters apply 2s after your last click (or when you move off); press Enter to apply now."),
             )
             .child(Page::row().gap(px(7.)).children(genres))
             .child(hik_divider(t))

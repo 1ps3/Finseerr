@@ -1611,8 +1611,8 @@ impl Session {
                 );
             if !compact {
                 prompt = prompt.child(
-                    div().absolute().left(px(16.)).top(px(8.)).child(
-                        HikButton::new("exit-screening", "Back")
+                    div().absolute().left(px(18.)).top(px(15.)).child(
+                        Transport::pill("exit-screening", "Back")
                             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
                     ),
                 );
@@ -2029,8 +2029,8 @@ impl Session {
             if !compact {
                 layer = layer.child(preparation::hover_guard(
                     1,
-                    div().absolute().left(px(16.)).top(px(8.)).child(
-                        HikButton::new("exit-screening", "Back")
+                    div().absolute().left(px(18.)).top(px(15.)).child(
+                        Transport::pill("exit-screening", "Back")
                             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
                     ),
                     cx,
