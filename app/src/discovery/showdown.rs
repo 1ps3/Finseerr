@@ -344,6 +344,8 @@ impl Session {
                 }
                 return;
             }
+            self.open_discovery_entry(pos, false, w, cx);
+            return;
         }
         if !self.discovery.grid() && pos.0 == self.discovery.deck.current {
             let (columns, _) = self.discovery.card_layout();
