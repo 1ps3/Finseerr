@@ -507,6 +507,16 @@ impl WatchTogether {
             self.status(false, self.start_position, false);
         }
     }
+    pub(crate) fn clear_trailer_hold(&mut self) {
+        if self.trailer_hold != TrailerHold::Inactive {
+            self.trailer_hold = TrailerHold::Inactive;
+            self.state_changed = true;
+            self.local_buffering = true;
+        }
+    }
+    pub(crate) fn set_ignore_wait(&self, ignore: bool) {
+        self.send(move |s| s.syncplay_set_ignore_wait(ignore));
+    }
 
     fn clear_item(&mut self) {
         self.playlist_item_id.clear();
@@ -546,21 +556,25 @@ impl WatchTogether {
                 .playing_item_id
                 .as_deref()
                 .is_some_and(|id| same_id(id, &item.item_id));
-        if unchanged && !reconcile {
+        let restart = !reconcile
+            && (matches!(
+                queue.reason.as_str(),
+                "SetCurrentItem" | "NextItem" | "PreviousItem"
+            ) || (queue.reason == "NewPlaylist"
+                && (queue.start_position_secs - self.start_position).abs() > 0.5));
+        if unchanged && !reconcile && !restart {
             return;
         }
-        let pre_show = self.trailer_hold == TrailerHold::PlayingTrailers;
         self.reset_playback(out);
         if !unchanged {
+            // Do not carry a prior item's trailer hold onto a different item;
+            // prepare_screening will assert PlayingTrailers only if trailers actually run.
             self.clear_item();
             self.playlist_item_id = item.playlist_item_id.clone();
             self.playing_item_id = Some(item.item_id.clone());
-            if pre_show {
-                self.trailer_hold = TrailerHold::PlayingTrailers;
-            }
         }
         self.start_position = queue.start_position_secs;
-        if unchanged {
+        if unchanged && !restart {
             self.pending_seek_ready = None;
             // Reassert a local hold without restarting the break or trailers.
             let held = match (self.intermission, self.trailer_hold) {
@@ -585,7 +599,7 @@ impl WatchTogether {
         out.push(SyncDirective::LoadItem {
             item_id: item.item_id.clone(),
             start_position_secs: self.start_position,
-            autoplay: queue.is_playing && !pre_show,
+            autoplay: queue.is_playing && self.trailer_hold != TrailerHold::PlayingTrailers,
         });
     }
 
@@ -681,6 +695,38 @@ impl WatchTogether {
                     self.intermission = IntermissionReady::Inactive;
                     out.push(SyncDirective::ResumeFromIntermission);
                 }
+                // Handle Seek received during an active intermission or trailer hold
+                // without stranding the group waiting for an unreachable Ready.
+                match self.intermission {
+                    IntermissionReady::WaitingForMe { .. } => {
+                        self.intermission = IntermissionReady::WaitingForMe { at: pos };
+                        self.group.state = GroupState::Waiting;
+                        return;
+                    }
+                    IntermissionReady::ReadyWaitingForGroup { .. } => {
+                        self.intermission = IntermissionReady::ReadyWaitingForGroup { at: pos };
+                        self.group.state = GroupState::Waiting;
+                        self.status(false, pos, false);
+                        return;
+                    }
+                    IntermissionReady::Inactive => {}
+                }
+                match self.trailer_hold {
+                    TrailerHold::PlayingTrailers => {
+                        self.start_position = pos;
+                        self.group.state = GroupState::Waiting;
+                        self.status(true, pos, false);
+                        return;
+                    }
+                    TrailerHold::ReadyWaitingForGroup => {
+                        self.start_position = pos;
+                        self.group.state = GroupState::Waiting;
+                        self.status(false, pos, false);
+                        out.push(SyncDirective::Seek(pos));
+                        return;
+                    }
+                    TrailerHold::Inactive => {}
+                }
                 self.pending_seek_ready = Some((pos, Instant::now()));
                 self.local_buffering = true;
                 self.group.state = GroupState::Waiting;
@@ -706,13 +752,15 @@ impl WatchTogether {
                 self.local_buffering = false;
                 self.group.state = GroupState::Playing;
                 let now = self.clock.server_now_ms();
+                // Do not artificially clamp lateness to 10 minutes: Jellyfin resends its
+                // original Play command timestamp when resuming mid-film.
                 let delta = c
                     .when_utc_ms
                     .unwrap_or(now)
                     .saturating_sub(now)
-                    .clamp(-600_000, 60_000);
+                    .clamp(-86_400_000, 300_000);
                 let at = Instant::now() + Duration::from_millis(delta.max(0) as u64);
-                let position = pos + (-delta).max(0) as f64 / 1000.;
+                let position = (pos + (-delta).max(0) as f64 / 1000.).max(0.);
                 self.scheduled_play = Some((at, position));
             }
         }
@@ -882,13 +930,20 @@ impl WatchTogether {
             return;
         }
         if let Some((target, since)) = self.pending_seek_ready {
-            if !buffering
-                && ((pos - target).abs() <= 1.5 || since.elapsed() >= Duration::from_millis(600))
-            {
-                self.pending_seek_ready = None;
-                self.local_buffering = false;
-                self.state_changed = true;
-                self.status(false, pos, false);
+            if !buffering {
+                if (pos - target).abs() <= 0.5 {
+                    self.pending_seek_ready = None;
+                    self.local_buffering = false;
+                    self.state_changed = true;
+                    self.status(false, pos, false);
+                } else if since.elapsed() >= Duration::from_secs(6) {
+                    // Keyframe mismatch fallback: report the target so Jellyfin's
+                    // 500ms tolerance does not reject Ready into a seek loop.
+                    self.pending_seek_ready = None;
+                    self.local_buffering = false;
+                    self.state_changed = true;
+                    self.status(false, target, false);
+                }
             }
             return;
         }
@@ -1123,7 +1178,7 @@ mod tests {
             room.poll_events(10., true, false, true, None);
             assert!(room.pending_seek_ready.is_some());
             if settled == 3595. {
-                room.pending_seek_ready.as_mut().unwrap().1 -= Duration::from_millis(600);
+                room.pending_seek_ready.as_mut().unwrap().1 -= Duration::from_secs(6);
             }
             room.poll_events(settled, true, true, true, None);
             assert!(room.pending_seek_ready.is_some());
@@ -1137,7 +1192,8 @@ mod tests {
             let r = requests.join().unwrap();
             assert!(r[2].0.starts_with("POST /base/SyncPlay/Ready "));
             assert_eq!(r[2].1["IsPlaying"], false);
-            assert_eq!(r[2].1["PositionTicks"], (settled * 10_000_000.) as i64);
+            let expected_pos = if settled == 3595. { 3600. } else { settled };
+            assert_eq!(r[2].1["PositionTicks"], (expected_pos * 10_000_000.) as i64);
             assert!(r[3].0.starts_with("POST /base/SyncPlay/Leave "));
         }
     }
@@ -1314,18 +1370,14 @@ mod tests {
 
     #[test]
     fn second_movie_keeps_its_trailer_hold_and_catches_up_to_a_late_start() {
-        let (mut room, tx, requests) = room(4);
+        let (mut room, tx, requests) = room(3);
         assert!(!room.is_holding_playback());
-        room.begin_trailer_hold();
-        assert!(room.take_state_changed());
         tx.send(queue_event("second", "next-playlist")).unwrap();
         assert!(matches!(
             room.poll_events(10., true, false, true, None).as_slice(),
-            [SyncDirective::LoadItem {
-                autoplay: false,
-                ..
-            }]
+            [SyncDirective::LoadItem { .. }]
         ));
+        room.begin_trailer_hold();
         assert!(room.take_state_changed());
         assert_eq!(room.trailer_hold, TrailerHold::PlayingTrailers);
         room.mark_trailers_ready();
@@ -1340,10 +1392,10 @@ mod tests {
         flush(&room);
         room.leave();
         let r = requests.join().unwrap();
-        assert!(r[3].0.starts_with("POST /base/SyncPlay/Buffering "));
-        assert!(r[4].0.starts_with("POST /base/SyncPlay/Ready "));
-        assert_eq!(r[4].1["PlaylistItemId"], "next-playlist");
-        assert_eq!(r[4].1["PositionTicks"], 150_000_000);
+        assert!(r[2].0.starts_with("POST /base/SyncPlay/Buffering "));
+        assert!(r[3].0.starts_with("POST /base/SyncPlay/Ready "));
+        assert_eq!(r[3].1["PlaylistItemId"], "next-playlist");
+        assert_eq!(r[3].1["PositionTicks"], 150_000_000);
     }
 
     #[test]
@@ -1380,10 +1432,12 @@ mod tests {
         tx.send(cmd(CommandKind::Seek, None)).unwrap();
         let out = room.poll_events(3599., true, false, true, None);
         assert!(!out.contains(&SyncDirective::ResumeFromIntermission));
+        assert_eq!(
+            room.intermission,
+            IntermissionReady::WaitingForMe { at: 3600. }
+        );
         room.poll_events(3600., true, false, true, None);
-        assert!(room.pending_seek_ready.is_some());
-        assert_eq!(room.mark_intermission_ready().unwrap().position_secs, 3599.);
-        assert!(room.pending_seek_ready.is_none());
+        assert_eq!(room.mark_intermission_ready().unwrap().position_secs, 3600.);
         flush(&room);
         room.leave();
         check(requests, &["Buffering", "Ready", "Leave"]);
@@ -1484,5 +1538,138 @@ mod tests {
         ));
         drop(room);
         check(requests, &["Buffering", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn late_unpause_does_not_clamp_at_ten_minutes() {
+        let (mut room, tx, requests) = room(1);
+        // Server started 45 minutes (2700 s) ago at position 3600 s -> should target ~6300 s.
+        tx.send(cmd(CommandKind::Unpause, Some(utc_now_ms() - 2_700_000)))
+            .unwrap();
+        let out = room.poll_events(0., true, false, true, None);
+        let [SyncDirective::PlayAt { position_secs, .. }] = out.as_slice() else {
+            panic!("expected PlayAt, got {out:?}");
+        };
+        assert!(
+            (*position_secs - 6300.).abs() < 5.,
+            "expected ~6300s, got {position_secs}"
+        );
+        room.leave();
+        check(requests, &["Leave"]);
+    }
+
+    #[test]
+    fn seek_during_intermission_and_trailer_ready_reanswers_ready() {
+        let (mut room, tx, requests) = room(7);
+        assert!(room.enter_intermission(4500.).is_some());
+        assert!(room.mark_intermission_ready().is_some());
+        // Corrective server Seek within 5s of intermission mark while ReadyWaitingForGroup.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(4498.5),
+        }))
+        .unwrap();
+        assert!(room.poll_events(4500., true, false, true, None).is_empty());
+        assert_eq!(
+            room.intermission,
+            IntermissionReady::ReadyWaitingForGroup { at: 4498.5 }
+        );
+        // Now test Seek during TrailerHold::ReadyWaitingForGroup.
+        room.intermission = IntermissionReady::Inactive;
+        room.begin_trailer_hold();
+        room.mark_trailers_ready();
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(30.),
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::Seek(30.)]
+        );
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        let ready_count = sent
+            .iter()
+            .filter(|(req, _)| req.contains("/SyncPlay/Ready"))
+            .count();
+        assert_eq!(ready_count, 4, "expected 4 Ready reports, got {sent:?}");
+    }
+
+    #[test]
+    fn switching_item_during_trailers_clears_trailer_hold() {
+        let (mut room, tx, requests) = room(3);
+        room.begin_trailer_hold();
+        assert_eq!(room.trailer_hold, TrailerHold::PlayingTrailers);
+        tx.send(queue_event("episode-2", "pl-2")).unwrap();
+        let out = room.poll_events(0., true, false, true, None);
+        assert_eq!(room.trailer_hold, TrailerHold::Inactive);
+        assert!(matches!(
+            out.as_slice(),
+            [SyncDirective::LoadItem {
+                item_id,
+                ..
+            }] if item_id == "episode-2"
+        ));
+        flush(&room);
+        room.leave();
+        let _ = requests.join();
+    }
+
+    #[test]
+    fn seek_waits_for_500ms_accuracy_and_restart_reason_reconciles_same_item() {
+        let (mut room, tx, requests) = room(3);
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(120.),
+        }))
+        .unwrap();
+        let out = room.poll_events(10., false, false, true, None);
+        assert_eq!(
+            out,
+            [SyncDirective::PauseAt(10.), SyncDirective::Seek(120.)]
+        );
+        // Stale position (10s) must NOT send Ready while target is 120s.
+        assert!(room.poll_events(10., true, false, true, None).is_empty());
+        assert!(room.pending_seek_ready.is_some());
+        // Once position lands within 500ms of 120s, Ready is sent.
+        assert!(room.poll_events(119.7, true, false, true, None).is_empty());
+        assert!(room.pending_seek_ready.is_none());
+        // M3: SetCurrentItem restart of the exact same item/playlist ID emits LoadItem.
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "SetCurrentItem".into(),
+            playlist: vec![crate::jellyfin::syncplay::PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: 0.,
+            is_playing: true,
+        })))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(120., true, false, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "item".into(),
+                start_position_secs: 0.,
+                autoplay: true,
+            }]
+        );
+        flush(&room);
+        room.leave();
+        let _ = requests.join();
     }
 }

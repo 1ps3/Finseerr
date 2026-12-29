@@ -202,6 +202,12 @@ impl Screening {
         self.at
     }
 
+    #[cfg(test)]
+    pub(super) fn set_metadata_intermission_for_test(&mut self, duration: f64, at: Option<f64>) {
+        self.movie_duration = duration;
+        self.at = at;
+    }
+
     pub(super) fn take_intermission_entered(&mut self) -> Option<f64> {
         self.intermission_entered_at.take()
     }
@@ -555,6 +561,8 @@ impl Session {
                     &client, &movie, &region, count, wt_seed, &cancel, &sources, emit,
                 )
             });
+        } else if let Some(room) = self.watch_together.room.as_mut() {
+            room.clear_trailer_hold();
         }
     }
 }
@@ -895,11 +903,17 @@ impl Playback {
     pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
         s.options.minutes = 0;
-        let at = syncplay::group_intermission_at(
-            &self.chapters,
-            self.state.duration,
-            self.state.position.max(0.),
-        );
+        let duration = if self.state.duration.is_finite() && self.state.duration > 0. {
+            self.state.duration
+        } else {
+            s.movie_duration
+        };
+        if !duration.is_finite() || duration <= 0. {
+            // Keep any valid mark computed from metadata until playback reports a duration.
+            return;
+        }
+        let at =
+            syncplay::group_intermission_at(&self.chapters, duration, self.state.position.max(0.));
         s.at = at;
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(at, cx));
@@ -1318,6 +1332,15 @@ impl Session {
                         .gap(px(8.))
                         .map(|row| match wt_intermission {
                             Some(syncplay::IntermissionReady::ReadyWaitingForGroup { .. }) => row
+                                .child(
+                                    div().flex_1().child(
+                                        HikButton::new("leave-group-break-ready", "Leave group")
+                                            .full_width(true)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.leave_watch_together_group(cx);
+                                            })),
+                                    ),
+                                )
                                 .child(
                                     div().flex_1().child(
                                         HikButton::new("resume-anyway", "Resume anyway")

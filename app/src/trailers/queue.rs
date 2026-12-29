@@ -53,6 +53,13 @@ pub(crate) enum Next {
     Done(Option<String>),
 }
 
+struct FinishGuard(Arc<Progress>);
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Release);
+    }
+}
+
 impl Queue {
     /// Dropping the queue sets `cancel`, so give each programme its own.
     pub fn start(
@@ -64,6 +71,7 @@ impl Queue {
         let worker = progress.clone();
         let stop = Stop(cancel.clone());
         std::thread::spawn(move || {
+            let _finish = FinishGuard(worker.clone());
             let result = produce(&mut |video| {
                 // Count first, or the player could take it before it is counted.
                 worker.add();
@@ -71,7 +79,6 @@ impl Queue {
                     cancel.store(true, Ordering::Release);
                 }
             });
-            worker.finished.store(true, Ordering::Release);
             if let Err(error) = result {
                 let _ = send.send(Err(error));
             }

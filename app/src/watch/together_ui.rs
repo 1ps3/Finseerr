@@ -20,8 +20,9 @@ const USERS_THREE: &[u8] = include_bytes!("../../../artwork/phosphor/users-three
 
 pub(crate) struct WatchTogetherUi {
     pub(crate) room: Option<WatchTogether>,
-    pub(crate) loading_item: Option<String>,
+    pub(crate) loading_item: Option<(String, String)>,
     pub(crate) pending_room_load: bool,
+    pending_server_id: Option<String>,
     layer: std::rc::Weak<()>,
     selected_server: usize,
     groups: Vec<SyncPlayGroup>,
@@ -56,6 +57,7 @@ impl WatchTogetherUi {
             room: None,
             loading_item: None,
             pending_room_load: false,
+            pending_server_id: None,
             layer: std::rc::Weak::new(),
             selected_server: 0,
             groups: Vec::new(),
@@ -84,6 +86,7 @@ impl WatchTogetherUi {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.load_gen = self.load_gen.wrapping_add(1);
         self.loading_item = None;
+        self.pending_server_id = None;
         self.busy = false;
     }
 
@@ -113,8 +116,10 @@ impl WatchTogetherUi {
             self.leave_for_quit();
             return true;
         }
-        // Also cancel any in-flight create/join/load for the removed server.
-        self.cancel_in_flight();
+        // Only cancel in-flight create/join work if it targeted the removed server.
+        if self.pending_server_id.as_deref() == Some(server_id) {
+            self.cancel_in_flight();
+        }
         false
     }
 }
@@ -348,6 +353,7 @@ impl Session {
 
         self.watch_together.session_gen = self.watch_together.session_gen.wrapping_add(1);
         let session_gen = self.watch_together.session_gen;
+        self.watch_together.pending_server_id = Some(server_id.clone());
         self.watch_together.busy = true;
         self.watch_together.error = None;
         let worker = cx.background_executor().clone();
@@ -379,6 +385,7 @@ impl Session {
                         return;
                     }
                     v.watch_together.busy = false;
+                    v.watch_together.pending_server_id = None;
                     let still_connected = v.library.servers().iter().any(|s| s.id == server_id);
                     match result {
                         Ok((server, group, socket)) if still_connected => {
@@ -436,6 +443,7 @@ impl Session {
         let group_name = group.group_name.clone();
         self.watch_together.session_gen = self.watch_together.session_gen.wrapping_add(1);
         let session_gen = self.watch_together.session_gen;
+        self.watch_together.pending_server_id = Some(server_id.clone());
         self.watch_together.busy = true;
         self.watch_together.error = None;
         let worker = cx.background_executor().clone();
@@ -464,6 +472,7 @@ impl Session {
                         return;
                     }
                     v.watch_together.busy = false;
+                    v.watch_together.pending_server_id = None;
                     let still_connected = v.library.servers().iter().any(|s| s.id == server_id);
                     match result {
                         Ok((server, group, socket)) if still_connected => {
@@ -580,12 +589,17 @@ impl Session {
         } else {
             0.
         };
-        let current_paused = !matched || self.watch.state.paused || self.watch.screening.in_break();
+        let current_paused = !matched
+            || self.watch.state.paused
+            || self.watch.state.ended
+            || self.watch.screening.in_break();
         let current_buffering = self.watch_together.loading_item.is_some()
             || (matched
                 && !self.watch.state.ended
                 && (self.watch.engine.is_none()
                     || self.watch.state.buffering
+                    || self.media.switching_quality
+                    || self.watch.pending_transcode_seek.is_some()
                     || self.watch.screening.pre_show()));
         let is_direct_play = self.watch.active_direct_play;
         let intermission_at = if matched {
@@ -634,12 +648,13 @@ impl Session {
                     self.watch.resume_feature(cx);
                 }
                 if let Some(engine) = &self.watch.engine {
-                    if (self.watch.state.position - position_secs).abs() > 0.5
-                        && self.watch.can_seek()
-                    {
-                        engine.seek(
-                            position_secs.clamp(0., self.watch.state.duration.max(position_secs)),
-                        );
+                    let target = if self.watch.state.duration > 0. {
+                        position_secs.clamp(0., self.watch.state.duration)
+                    } else {
+                        position_secs.max(0.)
+                    };
+                    if (self.watch.state.position - target).abs() > 0.5 && self.watch.can_seek() {
+                        engine.seek(target);
                     }
                     engine.resume();
                 }
@@ -694,11 +709,18 @@ impl Session {
                         .as_ref()
                         .is_some_and(|r| &r.server.id == sid)
                         && id.eq_ignore_ascii_case(&item_id)
-                }) && self.watch.engine.is_some();
+                }) && self.watch.engine.is_some()
+                    && !self.watch.state.ended
+                    && self.watch.state.error.is_none();
                 if already_loaded {
                     // Cancel any superseded in-flight negotiation.
                     self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
                     self.watch_together.loading_item = None;
+                    if self.watch.screening.pre_show()
+                        && let Some(room) = self.watch_together.room.as_mut()
+                    {
+                        room.begin_trailer_hold();
+                    }
                     self.watch.align_screening_for_watch_together(cx);
                     if (self.watch.state.position - start_position_secs).abs() > 1.0 {
                         self.apply_local_seek_from_sync(start_position_secs);
@@ -774,11 +796,13 @@ impl Session {
         else {
             return;
         };
-        if self.watch_together.loading_item.as_deref() == Some(item_id.as_str()) {
+        if self.watch_together.loading_item.as_ref()
+            == Some(&(item_id.clone(), playlist_item_id.clone()))
+        {
             return;
         }
         let server_id = server.id.clone();
-        self.watch_together.loading_item = Some(item_id.clone());
+        self.watch_together.loading_item = Some((item_id.clone(), playlist_item_id.clone()));
         self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
         let load_gen = self.watch_together.load_gen;
         let mode = self.active_quality_mode();
@@ -858,6 +882,9 @@ impl Session {
                             if let Some(note) = conversion_note {
                                 v.push_watch_together_toast(note, ToastTone::Neutral, cx);
                             }
+                            if let Some(room) = &v.watch_together.room {
+                                room.set_ignore_wait(false);
+                            }
                             let should_pause = !autoplay
                                 || v.watch.screening.pre_show()
                                 || v.watch_together_holding_playback();
@@ -866,8 +893,12 @@ impl Session {
                             }
                         }
                         Err(err) => {
-                            // Clear any stale mismatched player so poll_events does not
-                            // report Ready for the failed new item using an old movie.
+                            // Clear any stale mismatched player and tell Jellyfin not to wait
+                            // on this client so the rest of the group is never blocked.
+                            if let Some(room) = v.watch_together.room.as_mut() {
+                                room.clear_trailer_hold();
+                                room.set_ignore_wait(true);
+                            }
                             v.stop_playback(w, cx);
                             v.push_watch_together_toast(
                                 format!("Watch Together couldn’t load title: {err}"),
@@ -1265,19 +1296,45 @@ mod tests {
                 let before_load = v.watch_together.load_gen;
                 let before_sess = v.watch_together.session_gen;
                 v.watch_together.room = Some(WatchTogether::connect(server, group, socket));
-                v.watch_together.loading_item = Some("movie-1".into());
+                v.watch_together.loading_item = Some(("movie-1".into(), "pl-1".into()));
                 assert!(v.watch_together_active());
                 assert!(v.watch_together_controls_playback());
+                // Removing an unrelated server must not cancel an active room's load.
+                let before_unrelated = v.watch_together.load_gen;
+                v.watch_together.on_server_removed("other-server");
+                assert_eq!(v.watch_together.load_gen, before_unrelated);
+                assert!(v.watch_together.loading_item.is_some());
                 v.leave_watch_together_group(cx);
                 assert!(!v.watch_together_active());
                 assert!(v.watch_together.loading_item.is_none());
                 assert_ne!(v.watch_together.load_gen, before_load);
                 assert_ne!(v.watch_together.session_gen, before_sess);
+                // Removing the target server cancels pending work cleanly.
+                v.watch_together.pending_server_id = Some(server_id.clone());
                 let after_leave = v.watch_together.load_gen;
                 v.watch_together.on_server_removed(&server_id);
                 assert_ne!(v.watch_together.load_gen, after_leave);
             });
         });
         let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn align_screening_keeps_intermission_when_player_duration_is_zero(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = crate::tests::setup(cx);
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.state.duration = 0.;
+                v.watch.state.position = 0.;
+                v.watch.chapters = vec![(4500., "Intermission".into())];
+                v.watch
+                    .screening
+                    .set_metadata_intermission_for_test(9000., Some(4500.));
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(4500.));
+            });
+        });
     }
 }

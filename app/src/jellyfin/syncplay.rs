@@ -497,6 +497,9 @@ impl Server {
     pub(crate) fn syncplay_ping(&self, ping_ms: u64) -> Result<(), String> {
         self.syncplay_post("SyncPlay/Ping", json!({"Ping":ping_ms}))
     }
+    pub(crate) fn syncplay_set_ignore_wait(&self, ignore: bool) -> Result<(), String> {
+        self.syncplay_post("SyncPlay/SetIgnoreWait", json!({"IgnoreWait": ignore}))
+    }
     pub(crate) fn syncplay_server_time(&self) -> Result<i64, String> {
         let v = self.syncplay_get("GetUtcTime")?;
         parse_utc_millis(field(&v, "ResponseTransmissionTime")).ok_or_else(|| INVALID.into())
