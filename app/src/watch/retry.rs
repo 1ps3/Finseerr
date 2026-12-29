@@ -275,9 +275,9 @@ impl Retry {
 
     /// True while a background recovery retry or cross-server search is in flight.
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.failure
-            .as_ref()
-            .is_some_and(|f| f.retrying || matches!(f.cross_server, CrossServerState::Searching))
+        self.failure.as_ref().is_some_and(|f| {
+            f.retrying || matches!(f.cross_server, CrossServerState::Searching)
+        })
     }
 
     pub(crate) fn sign_in_target(&self) -> Option<&Server> {
@@ -2711,10 +2711,7 @@ mod tests {
             errors: vec!["Server B offline".into()],
         };
         failure.cancel_in_flight();
-        assert!(matches!(
-            failure.cross_server,
-            CrossServerState::Ready { .. }
-        ));
+        assert!(matches!(failure.cross_server, CrossServerState::Ready { .. }));
     }
 
     #[cfg(debug_assertions)]
@@ -2722,22 +2719,21 @@ mod tests {
     fn compact_expansion_cancels_and_rejects_delayed_same_account_and_cross_server_retries(
         cx: &mut gpui::TestAppContext,
     ) {
-        let pump_until =
-            |vcx: &mut gpui::VisualTestContext,
-             cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    vcx.run_until_parked();
-                    if cond(vcx) {
-                        return;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "timed out waiting for async condition"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+        let pump_until = |vcx: &mut gpui::VisualTestContext,
+                          cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
                 }
-            };
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for async condition"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
 
         // Server A: login + initial negotiate + delayed same-account retry negotiate.
         let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

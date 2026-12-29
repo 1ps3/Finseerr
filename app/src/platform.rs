@@ -22,9 +22,7 @@ pub fn toggle_fullscreen(window: &mut Window) {
 }
 
 #[cfg(windows)]
-pub use windows::{
-    cursor_over_window, harden_dll_search_order, register_main_window, show_existing,
-};
+pub use windows::{cursor_over_window, harden_dll_search_order, register_main_window, show_existing};
 
 #[cfg(not(windows))]
 pub fn harden_dll_search_order() {}
@@ -309,11 +307,7 @@ mod windows {
     unsafe extern "system" {
         fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
         fn SetDllDirectoryW(path_name: *const u16) -> i32;
-        fn OpenProcess(
-            desired_access: u32,
-            inherit_handle: i32,
-            process_id: u32,
-        ) -> *mut core::ffi::c_void;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
         fn QueryFullProcessImageNameW(
             process: *mut core::ffi::c_void,
             flags: u32,
@@ -355,8 +349,7 @@ mod windows {
                 return false;
             }
             use std::os::windows::ffi::OsStringExt;
-            let actual =
-                std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+            let actual = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
             actual == expected
                 || actual
                     .to_string_lossy()
@@ -374,8 +367,7 @@ mod windows {
             // output points to the caller's Search for the duration of the call.
             unsafe {
                 let search = &mut *(output as *mut Search<'_>);
-                if GetPropW(hwnd, OWNER) == hwnd
-                    && matches_current_executable(hwnd, search.expected)
+                if GetPropW(hwnd, OWNER) == hwnd && matches_current_executable(hwnd, search.expected)
                 {
                     search.owner = hwnd;
                     return 0;

@@ -308,14 +308,7 @@ pub(crate) struct RipPreview {
 }
 
 impl Screening {
-    fn advance(
-        &mut self,
-        at: Instant,
-        position: f64,
-        duration: f64,
-        paused: bool,
-        speed: f64,
-    ) -> bool {
+    fn advance(&mut self, at: Instant, position: f64, duration: f64, paused: bool, speed: f64) -> bool {
         if self.progress.awarded {
             return false;
         }

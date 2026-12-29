@@ -569,8 +569,7 @@ impl Render for PasswordField {
             .on_action(edit!(Home, |b: &mut SecretBuffer| b.move_to(0)))
             .on_action(edit!(End, |b: &mut SecretBuffer| b.move_to(b.content().len())))
             .on_action(edit!(SelectHome, |b: &mut SecretBuffer| b.select_to(0)))
-            .on_action(edit!(SelectEnd, |b: &mut SecretBuffer| b
-                .select_to(b.content().len())))
+            .on_action(edit!(SelectEnd, |b: &mut SecretBuffer| b.select_to(b.content().len())))
             .on_action(|_: &keys::Undo, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Redo, _, cx| cx.stop_propagation())
             .on_action(|_: &keys::Copy, _, cx| cx.stop_propagation())

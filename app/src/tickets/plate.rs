@@ -1014,14 +1014,10 @@ pub(super) fn compose_torn(raw: &RgbaImage, serial: usize, cinema: bool) -> Rgba
 fn load_raw(path: Option<&Path>, serial: usize, cinema: bool) -> RgbaImage {
     let mut pixels = path
         .filter(|p| {
-            fs::symlink_metadata(p)
-                .is_ok_and(|m| m.file_type().is_file() && m.len() <= 8 * 1024 * 1024)
+            fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file() && m.len() <= 8 * 1024 * 1024)
         })
         .and_then(|p| {
-            let mut reader = image::ImageReader::open(p)
-                .ok()?
-                .with_guessed_format()
-                .ok()?;
+            let mut reader = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?;
             let mut limits = image::Limits::default();
             limits.max_image_width = Some(1440);
             limits.max_image_height = Some(480);

@@ -1197,8 +1197,9 @@ impl Session {
         let client = self.catalog.connections[i].client.clone();
         let was_saved = client.saved;
         let account = client.account_key();
-        let needs_vault_cleanup =
-            client.saved || self.auth.store.vault_supported() || self.catalog.vault_error;
+        let needs_vault_cleanup = client.saved
+            || self.auth.store.vault_supported()
+            || self.catalog.vault_error;
         if needs_vault_cleanup {
             let Some(lease) = self.auth.begin_mutation() else {
                 return;
@@ -1424,8 +1425,8 @@ impl Session {
             return;
         }
         if stay {
-            let normalized =
-                crate::jellyfin::normalize_address(&address).unwrap_or_else(|_| address.clone());
+            let normalized = crate::jellyfin::normalize_address(&address)
+                .unwrap_or_else(|_| address.clone());
             if !saved::is_safe_auto_restore(&normalized) {
                 self.settings_notice(
                     "Stay signed in for Seerr requires HTTPS (or localhost). Turn off Stay signed in to connect for this session only.",
@@ -1790,7 +1791,10 @@ impl Session {
         self.sync_seerr_accounts(w, cx);
         if let Some(client) = saved_client {
             let Some(lease) = self.auth.begin_mutation() else {
-                self.settings_notice("Updated nickname for now; credential storage is busy.", cx);
+                self.settings_notice(
+                    "Updated nickname for now; credential storage is busy.",
+                    cx,
+                );
                 cx.notify();
                 return;
             };
@@ -2257,22 +2261,21 @@ fn orderly_quit_waits_for_delayed_seerr_login_logout(cx: &mut gpui::TestAppConte
 
     let (view, vcx) = crate::tests::setup(cx);
     vcx.background_executor.allow_blocking_threads();
-    let pump_until =
-        |vcx: &mut gpui::VisualTestContext,
-         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                vcx.run_until_parked();
-                if cond(vcx) {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for async condition"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
+    let pump_until = |vcx: &mut gpui::VisualTestContext,
+                      cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
             }
-        };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     vcx.update(|w, app| {
         view.update(app, |v, cx| {
             v.catalog.panel = Some(SEERR);
@@ -2341,9 +2344,7 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
                     )
                     .as_bytes(),
                 );
-            } else if first.contains("/api/v1/auth/local")
-                || first.contains("/api/v1/auth/jellyfin")
-            {
+            } else if first.contains("/api/v1/auth/local") || first.contains("/api/v1/auth/jellyfin") {
                 login_seq += 1;
                 let cookie = format!("connect.sid=s%3Asess-{login_seq}");
                 let body = r#"{"id":7}"#;
@@ -2366,10 +2367,7 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
                     .as_bytes(),
                 );
             } else if first.contains("/api/v1/auth/logout") {
-                if let Some(line) = req
-                    .lines()
-                    .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
-                {
+                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("cookie:")) {
                     *old_logout_cookie_bg.lock().unwrap() = line.to_owned();
                 }
                 let _ = old_logout_hit_tx.send(());
@@ -2405,22 +2403,21 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
 
     let (view, vcx) = crate::tests::setup(cx);
     vcx.background_executor.allow_blocking_threads();
-    let pump_until =
-        |vcx: &mut gpui::VisualTestContext,
-         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                vcx.run_until_parked();
-                if cond(vcx) {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for async condition"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
+    let pump_until = |vcx: &mut gpui::VisualTestContext,
+                      cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
             }
-        };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     let notified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let notified_obs = notified.clone();
     vcx.update(|w, app| {
@@ -2519,9 +2516,7 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
                     )
                     .as_bytes(),
                 );
-            } else if first.contains("/api/v1/auth/local")
-                || first.contains("/api/v1/auth/jellyfin")
-            {
+            } else if first.contains("/api/v1/auth/local") || first.contains("/api/v1/auth/jellyfin") {
                 login_seq += 1;
                 let cookie = format!("connect.sid=s%3Aquit-{login_seq}");
                 let body = r#"{"id":11}"#;
@@ -2544,10 +2539,7 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
                     .as_bytes(),
                 );
             } else if first.contains("/api/v1/auth/logout") {
-                if let Some(line) = req
-                    .lines()
-                    .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
-                {
+                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("cookie:")) {
                     logged_out_cookies_bg.lock().unwrap().push(line.to_owned());
                 }
                 logout_count += 1;
@@ -2592,11 +2584,9 @@ fn seerr_replacement_during_quit_and_normal_relogin_track_superseded_logout(
         view.update(app, |v, cx| {
             v.auth.store = crate::connect::store::AuthStore::open_at(None, v2.clone());
             v.catalog.connections.clear();
-            v.catalog.connections.push(Connection::new(
-                saved_existing,
-                "bob".into(),
-                String::new(),
-            ));
+            v.catalog
+                .connections
+                .push(Connection::new(saved_existing, "bob".into(), String::new()));
             v.catalog.panel = Some(SEERR);
             v.catalog.address.update(cx, |s, cx| s.set_text(&url2, cx));
             v.catalog.user.update(cx, |s, cx| s.set_text("bob", cx));
@@ -2734,22 +2724,21 @@ fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
 
     let (view, vcx) = crate::tests::setup(cx);
     vcx.background_executor.allow_blocking_threads();
-    let pump_until =
-        |vcx: &mut gpui::VisualTestContext,
-         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                vcx.run_until_parked();
-                if cond(vcx) {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for async condition"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
+    let pump_until = |vcx: &mut gpui::VisualTestContext,
+                      cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            if cond(vcx) {
+                return;
             }
-        };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     vcx.update(|w, app| {
         view.update(app, |v, cx| {
             v.auth.store = crate::connect::store::AuthStore::open_at(None, vault.clone());
@@ -2778,9 +2767,7 @@ fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
     });
     release_tx.send(()).unwrap();
     pump_until(vcx, &mut |vcx| {
-        view.read_with(vcx, |v, _| {
-            !v.waiting_for_auth_quit && !v.auth.has_mutation()
-        })
+        view.read_with(vcx, |v, _| !v.waiting_for_auth_quit && !v.auth.has_mutation())
     });
     worker_b.join().unwrap();
     vcx.background_executor.forbid_blocking_threads();
@@ -2794,11 +2781,7 @@ fn aborted_quit_during_seerr_disconnect_keeps_remaining_account_accessible(
             assert_eq!(v.catalog.connections.len(), 1);
             assert_eq!(v.catalog.active, 0);
             assert_eq!(
-                v.catalog
-                    .current()
-                    .expect("remaining account accessible")
-                    .client
-                    .account_key(),
+                v.catalog.current().expect("remaining account accessible").client.account_key(),
                 key_a
             );
             assert!(v.catalog.sent.contains_key(&(0, false, 100)));

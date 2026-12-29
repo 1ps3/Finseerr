@@ -259,11 +259,7 @@ pub(crate) struct LogoutGuard {
 
 impl Drop for LogoutGuard {
     fn drop(&mut self) {
-        let mut count = self
-            .tracker
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut count = self.tracker.pending.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
         if *count == 0 {
             self.tracker.cv.notify_all();
@@ -315,11 +311,7 @@ impl AuthState {
     }
 
     pub(crate) fn begin_logout(&self) -> LogoutGuard {
-        let mut count = self
-            .logouts
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut count = self.logouts.pending.lock().unwrap_or_else(|e| e.into_inner());
         *count += 1;
         LogoutGuard {
             tracker: self.logouts.clone(),
