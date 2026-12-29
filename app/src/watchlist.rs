@@ -25,6 +25,10 @@ pub(crate) struct WatchlistEntry {
     /// Exact Jellyfin items behind this entry, as `(server_id, item_id)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) jellyfin_ids: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poster: Option<String>,
 }
 
 impl WatchlistEntry {
@@ -47,6 +51,8 @@ impl WatchlistEntry {
             tv,
             movie_key: movie.key.clone(),
             jellyfin_ids,
+            year: movie.year.parse::<i32>().ok(),
+            poster: None,
         }
     }
 
@@ -58,10 +64,11 @@ impl WatchlistEntry {
             tv,
             movie_key: String::new(),
             jellyfin_ids: Vec::new(),
+            year: None,
+            poster: None,
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn from_trailer(title: String, tmdb: Option<u64>) -> Self {
         fn normalize_title_key(title: &str) -> String {
             title
@@ -89,7 +96,23 @@ impl WatchlistEntry {
             tv: false,
             movie_key: String::new(),
             jellyfin_ids: Vec::new(),
+            year: None,
+            poster: None,
         }
+    }
+
+    pub(crate) fn with_meta(mut self, year: Option<i32>, poster: Option<String>) -> Self {
+        if self.year.is_none() {
+            self.year = year;
+        }
+        if self.poster.is_none() {
+            self.poster = poster.filter(|p| !p.trim().is_empty());
+        }
+        self
+    }
+
+    pub(crate) fn matches_movie(&self, movie: &Movie) -> bool {
+        self.matches_entry(&Self::from_movie(movie))
     }
 
     fn matches_entry(&self, other: &Self) -> bool {
@@ -135,6 +158,14 @@ impl WatchlistEntry {
                 self.jellyfin_ids.push(id.clone());
                 changed = true;
             }
+        }
+        if self.year.is_none() && other.year.is_some() {
+            self.year = other.year;
+            changed = true;
+        }
+        if self.poster.is_none() && other.poster.is_some() {
+            self.poster = other.poster.clone();
+            changed = true;
         }
         changed
     }

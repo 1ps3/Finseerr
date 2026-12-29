@@ -28,6 +28,7 @@ fn live_preview_stream() {
         tmdb: 27205,
         release: day("2010-07-22"),
         title: "Inception".into(),
+        poster: None,
         cuts: vec![cut],
     };
     let (_, video) = resolver::resolve(
@@ -233,11 +234,15 @@ fn resolver_checks_upload_source_audio_and_rejects_late_recuts() {
         tmdb: 2,
         title: "Film 2".into(),
         release: day("20240331"),
+        poster: Some("/film2.jpg".into()),
         cuts: vec![],
     };
     let check = |raw: &Value| selection::resolve(raw, &film, &cut, day("20240215"), || None);
     let (quality, trailer) = check(&sample()).unwrap();
-    assert_eq!((trailer.tmdb, trailer.year), (Some(2), Some(2024)));
+    assert_eq!(
+        (trailer.tmdb, trailer.year, trailer.poster.as_deref()),
+        (Some(2), Some(2024), Some("/film2.jpg"))
+    );
     let Media::Public { audio, headers, .. } = trailer.media else {
         panic!()
     };

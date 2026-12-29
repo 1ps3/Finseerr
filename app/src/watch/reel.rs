@@ -15,7 +15,7 @@ const VIDEO_CAMERA: &[u8] = include_bytes!("../../../artwork/phosphor/video-came
 const WATCHLIST_ADD: &[u8] = include_bytes!("../../../artwork/phosphor/plus.svg");
 const WATCHLIST_SAVED: &[u8] = include_bytes!("../../../artwork/phosphor/check-circle.svg");
 
-const END_CARD_SECS: f32 = 3.2;
+const END_CARD_SECS: f32 = 4.0;
 
 const DEFAULT_REEL_COUNT: usize = 3;
 const MAX_REEL_COUNT: usize = 8;
@@ -39,6 +39,8 @@ struct ReelEndCard {
     title: String,
     tmdb: Option<u64>,
     year: Option<i32>,
+    poster_path: Option<String>,
+    poster: Option<Arc<RenderImage>>,
     /// Seconds shown while neither hovered nor hidden.
     elapsed: f32,
     last_tick: Instant,
@@ -46,11 +48,19 @@ struct ReelEndCard {
 }
 
 impl ReelEndCard {
-    fn new(title: String, tmdb: Option<u64>, year: Option<i32>) -> Self {
+    fn new(
+        title: String,
+        tmdb: Option<u64>,
+        year: Option<i32>,
+        poster_path: Option<String>,
+        poster: Option<Arc<RenderImage>>,
+    ) -> Self {
         Self {
             title,
             tmdb,
             year,
+            poster_path,
+            poster,
             elapsed: 0.,
             last_tick: Instant::now(),
             hovered: false,
@@ -79,6 +89,8 @@ pub(crate) struct Reel {
     levelling: bool,
     queue: trailers::Queue,
     current_trailer: Option<trailers::Trailer>,
+    trailer_poster: Option<Arc<RenderImage>>,
+    poster_gen: u64,
     end_card: Option<ReelEndCard>,
     failed_trailer: Option<(trailers::Trailer, String)>,
     consecutive_failures: u32,
@@ -181,14 +193,26 @@ impl Reel {
         let _ = self.visibility_sub.take();
     }
 
-    fn reset(&mut self, window: Option<&mut Window>, cx: &mut gpui::App) {
+    fn clear_end_card(&mut self, window: Option<&mut Window>, cx: &mut gpui::App) {
+        if let Some(mut card) = self.end_card.take()
+            && let Some(image) = card.poster.take()
+        {
+            cx.drop_image(image, window);
+        }
+    }
+
+    fn reset(&mut self, mut window: Option<&mut Window>, cx: &mut gpui::App) {
         self.cancel.store(true, Ordering::Release);
         self.generation = self.generation.wrapping_add(1);
+        self.poster_gen = self.poster_gen.wrapping_add(1);
         self.clear_tasks();
+        if let Some(image) = self.trailer_poster.take() {
+            cx.drop_image(image, window.as_deref_mut());
+        }
+        self.clear_end_card(window.as_deref_mut(), cx);
         self.clear_media(window, cx);
         self.queue = Default::default();
         self.current_trailer = None;
-        self.end_card = None;
         self.failed_trailer = None;
         self.consecutive_failures = 0;
         self.ids.clear();
@@ -210,11 +234,20 @@ impl Reel {
         self.phase = Phase::Idle;
     }
 
-    fn enter_error(&mut self, message: String, window: Option<&mut Window>, cx: &mut gpui::App) {
+    fn enter_error(
+        &mut self,
+        message: String,
+        mut window: Option<&mut Window>,
+        cx: &mut gpui::App,
+    ) {
+        self.poster_gen = self.poster_gen.wrapping_add(1);
         self.clear_tasks();
+        if let Some(image) = self.trailer_poster.take() {
+            cx.drop_image(image, window.as_deref_mut());
+        }
+        self.clear_end_card(window.as_deref_mut(), cx);
         self.clear_media(window, cx);
         self.queue = Default::default();
-        self.end_card = None;
         self.title.clear();
         self.phase = Phase::Error(message);
     }
@@ -572,6 +605,48 @@ impl Session {
             1.0
         };
         self.reel.speed = speed;
+        if let Some(image) = self.reel.trailer_poster.take() {
+            cx.drop_image(image, Some(w));
+        }
+        self.reel.poster_gen = self.reel.poster_gen.wrapping_add(1);
+        let poster_gen = self.reel.poster_gen;
+        let reel_gen = self.reel.generation;
+        if let (Some(client), Some(path)) = (
+            self.catalog.current().map(|c| c.client.clone()),
+            video.poster.clone(),
+        ) {
+            let renderer = cx.svg_renderer();
+            let worker = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let decoded = worker
+                    .spawn(async move {
+                        let bytes = client.art(&path, 342).ok()?;
+                        artwork::Artwork::decode(bytes, renderer).map(|a| a.image)
+                    })
+                    .await;
+                if let Some(image) = decoded {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.reel.generation != reel_gen || v.reel.poster_gen != poster_gen {
+                            cx.drop_image(image, None);
+                            return;
+                        }
+                        if let Some(card) = &mut v.reel.end_card {
+                            if let Some(old) = card.poster.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                        } else if v.reel.engine.is_some() {
+                            if let Some(old) = v.reel.trailer_poster.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                        } else {
+                            cx.drop_image(image, None);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         let engine = Player::trailer(video);
         engine.boxed_subtitles(true);
         if self.reel.levelling {
@@ -599,10 +674,14 @@ impl Session {
     }
 
     fn advance_reel_inner(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.reel.poster_gen = self.reel.poster_gen.wrapping_add(1);
+        if let Some(image) = self.reel.trailer_poster.take() {
+            cx.drop_image(image, Some(w));
+        }
+        self.reel.clear_end_card(Some(w), cx);
         self.reel.clear_media(Some(w), cx);
         self.reel.failed_trailer = None;
         self.reel.current_trailer = None;
-        self.reel.end_card = None;
         let next = self.reel.queue.next();
         self.apply_reel_item(next, w, cx)
     }
@@ -803,12 +882,16 @@ impl Session {
                 .as_ref()
                 .and_then(|t| t.year)
                 .or_else(|| self.reel.movie_target.as_ref().and_then(|(_, _, y)| *y));
+            let finished_poster_path = finished.as_ref().and_then(|t| t.poster.clone());
             if !finished_title.trim().is_empty() {
                 self.reel.clear_media(Some(w), cx);
+                let poster = self.reel.trailer_poster.take();
                 self.reel.end_card = Some(ReelEndCard::new(
                     finished_title,
                     finished_tmdb,
                     finished_year,
+                    finished_poster_path,
+                    poster,
                 ));
                 cx.notify();
                 return Some(POLL_END_CARD);
@@ -1421,6 +1504,11 @@ impl Session {
                 tr.tmdb
                     .or_else(|| self.reel.movie_target.as_ref().and_then(|(id, _, _)| *id)),
             )
+            .with_meta(
+                tr.year
+                    .or_else(|| self.reel.movie_target.as_ref().and_then(|(_, _, y)| *y)),
+                tr.poster.clone(),
+            )
         });
         let header = div()
             .flex_none()
@@ -1476,6 +1564,11 @@ impl Session {
                     } else {
                         WATCHLIST_ADD
                     })
+                    .tooltip(HikTooltip::new(if saved {
+                        "In watchlist"
+                    } else {
+                        "Add to watchlist"
+                    }))
                     .when(saved, |b| b.variant(ButtonVariant::Active))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.toggle_watchlist_entry(entry.clone(), cx);
@@ -1514,102 +1607,47 @@ impl Session {
             .justify_center();
 
         if let Some(ref card) = self.reel.end_card {
-            let t = &HikUiState::snapshot(cx).theme;
+            let ui = HikUiState::snapshot(cx);
+            let t = &ui.theme;
+            let dur = if ui.reduced_motion {
+                END_CARD_SECS + 0.5
+            } else {
+                END_CARD_SECS
+            };
             let entry =
-                crate::watchlist::WatchlistEntry::from_trailer(card.title.clone(), card.tmdb);
+                crate::watchlist::WatchlistEntry::from_trailer(card.title.clone(), card.tmdb)
+                    .with_meta(card.year, card.poster_path.clone());
             let saved = self.watchlist.contains_entry(&entry);
-            let year_line = card.year.map(|y| y.to_string()).unwrap_or_default();
-            let mut end_box = div()
-                .id("reel-end-card")
-                .debug_selector(|| "reel-end-card".into())
-                .on_hover(cx.listener(|v, over: &bool, _, _| {
+            let end_box = super::screening::render_trailer_end_card(
+                super::screening::TrailerEndCardView {
+                    id: "reel-end-card",
+                    watchlist_id: "reel-end-card-watchlist",
+                    next_id: "reel-end-card-next",
+                    next_label: if single_movie { "Done" } else { "Next" },
+                    title: card.title.clone(),
+                    year: card.year,
+                    poster: card.poster.clone(),
+                    saved,
+                    hovered: card.hovered,
+                    remaining: 1. - (card.elapsed / dur),
+                    golden: false,
+                    compact,
+                    single_movie,
+                },
+                t,
+                cx.listener(|v, over: &bool, _, _| {
                     if let Some(c) = &mut v.reel.end_card {
                         c.hovered = *over;
+                        c.last_tick = Instant::now();
                     }
-                }))
-                .w(px(380.))
-                .max_w(gpui::relative(0.9))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(10.))
-                .rounded(px(18.))
-                .bg(gpui::rgba(0x121118e0))
-                .border_1()
-                .border_color(white().opacity(0.16))
-                .shadow(t.float_shadows())
-                .px(px(24.))
-                .py(px(22.))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui::rgb(0xf6c453))
-                        .child("THEATRICAL TRAILER"),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(white())
-                        .child(card.title.clone()),
-                );
-            if !year_line.is_empty() {
-                end_box = end_box.child(
-                    div()
-                        .font_family("Geist Mono")
-                        .text_size(px(12.))
-                        .text_color(white().opacity(0.64))
-                        .child(year_line),
-                );
-            }
-            end_box = end_box.child(
-                div()
-                    .w_full()
-                    .pt(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().child(
-                            HikButton::new(
-                                "reel-end-card-watchlist",
-                                if saved {
-                                    "In watchlist"
-                                } else {
-                                    "Add to watchlist"
-                                },
-                            )
-                            .icon(if saved {
-                                WATCHLIST_SAVED
-                            } else {
-                                WATCHLIST_ADD
-                            })
-                            .when(saved, |b| b.variant(ButtonVariant::Active))
-                            .full_width(true)
-                            .on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    v.toggle_watchlist_entry(entry.clone(), cx);
-                                },
-                            )),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().child(
-                            HikButton::new(
-                                "reel-end-card-next",
-                                if single_movie { "Done" } else { "Next" },
-                            )
-                            .variant(ButtonVariant::PrimaryCta)
-                            .full_width(true)
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.reel.end_card = None;
-                                v.skip_reel_trailer(w, cx);
-                            })),
-                        ),
-                    ),
+                }),
+                cx.listener(move |v, _, _, cx| {
+                    v.toggle_watchlist_entry(entry.clone(), cx);
+                }),
+                cx.listener(|v, _, w, cx| {
+                    v.reel.clear_end_card(Some(w), cx);
+                    v.skip_reel_trailer(w, cx);
+                }),
             );
             stage = stage.child(end_box);
         } else if let Some((ref failed, ref message)) = self.reel.failed_trailer {
@@ -2176,7 +2214,7 @@ mod tests {
         v.reel.total = 2;
         v.reel.current_index = 1;
         v.reel.queue = trailers::Queue::fixture([Ok(sample_trailer("Two"))]);
-        v.reel.end_card = Some(ReelEndCard::new("One".into(), None, Some(1994)));
+        v.reel.end_card = Some(ReelEndCard::new("One".into(), None, Some(1994), None, None));
         let focus = v
             .reel
             .focus

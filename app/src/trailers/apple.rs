@@ -486,6 +486,7 @@ fn apple_requires_exact_movie_year_and_free_apple_trailer() {
         tmdb: 1,
         title: "Inception".into(),
         release: Day::parse("2010-07-22").unwrap(),
+        poster: None,
         cuts: vec![],
     };
     let page = |item: Value| json!({"data":[{"data":{"shelves":[{"header":{"title":"Trailers"},"items":[item]}]}}]});
@@ -574,6 +575,7 @@ fn mapped_preview_must_identify_the_same_film_and_year() {
         tmdb: 603,
         title: "The Matrix".into(),
         release: Day::parse("1999-04-08").unwrap(),
+        poster: None,
         cuts: vec![],
     };
     let preview = |title: &str, date: i64| {
@@ -598,6 +600,7 @@ fn regional_year_skew_and_hero_preview_fallback_are_supported() {
         tmdb: 753342,
         title: "Napoleon".into(),
         release: Day::parse("2024-01-04").unwrap(),
+        poster: None,
         cuts: vec![],
     };
     let dec_2023_ms = 1700611200000_i64; // 2023-11-22

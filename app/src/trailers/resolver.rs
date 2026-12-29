@@ -541,6 +541,7 @@ fn search_excludes_tried_and_signed_cuts_and_prefers_studios() {
         tmdb: 1,
         release: Day::parse("2001-01-02").unwrap(),
         title: "Test".into(),
+        poster: None,
         cuts: vec![Cut {
             site: Site::Youtube,
             key: "00000000000".into(),
@@ -579,6 +580,7 @@ fn retry_after_a_challenge_never_reuses_the_expired_stream() {
             tmdb: 42,
             title: "Film".into(),
             release: opening,
+            poster: None,
             cuts: vec![],
         },
         opening,

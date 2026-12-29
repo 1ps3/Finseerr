@@ -298,7 +298,17 @@ impl Session {
         let entry = match &scene.target {
             Target::Film(_, movie) => crate::watchlist::WatchlistEntry::from_movie(movie),
             Target::Title(id, tv) => {
+                let year = view
+                    .subtitle
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<i32>().ok());
+                let poster = match &view.photo {
+                    Some(Art::Seerr(path, _)) => Some(path.clone()),
+                    _ => None,
+                };
                 crate::watchlist::WatchlistEntry::from_tmdb(*id, *tv, view.title.clone())
+                    .with_meta(year, poster)
             }
             _ => return None,
         };
@@ -311,6 +321,7 @@ impl Session {
                 } else {
                     WATCHLIST_ADD
                 })
+                .tooltip(HikTooltip::new(label))
                 .when(saved, |b| b.variant(ButtonVariant::Active))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.toggle_watchlist_entry(entry.clone(), cx);

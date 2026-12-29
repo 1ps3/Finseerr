@@ -50,10 +50,10 @@ const CLIP_TIMEOUT: Duration = Duration::from_secs(75);
 pub struct Trailer {
     pub title: String,
     /// The film being advertised, never the feature about to play.
-    #[allow(dead_code)] // For Watch Together and the trailer watchlist action.
     pub tmdb: Option<u64>,
-    #[allow(dead_code)]
     pub year: Option<i32>,
+    /// TMDB poster path (e.g. `"/abc123.jpg"`) when known from Seerr.
+    pub poster: Option<String>,
     pub(crate) media: Media,
     retry: Option<Arc<resolver::Retry>>,
 }
@@ -78,6 +78,7 @@ impl Trailer {
             title,
             tmdb: None,
             year: None,
+            poster: None,
             media,
             retry: None,
         }
@@ -87,11 +88,13 @@ impl Trailer {
         title: String,
         tmdb: Option<u64>,
         year: Option<i32>,
+        poster: Option<String>,
         media: Media,
     ) -> Self {
         Self {
             tmdb,
             year,
+            poster,
             ..Self::new(title, media)
         }
     }
@@ -140,6 +143,7 @@ struct Film {
     tmdb: u64,
     title: String,
     release: Day,
+    poster: Option<String>,
     cuts: Vec<Cut>,
 }
 
@@ -149,6 +153,7 @@ impl Film {
             self.title.clone(),
             Some(self.tmdb),
             Some(self.release.year),
+            self.poster.clone(),
             media,
         )
     }
@@ -251,6 +256,11 @@ impl Screening<'_> {
             tmdb: raw["id"].as_u64().filter(|id| *id > 0)?,
             title: title.to_owned(),
             release,
+            poster: raw["posterPath"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             cuts,
         })
     }
@@ -291,6 +301,7 @@ pub(crate) fn movie_trailer(
             year.unwrap_or(2024).clamp(1880, 9998)
         ))
         .unwrap_or_else(|| Day::parse("2024-01-01").unwrap()),
+        poster: None,
         cuts: Vec::new(),
     };
     if let (Some(client), Some(id)) = (client, tmdb.filter(|&id| id > 0))
@@ -302,6 +313,13 @@ pub(crate) fn movie_trailer(
             .filter(|s| !s.is_empty())
         {
             film.title = name.to_owned();
+        }
+        if let Some(path) = raw["posterPath"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            film.poster = Some(path.to_owned());
         }
         if let Some(day) = dates::theatrical(&raw, region)
             .or_else(|| raw["releaseDate"].as_str().and_then(Day::parse))
