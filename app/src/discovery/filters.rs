@@ -763,7 +763,7 @@ impl Session {
                 format!("network-{id}"),
                 if logo.is_some() { " " } else { name },
             )
-            .width(px(94.))
+            .full_width(true)
             .aria_label(name)
             .tooltip(HikTooltip::new(name))
             .track_focus(&menu.network_focus[idx])
@@ -787,28 +787,43 @@ impl Session {
             }));
             div()
                 .relative()
-                .flex_none()
+                .flex_1()
+                .min_w(px(76.))
                 .child(button)
                 .when_some(logo, |el, image| {
-                    let (width, height) = artwork::contained_size(
-                        image.size(0),
-                        56.,
-                        if id == 2739 { 25. } else { 19. },
-                    );
+                    let (max_w, max_h) = match id {
+                        213 => (48., 13.5),  // Netflix
+                        2739 => (50., 17.0), // Disney+ (tall arc)
+                        1024 => (52., 16.0), // Prime Video
+                        2552 => (46., 15.0), // Apple TV+
+                        453 => (42., 13.0),  // Hulu
+                        49 => (42., 13.0),   // HBO
+                        _ => (46., 14.0),
+                    };
+                    let (width, height) = artwork::contained_size(image.size(0), max_w, max_h);
                     el.child(
                         div()
                             .absolute()
                             .inset_0()
+                            .overflow_hidden()
+                            .rounded(px(8.))
+                            .px(px(8.))
+                            .py(px(5.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(gpui::img(image).w(px(width)).h(px(height)))
+                            .child(
+                                gpui::img(image)
+                                    .w(px(width))
+                                    .h(px(height))
+                                    .opacity(if active { 1.0 } else { 0.86 }),
+                            )
                             .when(active, |frame| {
                                 frame.child(
                                     div()
                                         .absolute()
                                         .bottom(px(2.))
-                                        .w(px(24.))
+                                        .w(px(22.))
                                         .h(px(2.))
                                         .rounded_full()
                                         .bg(t.slider_accent),
@@ -825,14 +840,21 @@ impl Session {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(7.))
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
                     .child(format!("Original TV network  ·  {current}")),
             )
-            .child(Page::row().gap(px(7.)).children(buttons))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .children(buttons),
+            )
     }
 
     pub(super) fn filters_modal_sections(
