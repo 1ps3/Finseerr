@@ -760,9 +760,9 @@ impl WatchTogether {
         }
         self.seek_wait = None;
         self.reset_playback(out);
-        if !unchanged || initiate_trailer_pause {
-            // Do not carry a prior item's trailer hold onto a different item;
-            // prepare_screening will assert PlayingTrailers only if trailers actually run.
+        if !unchanged || restart {
+            // Do not carry a prior item's or prior run's trailer hold / readiness
+            // generation across a different item or an explicit queue restart.
             self.clear_item();
             self.playlist_item_id = item.playlist_item_id.clone();
             self.playing_item_id = Some(item.item_id.clone());
@@ -2938,5 +2938,59 @@ mod tests {
         flush(&room);
         room.leave();
         check(requests, &["Ready", "Ready", "Leave"]);
+    }
+
+    #[test]
+    fn same_item_restart_while_ready_clears_hold_resends_ready_and_rejects_stale_refresh() {
+        let (mut room, tx, requests) = room(5);
+        room.group.state = GroupState::Waiting;
+        room.begin_trailer_hold();
+        room.mark_trailers_ready();
+        assert_eq!(room.trailer_hold, TrailerHold::ReadyWaitingForGroup);
+        let pre_restart_gen = room.state_generation;
+
+        // Same-item SetCurrentItem restart arrives while already ReadyWaitingForGroup.
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "SetCurrentItem".into(),
+            playlist: vec![PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+            playing_item_index: Some(0),
+            start_position_secs: 0.,
+            is_playing: true,
+        })))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, true, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "item".into(),
+                start_position_secs: 0.,
+                autoplay: true,
+            }]
+        );
+        assert_eq!(room.trailer_hold, TrailerHold::Inactive);
+        assert_ne!(room.state_generation, pre_restart_gen);
+
+        // Stale RefreshGroup reply from before the restart must be rejected.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        room.replies = reply_rx;
+        reply_tx
+            .send(Reply::GroupState {
+                state: GroupState::Paused,
+                generation: pre_restart_gen,
+            })
+            .unwrap();
+        // Once the restarted item finishes buffering, Ready is sent cleanly (not stranded).
+        assert!(room.poll_events(0., true, false, true, None).is_empty());
+        assert_eq!(room.group.state, GroupState::Waiting);
+        assert!(!room.paused_for_trailers);
+
+        flush(&room);
+        room.leave();
+        check(
+            requests,
+            &["Buffering", "Ready", "Buffering", "Ready", "Leave"],
+        );
     }
 }

@@ -736,6 +736,8 @@ impl Session {
         let from_series = self.displayed_page() == PageId::Series
             || ((recovering || seamless_switch) && self.came_from_series());
         let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
+        let preserved_break_dismissed =
+            seamless_switch && self.watch.screening.is_break_dismissed();
         let preserved_speed = seamless_switch
             .then(|| {
                 self.watch
@@ -834,7 +836,20 @@ impl Session {
         {
             crate::platform::toggle_fullscreen(w);
         }
-        self.prepare_screening(server, movie, art, options, cinema, cx);
+        self.prepare_screening(
+            server,
+            movie,
+            art,
+            options,
+            if cinema {
+                screening::ScreeningStart::Cinema
+            } else {
+                screening::ScreeningStart::Feature {
+                    preserve_break_dismissed: preserved_break_dismissed,
+                }
+            },
+            cx,
+        );
         if !is_episode && cinema {
             self.tickets
                 .set_cinema_number(self.watch.screening.cinema_number());

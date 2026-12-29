@@ -441,6 +441,10 @@ impl Screening {
         self.is_episode
     }
 
+    pub(super) fn is_break_dismissed(&self) -> bool {
+        self.break_dismissed
+    }
+
     pub(super) fn feature_gain(&self) -> f64 {
         if self.at.is_some() && self.gain_at.is_some() {
             self.gain.clamp(0., 1.)
@@ -692,6 +696,12 @@ impl Screening {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ScreeningStart {
+    Cinema,
+    Feature { preserve_break_dismissed: bool },
+}
+
 impl Session {
     pub(super) fn prepare_screening(
         &mut self,
@@ -699,9 +709,15 @@ impl Session {
         movie: Movie,
         art: Option<artwork::Artwork>,
         mut options: Options,
-        cinema: bool,
+        start: ScreeningStart,
         cx: &mut Context<Self>,
     ) {
+        let (cinema, preserve_break_dismissed) = match start {
+            ScreeningStart::Cinema => (true, false),
+            ScreeningStart::Feature {
+                preserve_break_dismissed,
+            } => (false, preserve_break_dismissed),
+        };
         let epoch = self.watch.screening_id;
         if movie.is_episode() {
             self.watch
@@ -742,7 +758,11 @@ impl Session {
         if self.watch_together_active() {
             options.minutes = 0;
         }
-        let at = cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options);
+        let at = if preserve_break_dismissed {
+            None
+        } else {
+            cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options)
+        };
         self.watch
             .seek
             .update(cx, |s, cx| s.set_intermission(at, cx));
@@ -826,7 +846,9 @@ impl Session {
         };
         screening.options = options;
         screening.at = at;
-        screening.pending_duration_break = !movie.duration.is_finite() || movie.duration <= 0.;
+        screening.break_dismissed = preserve_break_dismissed;
+        screening.pending_duration_break =
+            !preserve_break_dismissed && (!movie.duration.is_finite() || movie.duration <= 0.);
         screening.section_start = movie.resume.max(0.);
         screening.movie_duration = movie.duration;
         screening.gain = 1.;
@@ -3069,6 +3091,71 @@ mod tests {
                 assert_eq!(v.watch.effective_volume(cx), 0.);
                 v.watch.set_reel_muted(false, cx);
                 assert_eq!(v.watch.effective_volume(cx), 80.);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn seamless_stream_replacement_preserves_dismissed_break(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        let (server, _worker) = crate::jellyfin::syncplay::mock_room_server(0);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let options = crate::cinema::Options {
+                    breaks: true,
+                    threshold: 60,
+                    ..Default::default()
+                };
+                let mut movie = crate::jellyfin::Movie::parse(
+                    &serde_json::json!({
+                        "Id": "film-1",
+                        "Name": "Long Film",
+                        "RunTimeTicks": 54_000_000_000_u64,
+                    }),
+                    &server.id,
+                )
+                .unwrap();
+                v.prepare_screening(
+                    server.clone(),
+                    movie.clone(),
+                    None,
+                    options.clone(),
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                    },
+                    cx,
+                );
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // User clicks "Skip break" before a seamless quality switch / transcode seek.
+                v.watch.dismiss_intermission(cx);
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                let preserved = v.watch.screening.is_break_dismissed();
+                movie.resume = 1200.;
+                v.prepare_screening(
+                    server,
+                    movie,
+                    None,
+                    options,
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: preserved,
+                    },
+                    cx,
+                );
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                // Neither subsequent ticks nor SyncPlay reconnect alignment re-arms the dismissed break.
+                let state = Snapshot {
+                    position: 1205.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
             });
         });
     }

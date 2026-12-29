@@ -761,12 +761,19 @@ impl Session {
                     self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
                     self.watch_together.loading_item = None;
                     let skip_cinema = syncplay::is_skip_cinema_sentinel(start_position_secs);
+                    let effective_start = if skip_cinema {
+                        0.
+                    } else {
+                        start_position_secs.max(0.)
+                    };
                     let group_started = self
                         .watch_together
                         .room
                         .as_ref()
                         .is_some_and(|r| r.has_authoritative_start());
-                    if (skip_cinema || group_started) && self.watch.screening.pre_show() {
+                    if (skip_cinema || effective_start > 0. || group_started)
+                        && self.watch.screening.pre_show()
+                    {
                         self.watch.finish_pre_show_immediately(w, cx);
                         if let Some(room) = self.watch_together.room.as_mut() {
                             room.clear_trailer_hold();
@@ -777,11 +784,6 @@ impl Session {
                         room.begin_trailer_hold();
                     }
                     self.watch.align_screening_for_watch_together(cx);
-                    let effective_start = if skip_cinema {
-                        0.
-                    } else {
-                        start_position_secs.max(0.)
-                    };
                     if (self.watch.state.position - effective_start).abs() > 1.0 {
                         self.apply_local_seek_from_sync(effective_start, false);
                     }
@@ -1442,6 +1444,9 @@ mod tests {
                 let mut room = WatchTogether::connect(server, group, socket);
                 room.playlist_item_id = "pl-1".into();
                 room.playing_item_id = Some("movie-1".into());
+                room.local_buffering = true;
+                room.begin_trailer_hold();
+                assert_eq!(room.trailer_hold, syncplay::TrailerHold::PlayingTrailers);
                 v.watch_together.room = Some(room);
                 v.watch.identity = Some((server_id, "movie-1".into()));
                 v.watch.engine = Some(crate::player::Player::open(
@@ -1462,6 +1467,30 @@ mod tests {
                     cx,
                 );
 
+                assert!(!v.watch.screening.pre_show());
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().trailer_hold,
+                    syncplay::TrailerHold::Inactive
+                );
+
+                // Mid-movie start_position_secs > 0.01 must also exit an existing pre-show
+                // and clear an active trailer hold rather than stalling or dropping the seek.
+                v.watch.screening.enter_opening_for_test();
+                {
+                    let room = v.watch_together.room.as_mut().unwrap();
+                    room.local_buffering = true;
+                    room.begin_trailer_hold();
+                    assert_eq!(room.trailer_hold, syncplay::TrailerHold::PlayingTrailers);
+                }
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: 1800.,
+                        autoplay: false,
+                    },
+                    w,
+                    cx,
+                );
                 assert!(!v.watch.screening.pre_show());
                 assert_eq!(
                     v.watch_together.room.as_ref().unwrap().trailer_hold,
