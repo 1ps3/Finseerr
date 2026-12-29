@@ -348,10 +348,10 @@ impl Discovery {
         self.images.get(&art?)
     }
     fn sidebar_artwork(&self, entry: &Entry) -> Option<&artwork::Artwork> {
-        if let Some(banner) = entry.banner() {
-            return self.images.get(&banner);
-        }
-        self.artwork(entry.poster())
+        entry
+            .banner()
+            .and_then(|banner| self.images.get(&banner))
+            .or_else(|| self.artwork(entry.poster()))
     }
     fn image(&self, art: Option<Art>) -> Option<Arc<gpui::RenderImage>> {
         self.artwork(art).map(|a| a.image.clone())
@@ -729,6 +729,10 @@ impl Session {
     pub(crate) fn discovery_art(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.discovery;
         let mut artwork = Vec::new();
+        if let Some(entry) = d.focused.and_then(|pos| d.entry(pos)) {
+            artwork.extend(entry.banner());
+            artwork.extend(entry.poster());
+        }
         if d.editing && !d.machine.active() {
             let tint = gpui::Rgba::from(HikUiState::snapshot(cx).theme.ctrl_text);
             artwork.extend(
@@ -826,7 +830,6 @@ impl Session {
                 d.pending.push_back(art);
             }
         }
-        let epoch = self.epoch;
         let art_gen = self.discovery.art_generation;
         let servers = Arc::new(self.library.servers());
         let Some(client) = self.catalog.current().map(|c| c.client.clone()) else {
@@ -842,7 +845,11 @@ impl Session {
                 loop {
                     let Some(art) = this
                         .update(cx, |v, _| {
-                            if v.epoch != epoch || v.discovery.art_generation != art_gen {
+                            if v.discovery.art_generation != art_gen {
+                                return None;
+                            }
+                            if !matches!(v.page, PageId::Discovery | PageId::Details) {
+                                v.discovery.workers = v.discovery.workers.saturating_sub(1);
                                 return None;
                             }
                             let art = v.discovery.pending.pop_front();
@@ -865,9 +872,11 @@ impl Session {
                         .await
                     {
                         let _ = this.update(cx, |v, cx| {
-                            if v.epoch == epoch && v.discovery.art_generation == art_gen {
+                            if v.discovery.art_generation == art_gen {
                                 v.discovery.images.insert(art, image);
                                 cx.notify();
+                            } else {
+                                image.release(cx);
                             }
                         });
                     }
@@ -982,6 +991,7 @@ impl Session {
         } else {
             self.open_pick(id, tv, local, w, cx);
         }
+        self.discovery_art(cx);
     }
     pub fn can_spin_again(&self) -> bool {
         !data::candidates(

@@ -100,22 +100,60 @@ impl Artwork {
     }
 
     /// Use the transparent network wordmark as a mask in HIK's button ink.
-    pub(crate) fn tinted_mark(mut self, color: u32) -> Option<Self> {
+    /// Trims outer padding and Lanczos3-resamples the high-res alpha mask to
+    /// 2x HiDPI target pixels so thin strokes stay crisp without GPU mipmaps.
+    pub(crate) fn tinted_mark(mut self, color: u32, max_w: u32, max_h: u32) -> Option<Self> {
         let [r, g, b, a] = color.to_be_bytes();
         let size = self.image.size(0);
-        let mut pixels = image::RgbaImage::from_raw(
-            size.width.0 as u32,
-            size.height.0 as u32,
-            self.image.as_bytes(0)?.to_vec(),
-        )?;
-        for pixel in pixels.pixels_mut() {
+        let src_w = u32::try_from(size.width.0).ok()?;
+        let src_h = u32::try_from(size.height.0).ok()?;
+        let raw = self.image.as_bytes(0)?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        // Extract alpha mask and trim transparent margins so optical sizing reflects real ink.
+        let mut min_x = src_w;
+        let mut min_y = src_h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let alpha = raw[((y * src_w + x) * 4 + 3) as usize];
+                if alpha > 2 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let (crop_x, crop_y, crop_w, crop_h) = if min_x <= max_x && min_y <= max_y {
+            (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+        } else {
+            (0, 0, src_w, src_h)
+        };
+        let mut mask = image::GrayImage::new(crop_w, crop_h);
+        for y in 0..crop_h {
+            for x in 0..crop_w {
+                let alpha = raw[(((crop_y + y) * src_w + (crop_x + x)) * 4 + 3) as usize];
+                mask.put_pixel(x, y, image::Luma([alpha]));
+            }
+        }
+        let scale = (max_w as f32 / crop_w as f32)
+            .min(max_h as f32 / crop_h as f32)
+            .min(1.0);
+        let out_w = ((crop_w as f32 * scale).round() as u32).max(1);
+        let out_h = ((crop_h as f32 * scale).round() as u32).max(1);
+        let sampled = if out_w != crop_w || out_h != crop_h {
+            image::imageops::resize(&mask, out_w, out_h, image::imageops::FilterType::Lanczos3)
+        } else {
+            mask
+        };
+        let mut pixels = image::RgbaImage::new(out_w, out_h);
+        for (x, y, luma) in sampled.enumerate_pixels() {
             // GPUI stores decoded image channels in BGRA order.
-            pixel.0 = [
-                b,
-                g,
-                r,
-                ((u16::from(pixel.0[3]) * u16::from(a)) / 255) as u8,
-            ];
+            let alpha = ((u16::from(luma.0[0]) * u16::from(a)) / 255) as u8;
+            pixels.put_pixel(x, y, image::Rgba([b, g, r, alpha]));
         }
         self.image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
             pixels
