@@ -758,6 +758,11 @@ impl WatchTogether {
     }
 
     #[cfg(test)]
+    pub(crate) fn clear_seek_wait_for_test(&mut self) {
+        self.seek_wait = None;
+    }
+
+    #[cfg(test)]
     pub(crate) fn seek_wait_target(&self) -> Option<f64> {
         match self.seek_wait {
             Some(SeekWait::Player { target, .. }) => Some(target),

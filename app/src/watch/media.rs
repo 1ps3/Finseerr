@@ -635,6 +635,7 @@ impl Session {
                         || v.watch.engine.is_none()
                     {
                         v.watch.pending_transcode_seek = None;
+                        v.watch.pending_transcode_crossing = None;
                         v.watch.pending_switch_paused = None;
                         v.watch.screening.clear_transcode_break_guard();
                         v.media.quality_tier = previous_tier;
@@ -668,6 +669,7 @@ impl Session {
                         }
                         Err(err) => {
                             v.watch.pending_transcode_seek = None;
+                            v.watch.pending_transcode_crossing = None;
                             v.watch.pending_switch_paused = None;
                             v.watch.screening.clear_transcode_break_guard();
                             if v.watch_together_controls_playback()

@@ -313,6 +313,7 @@ pub(super) enum PendingSyncSeek {
     },
     WaitingForConfirm {
         target: f64,
+        seq: u64,
         since: Instant,
     },
 }
@@ -373,6 +374,7 @@ pub struct Playback {
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
     pub(super) pending_transcode_seek: Option<f64>,
+    pub(super) pending_transcode_crossing: Option<(f64, f64)>,
     pub(super) pending_sync_seek: Option<PendingSyncSeek>,
     pub(super) superseded_sync_seek: Option<(f64, Instant)>,
     pub(super) pending_switch_speed: Option<f64>,
@@ -502,6 +504,7 @@ impl Playback {
             seek_hud: None,
             toggle_pulse: None,
             pending_transcode_seek: None,
+            pending_transcode_crossing: None,
             pending_sync_seek: None,
             superseded_sync_seek: None,
             pending_switch_speed: None,
@@ -535,6 +538,7 @@ impl Playback {
         self.seek_hud = None;
         self.toggle_pulse = None;
         self.pending_transcode_seek = None;
+        self.pending_transcode_crossing = None;
         self.pending_sync_seek = None;
         self.superseded_sync_seek = None;
         self.pending_switch_speed = None;
@@ -767,6 +771,9 @@ impl Session {
         let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
         let preserved_break_dismissed =
             seamless_switch && self.watch.screening.is_break_dismissed();
+        let preserved_transcode_crossing = seamless_switch
+            .then(|| self.watch.pending_transcode_crossing.take())
+            .flatten();
         let preserved_speed = seamless_switch
             .then(|| {
                 self.watch
@@ -879,6 +886,7 @@ impl Session {
                 screening::ScreeningStart::Feature {
                     preserve_break_dismissed: preserved_break_dismissed,
                     seamless_switch,
+                    preserved_crossing: preserved_transcode_crossing,
                 }
             },
             cx,
@@ -1089,6 +1097,7 @@ impl Session {
                             && !v.watch.screening.pre_show()
                             && !v.watch.state.buffering
                             && !v.watch.state.seeking
+                            && !v.watch.has_seek_in_flight()
                             && v.watch.pending_sync_seek.is_none()
                             && v.watch.pending_transcode_seek.is_none()
                             && !v.media.switching_quality
@@ -1243,6 +1252,7 @@ impl Session {
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
+        self.watch.pending_transcode_crossing = None;
         self.watch.pending_sync_seek = None;
         self.watch.superseded_sync_seek = None;
         self.cursor.set_hidden(None, false);
@@ -1292,6 +1302,7 @@ impl Session {
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
+        self.watch.pending_transcode_crossing = None;
         self.watch.pending_sync_seek = None;
         self.watch.superseded_sync_seek = None;
         self.cursor.set_hidden(None, false);
@@ -1711,6 +1722,7 @@ impl Session {
                     seconds.max(0.)
                 };
                 self.watch.pending_sync_seek = None;
+                self.watch.pending_transcode_crossing = None;
                 self.watch.superseded_sync_seek = None;
                 room.seek(clamped);
                 self.watch.last_seek = Some(Instant::now());
@@ -1735,6 +1747,7 @@ impl Session {
             return;
         }
         if let Some((target, since)) = self.watch.superseded_sync_seek
+            && !self.watch.has_seek_in_flight()
             && ((self.watch.state.position - target).abs() <= 1.0
                 || since.elapsed() >= Duration::from_secs(6))
         {
@@ -1759,12 +1772,19 @@ impl Session {
                     {
                         room.clear_deferred_play();
                     }
+                    let latest_seq = self
+                        .watch
+                        .engine
+                        .as_ref()
+                        .map_or(0, crate::player::Player::seek_seq);
                     if can_seek
                         && !self.media.switching_quality
-                        && (self.watch.state.position - clamped).abs() > 0.5
+                        && (latest_seq > self.watch.state.seek_seq
+                            || (self.watch.state.position - clamped).abs() > 0.5)
                     {
                         self.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
                             target: clamped,
+                            seq: latest_seq,
                             since: Instant::now(),
                         });
                     }
@@ -1775,9 +1795,12 @@ impl Session {
                     self.reconcile_break_seek_guard_for_sync(target, false);
                 }
             }
-            Some(PendingSyncSeek::WaitingForConfirm { target, since })
-                if (self.watch.state.position - target).abs() <= 1.0
-                    || since.elapsed() >= Duration::from_secs(6) =>
+            Some(PendingSyncSeek::WaitingForConfirm { target, seq, since })
+                if self.watch.engine.is_none()
+                    || (seq > 0 && self.watch.state.seek_seq >= seq)
+                    || (seq == 0
+                        && ((self.watch.state.position - target).abs() <= 1.0
+                            || since.elapsed() >= Duration::from_secs(6))) =>
             {
                 self.watch.pending_sync_seek = None;
             }
@@ -1805,6 +1828,20 @@ impl Session {
             {
                 self.watch.pending_transcode_seek =
                     Some(seconds.clamp(0., self.watch.state.duration));
+                if record_user_seek {
+                    self.watch.pending_transcode_crossing = None;
+                } else if let Some(at) = self.watch.screening.raw_intermission_mark()
+                    && !self.watch.screening.is_break_dismissed()
+                {
+                    let origin = self
+                        .watch
+                        .screening
+                        .crossing_origin_pos()
+                        .unwrap_or(self.watch.state.position);
+                    if origin.is_finite() && origin < at {
+                        self.watch.pending_transcode_crossing = Some((at, origin));
+                    }
+                }
             }
         } else if !self.watch.screening.pre_show()
             && !self.watch.screening.in_break()
@@ -1815,8 +1852,20 @@ impl Session {
             self.watch.pending_sync_seek = None;
             self.watch.pending_transcode_seek = Some(seconds.clamp(0., self.watch.state.duration));
             if record_user_seek {
+                self.watch.pending_transcode_crossing = None;
                 self.watch.last_seek = Some(Instant::now());
                 self.watch.show();
+            } else if let Some(at) = self.watch.screening.raw_intermission_mark()
+                && !self.watch.screening.is_break_dismissed()
+            {
+                let origin = self
+                    .watch
+                    .screening
+                    .crossing_origin_pos()
+                    .unwrap_or(self.watch.state.position);
+                if origin.is_finite() && origin < at {
+                    self.watch.pending_transcode_crossing = Some((at, origin));
+                }
             }
         } else if !self.watch.screening.pre_show()
             && !self.watch.screening.in_break()
@@ -2323,6 +2372,12 @@ impl Playback {
                 && self.state.duration.is_finite()
                 && self.state.duration > 0.)
     }
+    pub(super) fn has_seek_in_flight(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|p| p.seek_seq() > self.state.seek_seq)
+    }
+
     fn seek_to(&mut self, seconds: f64) {
         if self.can_seek()
             && seconds.is_finite()

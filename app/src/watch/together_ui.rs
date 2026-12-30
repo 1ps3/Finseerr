@@ -657,6 +657,7 @@ impl Session {
                 && (self.watch.engine.is_none()
                     || self.watch.state.buffering
                     || self.watch.state.seeking
+                    || self.watch.has_seek_in_flight()
                     || self.media.switching_quality
                     || self.watch.pending_transcode_seek.is_some()
                     || self.watch.pending_sync_seek.is_some()
@@ -800,6 +801,7 @@ impl Session {
                     .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                self.watch.pending_transcode_crossing = None;
                 self.watch.superseded_sync_seek = None;
                 if self.watch.screening.pre_show() {
                     self.watch.finish_pre_show_immediately(w, cx);
@@ -895,6 +897,7 @@ impl Session {
                 if let Some(engine) = &self.watch.engine {
                     engine.pause();
                     self.watch.pending_switch_paused = Some(true);
+                    self.watch.pending_transcode_crossing = None;
                     let effective_transcode_target =
                         self.watch.pending_transcode_seek.or_else(|| {
                             self.media
@@ -935,30 +938,39 @@ impl Session {
                                 || (self.watch.state.position - position_secs).abs() > 0.5
                             {
                                 self.apply_local_seek_from_sync(position_secs, false);
-                                if let Some(room) = self.watch_together.room.as_mut()
-                                    && (self.watch.pending_sync_seek.is_some()
-                                        || self.watch.pending_transcode_seek.is_some())
-                                {
-                                    room.expect_seek_confirmation(position_secs);
-                                }
                             }
                         }
-                    } else {
+                    } else if let Some(PendingSyncSeek::WaitingForDuration {
+                        record_user_seek,
+                        ..
+                    }) = &mut self.watch.pending_sync_seek
+                    {
                         // A matching WaitingForDuration may have originated from an automatic
                         // PlayAt; an explicit PauseAt converts it to a member seek so landing
                         // just past the break mark does not falsely enter intermission.
-                        if let Some(PendingSyncSeek::WaitingForDuration {
-                            record_user_seek, ..
-                        }) = &mut self.watch.pending_sync_seek
-                        {
-                            *record_user_seek = true;
-                        }
-                        if let Some(room) = self.watch_together.room.as_mut()
-                            && (self.watch.pending_sync_seek.is_some()
-                                || self.watch.pending_transcode_seek.is_some())
-                        {
-                            room.expect_seek_confirmation(position_secs);
-                        }
+                        *record_user_seek = true;
+                        self.watch.last_seek = Some(Instant::now());
+                    }
+                    // Also upgrade any in-flight automatic seek (`WaitingForConfirm` from a
+                    // flushed deferred `PlayAt`, a direct `PlayAt`, or a pending transcode
+                    // replacement crossing) to explicit member suppression so landing paused
+                    // just past `at` dismisses instead of entering intermission.
+                    if let Some(engine) = &self.watch.engine
+                        && self.watch.screening.upgrade_pending_seek_to_explicit(
+                            engine.seek_seq(),
+                            self.watch.state.seek_seq,
+                        )
+                    {
+                        self.watch.last_seek = Some(Instant::now());
+                    }
+                    if let Some(room) = self.watch_together.room.as_mut()
+                        && (self.watch.pending_sync_seek.is_some()
+                            || self.watch.pending_transcode_seek.is_some()
+                            || self.watch.has_seek_in_flight()
+                            || (self.media.switching_quality
+                                && (self.watch.state.position - position_secs).abs() > 0.5))
+                    {
+                        room.expect_seek_confirmation(position_secs);
                     }
                     self.reconcile_break_seek_guard_for_sync(position_secs, false);
                 }
@@ -995,6 +1007,7 @@ impl Session {
                 }
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                self.watch.pending_transcode_crossing = None;
                 self.watch.superseded_sync_seek = None;
                 let switch_matches = self.media.switching_quality
                     && self
@@ -1029,6 +1042,7 @@ impl Session {
                 self.watch_together.loading_item = None;
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                self.watch.pending_transcode_crossing = None;
                 self.watch.superseded_sync_seek = None;
                 self.watch.pending_switch_paused = None;
                 if self.media.switching_quality {
@@ -1068,6 +1082,7 @@ impl Session {
                         .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                     self.watch.pending_sync_seek = None;
                     self.watch.pending_transcode_seek = None;
+                    self.watch.pending_transcode_crossing = None;
                     self.watch.pending_switch_paused = None;
                     if self.media.switching_quality {
                         self.media.cancel_quality_switch_with_rollback(cx);
@@ -1228,9 +1243,17 @@ impl Session {
             if !drift && can_seek && !self.media.switching_quality && self.watch.state.duration > 0.
             {
                 let clamped = seconds.clamp(0., self.watch.state.duration);
-                if (self.watch.state.position - clamped).abs() > 0.5 {
+                let latest_seq = self
+                    .watch
+                    .engine
+                    .as_ref()
+                    .map_or(0, crate::player::Player::seek_seq);
+                if latest_seq > self.watch.state.seek_seq
+                    || (self.watch.state.position - clamped).abs() > 0.5
+                {
                     self.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
                         target: clamped,
+                        seq: latest_seq,
                         since: Instant::now(),
                     });
                 }
@@ -1977,8 +2000,9 @@ mod tests {
                     Some(PendingSyncSeek::WaitingForConfirm { .. })
                 ));
 
-                // Once mpv confirms landing at 1800s, WaitingForConfirm clears cleanly.
+                // Once mpv confirms landing at 1800s (advancing seek_seq), WaitingForConfirm clears cleanly.
                 v.watch.state.position = 1800.;
+                v.watch.state.seek_seq = v.watch.engine.as_ref().unwrap().seek_seq();
                 v.flush_pending_sync_seek();
                 assert_eq!(v.watch.pending_sync_seek, None);
 
@@ -2088,14 +2112,15 @@ mod tests {
                 v.watch.state.position = 0.;
                 v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
                     target: 1800.,
+                    seq: 0,
                     since: Instant::now(),
                 });
                 v.watch.pending_transcode_seek = Some(1800.);
                 v.watch.last_seek = None;
 
                 // Same-item restart at 0.0 while snapshot still reads 0.0 must clear
-                // pending_transcode_seek AND dispatch a corrective seek(0.0) to override
-                // the in-flight seek(1800.0) in mpv's command queue.
+                // pending_transcode_seek, dispatch a corrective seek(0.0), and arm
+                // WaitingForConfirm on the new seek_seq so Ready(0) cannot fire early.
                 v.apply_sync_directive(
                     SyncDirective::LoadItem {
                         item_id: "movie-1".into(),
@@ -2106,9 +2131,23 @@ mod tests {
                     cx,
                 );
 
+                let expected_seq = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(expected_seq > 0);
                 assert_eq!(v.watch.pending_transcode_seek, None);
-                assert_eq!(v.watch.pending_sync_seek, None);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForConfirm { target, seq, .. })
+                        if target == 0. && seq == expected_seq
+                ));
                 assert!(v.watch.last_seek.is_some());
+
+                // Flushing while stale 0s snapshot still has seek_seq < expected_seq must
+                // keep WaitingForConfirm armed; once seek_seq reaches expected_seq, it clears.
+                v.flush_pending_sync_seek();
+                assert!(v.watch.pending_sync_seek.is_some());
+                v.watch.state.seek_seq = expected_seq;
+                v.flush_pending_sync_seek();
+                assert_eq!(v.watch.pending_sync_seek, None);
 
                 v.watch.engine = None;
                 v.leave_watch_together_group(cx);
@@ -2960,13 +2999,16 @@ mod tests {
 
                 // Subcase C: [LoadItem(0.), PauseAt(0.)] with an outstanding dispatched seek
                 // to 1800s while snapshot is still 0s must preserve the outstanding target for
-                // PauseAt(0.) so PauseAt dispatches a corrective seek back to 0s.
+                // PauseAt(0.) so PauseAt dispatches a corrective seek back to 0s and tracks
+                // its seek_seq confirmation.
                 v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
                     target: 1800.,
+                    seq: 0,
                     since: Instant::now(),
                 });
                 v.watch.last_seek = None;
                 v.watch.state.position = 0.;
+                v.watch.state.seek_seq = v.watch.engine.as_ref().unwrap().seek_seq();
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -2997,6 +3039,14 @@ mod tests {
                     v.watch.last_seek.is_some(),
                     "PauseAt(0.) must dispatch corrective seek after LoadItem(0.) preserved WaitingForConfirm(1800.)"
                 );
+                let corrective_seq = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForConfirm { target, seq, .. })
+                        if target == 0. && seq == corrective_seq
+                ));
+                v.watch.state.seek_seq = corrective_seq;
+                v.flush_pending_sync_seek();
                 assert!(v.watch.pending_sync_seek.is_none());
 
                 // Subcase D: [Pause(300.), Unpause(600., future)] and [Seek(300.), Unpause(600.)]
@@ -3067,8 +3117,10 @@ mod tests {
                 // Subcase E: [LoadItem(0.), Unpause(0.)] with an outstanding dispatched seek
                 // to 1800s and a stale 0s snapshot must preserve the 1800s target in
                 // superseded_sync_seek (without blocking PlayAt) and consume it when PlayAt fires.
+                v.watch.state.seek_seq = v.watch.engine.as_ref().unwrap().seek_seq();
                 v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
                     target: 1800.,
+                    seq: 0,
                     since: Instant::now(),
                 });
                 v.watch.state.position = 0.;
@@ -3517,7 +3569,7 @@ mod tests {
                         playlist_item_id: Some("pl-1".into()),
                         command: CommandKind::Unpause,
                         position_secs: Some(2702.),
-                        when_utc_ms: Some(0),
+                        when_utc_ms: None,
                         emitted_at_ms: None,
                     }))
                     .unwrap();
@@ -3525,9 +3577,10 @@ mod tests {
                 assert!(matches!(
                     v.watch.pending_sync_seek,
                     Some(PendingSyncSeek::WaitingForDuration {
+                        target,
                         record_user_seek: false,
                         ..
-                    })
+                    }) if (target - 2702.).abs() < 0.01
                 ));
                 sock_tx
                     .send(SocketEvent::Command(SyncPlayCommand {
@@ -3543,9 +3596,10 @@ mod tests {
                 assert!(matches!(
                     v.watch.pending_sync_seek,
                     Some(PendingSyncSeek::WaitingForDuration {
+                        target,
                         record_user_seek: true,
                         ..
-                    })
+                    }) if (target - 2702.).abs() < 0.01
                 ));
                 assert!(
                     v.watch_together
@@ -3564,6 +3618,127 @@ mod tests {
                 tick_snap(v, 2702., 5400., true, s1, cx);
                 assert!(!v.watch.screening.in_break());
                 assert!(v.watch.screening.is_break_dismissed());
+
+                // Window A: deferred PlayAt(2702.) flushes into WaitingForConfirm first, THEN
+                // matching PauseAt(2702.) arrives before s1 completes -> must upgrade the
+                // in-flight automatic seek to explicit suppression so landing paused dismisses.
+                let s0 = reset_subcase(v, 2698.9, true, cx);
+                v.watch.state.duration = 0.;
+                v.watch.last_seek = None;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::StateUpdate {
+                            state: GroupState::Playing,
+                            reason: "Unpause".into(),
+                        },
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(2702.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration {
+                        target,
+                        record_user_seek: false,
+                        ..
+                    }) if (target - 2702.).abs() < 0.01
+                ));
+                tick_snap(v, 2698.9, 5400., true, s0, cx);
+                v.flush_pending_sync_seek();
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForConfirm { target, seq, .. })
+                        if (target - 2702.).abs() < 0.01 && seq == s1
+                ));
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(2702.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                v.watch.last_seek = None;
+                tick_snap(v, 2702., 5400., true, s1, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
+
+                // Window B: direct PlayAt(2702.) dispatches s1 and libmpv reports a held
+                // 2702s snapshot @ s0 before PauseAt(2702.) arrives -> PauseAt must still
+                // upgrade s1 to explicit suppression so landing paused dismisses the break.
+                let s0 = reset_subcase(v, 2698.9, false, cx);
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 2702.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                tick_snap(v, 2702., 5400., false, s0, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(!v.watch.screening.is_break_dismissed());
+                v.apply_sync_directive(SyncDirective::PauseAt(2702.), w, cx);
+                v.watch.last_seek = None;
+                tick_snap(v, 2702., 5400., true, s1, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
+
+                // Non-seekable transcode PlayAt(2702.) from 2698.9s must capture
+                // pending_transcode_crossing so seamless replacement preserves break-crossing
+                // intent; and PauseAt(2702.) adopting that in-flight switching_quality must
+                // clear pending_transcode_crossing and arm room.expect_seek_confirmation.
+                let s0 = reset_subcase(v, 2698.9, false, cx);
+                v.watch.state.seekable = false;
+                v.watch.retry.capture(
+                    &server,
+                    &movie_meta,
+                    &movie_source,
+                    &transcode_stream,
+                    None,
+                );
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 2702.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                assert_eq!(v.watch.pending_transcode_seek, Some(2702.));
+                assert_eq!(v.watch.pending_transcode_crossing, Some((2700., 2698.9)));
+                // Simulate monitor_player starting quality switch negotiation at 2702s.
+                v.watch.pending_transcode_seek = None;
+                v.media.switching_quality = true;
+                v.media.switch_target_secs = Some(2702.);
+                v.watch_together.room.as_mut().unwrap().clear_seek_wait_for_test();
+                v.apply_sync_directive(SyncDirective::PauseAt(2702.), w, cx);
+                assert_eq!(v.watch.pending_transcode_crossing, None);
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().seek_wait_target(),
+                    Some(2702.)
+                );
+                v.media.switching_quality = false;
+                v.media.switch_target_secs = None;
+                v.watch.retry.clear();
+                let _ = s0;
 
                 // 7. Arbitrary multi-seek bursts (overlapping targets, boundary straddling,
                 // intermediate pre-break targets, repeated targets with 3000.6s drift,
@@ -3937,7 +4112,9 @@ mod tests {
 
                 // Land at 600s -> outgoing Ready MUST report 600s (6_000_000_000 ticks).
                 v.watch.state.position = 600.;
-                v.watch.pending_sync_seek = None;
+                v.watch.state.seek_seq = v.watch.engine.as_ref().unwrap().seek_seq();
+                v.flush_pending_sync_seek();
+                assert_eq!(v.watch.pending_sync_seek, None);
                 v.poll_watch_together_once(w, cx);
             });
         });
@@ -3957,6 +4134,100 @@ mod tests {
             ready_ticks,
             Some(6_000_000_000_i64),
             "expected Ready at 600s after superseded PauseAt(300) -> PauseAt(600)"
+        );
+
+        // Subcase A2: Superseding seeks Seek(600.) -> Seek(0.) while paused snapshot stays
+        // at 0s must NOT send premature Ready(0) while seek_seq < s2; Ready(0) must wait
+        // until the player confirms seek_seq == s2.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let s0 = v.watch.engine.as_ref().unwrap().seek_seq();
+                v.watch.state.position = 0.;
+                v.watch.state.paused = true;
+                v.watch.state.buffering = false;
+                v.watch.state.seeking = false;
+                v.watch.state.seek_seq = s0;
+                v.watch.pending_sync_seek = None;
+                let room = v.watch_together.room.as_mut().unwrap();
+                room.group.state = GroupState::Waiting;
+                room.local_buffering = false;
+                room.clear_seek_wait_for_test();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(600.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(0.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                let s2 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s2 > s1);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForConfirm { target, seq, .. })
+                        if target == 0. && seq == s2
+                ));
+                // Another poll with stale 0s @ s0 and even 600s @ s1 must keep buffering
+                // true and withhold Ready.
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+                assert!(v.watch.pending_sync_seek.is_some());
+                v.watch.state.position = 600.;
+                v.watch.state.seek_seq = s1;
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+                assert!(v.watch.pending_sync_seek.is_some());
+            });
+        });
+        let no_ready_until = Instant::now() + Duration::from_millis(150);
+        while let Some(rem) = no_ready_until.checked_duration_since(Instant::now()) {
+            match sent_rx.recv_timeout(rem) {
+                Ok((req, _)) => assert!(
+                    !req.contains("/SyncPlay/Ready"),
+                    "Ready(0) must not fire while superseding seek s2 is still in flight (got {req})"
+                ),
+                Err(_) => break,
+            }
+        }
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let s2 = v.watch.engine.as_ref().unwrap().seek_seq();
+                v.watch.state.position = 0.;
+                v.watch.state.seek_seq = s2;
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.pending_sync_seek.is_none());
+            });
+        });
+        let mut ready_zero = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok((req, body)) = sent_rx.recv_timeout(Duration::from_millis(100))
+                && req.contains("/SyncPlay/Ready")
+            {
+                ready_zero = body["PositionTicks"].as_i64();
+                break;
+            }
+        }
+        assert_eq!(
+            ready_zero,
+            Some(0),
+            "expected Ready at 0s once superseding seek s2 confirms"
         );
 
         // Subcase B: Same-poll peer Ice Cream Break [PauseAt(at + 1.0), EnterIntermission(at)]
