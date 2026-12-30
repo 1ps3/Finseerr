@@ -304,6 +304,30 @@ pub(super) fn toggle_pulse_overlay(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PendingSyncSeek {
+    WaitingForDuration {
+        target: f64,
+        record_user_seek: bool,
+        since: Instant,
+    },
+    WaitingForConfirm {
+        target: f64,
+        seq: u64,
+        since: Instant,
+    },
+}
+
+impl PendingSyncSeek {
+    pub(super) fn target(&self) -> f64 {
+        match *self {
+            Self::WaitingForDuration { target, .. } | Self::WaitingForConfirm { target, .. } => {
+                target
+            }
+        }
+    }
+}
+
 pub struct Playback {
     caption: caption::Caption,
     episodes: episodes::Episodes,
@@ -338,6 +362,7 @@ pub struct Playback {
     metadata: String,
     chapters: Vec<(f64, String)>,
     restored_volume: f64,
+    pub(super) reel_muted: bool,
     volume_hovered: bool,
     video_hovered: bool,
     video_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -348,7 +373,10 @@ pub struct Playback {
     last_seek: Option<Instant>,
     seek_hud: Option<SeekHud>,
     toggle_pulse: Option<TogglePulse>,
-    pending_transcode_seek: Option<f64>,
+    pub(super) pending_transcode_seek: Option<f64>,
+    pub(super) pending_transcode_crossing: Option<(f64, f64)>,
+    pub(super) pending_sync_seek: Option<PendingSyncSeek>,
+    pub(super) superseded_sync_seek: Option<(f64, Instant)>,
     pub(super) pending_switch_speed: Option<f64>,
     pending_switch_paused: Option<bool>,
     pub(crate) monitor_running: bool,
@@ -462,6 +490,7 @@ impl Playback {
             metadata: String::new(),
             chapters: vec![],
             restored_volume: 100.,
+            reel_muted: false,
             volume_hovered: false,
             video_hovered: false,
             video_bounds: Default::default(),
@@ -475,6 +504,9 @@ impl Playback {
             seek_hud: None,
             toggle_pulse: None,
             pending_transcode_seek: None,
+            pending_transcode_crossing: None,
+            pending_sync_seek: None,
+            superseded_sync_seek: None,
             pending_switch_speed: None,
             pending_switch_paused: None,
             monitor_running: false,
@@ -506,6 +538,9 @@ impl Playback {
         self.seek_hud = None;
         self.toggle_pulse = None;
         self.pending_transcode_seek = None;
+        self.pending_transcode_crossing = None;
+        self.pending_sync_seek = None;
+        self.superseded_sync_seek = None;
         self.pending_switch_speed = None;
         self.pending_switch_paused = None;
         self.monitor_generation = self.monitor_generation.wrapping_add(1);
@@ -514,6 +549,7 @@ impl Playback {
         self.stream.take();
         self.active_direct_play = true;
         self.hold_playback = false;
+        self.reel_muted = false;
         let mut reports = self.reports.take()?;
         reports.send("stop", &self.state);
         Some(Finish(reports.worker))
@@ -733,6 +769,11 @@ impl Session {
         let from_series = self.displayed_page() == PageId::Series
             || ((recovering || seamless_switch) && self.came_from_series());
         let preserved_screening_id = seamless_switch.then_some(self.watch.screening_id);
+        let preserved_break_dismissed =
+            seamless_switch && self.watch.screening.is_break_dismissed();
+        let preserved_transcode_crossing = seamless_switch
+            .then(|| self.watch.pending_transcode_crossing.take())
+            .flatten();
         let preserved_speed = seamless_switch
             .then(|| {
                 self.watch
@@ -749,14 +790,18 @@ impl Session {
                 .watch
                 .pending_switch_paused
                 .unwrap_or(self.watch.state.paused);
-        self.library.choice = None;
-        self.library.quality_prompt = None;
-        self.library.quality_override = None;
-        self.library.allow_conversion_once = false;
-        self.library.throughput.cancel_measuring();
-        if self.sources_open() {
-            self.restore_episode_selection();
-            self.shell.overlays().dismiss(w, cx);
+        let preserve_browsing = (seamless_switch && !self.showing_player())
+            || ((seamless_switch || recovering) && self.shell.is_compact());
+        if !preserve_browsing {
+            self.library.choice = None;
+            self.library.quality_prompt = None;
+            self.library.quality_override = None;
+            self.library.allow_conversion_once = false;
+            self.library.throughput.cancel_measuring();
+            if self.sources_open() {
+                self.restore_episode_selection();
+                self.shell.overlays().dismiss(w, cx);
+            }
         }
         if !seamless_switch {
             self.media.cancel_quality_switch();
@@ -773,8 +818,7 @@ impl Session {
         self.watch
             .retry
             .capture(&server, &movie, &source, &stream, art.clone());
-        let preserve_compact_browsing = (seamless_switch || recovering) && self.shell.is_compact();
-        if !preserve_compact_browsing {
+        if !preserve_browsing {
             self.watch.origin = match self.discovery.nav.read(cx).selected() {
                 "player" if recovering || seamless_switch => self.watch.origin,
                 "discovery" => "discovery",
@@ -793,6 +837,10 @@ impl Session {
         self.watch.identity = Some((server.id.clone(), movie.id.clone()));
         let preview_server = server.clone();
         let preview_item = movie.id.clone();
+        let is_episode = movie.is_episode();
+        let options = self.preferences.snapshot().cinema;
+        let will_find_trailers =
+            cinema && options.count > 0 && self.catalog.current().is_some() && !is_episode;
         if !seamless_switch && !self.watch_together.pending_room_load && !recovering {
             let different_server = self
                 .watch_together
@@ -801,18 +849,25 @@ impl Session {
                 .is_some_and(|room| room.server.id != server.id);
             if different_server {
                 self.leave_watch_together_group(cx);
-            } else if let Some(room) = &self.watch_together.room {
-                room.set_new_queue(vec![movie.id.clone()], 0, resume);
+            } else if let Some(room) = self.watch_together.room.as_mut() {
+                if will_find_trailers {
+                    room.queue_with_trailer_hold(vec![movie.id.clone()], 0, resume);
+                } else {
+                    let queue_start = if !cinema && !is_episode && resume <= 0. {
+                        syncplay::SKIP_CINEMA_SENTINEL_SECS
+                    } else {
+                        resume
+                    };
+                    room.set_new_queue(vec![movie.id.clone()], 0, queue_start);
+                }
             }
         }
-        let is_episode = movie.is_episode();
         if is_episode {
             self.start_episode(&server, &movie, from_series, cx);
         } else if !seamless_switch {
             self.tickets
                 .begin(&server, &movie, cinema, source.quality, art.clone());
         }
-        let options = self.preferences.snapshot().cinema;
         if cinema
             && options.fullscreen
             && !self.shell.is_compact()
@@ -820,7 +875,22 @@ impl Session {
         {
             crate::platform::toggle_fullscreen(w);
         }
-        self.prepare_screening(server, movie, art, options, cinema, cx);
+        self.prepare_screening(
+            server,
+            movie,
+            art,
+            options,
+            if cinema {
+                screening::ScreeningStart::Cinema
+            } else {
+                screening::ScreeningStart::Feature {
+                    preserve_break_dismissed: preserved_break_dismissed,
+                    seamless_switch,
+                    preserved_crossing: preserved_transcode_crossing,
+                }
+            },
+            cx,
+        );
         if !is_episode && cinema {
             self.tickets
                 .set_cinema_number(self.watch.screening.cinema_number());
@@ -859,7 +929,7 @@ impl Session {
                 watch.hide_screening();
             }
         }
-        engine.volume(watch.volume.read(cx).value());
+        engine.volume(watch.effective_volume(cx));
         if let Some(speed) = preserved_speed
             && speed.is_finite()
             && (0.25..=3.0).contains(&speed)
@@ -907,13 +977,16 @@ impl Session {
             s.set_preview_source(preview_server, preview_item, cx);
             s.sync(0., 0., false, cx);
         });
-        watch.show();
-        w.focus(&watch.area, cx);
+        if !preserve_browsing {
+            watch.show();
+            w.focus(&watch.area, cx);
+        }
         self.monitor_player(w, cx);
     }
 
     pub(crate) fn enter_player_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.go(PageId::Player, cx);
+        self.sync_reel_mute(cx);
         self.watch.show();
         w.focus(&self.watch.area, cx);
         if self.watch.needs_monitor() {
@@ -998,9 +1071,11 @@ impl Session {
                         if v.watch_together_active() {
                             v.poll_watch_together_once(w, cx);
                         }
+                        v.sync_reel_mute(cx);
                         v.watch.hold_playback = v.watch_together_controls_playback()
                             && v.watch_together_holding_playback();
                         if !v.media.switching_quality
+                            && !v.watch.screening.in_break()
                             && let Some(target_secs) = v.watch.pending_transcode_seek.take()
                         {
                             let tier = v.media.quality_tier;
@@ -1011,6 +1086,7 @@ impl Session {
                         }
                         let previous = v.media.open().then(|| v.watch.active_tracks().clone());
                         let playing = v.watch.tick(w, cx);
+                        v.flush_pending_sync_seek();
                         if let Some(at) = v.watch.screening.take_intermission_entered()
                             && v.watch_together_controls_playback()
                             && let Some(room) = v.watch_together.room.as_mut()
@@ -1018,11 +1094,21 @@ impl Session {
                             room.enter_intermission(at);
                         }
                         if v.watch.image.is_some()
-                            && v.watch.screening.take_trailers_finished()
+                            && !v.watch.screening.pre_show()
+                            && !v.watch.state.buffering
+                            && !v.watch.state.seeking
+                            && !v.watch.has_seek_in_flight()
+                            && v.watch.pending_sync_seek.is_none()
+                            && v.watch.pending_transcode_seek.is_none()
+                            && !v.media.switching_quality
                             && v.watch_together_controls_playback()
-                            && let Some(room) = v.watch_together.room.as_mut()
                         {
-                            room.mark_trailers_ready();
+                            let seek_target = v.watch_together.room.as_mut().and_then(|room| {
+                                room.finish_trailers_or_seek(v.watch.state.position)
+                            });
+                            if let Some(target) = seek_target {
+                                v.apply_local_seek_from_sync(target, false);
+                            }
                         }
                         if let Some(previous) = previous {
                             let current = v.watch.active_tracks();
@@ -1166,6 +1252,9 @@ impl Session {
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
+        self.watch.pending_transcode_crossing = None;
+        self.watch.pending_sync_seek = None;
+        self.watch.superseded_sync_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -1213,6 +1302,9 @@ impl Session {
         self.watch.seek_hud = None;
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
+        self.watch.pending_transcode_crossing = None;
+        self.watch.pending_sync_seek = None;
+        self.watch.superseded_sync_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -1259,7 +1351,7 @@ impl Session {
                 && let Some(room) = self.watch_together.room.as_mut()
             {
                 let pos = self.watch.state.position;
-                room.ensure_intermission_ready(pos);
+                room.resume_from_intermission(pos);
                 cx.notify();
                 return;
             }
@@ -1283,8 +1375,13 @@ impl Session {
         }
         self.watch.show();
         if self.watch_together_controls_playback()
-            && let Some(room) = &self.watch_together.room
+            && let Some(room) = self.watch_together.room.as_mut()
         {
+            if room.trailer_hold == syncplay::TrailerHold::ReadyWaitingForGroup {
+                room.start_feature_for_group();
+                cx.notify();
+                return;
+            }
             let next_paused = !self
                 .watch
                 .pending_switch_paused
@@ -1624,6 +1721,9 @@ impl Session {
                 } else {
                     seconds.max(0.)
                 };
+                self.watch.pending_sync_seek = None;
+                self.watch.pending_transcode_crossing = None;
+                self.watch.superseded_sync_seek = None;
                 room.seek(clamped);
                 self.watch.last_seek = Some(Instant::now());
                 self.watch.show();
@@ -1636,8 +1736,90 @@ impl Session {
     // Both local and server-ordered seeks must follow an in-flight quality
     // change onto the replacement stream without sending a second room seek.
     fn seek_feature_locally(&mut self, seconds: f64) {
+        self.seek_feature_locally_with_record(seconds, true);
+    }
+
+    pub(super) fn flush_pending_sync_seek(&mut self) {
+        if !self.watch_together_controls_playback() {
+            self.watch.pending_sync_seek = None;
+            self.watch.superseded_sync_seek = None;
+            self.watch.screening.clear_deferred_break_guard();
+            return;
+        }
+        if let Some((target, since)) = self.watch.superseded_sync_seek
+            && !self.watch.has_seek_in_flight()
+            && ((self.watch.state.position - target).abs() <= 1.0
+                || since.elapsed() >= Duration::from_secs(6))
+        {
+            self.watch.superseded_sync_seek = None;
+        }
+        match self.watch.pending_sync_seek {
+            Some(PendingSyncSeek::WaitingForDuration {
+                target,
+                record_user_seek,
+                since,
+            }) => {
+                if self.watch.screening.pre_show() || self.watch.screening.in_break() {
+                    return;
+                }
+                if self.watch.state.duration > 0. {
+                    self.watch.pending_sync_seek = None;
+                    let clamped = target.clamp(0., self.watch.state.duration);
+                    let can_seek = self.watch.can_seek();
+                    self.seek_feature_locally_with_record(clamped, record_user_seek);
+                    if self.watch.pending_transcode_seek.is_some()
+                        && let Some(room) = self.watch_together.room.as_mut()
+                    {
+                        room.clear_deferred_play();
+                    }
+                    let latest_seq = self
+                        .watch
+                        .engine
+                        .as_ref()
+                        .map_or(0, crate::player::Player::seek_seq);
+                    if can_seek
+                        && !self.media.switching_quality
+                        && (latest_seq > self.watch.state.seek_seq
+                            || (self.watch.state.position - clamped).abs() > 0.5)
+                    {
+                        self.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                            target: clamped,
+                            seq: latest_seq,
+                            since: Instant::now(),
+                        });
+                    }
+                    self.reconcile_break_seek_guard_for_sync(clamped, false);
+                } else if since.elapsed() >= Duration::from_secs(6) {
+                    // Bounded fallback for streams that never report duration.
+                    self.watch.pending_sync_seek = None;
+                    self.reconcile_break_seek_guard_for_sync(target, false);
+                }
+            }
+            Some(PendingSyncSeek::WaitingForConfirm { target, seq, since })
+                if self.watch.engine.is_none()
+                    || (seq > 0 && self.watch.state.seek_seq >= seq)
+                    || (seq == 0
+                        && ((self.watch.state.position - target).abs() <= 1.0
+                            || since.elapsed() >= Duration::from_secs(6))) =>
+            {
+                self.watch.pending_sync_seek = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn seek_feature_locally_with_record(
+        &mut self,
+        seconds: f64,
+        record_user_seek: bool,
+    ) {
         if self.watch.can_seek() {
-            self.watch.seek_to(seconds);
+            self.watch.pending_sync_seek = None;
+            if record_user_seek {
+                self.watch.seek_to(seconds);
+            } else {
+                self.watch.seek_to_drift(seconds);
+            }
             if self.media.switching_quality
                 && !self.watch.screening.pre_show()
                 && !self.watch.screening.in_break()
@@ -1646,6 +1828,20 @@ impl Session {
             {
                 self.watch.pending_transcode_seek =
                     Some(seconds.clamp(0., self.watch.state.duration));
+                if record_user_seek {
+                    self.watch.pending_transcode_crossing = None;
+                } else if let Some(at) = self.watch.screening.raw_intermission_mark()
+                    && !self.watch.screening.is_break_dismissed()
+                {
+                    let origin = self
+                        .watch
+                        .screening
+                        .crossing_origin_pos()
+                        .unwrap_or(self.watch.state.position);
+                    if origin.is_finite() && origin < at {
+                        self.watch.pending_transcode_crossing = Some((at, origin));
+                    }
+                }
             }
         } else if !self.watch.screening.pre_show()
             && !self.watch.screening.in_break()
@@ -1653,9 +1849,36 @@ impl Session {
             && self.watch.state.duration > 0.
             && self.watch.retry.active_target().is_some()
         {
+            self.watch.pending_sync_seek = None;
             self.watch.pending_transcode_seek = Some(seconds.clamp(0., self.watch.state.duration));
-            self.watch.last_seek = Some(Instant::now());
-            self.watch.show();
+            if record_user_seek {
+                self.watch.pending_transcode_crossing = None;
+                self.watch.last_seek = Some(Instant::now());
+                self.watch.show();
+            } else if let Some(at) = self.watch.screening.raw_intermission_mark()
+                && !self.watch.screening.is_break_dismissed()
+            {
+                let origin = self
+                    .watch
+                    .screening
+                    .crossing_origin_pos()
+                    .unwrap_or(self.watch.state.position);
+                if origin.is_finite() && origin < at {
+                    self.watch.pending_transcode_crossing = Some((at, origin));
+                }
+            }
+        } else if !self.watch.screening.pre_show()
+            && !self.watch.screening.in_break()
+            && seconds.is_finite()
+            && seconds >= 0.
+            && self.watch.engine.is_some()
+            && self.watch.state.duration <= 0.
+        {
+            self.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForDuration {
+                target: seconds,
+                record_user_seek,
+                since: Instant::now(),
+            });
         }
     }
 
@@ -1852,70 +2075,147 @@ impl Session {
             video = video.child(self.programme_overlay(corner_radius, w, cx));
         } else if watch.image.is_none() {
             video = video.child(self.preparation_overlay(corner_radius, w, cx));
-        } else if controls {
-            // Paint only over the video. The picture stays the same size as the controls hide.
-            let gradient = |angle| {
-                linear_gradient(
-                    angle,
-                    linear_color_stop(black().opacity(0.87), 0.),
-                    linear_color_stop(black().opacity(0.), 1.),
-                )
-            };
-            let inset = if compact { 10. } else { 18. };
-            video = video
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
-                        .bg(black().opacity(if watch.state.paused { 0.22 } else { 0.05 })),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(if compact { 66. } else { 106. }))
-                        .when(corner_radius > 0., |el| el.rounded_t(px(corner_radius)))
-                        .bg(gradient(180.)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(if compact { 7. } else { 15. }))
-                        .left(px(inset))
-                        .right(px(if compact { 158. } else { inset }))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.player_header(compact, cx)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(if compact { 66. } else { 118. }))
-                        .when(corner_radius > 0., |el| el.rounded_b(px(corner_radius)))
-                        .bg(gradient(0.)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(if compact { 6. } else { 11. }))
-                        .left(px(inset))
-                        .right(px(inset))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.player_footer(compact, w, cx)),
-                );
-            let sync_status = self
+        } else {
+            if controls {
+                // Paint only over the video. The picture stays the same size as the controls hide.
+                let gradient = |angle| {
+                    linear_gradient(
+                        angle,
+                        linear_color_stop(black().opacity(0.87), 0.),
+                        linear_color_stop(black().opacity(0.), 1.),
+                    )
+                };
+                let inset = if compact { 10. } else { 18. };
+                video = video
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .when(corner_radius > 0., |el| el.rounded(px(corner_radius)))
+                            .bg(black().opacity(if watch.state.paused { 0.22 } else { 0.05 })),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(if compact { 66. } else { 106. }))
+                            .when(corner_radius > 0., |el| el.rounded_t(px(corner_radius)))
+                            .bg(gradient(180.)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(if compact { 7. } else { 15. }))
+                            .left(px(inset))
+                            .right(px(if compact { 158. } else { inset }))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(self.player_header(compact, cx)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(if compact { 66. } else { 118. }))
+                            .when(corner_radius > 0., |el| el.rounded_b(px(corner_radius)))
+                            .bg(gradient(0.)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(if compact { 6. } else { 11. }))
+                            .left(px(inset))
+                            .right(px(inset))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(self.player_footer(compact, w, cx)),
+                    );
+            }
+            let wt_room = self
                 .watch_together
                 .room
                 .as_ref()
-                .filter(|_| self.watch_together_controls_playback())
-                .and_then(syncplay::WatchTogether::sync_status);
+                .filter(|_| self.watch_together_controls_playback());
+            let trailer_waiting = wt_room.and_then(syncplay::WatchTogether::trailer_waiting_banner);
+            let sync_status = wt_room.and_then(syncplay::WatchTogether::sync_status);
             let buffering = (watch.state.buffering && !watch.state.paused).then_some("Buffering…");
-            if let Some(message) = sync_status.or(buffering)
+            if let Some((heading, button_label)) = trailer_waiting {
+                let start_requested = wt_room.is_some_and(|r| r.trailer_start_requested);
+                let subtitle = if start_requested {
+                    "Click below to start immediately for everyone"
+                } else {
+                    "Waiting for the group…"
+                };
+                video = video.child(
+                    div()
+                        .debug_selector(|| "wt-trailer-waiting".into())
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .w(px(330.))
+                                .max_w(gpui::relative(0.9))
+                                .rounded(px(16.))
+                                .bg(gpui::rgba(0x121118e0))
+                                .border_1()
+                                .border_color(white().opacity(0.18))
+                                .shadow(ui.theme.float_shadows())
+                                .px(px(22.))
+                                .py(px(18.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            HikSpinner::new("wt-waiting-spinner", heading)
+                                                .accent(true),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(white())
+                                                .child(heading),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_center()
+                                        .text_size(px(12.))
+                                        .text_color(white().opacity(0.72))
+                                        .child(subtitle),
+                                )
+                                .child(
+                                    HikButton::new("wt-start-feature", button_label)
+                                        .variant(ButtonVariant::PrimaryCta)
+                                        .full_width(true)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            if let Some(room) = v.watch_together.room.as_mut() {
+                                                room.start_feature_for_group();
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            } else if let Some(message) = sync_status.or(buffering)
                 && watch.toggle_pulse.is_none()
             {
                 video = video.child(
@@ -2072,23 +2372,73 @@ impl Playback {
                 && self.state.duration.is_finite()
                 && self.state.duration > 0.)
     }
+    pub(super) fn has_seek_in_flight(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|p| p.seek_seq() > self.state.seek_seq)
+    }
+
     fn seek_to(&mut self, seconds: f64) {
         if self.can_seek()
             && seconds.is_finite()
             && let Some(player) = &self.engine
         {
             player.seek(seconds.clamp(0., self.state.duration));
+            self.screening
+                .arm_seek_seq_guard(player.seek_seq(), None, true);
             self.last_seek = Some(Instant::now());
             self.show();
         }
     }
+    fn seek_to_drift(&mut self, seconds: f64) {
+        if self.can_seek()
+            && seconds.is_finite()
+            && let Some(player) = &self.engine
+        {
+            player.seek(seconds.clamp(0., self.state.duration));
+            self.screening
+                .arm_seek_seq_guard(player.seek_seq(), Some(self.state.position), false);
+        }
+    }
+    pub(super) fn effective_volume(&self, cx: &App) -> f64 {
+        self.effective_volume_for(self.volume.read(cx).value())
+    }
+    fn effective_volume_for(&self, level: f64) -> f64 {
+        if self.reel_muted {
+            0.
+        } else {
+            self.screening.feature_gain() * level
+        }
+    }
+    pub(super) fn apply_effective_volume(&mut self, cx: &App) {
+        let level = self.volume.read(cx).value();
+        let effective = self.effective_volume_for(level);
+        if let Some(engine) = &self.engine {
+            engine.volume(effective);
+        }
+        if self.reel_muted {
+            self.screening.volume(0.);
+        } else {
+            self.screening.volume(level);
+        }
+    }
+    pub(super) fn set_reel_muted(&mut self, muted: bool, cx: &App) {
+        if self.reel_muted == muted {
+            return;
+        }
+        self.reel_muted = muted;
+        self.apply_effective_volume(cx);
+    }
     fn set_volume(&mut self, level: f64) {
-        self.screening.volume(level);
         if level > 0. {
             self.restored_volume = level;
         }
+        let effective = self.effective_volume_for(level);
         if let Some(engine) = &self.engine {
-            engine.volume(level);
+            engine.volume(effective);
+        }
+        if !self.reel_muted {
+            self.screening.volume(level);
         }
         self.show();
     }

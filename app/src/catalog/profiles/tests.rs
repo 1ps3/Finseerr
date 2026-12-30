@@ -868,5 +868,220 @@ fn request_failure_can_retry_in_place_and_success_restores_details(cx: &mut Test
         && v.catalog.sent.contains_key(&(0, false, 8))
         && !v.shell.overlays().has_modal(app)));
     cx.update(|w, app| assert!(w.focused(app).is_some_and(|f| f.is_rendered(w))));
-    server.finish();
+
+    // The confirmed status leads to the request it describes.
+    assert!(cx.debug_bounds("detail-request").is_none());
+    click(cx, "detail-status");
+    assert!(view.read_with(cx, |v, app| v.page == PageId::Requests
+        && !v.details.is_open()
+        && v.discovery.nav.read(app).selected() == "requests"));
+    assert!(
+        server
+            .finish()
+            .iter()
+            .any(|(head, _)| head.starts_with("GET /seerr/api/v1/request?"))
+    );
+}
+
+#[gpui::test]
+fn requested_summary_is_one_line_without_server_addresses(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let movie = Request {
+        title: "Film".into(),
+        id: 8,
+        tv: false,
+    };
+    let show = Request {
+        tv: true,
+        ..movie.clone()
+    };
+    let mut hosted = Connection::sample();
+    hosted.client.name = "https://seerr.home.example.com:4433".into();
+    let mut titled = Connection::sample();
+    titled.client.title = Some("Family Cinema".into());
+    let mut named = Connection::sample();
+    named.client.title = Some("Ignored".into());
+    named.apply_nickname(" Attic ".into());
+
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            let catalog = &mut v.catalog;
+            let check = |catalog: &Catalog, r: &Request, label: &str, tooltip: &str| {
+                let summary = catalog.requested_summary(r).unwrap();
+                assert_eq!(summary.label, label);
+                assert_eq!(summary.tooltip, tooltip);
+                for text in [&summary.label, &summary.tooltip] {
+                    assert!(!text.contains("://") && !text.contains('\n'), "{text}");
+                }
+                summary.first_connection
+            };
+            catalog.connections.push(hosted);
+            assert!(catalog.requested_summary(&movie).is_none());
+            catalog.mark_sent(0, false, 8, vec![]);
+            check(
+                catalog,
+                &movie,
+                "Requested",
+                "Requested from seerr.home.example.com · tester",
+            );
+
+            catalog.connections.extend([titled, named]);
+            check(
+                catalog,
+                &movie,
+                "Requested on seerr.home.example.com",
+                "Requested from seerr.home.example.com · tester",
+            );
+            catalog.mark_sent(1, false, 8, vec![]);
+            let two = "Requested from seerr.home.example.com · tester, \
+                       Family Cinema · tester";
+            catalog.active = 1;
+            assert_eq!(
+                check(catalog, &movie, "Requested on 2 of 3", two),
+                Some(1),
+                "The active account is kept when it has the request"
+            );
+            catalog.active = 2;
+            assert_eq!(check(catalog, &movie, "Requested on 2 of 3", two), Some(0));
+            catalog.mark_sent(2, false, 8, vec![]);
+            check(
+                catalog,
+                &movie,
+                "Requested on 3 servers",
+                &format!("{two}, Attic · tester"),
+            );
+
+            // A movie and a series can share a TMDB number.
+            assert!(catalog.requested_summary(&show).is_none());
+            catalog.mark_sent(1, true, 8, vec![1]);
+            check(
+                catalog,
+                &show,
+                "Season 1 requested",
+                "Season 1 requested from Family Cinema · tester",
+            );
+            catalog.mark_sent(2, true, 8, vec![3, 2]);
+            check(
+                catalog,
+                &show,
+                "Season 1 requested on Family Cinema · Seasons 2–3 requested on Attic",
+                "Season 1 requested from Family Cinema · tester; \
+                 Seasons 2–3 requested from Attic · tester",
+            );
+        })
+    });
+}
+
+#[gpui::test]
+fn loading_details_forgets_only_requests_the_active_account_dropped(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let stage = Arc::new(AtomicUsize::new(0));
+    let reply = stage.clone();
+    let first = MockServer::start(0, move |line, _| {
+        if !line.starts_with("GET /seerr/api/v1/movie/8 ") {
+            return (404, "", json!({}));
+        }
+        match reply.load(Ordering::SeqCst) {
+            0 => (500, "", json!({})),
+            1 => (
+                200,
+                "",
+                json!({"id": 8, "title": "Film", "mediaInfo": {"status": 2}}),
+            ),
+            _ => (
+                200,
+                "",
+                json!({"id": 8, "title": "Film", "mediaInfo": {"status": 7}}),
+            ),
+        }
+    });
+    let second = MockServer::start(0, |_, _| (404, "", json!({})));
+    attach(&view, cx, &first.url, "Server 0");
+    attach(&view, cx, &second.url, "Server 1");
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.catalog.test_mark_sent(0, false, 8);
+            v.catalog.test_mark_sent(1, false, 8);
+        })
+    });
+    // A failed load and an active request keep the record. A deleted title doesn't.
+    for (state, kept) in [(0, true), (1, true), (2, false)] {
+        stage.store(state, Ordering::SeqCst);
+        cx.update(|w, app| view.update(app, |v, cx| v.open_pick(8, false, None, w, cx)));
+        draw(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.error.is_some(), state == 0, "{:?}", v.error);
+            assert_eq!(v.catalog.sent.contains_key(&(0, false, 8)), kept, "{state}");
+            assert!(v.catalog.sent.contains_key(&(1, false, 8)));
+        });
+    }
+    // The title can be requested again here, beside the other server's status.
+    assert!(cx.debug_bounds("detail-request").is_some());
+    assert!(cx.debug_bounds("detail-status").is_some());
+    first.finish();
+    second.finish();
+}
+
+#[gpui::test]
+fn older_details_never_undo_a_newer_request(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let connection = Connection::sample();
+    let account = connection.id;
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            let catalog = &mut v.catalog;
+            catalog.connections.push(connection);
+            let gone = Reported {
+                id: 8,
+                tv: false,
+                reserved: false,
+                seasons: vec![],
+            };
+            let started = catalog.sent_generation();
+            catalog.mark_sent(0, false, 8, vec![]);
+            catalog.reconcile_sent(account, started, &gone);
+            assert!(catalog.sent.contains_key(&(0, false, 8)));
+
+            // An account that disconnected while loading can't clear another's.
+            let current = catalog.sent_generation();
+            catalog.reconcile_sent(account + 1000, current, &gone);
+            assert!(catalog.sent.contains_key(&(0, false, 8)));
+            catalog.reconcile_sent(account, current, &gone);
+            assert!(!catalog.sent.contains_key(&(0, false, 8)));
+
+            // Only a series' dropped seasons become available again.
+            catalog.mark_sent(0, true, 8, vec![1, 2]);
+            let mut series = Reported {
+                tv: true,
+                reserved: true,
+                seasons: vec![2, 5],
+                ..gone
+            };
+            let current = catalog.sent_generation();
+            catalog.reconcile_sent(account, current, &series);
+            assert_eq!(catalog.sent.get(&(0, true, 8)), Some(&vec![2]));
+            series.reserved = false;
+            catalog.reconcile_sent(account, current, &series);
+            assert!(catalog.sent.is_empty());
+        })
+    });
+}
+
+#[gpui::test]
+fn activating_an_account_updates_every_selector(cx: &mut TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let (first, second) = (Connection::sample(), Connection::sample());
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.catalog.connections.extend([first, second]);
+            v.sync_seerr_accounts(w, cx);
+            for index in [1, 9] {
+                v.activate_seerr(index, w, cx);
+                assert_eq!(v.catalog.active, 1);
+                let selected = v.catalog.active_server.read(cx).selected().unwrap();
+                assert!(selected.value == "1");
+            }
+        })
+    });
 }

@@ -1182,6 +1182,20 @@ impl Session {
         }
     }
 
+    /// Browse with another connected account from outside Settings.
+    pub(crate) fn activate_seerr(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.catalog.connections.len() || i == self.catalog.active {
+            return;
+        }
+        self.catalog.active = i;
+        self.details.forget_catalog_history(cx);
+        self.requests.invalidate(cx);
+        self.discovery.invalidate(cx);
+        self.refresh_alerts(cx);
+        self.sync_seerr_accounts(w, cx);
+        self.sync_discovery_selectors(w, cx);
+    }
+
     fn disconnect_seerr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.quitting

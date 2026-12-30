@@ -1,6 +1,6 @@
 //! Independent Seerr connections. A request is only posted from its confirmation dialog.
 use super::*;
-use crate::seerr::Seerr;
+use crate::seerr::{Seerr, display_name, short_host};
 use gpui::ScrollHandle;
 use hik_gpui::foundation::{
     focus::FocusTrap,
@@ -53,6 +53,24 @@ impl Connection {
         self.nickname = nickname.trim().to_owned();
         self.label = Self::format_label(&self.client.name, &self.username, &self.nickname);
     }
+
+    /// Name for compact status text. Pickers and Settings use `label`, which
+    /// keeps the full address so similar servers can be told apart.
+    pub fn short_name(&self) -> String {
+        display_name(&self.nickname)
+            .or_else(|| self.client.title.clone())
+            .or_else(|| display_name(&short_host(&self.client.name)))
+            .or_else(|| display_name(&self.username))
+            .unwrap_or_else(|| "Seerr".into())
+    }
+
+    fn destination(&self) -> String {
+        let name = self.short_name();
+        match display_name(&self.username) {
+            Some(user) if user != name => format!("{name} · {user}"),
+            _ => name,
+        }
+    }
 }
 #[cfg(all(test, debug_assertions))]
 impl Connection {
@@ -82,6 +100,25 @@ pub struct Request {
     pub title: String,
     pub id: u64,
     pub tv: bool,
+}
+
+/// Where a title was requested during this session.
+#[derive(Debug)]
+pub struct RequestedSummary {
+    /// One line, without a server address.
+    pub label: String,
+    pub tooltip: String,
+    /// The active account if it has the request, otherwise the first that does.
+    pub first_connection: Option<usize>,
+}
+
+/// What one Seerr account said about a title when its details loaded.
+pub(crate) struct Reported {
+    pub id: u64,
+    pub tv: bool,
+    pub reserved: bool,
+    /// Seasons that can't be requested again.
+    pub seasons: Vec<u32>,
 }
 
 struct ReviewDialog {
@@ -125,6 +162,8 @@ pub struct Catalog {
     seasons: Option<SeasonPicker>,
     profiles: ProfileControls,
     sent: HashMap<(usize, bool, u64), Vec<u32>>,
+    /// Counts submissions, so a slower details response can't undo a newer one.
+    sent_gen: u64,
 }
 
 impl Catalog {
@@ -197,6 +236,7 @@ impl Catalog {
             seasons: None,
             profiles: ProfileControls::new(shell, cx),
             sent: HashMap::new(),
+            sent_gen: 0,
             address: cx.new(|cx| {
                 HikTextInput::new(
                     "seerr-address",
@@ -278,7 +318,37 @@ impl Catalog {
 
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn test_mark_sent(&mut self, index: usize, tv: bool, id: u64) {
-        self.sent.entry((index, tv, id)).or_default();
+        self.mark_sent(index, tv, id, vec![]);
+    }
+    fn mark_sent(&mut self, index: usize, tv: bool, id: u64, seasons: Vec<u32>) {
+        let sent = self.sent.entry((index, tv, id)).or_default();
+        sent.extend(seasons);
+        sent.sort_unstable();
+        self.sent_gen += 1;
+    }
+    pub(crate) fn sent_generation(&self) -> u64 {
+        self.sent_gen
+    }
+    /// Forget requests that Seerr no longer holds, such as declined or deleted
+    /// ones. `generation` is the value of `sent_generation` when the load began.
+    pub(crate) fn reconcile_sent(&mut self, connection: u64, generation: u64, reported: &Reported) {
+        if generation < self.sent_gen {
+            return;
+        }
+        // Accounts can be removed or reordered while details load.
+        let Some(index) = self.connections.iter().position(|c| c.id == connection) else {
+            return;
+        };
+        let key = (index, reported.tv, reported.id);
+        let Some(sent) = self.sent.get_mut(&key) else {
+            return;
+        };
+        if reported.tv {
+            sent.retain(|n| reported.seasons.contains(n));
+        }
+        if !reported.reserved || (reported.tv && sent.is_empty()) {
+            self.sent.remove(&key);
+        }
     }
     pub fn current(&self) -> Option<&Connection> {
         self.connections.get(self.active)
@@ -287,21 +357,61 @@ impl Catalog {
         !self.connections.is_empty()
             && (0..self.connections.len()).all(|i| self.sent.contains_key(&(i, r.tv, r.id)))
     }
-    pub fn requested(&self, r: &Request) -> Option<String> {
-        let messages = self
+    pub fn requested_summary(&self, r: &Request) -> Option<RequestedSummary> {
+        let sent: Vec<_> = self
             .connections
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| {
-                let sent = self.sent.get(&(i, r.tv, r.id))?;
-                Some(if r.tv {
-                    format!("{} requested from {}", seasons::label(sent), c.label)
-                } else {
-                    format!("Requested from {}", c.label)
+            .filter_map(|(i, c)| Some((i, c, self.sent.get(&(i, r.tv, r.id))?)))
+            .collect();
+        let &(first, connection, numbers) = sent.first()?;
+        let list = |separator: &str, item: &dyn Fn(&Connection, &[u32]) -> String| {
+            sent.iter()
+                .map(|(_, c, numbers)| item(c, numbers))
+                .collect::<Vec<_>>()
+                .join(separator)
+        };
+        let (label, tooltip) = if r.tv {
+            let label = if sent.len() == 1 {
+                format!("{} requested", seasons::label(numbers))
+            } else {
+                list(" · ", &|c, numbers| {
+                    format!(
+                        "{} requested on {}",
+                        seasons::label(numbers),
+                        c.short_name()
+                    )
                 })
-            })
-            .collect::<Vec<_>>();
-        (!messages.is_empty()).then(|| messages.join("\n"))
+            };
+            let tooltip = list("; ", &|c, numbers| {
+                format!(
+                    "{} requested from {}",
+                    seasons::label(numbers),
+                    c.destination()
+                )
+            });
+            (label, tooltip)
+        } else {
+            let (count, total) = (sent.len(), self.connections.len());
+            let label = match (count, self.requested_everywhere(r)) {
+                (1, true) => "Requested".to_owned(),
+                (1, false) => format!("Requested on {}", connection.short_name()),
+                (_, true) => format!("Requested on {count} servers"),
+                (_, false) => format!("Requested on {count} of {total}"),
+            };
+            let destinations = list(", ", &|c, _| c.destination());
+            (label, format!("Requested from {destinations}"))
+        };
+        let active = sent.iter().any(|(i, ..)| *i == self.active);
+        Some(RequestedSummary {
+            label,
+            tooltip,
+            first_connection: Some(if active { self.active } else { first }),
+        })
+    }
+    #[cfg(test)]
+    pub fn requested(&self, r: &Request) -> Option<String> {
+        self.requested_summary(r).map(|summary| summary.tooltip)
     }
     pub(crate) fn connection_value(c: &Connection) -> String {
         let (address, user_id) = c.client.account_key();
@@ -519,9 +629,8 @@ impl Session {
                     .iter()
                     .position(|conn| conn.id == target_id)
                 {
-                    let sent = v.catalog.sent.entry((current_idx, r.tv, r.id)).or_default();
-                    sent.extend(selected.unwrap_or_default());
-                    sent.sort_unstable();
+                    v.catalog
+                        .mark_sent(current_idx, r.tv, r.id, selected.unwrap_or_default());
                 }
                 v.finish_request_review(w, cx);
             },

@@ -130,6 +130,8 @@ pub(crate) struct MediaControls {
     timing: Entity<HikSlider>,
     pub(super) quality_tier: QualityTier,
     pub(super) switching_quality: bool,
+    pub(super) switch_target_secs: Option<f64>,
+    pub(super) switch_rollback_tier: Option<QualityTier>,
     pub(super) switch_generation: u64,
     layer: std::rc::Weak<()>,
     pub(super) dialog: Option<u64>,
@@ -337,6 +339,8 @@ impl MediaControls {
                 QualityTier::Auto
             },
             switching_quality: false,
+            switch_target_secs: None,
+            switch_rollback_tier: None,
             switch_generation: 0,
             layer: Default::default(),
             dialog: None,
@@ -357,6 +361,20 @@ impl MediaControls {
     pub(super) fn cancel_quality_switch(&mut self) {
         self.switch_generation = self.switch_generation.wrapping_add(1);
         self.switching_quality = false;
+        self.switch_target_secs = None;
+        self.switch_rollback_tier = None;
+    }
+
+    pub(super) fn cancel_quality_switch_with_rollback(&mut self, cx: &mut Context<Session>) {
+        let rollback = self.switch_rollback_tier.take();
+        self.cancel_quality_switch();
+        if let Some(previous_tier) = rollback
+            && self.quality_tier != previous_tier
+        {
+            self.quality_tier = previous_tier;
+            self.quality
+                .update(cx, |s, cx| s.set_by_value(previous_tier.value(), cx));
+        }
     }
 
     pub(super) fn audio_delay_seconds(&self) -> f64 {
@@ -529,6 +547,7 @@ impl Session {
     ) {
         if self.media.switching_quality
             || self.watch.screening.pre_show()
+            || self.watch.screening.in_break()
             || self.watch.retry.is_active()
             || self.watch.episodes.counting_down()
         {
@@ -562,9 +581,13 @@ impl Session {
         let previous_tier = rollback_tier;
         self.media.quality_tier = tier;
         self.media.switching_quality = true;
+        self.media.switch_target_secs = Some(movie.resume);
+        self.media.switch_rollback_tier = Some(rollback_tier);
         self.media.switch_generation = self.media.switch_generation.wrapping_add(1);
         let switch_gen = self.media.switch_generation;
         let epoch = self.epoch;
+        let screening_id = self.watch.screening_id;
+        let expected_identity = self.watch.identity.clone();
         let request = jellyfin::StreamRequest {
             mode,
             max_bitrate_bps: cap_bps,
@@ -595,15 +618,26 @@ impl Session {
                         return;
                     }
                     v.media.switching_quality = false;
-                    if v.epoch != epoch
-                        || !v.showing_player()
+                    v.media.switch_target_secs = None;
+                    v.media.switch_rollback_tier = None;
+                    let valid_context = if v.watch_together_controls_playback() {
+                        v.watch.screening_id == screening_id
+                            && v.watch.identity == expected_identity
+                    } else {
+                        v.epoch == epoch && v.showing_player()
+                    };
+                    if !valid_context
                         || v.watch.screening.pre_show()
+                        || v.watch.screening.in_break()
                         || v.watch.retry.is_active()
                         || v.watch.episodes.counting_down()
                         || v.watch.state.ended
                         || v.watch.engine.is_none()
                     {
                         v.watch.pending_transcode_seek = None;
+                        v.watch.pending_transcode_crossing = None;
+                        v.watch.pending_switch_paused = None;
+                        let _ = v.watch.screening.clear_transcode_break_guard();
                         v.media.quality_tier = previous_tier;
                         v.media
                             .quality
@@ -635,11 +669,27 @@ impl Session {
                         }
                         Err(err) => {
                             v.watch.pending_transcode_seek = None;
+                            v.watch.pending_transcode_crossing = None;
+                            v.watch.pending_switch_paused = None;
+                            let had_transcode_guard =
+                                v.watch.screening.clear_transcode_break_guard();
+                            if v.watch_together_controls_playback()
+                                && let Some(room) = v.watch_together.room.as_mut()
+                            {
+                                room.abort_seek_wait();
+                                if had_transcode_guard {
+                                    room.mark_seek_failed();
+                                }
+                            }
                             v.media.quality_tier = previous_tier;
                             v.media
                                 .quality
                                 .update(cx, |s, cx| s.set_by_value(previous_tier.value(), cx));
-                            v.fail(err, cx);
+                            if v.showing_player() {
+                                v.fail(err, cx);
+                            } else if v.watch_together_controls_playback() {
+                                v.push_watch_together_toast(err, ToastTone::Warn, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -1365,5 +1415,642 @@ mod tests {
                 assert!(!v.watch.awake.is_active());
             });
         });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn background_syncplay_transcode_seek_completes_while_browsing_discovery(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps2","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps2&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        let (socket, _tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+        let group = crate::jellyfin::syncplay::SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: crate::jellyfin::syncplay::GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+
+        let discovery_epoch = vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("m1".into());
+                v.watch_together.room = Some(room);
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                // Navigate to Discovery (simulating watching a standalone reel while SyncPlay runs).
+                v.go(PageId::Discovery, cx);
+                v.discovery
+                    .nav
+                    .update(cx, |nav, cx| nav.set_selected("discovery", cx));
+                assert!(!v.showing_player());
+                assert!(v.watch_together_controls_playback());
+                // Simulate an unrelated foreground quality override/selection while browsing.
+                v.library.quality_override = Some(jellyfin::QualityMode::Original);
+                v.library.allow_conversion_once = true;
+                // Start background SyncPlay transcode seek to 240s, then bump epoch via browsing.
+                v.switch_quality_at(v.media.quality_tier, None, 240.0, w, cx);
+                v.epoch += 1;
+                v.epoch
+            })
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                // Background transcode seek MUST complete at 240s without navigating away from Discovery
+                // or wiping unrelated foreground picker state.
+                assert!(!v.media.switching_quality);
+                assert!((v.watch.state.position - 240.0).abs() < 1.0);
+                assert!(v.page == PageId::Discovery);
+                assert_eq!(v.discovery.nav.read(cx).selected(), "discovery");
+                assert_eq!(v.epoch, discovery_epoch);
+                assert_eq!(
+                    v.library.quality_override,
+                    Some(jellyfin::QualityMode::Original)
+                );
+                assert!(v.library.allow_conversion_once);
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn failed_syncplay_transcode_seek_aborts_seek_wait_without_false_ready(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let _ = sent_tx.send(first_line.clone());
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        ("500 Internal Server Error", "transcode failed")
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        let (socket, sock_tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+        let group = crate::jellyfin::syncplay::SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: crate::jellyfin::syncplay::GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.connected = true;
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("m1".into());
+                v.watch_together.room = Some(room);
+                v.watch_together.pending_room_load = true;
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.watch_together.pending_room_load = false;
+                v.watch.state.duration = 3600.;
+                v.watch.state.seekable = false;
+                v.watch.state.buffering = false;
+                v.watch.state.paused = true;
+                v.watch.state.position = 0.;
+                // Remote seek to 900s arms SeekWait::Player(900) and schedules transcode switch.
+                sock_tx
+                    .send(crate::jellyfin::socket::SocketEvent::Command(
+                        crate::jellyfin::syncplay::SyncPlayCommand {
+                            group_id: "g1".into(),
+                            playlist_item_id: Some("pl-1".into()),
+                            command: crate::jellyfin::syncplay::CommandKind::Seek,
+                            position_secs: Some(900.),
+                            when_utc_ms: None,
+                            emitted_at_ms: None,
+                        },
+                    ))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                let target = v
+                    .watch
+                    .pending_transcode_seek
+                    .take()
+                    .expect("transcode seek");
+                v.switch_quality_at(v.media.quality_tier, None, target, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Verify seek_wait was cleared so the 6s fallback cannot fire and no Ready is sent.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.media.switching_quality);
+                assert!(v.watch.pending_transcode_seek.is_none());
+                assert!((v.watch.state.position - 0.).abs() < 0.1);
+                assert!(
+                    !v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+                v.poll_watch_together_once(w, cx);
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
+        let requests: Vec<String> = sent_rx.try_iter().collect();
+        assert!(
+            !requests.iter().any(|r| r.contains("/SyncPlay/Ready")),
+            "failed transcode seek must not send false Ready, got {requests:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn failed_reconciliation_transcode_seek_does_not_send_false_ready(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let _ = sent_tx.send(first_line.clone());
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            "reconciliation transcode failed",
+                        )
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        let (socket, sock_tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+        let group = crate::jellyfin::syncplay::SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: crate::jellyfin::syncplay::GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.connected = true;
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("m1".into());
+                v.watch_together.room = Some(room);
+                v.watch_together.pending_room_load = true;
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.watch_together.pending_room_load = false;
+                v.watch.state.duration = 3600.;
+                v.watch.state.seekable = false;
+                v.watch.state.buffering = false;
+                v.watch.state.paused = true;
+                v.watch.state.position = 0.;
+
+                // Queue restart / reconciliation on an already-loaded non-seekable transcode at 0s
+                // targeting 1800s must arm seek confirmation and dispatch a transcode seek.
+                sock_tx
+                    .send(crate::jellyfin::socket::SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: crate::jellyfin::syncplay::GroupUpdate::PlayQueue(
+                            crate::jellyfin::syncplay::PlayQueueUpdate {
+                                reason: "SetCurrentItem".into(),
+                                playing_item_index: Some(0),
+                                start_position_secs: 1800.,
+                                is_playing: false,
+                                playlist: vec![crate::jellyfin::syncplay::PlayQueueItem {
+                                    item_id: "m1".into(),
+                                    playlist_item_id: "pl-1".into(),
+                                }],
+                            },
+                        ),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(
+                    v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+                let target = v
+                    .watch
+                    .pending_transcode_seek
+                    .take()
+                    .expect("reconciliation transcode seek");
+                assert!((target - 1800.).abs() < 0.1);
+                v.switch_quality_at(v.media.quality_tier, None, target, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Transcode failed -> seek_wait cleared, local_buffering cleared, and next unbuffered
+        // poll at 0s must NOT send false Ready.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.media.switching_quality);
+                assert!(
+                    !v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+                v.poll_watch_together_once(w, cx);
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
+        let requests: Vec<String> = sent_rx.try_iter().collect();
+        assert!(
+            !requests.iter().any(|r| r.contains("/SyncPlay/Ready")),
+            "failed reconciliation transcode seek must not send false Ready, got {requests:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn failed_manual_quality_switch_still_sends_ready_in_syncplay(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let _ = sent_tx.send(first_line.clone());
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        ("500 Internal Server Error", "quality switch failed")
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        let (socket, _sock_tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+        let group = crate::jellyfin::syncplay::SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: crate::jellyfin::syncplay::GroupState::Playing,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.connected = true;
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("m1".into());
+                v.watch_together.room = Some(room);
+                v.watch_together.pending_room_load = true;
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.watch_together.pending_room_load = false;
+                v.watch.state.duration = 3600.;
+                v.watch.state.seekable = true;
+                v.watch.state.buffering = false;
+                v.watch.state.paused = false;
+                v.watch.state.position = 120.;
+
+                // User initiates an ordinary manual quality switch (no pending SyncPlay seek).
+                v.switch_quality(QualityTier::P720_4, None, w, cx);
+                assert!(v.media.switching_quality);
+                // Polling while switching sends POST /SyncPlay/Buffering.
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+            });
+        });
+        // Wait for the /PlaybackInfo 500 error callback to roll back the manual quality switch.
+        vcx.run_until_parked();
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.media.switching_quality);
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+                // Original stream is still usable at 120s: local_buffering must remain true
+                // until this poll sends POST /SyncPlay/Ready to unblock the group.
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+                v.poll_watch_together_once(w, cx);
+                assert!(!v.watch_together.room.as_ref().unwrap().local_buffering);
+            });
+        });
+        // Wait deterministically for the mock server to receive Ready before leaving,
+        // because leave() cancels queued worker requests that have not started yet.
+        let mut requests = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(req) = sent_rx.recv_timeout(Duration::from_millis(100)) {
+                let is_ready = req.contains("/SyncPlay/Ready");
+                requests.push(req);
+                if is_ready {
+                    break;
+                }
+            }
+        }
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
+        requests.extend(sent_rx.try_iter());
+        let buff_idx = requests
+            .iter()
+            .position(|r| r.contains("/SyncPlay/Buffering"))
+            .expect("expected Buffering during manual quality switch");
+        let ready_idx = requests
+            .iter()
+            .position(|r| r.contains("/SyncPlay/Ready"))
+            .expect("expected Ready after failed manual quality switch rollback");
+        assert!(
+            ready_idx > buff_idx,
+            "Ready must follow Buffering, got {requests:?}"
+        );
     }
 }

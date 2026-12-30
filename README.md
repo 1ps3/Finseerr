@@ -19,12 +19,15 @@ includes Off, language selection, timing, text size (50–200%, default
 Use the mouse Back and Forward buttons to navigate page history. Reload the
 current page with Ctrl+R on Windows or Cmd+R on macOS.
 
-## Windows download
+## Downloads
 
-[Download FinSeerr for Windows x64](https://github.com/1ps3/Finseerr/releases/latest/download/FinSeerr-windows-x86_64.exe)
-or [review the release notes](https://github.com/1ps3/Finseerr/releases/latest).
-Save the EXE in a writable folder of your own. Windows may show **Unknown
-publisher**. The accompanying JSON file is for the updater.
+- [Windows x64 — FinSeerr.exe](https://github.com/1ps3/Finseerr/releases/latest/download/FinSeerr.exe) — Save the EXE in a writable folder of your own. Windows may show **Unknown publisher**.
+- [macOS on Apple Silicon — FinSeerr.dmg](https://github.com/1ps3/Finseerr/releases/latest/download/FinSeerr.dmg) — Open the disk image and drag FinSeerr into Applications.
+
+See the [release notes](https://github.com/1ps3/Finseerr/releases/latest) for changes.
+FinSeerr handles the auto-update packages and JSON manifests for you.
+
+### Windows updates
 
 If you have the original preview, quit it and download the new EXE once.
 Under **Settings → General**, choose **Check for updates** or turn on

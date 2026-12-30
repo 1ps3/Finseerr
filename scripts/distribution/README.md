@@ -195,9 +195,19 @@ Unbundled macOS builds and Inno installations use the release links.
 ### Publish both platforms from GitHub Actions
 
 Push a stable version tag matching the Cargo version. After both builds pass,
-the publish job checks the tag, verifies both checksums, and signs both
-downloads with the same key. It publishes the release as latest only after
-uploading both packages, signed manifests and checksum files.
+the publish job checks the tag, verifies both checksums and signs both HIK
+update manifests with the same key. It copies each verified package to a
+shorter filename for manual downloads and checks that the bytes match.
+
+| Platform | Manual download | HIK auto-update package | Checksums |
+| --- | --- | --- | --- |
+| Windows x64 | `FinSeerr.exe` | `FinSeerr-windows-x86_64.exe` | `SHA256SUMS-windows-x86_64.txt` |
+| macOS Apple Silicon | `FinSeerr.dmg` | `FinSeerr-macos-aarch64.dmg` | `SHA256SUMS-macos-aarch64.txt` |
+
+Each checksum file covers both filenames and the signed manifest, which
+uses the HIK package name followed by `.update.json`. The job publishes the
+release as latest after uploading all eight assets. A `source_run` retry
+recreates the manual downloads from the original build artifacts.
 
 Configure the repository secret `HIK_UPDATE_KEY_BASE64` (legacy name
 `FINSEERR_UPDATE_KEY_BASE64`) with the base64 PKCS#8 Ed25519 key matching
@@ -221,9 +231,10 @@ the secret and rerun failed jobs while the build artifacts are still available.
      sign --product com.1ps3.finseerr --version $ver --stem FinSeerr --pin app/update-public-key.hex --dir $out.FullName --keychain
    ```
 
-3. Attach that EXE and `FinSeerr-windows-x86_64.exe.update.json` to the
-   same GitHub draft release. Check uploaded sizes and hashes, then publish
-   as the latest stable release.
+3. Attach `FinSeerr-windows-x86_64.exe`, a byte-identical copy named
+   `FinSeerr.exe` and `FinSeerr-windows-x86_64.exe.update.json` to the same
+   GitHub draft release. Check uploaded sizes and hashes, then publish as
+   the latest stable release.
 
 The signing command uses HIK's built-in `hik-release-sign` tool (reading the
 local OS credential store via `--keychain`, or `HIK_UPDATE_KEY_BASE64` /

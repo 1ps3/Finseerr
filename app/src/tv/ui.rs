@@ -554,10 +554,9 @@ impl Session {
         }
 
         if self.library.servers().len() > 1 && !scene.server_name.is_empty() {
-            copy = copy.child(HikStatusPill::new(
-                "series-server-pill",
-                scene.server_name.clone(),
-            ));
+            copy = copy.child(
+                HikStatusPill::new("series-server-pill", scene.server_name.clone()).prominent(true),
+            );
         }
 
         if let Some(cta) = model::pick_series_cta(
@@ -603,7 +602,9 @@ impl Session {
                     status.push_str(&format!("  ·  {pct:.0}%"));
                 }
                 action_row = action_row.child(
-                    HikStatusPill::new("series-resume-pill", status).tone(StatusTone::Accent),
+                    HikStatusPill::new("series-resume-pill", status)
+                        .tone(StatusTone::Accent)
+                        .prominent(true),
                 );
             }
             if !compact && !mask_cta {

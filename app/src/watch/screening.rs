@@ -343,6 +343,39 @@ impl BreakResume {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BreakSeekGuard {
+    /// Duration was unknown on restart; recompute mark from `section_start` when duration arrives.
+    pending_duration: bool,
+    /// Hold intermission evaluation unarmed until `state.seek_seq >= required_seq`
+    /// (every `Player::seek` dispatched at or before this guard has completed in libmpv).
+    awaiting_seek_seq: Option<u64>,
+    /// Hold intermission evaluation unarmed while an authoritative seek is deferred
+    /// (waiting on a scheduled `PlayAt` on the next poll or `WaitingForDuration`).
+    awaiting_deferred_seek: bool,
+    /// Hold intermission evaluation unarmed while a non-seekable transcode stream
+    /// replacement is queued or negotiating (launching the replacement builds a fresh `Screening`).
+    awaiting_transcode_replace: bool,
+    /// Pre-guard playback position preserved for automatic drift/`PlayAt` crossings until
+    /// `state.seek_seq >= seq` completes (or until the replacement transcode stream publishes
+    /// a valid duration snapshot when `seq` is `None`), so held snapshots from libmpv or
+    /// seamless transcode replacements cannot mask `prev_pos < at`.
+    crossing_origin: Option<(f64, Option<u64>)>,
+    /// Set on explicit member seeks (`seek_to` / `Seek` / `PauseAt` / `LoadItem`) until
+    /// `state.seek_seq >= seq` completes, so even a slow (>2s) seek landing just past `at`
+    /// still suppresses break entry.
+    suppress_crossing_until_seq: Option<u64>,
+}
+
+impl BreakSeekGuard {
+    fn is_active(&self) -> bool {
+        self.pending_duration
+            || self.awaiting_seek_seq.is_some()
+            || self.awaiting_deferred_seek
+            || self.awaiting_transcode_replace
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Screening {
     glow: Glow,
@@ -396,8 +429,11 @@ pub(super) struct Screening {
     finding_started: Option<Instant>,
     last_loaded_count: usize,
     initial_prefetch_done: bool,
+    is_episode: bool,
+    pending_duration_break: bool,
+    break_dismissed: bool,
+    break_seek_guard: BreakSeekGuard,
     intermission_entered_at: Option<f64>,
-    trailers_finished_notify: bool,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
 }
@@ -413,21 +449,98 @@ impl Screening {
     }
 
     pub(super) fn intermission_mark(&self) -> Option<f64> {
+        if self.break_seek_guard.is_active()
+            || matches!(self.break_seek_guard.crossing_origin, Some((_, None)))
+        {
+            None
+        } else {
+            self.at
+        }
+    }
+
+    pub(super) fn raw_intermission_mark(&self) -> Option<f64> {
         self.at
+    }
+
+    pub(super) fn crossing_origin_pos(&self) -> Option<f64> {
+        self.break_seek_guard.crossing_origin.map(|(pos, _)| pos)
+    }
+
+    pub(super) fn pending_replacement_target(&self) -> Option<f64> {
+        matches!(self.break_seek_guard.crossing_origin, Some((_, None)))
+            .then_some(self.section_start)
+    }
+
+    pub(super) fn arm_seek_seq_guard(
+        &mut self,
+        seq: u64,
+        origin: Option<f64>,
+        suppress_crossing: bool,
+    ) {
+        if seq == 0 || self.is_episode || self.break_dismissed || self.in_break() {
+            return;
+        }
+        if self.at.is_some() || self.pending_duration_break {
+            self.break_seek_guard.awaiting_seek_seq = Some(seq);
+            if suppress_crossing {
+                self.break_seek_guard.crossing_origin = None;
+                self.break_seek_guard.suppress_crossing_until_seq = Some(seq);
+            } else {
+                self.break_seek_guard.suppress_crossing_until_seq = None;
+                let prev_origin = self
+                    .break_seek_guard
+                    .crossing_origin
+                    .map(|(pos, _)| pos)
+                    .or_else(|| origin.filter(|p| p.is_finite()));
+                self.break_seek_guard.crossing_origin = prev_origin.map(|pos| (pos, Some(seq)));
+            }
+        }
+    }
+
+    pub(super) fn clear_transcode_break_guard(&mut self) -> bool {
+        std::mem::replace(&mut self.break_seek_guard.awaiting_transcode_replace, false)
+    }
+
+    pub(super) fn clear_deferred_break_guard(&mut self) {
+        self.break_seek_guard.awaiting_deferred_seek = false;
+        self.break_seek_guard.pending_duration = false;
     }
 
     #[cfg(test)]
     pub(super) fn set_metadata_intermission_for_test(&mut self, duration: f64, at: Option<f64>) {
+        self.options.breaks = true;
+        self.options.threshold = 60;
         self.movie_duration = duration;
         self.at = at;
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter_opening_for_test(&mut self) {
+        self.phase = Phase::Opening;
     }
 
     pub(super) fn take_intermission_entered(&mut self) -> Option<f64> {
         self.intermission_entered_at.take()
     }
 
-    pub(super) fn take_trailers_finished(&mut self) -> bool {
-        std::mem::take(&mut self.trailers_finished_notify)
+    pub(super) fn has_trailers(&self) -> bool {
+        matches!(self.phase, Phase::Finding | Phase::Preview)
+    }
+
+    pub(super) fn is_episode(&self) -> bool {
+        self.is_episode
+    }
+
+    pub(super) fn is_break_dismissed(&self) -> bool {
+        self.break_dismissed
+    }
+
+    pub(super) fn feature_gain(&self) -> f64 {
+        if self.at.is_some() && self.gain_at.is_some() {
+            self.gain.clamp(0., 1.)
+        } else {
+            1.
+        }
     }
 
     pub(super) fn dismiss_end_card_if_open(&mut self) -> bool {
@@ -667,11 +780,20 @@ impl Screening {
                 if let Some(message) = message {
                     self.notice = Some((message, Instant::now()));
                 }
-                self.trailers_finished_notify = true;
                 self.phase = Phase::Opening;
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ScreeningStart {
+    Cinema,
+    Feature {
+        preserve_break_dismissed: bool,
+        seamless_switch: bool,
+        preserved_crossing: Option<(f64, f64)>,
+    },
 }
 
 impl Session {
@@ -681,15 +803,30 @@ impl Session {
         movie: Movie,
         art: Option<artwork::Artwork>,
         mut options: Options,
-        cinema: bool,
+        start: ScreeningStart,
         cx: &mut Context<Self>,
     ) {
+        let (cinema, preserve_break_dismissed, seamless_switch, preserved_crossing) = match start {
+            ScreeningStart::Cinema => (true, false, false, None),
+            ScreeningStart::Feature {
+                preserve_break_dismissed,
+                seamless_switch,
+                preserved_crossing,
+            } => (
+                false,
+                preserve_break_dismissed,
+                seamless_switch,
+                preserved_crossing,
+            ),
+        };
         let epoch = self.watch.screening_id;
         if movie.is_episode() {
             self.watch
                 .seek
                 .update(cx, |s, cx| s.set_intermission(None, cx));
-            self.watch.screening = Screening::default();
+            let mut screening = Screening::default();
+            screening.is_episode = true;
+            self.watch.screening = screening;
             return;
         }
         // A title opened directly from Discovery may never enter the grid cache.
@@ -719,11 +856,23 @@ impl Session {
             .room
             .as_ref()
             .map(|room| room.trailer_seed(movie.tmdb().unwrap_or(0)));
-        let at = if self.watch_together_active() {
+        if self.watch_together_active() {
             options.minutes = 0;
-            syncplay::group_intermission_at(&movie.chapters, movie.duration, movie.resume)
+        }
+        let (at, crossing_origin) = if preserve_break_dismissed {
+            (None, None)
+        } else if let Some((preserved_at, origin)) = preserved_crossing
+            && preserved_at.is_finite()
+            && origin.is_finite()
+            && movie.resume >= preserved_at
+            && origin < preserved_at
+        {
+            (Some(preserved_at), Some((origin, None)))
         } else {
-            cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options)
+            (
+                cinema::intermission(&movie.chapters, movie.duration, movie.resume, &options),
+                None,
+            )
         };
         self.watch
             .seek
@@ -801,9 +950,17 @@ impl Session {
             && options.ambience
             && (!hik_gpui::backend::system::resident(cx)
                 || self.preferences.snapshot().play_hidden);
-        let volume = self.watch.volume.read(cx).value();
+        let volume = if self.watch.reel_muted {
+            0.
+        } else {
+            self.watch.volume.read(cx).value()
+        };
         screening.options = options;
         screening.at = at;
+        screening.break_seek_guard.crossing_origin = crossing_origin;
+        screening.break_dismissed = preserve_break_dismissed;
+        screening.pending_duration_break =
+            !preserve_break_dismissed && (!movie.duration.is_finite() || movie.duration <= 0.);
         screening.section_start = movie.resume.max(0.);
         screening.movie_duration = movie.duration;
         screening.gain = 1.;
@@ -816,10 +973,21 @@ impl Session {
         }
         screening.trivia = trivia::TriviaSession::new(uuid::Uuid::new_v4().as_u128());
         self.watch.screening = screening;
-        if find {
-            if let Some(room) = self.watch_together.room.as_mut() {
+        if !seamless_switch
+            && let Some(room) = self.watch_together.room.as_mut()
+            && room.initiated_trailer_pause_item.is_none()
+            && room
+                .playing_item_id
+                .as_deref()
+                .is_some_and(|id| syncplay::same_id(id, &movie.id))
+        {
+            if self.watch.screening.pre_show() {
                 room.begin_trailer_hold();
+            } else {
+                room.clear_trailer_hold();
             }
+        }
+        if find {
             let client = self.catalog.current().unwrap().client.clone();
             let s = &mut self.watch.screening;
             s.seerr = Some(client.clone());
@@ -836,8 +1004,6 @@ impl Session {
                     &client, &movie, &region, count, wt_seed, &cancel, &sources, emit,
                 )
             });
-        } else if let Some(room) = self.watch_together.room.as_mut() {
-            room.clear_trailer_hold();
         }
     }
 }
@@ -862,9 +1028,11 @@ impl Playback {
     fn finish_intro(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
         let break_at = s.at;
+        let hidden = s.hidden;
         s.prep.clear_hover();
         s.phase = Phase::Feature;
         s.gain = 1.;
+        s.gain_at = None;
         s.fade = 0.;
         s.started = None;
         s.sound = None;
@@ -886,17 +1054,54 @@ impl Playback {
             slider.set_chapters(chapters, cx);
             slider.set_intermission(break_at, cx);
         });
+        let volume = self.effective_volume(cx);
         if let Some(p) = &self.engine {
-            p.volume(self.volume.read(cx).value());
-            if !s.hidden && !self.hold_playback {
+            p.volume(volume);
+            if !hidden && !self.hold_playback {
                 p.resume();
             }
         }
         self.controls_until = Instant::now();
         cx.notify();
     }
+
+    pub(super) fn finish_pre_show_immediately(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Session>,
+    ) {
+        if !self.screening.pre_show() {
+            return;
+        }
+        let s = &mut self.screening;
+        s.sleep_paused = false;
+        s.cancel.store(true, Ordering::Release);
+        s.queue = Default::default();
+        s.trailer = None;
+        s.current_trailer = None;
+        s.failed_trailer = None;
+        s.lobby_slide = None;
+        s.clear_end_card(Some(w), cx);
+        if let Some(i) = s.still.take() {
+            s.light = Default::default();
+            cx.drop_image(i, Some(w));
+        }
+        if let Some(i) = s.trailer_poster.take() {
+            cx.drop_image(i, Some(w));
+        }
+        s.sound = None;
+        s.ticket_rip_sound = None;
+        s.audience_sound = None;
+        s.ticket_rip_started = None;
+        self.finish_intro(cx);
+    }
+
     pub(super) fn advance_programme(&mut self, w: &mut Window, cx: &mut Context<Session>) {
-        let volume = self.volume.read(cx).value();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         let s = &mut self.screening;
         if s.sleep_paused || (s.hidden && hik_gpui::backend::system::resident(cx)) {
             return;
@@ -1101,7 +1306,11 @@ impl Playback {
         }
     }
     fn retry_failed_trailer(&mut self, w: &mut Window, cx: &mut Context<Session>) {
-        let volume = self.volume.read(cx).value();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         let Some((video, _)) = self.screening.failed_trailer.take() else {
             return;
         };
@@ -1113,7 +1322,11 @@ impl Playback {
         cx.notify();
     }
     fn next_after_failed_trailer(&mut self, w: &mut Window, cx: &mut Context<Session>) {
-        let volume = self.volume.read(cx).value();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         self.screening.failed_trailer = None;
         self.screening.next(w, cx, volume);
         self.show();
@@ -1121,6 +1334,11 @@ impl Playback {
     }
     pub(super) fn skip_programme(&mut self, all: bool, w: &mut Window, cx: &mut Context<Session>) {
         let image_ready = self.image.is_some();
+        let volume = if self.reel_muted {
+            0.
+        } else {
+            self.volume.read(cx).value()
+        };
         let s = &mut self.screening;
         s.sleep_paused = false;
         s.prep.clear_hover();
@@ -1138,9 +1356,7 @@ impl Playback {
             s.queue = Default::default();
             s.ticket_rip_started = None;
             s.ticket_rip_sound = None;
-            s.trailers_finished_notify = true;
         }
-        let volume = self.volume.read(cx).value();
         s.next(w, cx, volume);
         s.prep.reveal(Instant::now());
         self.show();
@@ -1167,39 +1383,245 @@ impl Playback {
     }
     fn finish_break_resume(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
+        let hidden = s.hidden;
         s.break_start = None;
         s.break_resume = None;
+        s.break_dismissed = true;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
         s.gain_at = None;
         s.fade = 0.;
+        let volume = self.effective_volume(cx);
         if let Some(player) = &self.engine {
-            player.volume(self.volume.read(cx).value());
-            if !s.hidden && !self.hold_playback {
+            player.volume(volume);
+            if !hidden && !self.hold_playback {
                 player.resume();
             }
         }
         self.show();
         cx.notify();
     }
-    pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
+    pub(super) fn finish_break_immediately(&mut self, cx: &mut Context<Session>) {
         let s = &mut self.screening;
-        s.options.minutes = 0;
-        let duration = if self.state.duration.is_finite() && self.state.duration > 0. {
-            self.state.duration
+        s.sleep_paused = false;
+        s.break_start = None;
+        s.break_resume = None;
+        s.break_dismissed = true;
+        s.break_seek_guard = BreakSeekGuard::default();
+        s.section_start = self.state.position.max(0.);
+        s.audience_cue = SectionAudience::Pending;
+        s.gain = 1.;
+        s.gain_at = None;
+        s.fade = 0.;
+        let volume = self.effective_volume(cx);
+        if let Some(player) = &self.engine {
+            player.volume(volume);
+        }
+        self.show();
+        cx.notify();
+    }
+    pub(super) fn dismiss_intermission(&mut self, cx: &mut Context<Session>) {
+        let s = &mut self.screening;
+        s.at = None;
+        s.pending_duration_break = false;
+        s.break_dismissed = true;
+        s.break_seek_guard = BreakSeekGuard::default();
+        self.seek
+            .update(cx, |slider, cx| slider.set_intermission(None, cx));
+        cx.notify();
+    }
+    pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
+        self.align_screening_for_watch_together_at(self.state.position.max(0.), false, cx);
+    }
+    pub(super) fn align_screening_for_watch_together_at(
+        &mut self,
+        start_secs: f64,
+        reset_break: bool,
+        cx: &mut Context<Session>,
+    ) {
+        let start = if start_secs.is_finite() {
+            start_secs.max(0.)
         } else {
+            0.
+        };
+        let restore_gain = {
+            let s = &mut self.screening;
+            s.options.minutes = 0;
+            if reset_break && !s.is_episode {
+                s.break_dismissed = false;
+                s.section_start = start;
+                s.break_seek_guard.crossing_origin = None;
+                s.audience_cue = SectionAudience::Pending;
+                if s.gain < 1. {
+                    s.gain = 1.;
+                    s.gain_at = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if restore_gain {
+            let volume = self.effective_volume(cx);
+            if let Some(p) = &self.engine {
+                p.volume(volume);
+            }
+        }
+        let s = &mut self.screening;
+        if s.is_episode || s.break_dismissed || s.in_break() {
+            if s.is_episode || s.break_dismissed {
+                s.at = None;
+                s.pending_duration_break = false;
+                s.break_seek_guard = BreakSeekGuard::default();
+                self.seek
+                    .update(cx, |slider, cx| slider.set_intermission(None, cx));
+            }
+            return;
+        }
+        let duration = if s.movie_duration.is_finite() && s.movie_duration > 0. {
             s.movie_duration
+        } else {
+            self.state.duration
         };
         if !duration.is_finite() || duration <= 0. {
+            if reset_break {
+                s.at = None;
+                s.pending_duration_break = true;
+                self.seek
+                    .update(cx, |slider, cx| slider.set_intermission(None, cx));
+                self.reconcile_break_seek_guard(start, false, false);
+            }
             // Keep any valid mark computed from metadata until playback reports a duration.
             return;
         }
-        let at =
-            syncplay::group_intermission_at(&self.chapters, duration, self.state.position.max(0.));
+        let at = cinema::intermission(&self.chapters, duration, start, &s.options);
         s.at = at;
+        s.pending_duration_break = false;
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(at, cx));
+        if reset_break {
+            self.reconcile_break_seek_guard(start, false, false);
+        } else if at.is_none() {
+            self.screening.break_seek_guard = BreakSeekGuard::default();
+        } else if self.screening.break_seek_guard.pending_duration {
+            self.screening.break_seek_guard.pending_duration = false;
+        }
+    }
+    pub(super) fn reconcile_break_seek_guard(
+        &mut self,
+        target_secs: f64,
+        defer_seek: bool,
+        transcode_pending: bool,
+    ) {
+        let latest_seq = self.engine.as_ref().map_or(0, Player::seek_seq);
+        let applied_seq = self.state.seek_seq;
+        let current_pos = self.state.position;
+        let duration_pending = matches!(
+            self.pending_sync_seek,
+            Some(PendingSyncSeek::WaitingForDuration { .. })
+        );
+        let s = &mut self.screening;
+        if s.is_episode || s.break_dismissed || s.in_break() {
+            s.break_seek_guard = BreakSeekGuard::default();
+            return;
+        }
+        let target = if target_secs.is_finite() {
+            target_secs.max(0.)
+        } else {
+            0.
+        };
+        let seek_in_flight = latest_seq > applied_seq;
+        let awaiting_seek_seq = seek_in_flight.then_some(latest_seq);
+        let prev_origin = s
+            .break_seek_guard
+            .crossing_origin
+            .filter(|&(_, seq)| seq.is_none_or(|seq| seq > applied_seq));
+        let prev_suppress = s
+            .break_seek_guard
+            .suppress_crossing_until_seq
+            .filter(|&seq| seq > applied_seq);
+        if s.pending_duration_break && s.at.is_none() {
+            let needs_defer = defer_seek && (seek_in_flight || current_pos > target + 1.0);
+            s.break_seek_guard = BreakSeekGuard {
+                pending_duration: seek_in_flight
+                    || needs_defer
+                    || duration_pending
+                    || transcode_pending,
+                awaiting_seek_seq,
+                awaiting_deferred_seek: needs_defer || duration_pending,
+                awaiting_transcode_replace: transcode_pending,
+                crossing_origin: prev_origin,
+                suppress_crossing_until_seq: prev_suppress,
+            };
+            return;
+        }
+        let Some(mark) = s.at else {
+            s.break_seek_guard = BreakSeekGuard::default();
+            return;
+        };
+        let needs_defer = defer_seek
+            && target < mark
+            && (seek_in_flight
+                || current_pos >= mark
+                || (current_pos >= mark - 5.0 && current_pos > target + 1.0));
+        s.break_seek_guard = BreakSeekGuard {
+            pending_duration: false,
+            awaiting_seek_seq,
+            awaiting_deferred_seek: needs_defer || (duration_pending && target < mark),
+            awaiting_transcode_replace: transcode_pending,
+            crossing_origin: prev_origin,
+            suppress_crossing_until_seq: prev_suppress,
+        };
+    }
+
+    /// Converts an in-flight automatic (`PlayAt` / `DriftSeek`) seek or pending seamless
+    /// transcode crossing into explicit member-seek suppression when `PauseAt`, `Seek`,
+    /// or `LoadItem` supersedes it.
+    pub(super) fn upgrade_pending_seek_to_explicit(
+        &mut self,
+        target_secs: f64,
+        cx: &mut Context<Session>,
+    ) -> bool {
+        let latest_seq = self
+            .engine
+            .as_ref()
+            .map_or(0, crate::player::Player::seek_seq);
+        let applied_seq = self.state.seek_seq;
+        let s = &mut self.screening;
+        if s.is_episode || s.break_dismissed || s.in_break() {
+            return false;
+        }
+        let target_seq = s
+            .break_seek_guard
+            .awaiting_seek_seq
+            .unwrap_or(0)
+            .max(latest_seq);
+        if target_seq > applied_seq {
+            if s.at.is_some() || s.pending_duration_break {
+                s.break_seek_guard.awaiting_seek_seq = Some(target_seq);
+                s.break_seek_guard.crossing_origin = None;
+                s.break_seek_guard.suppress_crossing_until_seq = Some(target_seq);
+            }
+            true
+        } else if matches!(s.break_seek_guard.crossing_origin, Some((_, None))) {
+            s.break_seek_guard.crossing_origin = None;
+            if s.at
+                .is_some_and(|at| target_secs.is_finite() && target_secs >= at)
+            {
+                s.at = None;
+                s.break_dismissed = true;
+                s.break_seek_guard = BreakSeekGuard::default();
+                self.seek
+                    .update(cx, |slider, cx| slider.set_intermission(None, cx));
+            }
+            true
+        } else {
+            false
+        }
     }
     pub(super) fn cancel_screening_for_group_stop(
         &mut self,
@@ -1220,6 +1642,7 @@ impl Playback {
         s.lobby_slide = None;
         s.break_start = None;
         s.break_resume = None;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.sound = None;
         s.ticket_rip_sound = None;
         s.audience_sound = None;
@@ -1231,27 +1654,27 @@ impl Playback {
         cx.notify();
     }
     pub(super) fn enter_group_intermission(&mut self, at: f64, cx: &mut Context<Session>) {
-        let s = &mut self.screening;
-        if s.in_break() || s.pre_show() {
+        if self.screening.in_break() || self.screening.pre_show() {
             return;
         }
+        let can_seek = self.can_seek();
+        if let Some(p) = &self.engine {
+            p.pause();
+            if at.is_finite() && at >= 0. && (self.state.position - at).abs() > 1.0 && can_seek {
+                p.seek(at.clamp(0., self.state.duration.max(at)));
+            }
+        }
+        let s = &mut self.screening;
         s.at = None;
+        s.break_dismissed = true;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.break_start = Some(Instant::now());
         s.break_resume = None;
         s.audience_sound = None;
         s.gain = 1.;
+        s.gain_at = None;
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(None, cx));
-        if let Some(p) = &self.engine {
-            p.pause();
-            if at.is_finite()
-                && at >= 0.
-                && (self.state.position - at).abs() > 1.0
-                && self.can_seek()
-            {
-                p.seek(at.clamp(0., self.state.duration.max(at)));
-            }
-        }
         cx.notify();
     }
 
@@ -1295,14 +1718,101 @@ impl Playback {
             }
             return;
         }
+        if s.pending_duration_break
+            && !s.is_episode
+            && !s.break_dismissed
+            && s.at.is_none()
+            && !s.in_break()
+            && state.duration.is_finite()
+            && state.duration > 0.
+        {
+            s.pending_duration_break = false;
+            s.movie_duration = state.duration;
+            let start = if s.break_seek_guard.pending_duration {
+                s.section_start
+            } else {
+                state.position.max(0.)
+            };
+            let at = cinema::intermission(&self.chapters, state.duration, start, &s.options);
+            s.at = at;
+            s.break_seek_guard.pending_duration = false;
+            if at.is_none() {
+                s.break_seek_guard = BreakSeekGuard::default();
+            }
+            self.seek
+                .update(cx, |slider, cx| slider.set_intermission(at, cx));
+        }
+        if !s.pending_duration_break {
+            s.break_seek_guard.pending_duration = false;
+        }
+        if let Some(required_seq) = s.break_seek_guard.awaiting_seek_seq
+            && ((s.at.is_none() && !s.pending_duration_break)
+                || state.seek_seq >= required_seq
+                || state.ended)
+        {
+            s.break_seek_guard.awaiting_seek_seq = None;
+        }
+        if s.at.is_none() && !s.pending_duration_break {
+            s.break_seek_guard = BreakSeekGuard::default();
+        }
+        let pending_transcode_load = matches!(s.break_seek_guard.crossing_origin, Some((_, None)))
+            && (!state.duration.is_finite()
+                || state.duration <= 0.
+                || state.buffering
+                || state.error.is_some());
+        if s.break_seek_guard.is_active() || pending_transcode_load {
+            // Retire any completed seek-bound fields even while another guard
+            // (`awaiting_deferred_seek` / `awaiting_transcode_replace`) keeps the
+            // break unarmed, so a subsequent seek cannot inherit a stale origin.
+            if let Some(seq) = s.break_seek_guard.suppress_crossing_until_seq
+                && state.seek_seq >= seq
+            {
+                s.break_seek_guard.suppress_crossing_until_seq = None;
+            }
+            if let Some((_, Some(seq))) = s.break_seek_guard.crossing_origin
+                && state.seek_seq >= seq
+            {
+                s.break_seek_guard.crossing_origin = None;
+            }
+            // Hold intermission evaluation and audio gain unarmed until all in-flight
+            // seeks (or a queued transcode replacement) have completed in the player.
+            if s.gain < 1. {
+                s.gain = 1.;
+                s.gain_at = None;
+                let volume = self.effective_volume(cx);
+                if let Some(p) = &self.engine {
+                    p.volume(volume);
+                }
+            }
+            return;
+        }
+        // Evaluate suppression and crossing origin BEFORE retiring them once
+        // `state.seek_seq` reaches their target sequence (or once a replacement
+        // transcode stream publishes a confirmed non-preload snapshot).
+        let suppress_crossing = s.break_seek_guard.suppress_crossing_until_seq.is_some();
+        if let Some(seq) = s.break_seek_guard.suppress_crossing_until_seq
+            && state.seek_seq >= seq
+        {
+            s.break_seek_guard.suppress_crossing_until_seq = None;
+        }
+        let crossing_origin = s.break_seek_guard.crossing_origin.map(|(pos, _)| pos);
+        if let Some((_, seq)) = s.break_seek_guard.crossing_origin
+            && seq.is_none_or(|seq| state.seek_seq >= seq)
+        {
+            s.break_seek_guard.crossing_origin = None;
+        }
         if let Some(at) = s.at {
             let left = at - state.position;
             if left <= 0. {
                 s.at = None;
+                s.break_dismissed = true;
                 self.seek.update(cx, |s, cx| s.set_intermission(None, cx));
-                if left >= -1.
-                    && self.state.position < at
+                let prev_pos = crossing_origin.unwrap_or(self.state.position);
+                if left >= -3.0
+                    && prev_pos < at
+                    && !suppress_crossing
                     && !state.ended
+                    && state.error.is_none()
                     && self
                         .last_seek
                         .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
@@ -1325,18 +1835,21 @@ impl Playback {
             if (s.gain - gain).abs() > 0.001 {
                 s.gain = gain;
                 s.gain_at = (gain < 1.).then(Instant::now);
+                let effective = self.effective_volume(cx);
                 if let Some(p) = &self.engine {
-                    p.volume(gain * self.volume.read(cx).value());
+                    p.volume(effective);
                 }
                 cx.notify();
             }
         }
+        let s = &mut self.screening;
         // Optional subtle mid-movie theatre audience ambience: at most 1 cue per
         // movie section (50/50 chance of 0 vs 1), never during pause, break, or fade.
         if s.options.audience_during_movie
             && !s.pre_show()
             && !s.in_break()
             && !s.hidden
+            && !self.reel_muted
             && !state.paused
             && !state.buffering
             && !state.ended
@@ -1497,14 +2010,15 @@ impl Session {
             } else {
                 format!("{}  ·  Resumes at {resume_at}", self.watch.title)
             };
-            let wt_intermission = self.watch_together.room.as_ref().map(|r| r.intermission);
+            let wt_intermission = self
+                .watch_together_controls_playback()
+                .then(|| self.watch_together.room.as_ref().map(|r| r.intermission))
+                .flatten();
             let hint_line = match wt_intermission {
                 Some(syncplay::IntermissionReady::ReadyWaitingForGroup { .. }) => {
-                    "You’re ready — waiting for the rest of the group…".into()
+                    "Resuming for the group…".into()
                 }
-                Some(_) => {
-                    "Click I’m ready when you’re back — resumes once everyone is ready".into()
-                }
+                Some(_) => "Paused for the group — anyone can resume when ready".into(),
                 None if s.options.minutes == 0 => "Resume whenever you’re ready".into(),
                 None => format!("Auto-resumes after {} min", s.options.minutes),
             };
@@ -1625,22 +2139,16 @@ impl Session {
                                 )
                                 .child(
                                     div().flex_1().child(
-                                        HikButton::new("resume-anyway", "Resume anyway")
+                                        HikButton::new("resume-anyway", "Resume for everyone")
+                                            .variant(ButtonVariant::PrimaryCta)
                                             .full_width(true)
                                             .on_click(cx.listener(|v, _, _, cx| {
-                                                if let Some(room) = &v.watch_together.room {
-                                                    room.unpause();
+                                                let pos = v.watch.state.position;
+                                                if let Some(room) = v.watch_together.room.as_mut() {
+                                                    room.resume_from_intermission(pos);
                                                 }
                                                 cx.notify();
                                             })),
-                                    ),
-                                )
-                                .child(
-                                    div().flex_1().child(
-                                        HikButton::new("intermission-ready-done", "Ready ✓")
-                                            .variant(ButtonVariant::Active)
-                                            .disabled(true)
-                                            .full_width(true),
                                     ),
                                 ),
                             Some(_) => row
@@ -1655,13 +2163,13 @@ impl Session {
                                 )
                                 .child(
                                     div().flex_1().child(
-                                        HikButton::new("intermission-ready", "I’m ready")
+                                        HikButton::new("intermission-ready", "Resume for everyone")
                                             .variant(ButtonVariant::PrimaryCta)
                                             .full_width(true)
                                             .on_click(cx.listener(|v, _, _, cx| {
                                                 let pos = v.watch.state.position;
                                                 if let Some(room) = v.watch_together.room.as_mut() {
-                                                    room.ensure_intermission_ready(pos);
+                                                    room.resume_from_intermission(pos);
                                                 }
                                                 cx.notify();
                                             })),
@@ -2105,6 +2613,7 @@ impl Session {
                                             .child("Theatrical trailer"),
                                     ),
                             )
+                            .children(self.watch_together_hud_badge())
                             .child(skip_pills);
                         layer = layer.child(
                             div()
@@ -2315,9 +2824,10 @@ impl Session {
             return None;
         }
         // Episodes have no scheduled break and leave the shared gain at zero.
+        let armed_at = s.intermission_mark();
         let changeover =
-            s.at.and_then(|at| flavour::reel_changeover_mark(at - self.watch.state.position));
-        if s.at.is_some() && s.gain < 1. {
+            armed_at.and_then(|at| flavour::reel_changeover_mark(at - self.watch.state.position));
+        if armed_at.is_some() && s.gain < 1. {
             let live_gain = if !self.watch.state.paused
                 && let Some(updated) = s.gain_at
             {
@@ -2358,7 +2868,7 @@ impl Session {
             .items_center()
             .gap(px(10.))
             .text_size(px(14.));
-        if let Some(at) = s.at
+        if let Some(at) = armed_at
             && s.options.warning
         {
             let remaining = (at - self.watch.state.position).ceil() as i32;
@@ -2370,11 +2880,7 @@ impl Session {
                             HikButton::new("skip-break", "Skip break")
                                 .small(true)
                                 .on_click(cx.listener(|v, _, _, cx| {
-                                    v.watch.screening.at = None;
-                                    v.watch
-                                        .seek
-                                        .update(cx, |s, cx| s.set_intermission(None, cx));
-                                    cx.notify();
+                                    v.watch.dismiss_intermission(cx);
                                 })),
                         ),
                 );
@@ -2802,5 +3308,491 @@ mod tests {
                 assert!(!v.watch.screening.sleep_paused);
             });
         });
+    }
+
+    #[gpui::test]
+    fn lazy_duration_break_schedules_once_and_never_rearms_after_skip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                // Initial duration unknown (0.0): pending_duration_break fires once when duration arrives.
+                v.watch.screening = Screening::default();
+                v.watch.screening.options.breaks = true;
+                v.watch.screening.options.threshold = 60;
+                v.watch.screening.options.minutes = 0;
+                v.watch.screening.pending_duration_break = true;
+                v.watch.screening.movie_duration = 0.;
+                v.watch.screening.at = None;
+                let state = Snapshot {
+                    position: 1.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                assert!(!v.watch.screening.pending_duration_break);
+                assert_eq!(v.watch.screening.movie_duration, 5400.);
+
+                // Clicking "Skip break" dismisses the break for the screening's lifetime:
+                // neither subsequent ticks nor SyncPlay reconnect alignment may re-arm it.
+                v.watch.dismiss_intermission(cx);
+                v.watch.intermission_tick(&state, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                v.watch.state.position = 0.;
+                v.watch.state.duration = 0.;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                // In a fresh non-dismissed screening, align_screening_for_watch_together
+                // respects threshold=60, breaks=false, and episode exclusion.
+                v.watch.screening = Screening::default();
+                v.watch.screening.options.breaks = true;
+                v.watch.screening.options.threshold = 60;
+                v.watch.screening.options.minutes = 5;
+                v.watch.screening.movie_duration = 5400.;
+                v.watch.state.position = 0.;
+                v.watch.state.duration = 0.;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.options.minutes, 0);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                v.watch.screening.options.breaks = false;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                v.watch.screening.options.breaks = true;
+                v.watch.screening.is_episode = true;
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn drift_seek_does_not_suppress_break_but_member_seek_does(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.position = 2699.2;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = None;
+
+                // Automatic drift seek does NOT set last_seek.
+                v.seek_feature_locally_with_record(2702.0, false);
+                assert!(v.watch.last_seek.is_none());
+
+                // Crossing `at` within the widened [-3.0, 0.0] window enters break cleanly.
+                let state = Snapshot {
+                    position: 2702.0,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+
+                // finish_break_immediately clears break with NO curtain reopen animation.
+                v.watch.finish_break_immediately(cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(!v.watch.screening.resuming_break());
+
+                // With an in-flight drift seek (`seek_seq = 3`) from 2698.9s to 2702s,
+                // libmpv reports 2702s on a held snapshot (`seek_seq = 2`) before playback
+                // restarts (`seek_seq = 3`). Preserving `crossing_origin` ensures `2698.9 ->
+                // 2702 @ old seq -> 2702 @ completed seq` still enters intermission cleanly.
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.seekable = true;
+                v.watch.state.position = 2698.9;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = None;
+                v.watch.screening.arm_seek_seq_guard(3, Some(2698.9), false);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                let held_2702 = Snapshot {
+                    position: 2702.0,
+                    duration: 5400.,
+                    seek_seq: 2,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&held_2702, cx);
+                v.watch.state = held_2702;
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                let drifted = Snapshot {
+                    position: 2702.0,
+                    duration: 5400.,
+                    seek_seq: 3,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&drifted, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
+
+                // A slow (>6s) explicit member seek must keep both `awaiting_seek_seq`
+                // and suppression active across stale snapshots (both below-mark and
+                // above-mark) until `seek_seq` actually completes:
+                // (a) slow explicit seek 2698.9s -> 2702s dismisses without entering;
+                // (b) slow rewind 3000s -> 0s keeps the recalculated 2700s break intact
+                //     across stale 3000s snapshots until seq 5 completes at 0s.
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.seekable = true;
+                v.watch.state.position = 2698.9;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(7));
+                v.watch.screening.arm_seek_seq_guard(4, None, true);
+                let stale_below_mark = Snapshot {
+                    position: 2698.9,
+                    duration: 5400.,
+                    seek_seq: 2,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&stale_below_mark, cx);
+                v.watch.state = stale_below_mark;
+                assert_eq!(
+                    v.watch.screening.break_seek_guard.awaiting_seek_seq,
+                    Some(4)
+                );
+                assert_eq!(
+                    v.watch
+                        .screening
+                        .break_seek_guard
+                        .suppress_crossing_until_seq,
+                    Some(4)
+                );
+                let slow_member = Snapshot {
+                    position: 2702.0,
+                    duration: 5400.,
+                    seek_seq: 4,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&slow_member, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                assert_eq!(v.watch.screening.break_seek_guard.awaiting_seek_seq, None);
+                assert_eq!(
+                    v.watch
+                        .screening
+                        .break_seek_guard
+                        .suppress_crossing_until_seq,
+                    None
+                );
+
+                // (b) Slow rewind from 3000s -> 0s (seq 5): stale above-mark 3000s snapshot
+                // after >6s must NOT dismiss the recalculated 2700s break before seq 5 lands.
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.seekable = true;
+                v.watch.state.position = 3000.0;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(7));
+                v.watch.screening.arm_seek_seq_guard(5, None, true);
+                let stale_above_mark = Snapshot {
+                    position: 3000.0,
+                    duration: 5400.,
+                    seek_seq: 2,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&stale_above_mark, cx);
+                v.watch.state = stale_above_mark;
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(
+                    v.watch.screening.break_seek_guard.awaiting_seek_seq,
+                    Some(5)
+                );
+                let rewound = Snapshot {
+                    position: 0.0,
+                    duration: 5400.,
+                    seek_seq: 5,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&rewound, cx);
+                v.watch.state = rewound;
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // (c) Completing a seek while another guard flag (`awaiting_deferred_seek`)
+                // still holds the break unarmed must retire that seek's `crossing_origin`
+                // so a later automatic seek from the settled position does not inherit
+                // the pre-seek origin.
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.seekable = true;
+                v.watch.state.position = 3000.0;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = None;
+                v.watch.screening.arm_seek_seq_guard(1, Some(3000.0), false);
+                v.watch.screening.break_seek_guard.awaiting_deferred_seek = true;
+                let settled_before_mark = Snapshot {
+                    position: 2690.0,
+                    duration: 5400.,
+                    seek_seq: 1,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&settled_before_mark, cx);
+                v.watch.state = settled_before_mark;
+                assert_eq!(v.watch.screening.crossing_origin_pos(), None);
+                v.watch.screening.clear_deferred_break_guard();
+                v.watch.screening.arm_seek_seq_guard(2, Some(2690.0), false);
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2690.0));
+                let cross_after_settle = Snapshot {
+                    position: 2702.0,
+                    duration: 5400.,
+                    seek_seq: 2,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&cross_after_settle, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
+
+                // Explicit member seek sets last_seek and suppresses crossing `at`.
+                v.watch.screening.at = Some(2700.);
+                v.watch.state.position = 2699.2;
+                v.watch.last_seek = Some(Instant::now());
+                v.watch.intermission_tick(&state, cx);
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn finish_pre_show_immediately_and_effective_volume_reel_mute(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.watch.screening.phase = Phase::Preview;
+                assert!(v.watch.screening.pre_show());
+                assert!(v.watch.screening.has_trailers());
+                v.watch.finish_pre_show_immediately(w, cx);
+                assert!(!v.watch.screening.pre_show());
+                assert!(!v.watch.screening.has_trailers());
+                // Idempotent no-op once already in Phase::Feature.
+                v.watch.finish_pre_show_immediately(w, cx);
+                assert!(!v.watch.screening.pre_show());
+
+                v.watch
+                    .volume
+                    .update(cx, |vol, cx| vol.sync(80., 100., true, cx));
+                assert_eq!(v.watch.effective_volume(cx), 80.);
+                v.watch.set_reel_muted(true, cx);
+                assert_eq!(v.watch.effective_volume(cx), 0.);
+                v.watch.set_reel_muted(false, cx);
+                assert_eq!(v.watch.effective_volume(cx), 80.);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn seamless_stream_replacement_preserves_dismissed_break(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::tests::setup(cx);
+        let (server, worker) = crate::jellyfin::syncplay::mock_room_server(1);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let options = crate::cinema::Options {
+                    breaks: true,
+                    threshold: 60,
+                    ..Default::default()
+                };
+                let mut movie = crate::jellyfin::Movie::parse(
+                    &serde_json::json!({
+                        "Id": "film-1",
+                        "Name": "Long Film",
+                        "RunTimeTicks": 54_000_000_000_u64,
+                    }),
+                    &server.id,
+                )
+                .unwrap();
+                v.prepare_screening(
+                    server.clone(),
+                    movie.clone(),
+                    None,
+                    options.clone(),
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: false,
+                        preserved_crossing: None,
+                    },
+                    cx,
+                );
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // User clicks "Skip break" before a seamless quality switch / transcode seek.
+                v.watch.dismiss_intermission(cx);
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                // Also verify that a seamless replacement preserves TrailerHold::ReadyWaitingForGroup.
+                let (socket, _tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+                let group = crate::jellyfin::syncplay::SyncPlayGroup {
+                    group_id: "g1".into(),
+                    group_name: "Movie Night".into(),
+                    state: crate::jellyfin::syncplay::GroupState::Paused,
+                    participants: vec!["Alex".into()],
+                    last_updated_at: None,
+                };
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.playing_item_id = Some("film-1".into());
+                room.trailer_hold = syncplay::TrailerHold::ReadyWaitingForGroup;
+                v.watch_together.room = Some(room);
+
+                let preserved = v.watch.screening.is_break_dismissed();
+                movie.resume = 1200.;
+                v.prepare_screening(
+                    server.clone(),
+                    movie.clone(),
+                    None,
+                    options.clone(),
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: preserved,
+                        seamless_switch: true,
+                        preserved_crossing: None,
+                    },
+                    cx,
+                );
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().trailer_hold,
+                    syncplay::TrailerHold::ReadyWaitingForGroup
+                );
+                v.watch_together.room = None;
+
+                // Neither subsequent ticks nor SyncPlay reconnect alignment re-arms the dismissed break.
+                let state = Snapshot {
+                    position: 1205.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&state, cx);
+                v.watch.align_screening_for_watch_together(cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+
+                // Automatic transcode alignment (`PlayAt` from 2698.9s -> 2702s on a
+                // non-seekable transcode) preserves break-crossing intent through
+                // seamless replacement, holds across preload snapshots (both duration==0
+                // and progressive 0s/buffering), and enters intermission once the
+                // replacement stream confirms 2702s.
+                movie.resume = 2702.;
+                v.watch.state = Snapshot::default();
+                v.watch.last_seek = None;
+                v.prepare_screening(
+                    server.clone(),
+                    movie.clone(),
+                    None,
+                    options.clone(),
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                let preload_zero_dur = Snapshot {
+                    position: 2702.,
+                    duration: 0.,
+                    buffering: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&preload_zero_dur, cx);
+                v.watch.state = preload_zero_dur;
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
+                let preload_progressive = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    buffering: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&preload_progressive, cx);
+                v.watch.state = preload_progressive;
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
+                assert_eq!(v.watch.screening.pending_replacement_target(), Some(2702.));
+                // If replacement startup fails before rendering (player sets error and
+                // clears buffering), the error snapshot must NOT confirm the crossing or
+                // enter intermission.
+                let failed_startup = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    buffering: false,
+                    error: Some("Cannot play this copy.".into()),
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&failed_startup, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
+                let confirmed = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&confirmed, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
+
+                // If PauseAt(2702.) arrives after replacement launch while the progressive
+                // transcode is still preloading, upgrade_pending_seek_to_explicit dismisses
+                // the preserved break so slow (>2s) FFmpeg startup never enters intermission.
+                movie.resume = 2702.;
+                v.watch.state = Snapshot {
+                    position: 2702.,
+                    duration: 0.,
+                    buffering: true,
+                    ..Default::default()
+                };
+                v.watch.last_seek = None;
+                v.prepare_screening(
+                    server,
+                    movie,
+                    None,
+                    options,
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                assert!(v.watch.upgrade_pending_seek_to_explicit(2702., cx));
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                let preload_prog = Snapshot {
+                    position: 0.,
+                    duration: 5400.,
+                    buffering: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&preload_prog, cx);
+                v.watch.state = preload_prog;
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                let late_paused = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    paused: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&late_paused, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
+            });
+        });
+        let _ = worker.join();
     }
 }

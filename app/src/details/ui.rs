@@ -74,9 +74,15 @@ fn status_tone(text: &str) -> StatusTone {
     }
 }
 
+/// The hero backdrop stays dark in every theme, so its status is always filled.
 fn status_pill(id: &'static str, text: String) -> HikStatusPill {
     let tone = status_tone(&text);
-    HikStatusPill::new(id, text).tone(tone)
+    HikStatusPill::new(id, text).tone(tone).prominent(true)
+}
+
+/// Seerr states that the Requests page can explain further.
+fn is_request_status(text: &str) -> bool {
+    text.starts_with("Requested") || text.starts_with("Processing") || text.starts_with("Pending")
 }
 
 fn cover_fit(
@@ -329,6 +335,36 @@ impl Session {
         )
     }
 
+    /// Whether `title_action` draws a control that tracks the primary focus.
+    pub(super) fn has_primary_control(&self, action: &Action) -> bool {
+        match action {
+            Action::Play(..) | Action::Request(_) => true,
+            Action::Status(text) => is_request_status(text) && !self.catalog.connections.is_empty(),
+            Action::Profile => false,
+        }
+    }
+
+    /// Text status that opens the Requests page. An icon would hide its label.
+    fn requests_button(
+        &self,
+        label: String,
+        tooltip: String,
+        connection: Option<usize>,
+        cx: &Context<Self>,
+    ) -> HikButton {
+        HikButton::new("detail-status", label)
+            .track_focus(&self.details.primary)
+            .variant(ButtonVariant::Active)
+            .min_width(px(122.))
+            .tooltip(HikTooltip::new(tooltip))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                if let Some(i) = connection {
+                    v.activate_seerr(i, w, cx);
+                }
+                v.open_requests(w, cx);
+            }))
+    }
+
     fn title_action(&self, scene: &Scene, view: &View, cx: &Context<Self>) -> Div {
         let row = Page::row().mt(px(5.));
         let trailer = self.movie_trailer_button(scene, view, cx);
@@ -372,16 +408,15 @@ impl Session {
                 .children(trailer)
             }
             Action::Request(request) => {
-                let requested = self.catalog.requested(request);
-                if let Some(label) = &requested
-                    && !request.tv
-                    && self.catalog.requested_everywhere(request)
-                {
-                    return row
-                        .child(status_pill("detail-status", label.clone()))
-                        .children(watchlist)
-                        .children(trailer);
-                }
+                let requested = match self.catalog.requested_summary(request) {
+                    Some(s) if !request.tv && self.catalog.requested_everywhere(request) => {
+                        return row
+                            .child(self.requests_button(s.label, s.tooltip, s.first_connection, cx))
+                            .children(watchlist)
+                            .children(trailer);
+                    }
+                    requested => requested,
+                };
                 let request = request.clone();
                 row.child(
                     HikButton::new(
@@ -401,8 +436,22 @@ impl Session {
                 )
                 .children(watchlist)
                 .children(trailer)
-                .children(requested.map(|label| status_pill("detail-status", label)))
+                .children(requested.map(|s| {
+                    HikTooltip::new(s.tooltip).attach(
+                        div()
+                            .id("detail-status-help")
+                            .role(gpui::Role::Group)
+                            .aria_label("Request destinations")
+                            .min_w_0()
+                            .max_w_full()
+                            .child(status_pill("detail-status", s.label)),
+                    )
+                }))
             }
+            Action::Status(text) if self.has_primary_control(&view.action) => row
+                .child(self.requests_button(text.clone(), "Open Seerr requests".into(), None, cx))
+                .children(watchlist)
+                .children(trailer),
             Action::Status(text) => row
                 .child(status_pill("detail-status", text.clone()))
                 .children(watchlist)
@@ -1049,11 +1098,8 @@ mod tests {
     fn status_tone_maps_library_and_seerr_states() {
         assert_eq!(status_tone("In your Jellyfin library"), StatusTone::Ok);
         assert_eq!(status_tone("Available on Seerr"), StatusTone::Ok);
-        assert_eq!(status_tone("Requested from Seerr"), StatusTone::Accent);
-        assert_eq!(
-            status_tone("Season 1 requested from Seerr"),
-            StatusTone::Accent
-        );
+        assert_eq!(status_tone("Requested on Home"), StatusTone::Accent);
+        assert_eq!(status_tone("Season 1 requested"), StatusTone::Accent);
         assert_eq!(status_tone("Processing"), StatusTone::Accent);
         assert_eq!(
             status_tone("Partially available on Seerr"),
@@ -1065,6 +1111,23 @@ mod tests {
         );
         assert_eq!(status_tone("Blocked on Seerr"), StatusTone::Danger);
         assert_eq!(status_tone("Unlisted status"), StatusTone::Neutral);
+    }
+
+    #[test]
+    fn only_open_request_states_link_to_requests() {
+        for text in ["Requested", "Requested (4K)", "Processing", "Pending"] {
+            assert!(is_request_status(text), "{text}");
+        }
+        for text in [
+            "In your Jellyfin library",
+            "Available on Seerr",
+            "Partially available on Seerr",
+            "Blocked on Seerr",
+            "Declined",
+            "Couldn’t check all libraries",
+        ] {
+            assert!(!is_request_status(text), "{text}");
+        }
     }
 
     #[test]

@@ -78,11 +78,13 @@ impl Palette {
     }
 }
 
+const GOLDEN_CURTAIN_ODDS: u128 = 50;
+
 pub(crate) const fn is_golden_roll(sample: u128) -> bool {
-    sample.is_multiple_of(100)
+    sample.is_multiple_of(GOLDEN_CURTAIN_ODDS)
 }
 
-/// 1-in-100 chance for rare golden curtains on each screening.
+/// 1-in-50 chance for rare golden curtains on each screening.
 pub(crate) fn roll_golden() -> bool {
     is_golden_roll(uuid::Uuid::new_v4().as_u128())
 }
@@ -466,11 +468,14 @@ mod tests {
     }
 
     #[test]
-    fn golden_curtains_trigger_exactly_one_in_one_hundred() {
+    fn golden_curtains_trigger_exactly_one_in_fifty() {
         let hits = (0u128..1000).filter(|&n| is_golden_roll(n)).count();
-        assert_eq!(hits, 10);
+        assert_eq!(hits, 20);
         assert!(is_golden_roll(0));
         assert!(!is_golden_roll(1));
+        assert!(!is_golden_roll(49));
+        assert!(is_golden_roll(50));
+        assert!(!is_golden_roll(51));
         assert!(!is_golden_roll(99));
         assert!(is_golden_roll(100));
         assert_ne!(

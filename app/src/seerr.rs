@@ -22,7 +22,10 @@ pub struct Seerr {
     pub(crate) saved: bool,
     permissions: u64,
     pub(crate) rating_scope: uuid::Uuid,
+    /// Normalized address. It identifies the server in saved records.
     pub name: String,
+    /// The name an administrator gave this server, for display only.
+    pub title: Option<String>,
     base: Url,
     client: Client,
     cookie: HeaderValue,
@@ -53,6 +56,8 @@ pub struct CatalogMovie {
     pub genres: Vec<String>,
     pub runtime: String,
     pub status: Option<String>,
+    /// A standard, non-4K request or its media still reserves this title.
+    pub reserved: bool,
     pub seasons: Vec<Season>,
 }
 
@@ -79,6 +84,38 @@ pub struct Person {
     pub died: String,
     pub birthplace: String,
     pub portrait: String,
+}
+
+/// Host alone, without a scheme, port or path.
+pub(crate) fn short_host(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        match authority.split_once(':') {
+            // More than one colon is an unbracketed IPv6 address, not a port.
+            Some((host, port)) if !port.contains(':') => host,
+            _ => authority,
+        }
+    };
+    host.to_owned()
+}
+
+/// A short single-line name for display. An address is reduced to its host.
+pub(crate) fn display_name(text: &str) -> Option<String> {
+    let line = text
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = if line.contains("://") {
+        short_host(&line)
+    } else {
+        line
+    };
+    (!name.is_empty()).then(|| name.chars().take(80).collect())
 }
 
 fn endpoint(base: &Url, path: &str) -> Url {
@@ -259,6 +296,7 @@ impl Seerr {
             rating_scope: uuid::Uuid::new_v4(),
             base,
             name,
+            title: settings["applicationTitle"].as_str().and_then(display_name),
             client,
             cookie: sensitive(&session)?,
             xsrf,
@@ -813,6 +851,19 @@ fn status(info: &Value) -> Option<String> {
     None
 }
 
+fn reserved(info: &Value) -> bool {
+    matches!(info["status"].as_u64(), Some(2..=5))
+        || info["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|request| {
+                // Pending and approved requests are still active.
+                request["is4k"].as_bool() != Some(true)
+                    && matches!(request["status"].as_u64(), Some(1 | 2))
+            })
+}
+
 fn seasons(raw: &Value) -> Vec<Season> {
     let number = |s: &Value| {
         u32::try_from(s["seasonNumber"].as_u64()?)
@@ -924,6 +975,7 @@ fn catalog(raw: &Value, tmdb: u64, tv: bool) -> Result<CatalogMovie, String> {
         runtime,
         backdrop: field(raw, "backdropPath").into(),
         status: status(&raw["mediaInfo"]),
+        reserved: reserved(&raw["mediaInfo"]),
         seasons: if tv { seasons(raw) } else { vec![] },
     })
 }
@@ -1026,6 +1078,86 @@ pub(crate) mod tests {
             Some("example")
         );
         assert!(Seerr::login("http://example.com", "example", "disposable", false).is_err());
+    }
+
+    #[test]
+    fn short_host_drops_scheme_port_and_path() {
+        for (url, host) in [
+            (
+                "https://seerr.home.example.com:4433",
+                "seerr.home.example.com",
+            ),
+            ("https://seerr.example.com/", "seerr.example.com"),
+            ("http://127.0.0.1:5055/seerr", "127.0.0.1"),
+            ("http://[fd00::1]:5055/seerr", "fd00::1"),
+            ("http://[::1]", "::1"),
+            ("::1", "::1"),
+            ("seerr.local:5055", "seerr.local"),
+            ("", ""),
+        ] {
+            assert_eq!(short_host(url), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn display_names_are_one_line_and_never_an_address() {
+        assert_eq!(
+            display_name("  Family\r\n\tCinema\u{7} ").as_deref(),
+            Some("Family Cinema")
+        );
+        assert_eq!(
+            display_name("https://seerr.example.com:4433/").as_deref(),
+            Some("seerr.example.com")
+        );
+        assert_eq!(display_name(" \n "), None);
+        assert_eq!(display_name(&"é".repeat(200)).unwrap().chars().count(), 80);
+    }
+
+    #[test]
+    fn server_title_is_optional_and_never_changes_the_account_key() {
+        for (settings, title) in [
+            (
+                json!({"initialized":true,"applicationTitle":"  Family\nCinema "}),
+                Some("Family Cinema"),
+            ),
+            (json!({"initialized":true,"applicationTitle":"  "}), None),
+            (json!({"initialized":true}), None),
+        ] {
+            let (url, worker) = mock(vec![
+                (200, "", settings),
+                (
+                    200,
+                    "Set-Cookie: connect.sid=test; HttpOnly\r\n",
+                    json!({"id":5}),
+                ),
+                (200, "", json!({"id":5})),
+            ]);
+            let seerr = Seerr::login(&url, "tester", "test", false).unwrap();
+            worker.join().unwrap();
+            assert_eq!(seerr.title.as_deref(), title);
+            assert_eq!(seerr.account_key(), (url, 5));
+        }
+    }
+
+    #[test]
+    fn only_standard_active_requests_and_media_reserve_a_title() {
+        for status in 2..=5 {
+            assert!(reserved(&json!({"status":status})), "{status}");
+        }
+        for info in [
+            Value::Null,
+            json!({"status":1}),
+            json!({"status":6}),
+            json!({"status":7}),
+            json!({"status":1,"status4k":3}),
+            json!({"status":1,"requests":[{"status":3},{"status":4},{"status":5}]}),
+            json!({"status":1,"requests":[{"status":2,"is4k":true}]}),
+        ] {
+            assert!(!reserved(&info), "{info}");
+        }
+        assert!(reserved(
+            &json!({"status":1,"requests":[{"status":1,"is4k":false}]})
+        ));
     }
 
     type Reply = (u16, &'static str, Value);
