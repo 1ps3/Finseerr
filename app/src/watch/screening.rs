@@ -420,6 +420,8 @@ impl Screening {
 
     #[cfg(test)]
     pub(super) fn set_metadata_intermission_for_test(&mut self, duration: f64, at: Option<f64>) {
+        self.options.breaks = true;
+        self.options.threshold = 60;
         self.movie_duration = duration;
         self.at = at;
     }
@@ -1322,8 +1324,25 @@ impl Playback {
         cx.notify();
     }
     pub(super) fn align_screening_for_watch_together(&mut self, cx: &mut Context<Session>) {
+        self.align_screening_for_watch_together_at(self.state.position.max(0.), false, cx);
+    }
+    pub(super) fn align_screening_for_watch_together_at(
+        &mut self,
+        start_secs: f64,
+        reset_break: bool,
+        cx: &mut Context<Session>,
+    ) {
         let s = &mut self.screening;
         s.options.minutes = 0;
+        let start = if start_secs.is_finite() {
+            start_secs.max(0.)
+        } else {
+            0.
+        };
+        if reset_break && !s.is_episode {
+            s.break_dismissed = false;
+            s.section_start = start;
+        }
         if s.is_episode || s.break_dismissed || s.in_break() {
             if s.is_episode || s.break_dismissed {
                 s.at = None;
@@ -1339,15 +1358,16 @@ impl Playback {
             self.state.duration
         };
         if !duration.is_finite() || duration <= 0. {
+            if reset_break {
+                s.at = None;
+                s.pending_duration_break = true;
+                self.seek
+                    .update(cx, |slider, cx| slider.set_intermission(None, cx));
+            }
             // Keep any valid mark computed from metadata until playback reports a duration.
             return;
         }
-        let at = cinema::intermission(
-            &self.chapters,
-            duration,
-            self.state.position.max(0.),
-            &s.options,
-        );
+        let at = cinema::intermission(&self.chapters, duration, start, &s.options);
         s.at = at;
         s.pending_duration_break = false;
         self.seek

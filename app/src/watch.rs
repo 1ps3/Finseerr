@@ -374,7 +374,7 @@ pub struct Playback {
     toggle_pulse: Option<TogglePulse>,
     pub(super) pending_transcode_seek: Option<f64>,
     pub(super) pending_sync_seek: Option<PendingSyncSeek>,
-    pub(super) superseded_sync_seek: Option<f64>,
+    pub(super) superseded_sync_seek: Option<(f64, Instant)>,
     pub(super) pending_switch_speed: Option<f64>,
     pending_switch_paused: Option<bool>,
     pub(crate) monitor_running: bool,
@@ -1730,7 +1730,14 @@ impl Session {
     pub(super) fn flush_pending_sync_seek(&mut self) {
         if !self.watch_together_controls_playback() {
             self.watch.pending_sync_seek = None;
+            self.watch.superseded_sync_seek = None;
             return;
+        }
+        if let Some((target, since)) = self.watch.superseded_sync_seek
+            && ((self.watch.state.position - target).abs() <= 1.0
+                || since.elapsed() >= Duration::from_secs(6))
+        {
+            self.watch.superseded_sync_seek = None;
         }
         match self.watch.pending_sync_seek {
             Some(PendingSyncSeek::WaitingForDuration {

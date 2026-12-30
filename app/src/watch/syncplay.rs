@@ -304,6 +304,7 @@ pub(crate) struct WatchTogether {
     authoritative_unpause: bool,
     play_seek_deferred: bool,
     seek_failed: bool,
+    fresh_screening: bool,
     state_generation: u64,
     last_queue_skip_cinema: bool,
 }
@@ -349,6 +350,7 @@ impl WatchTogether {
             authoritative_unpause: false,
             play_seek_deferred: false,
             seek_failed: false,
+            fresh_screening: false,
             state_generation: 0,
             last_queue_skip_cinema: false,
         };
@@ -768,6 +770,15 @@ impl WatchTogether {
         self.scheduled_play.is_some()
     }
 
+    pub(crate) fn take_fresh_screening(&mut self) -> bool {
+        std::mem::take(&mut self.fresh_screening)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_reconcile_for_test(&mut self) {
+        self.force_queue_reconcile = true;
+    }
+
     pub(crate) fn can_defer_play_for_seek(&self) -> bool {
         !self.play_seek_deferred
     }
@@ -843,6 +854,7 @@ impl WatchTogether {
         self.authoritative_unpause = false;
         self.play_seek_deferred = false;
         self.seek_failed = false;
+        self.fresh_screening = false;
         self.last_queue_skip_cinema = false;
         self.state_generation = self.state_generation.wrapping_add(1);
         self.drift.reset();
@@ -902,6 +914,7 @@ impl WatchTogether {
             // Do not carry a prior item's or prior run's trailer hold / readiness
             // generation across a different item or an explicit queue restart.
             self.clear_item();
+            self.fresh_screening = true;
             self.playlist_item_id = item.playlist_item_id.clone();
             self.playing_item_id = Some(item.item_id.clone());
         }

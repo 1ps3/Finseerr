@@ -796,7 +796,7 @@ impl Session {
                         PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                         PendingSyncSeek::WaitingForDuration { .. } => None,
                     })
-                    .or_else(|| self.watch.superseded_sync_seek.take());
+                    .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
                 if self.watch.screening.pre_show() {
@@ -819,6 +819,9 @@ impl Session {
                             engine.seek(target);
                             engine.resume();
                             self.watch.pending_switch_paused = Some(false);
+                            if (self.watch.state.position - target).abs() > 0.5 {
+                                self.watch.superseded_sync_seek = Some((target, Instant::now()));
+                            }
                         } else {
                             let can_defer_duration = self.watch.state.duration > 0.
                                 || self
@@ -902,7 +905,7 @@ impl Session {
                                 PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                                 PendingSyncSeek::WaitingForDuration { .. } => None,
                             })
-                            .or_else(|| self.watch.superseded_sync_seek.take())
+                            .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t))
                             .is_some_and(|target| (target - position_secs).abs() > 0.5);
                         self.watch.pending_sync_seek = None;
                         self.watch.pending_transcode_seek = None;
@@ -1031,7 +1034,7 @@ impl Session {
                             PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                             PendingSyncSeek::WaitingForDuration { .. } => None,
                         })
-                        .or_else(|| self.watch.superseded_sync_seek.take());
+                        .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                     self.watch.pending_sync_seek = None;
                     self.watch.pending_transcode_seek = None;
                     self.watch.pending_switch_paused = None;
@@ -1041,7 +1044,7 @@ impl Session {
                     if already_loaded && seek_superseded_in_batch {
                         // A scheduled Unpause will issue PlayAt on the next poll; keep the
                         // dispatched seek target without blocking current_buffering.
-                        self.watch.superseded_sync_seek = prev;
+                        self.watch.superseded_sync_seek = prev.map(|t| (t, Instant::now()));
                         None
                     } else {
                         self.watch.superseded_sync_seek = None;
@@ -1078,7 +1081,16 @@ impl Session {
                     if self.watch.screening.in_break() {
                         self.watch.finish_break_immediately(cx);
                     }
-                    self.watch.align_screening_for_watch_together(cx);
+                    let fresh_screening = self
+                        .watch_together
+                        .room
+                        .as_mut()
+                        .is_some_and(|r| r.take_fresh_screening());
+                    self.watch.align_screening_for_watch_together_at(
+                        effective_start,
+                        fresh_screening,
+                        cx,
+                    );
                     let supersedes_dispatched = previous_dispatched
                         .is_some_and(|prev| (prev - effective_start).abs() > 1.0);
                     if !seek_superseded_in_batch
@@ -1103,6 +1115,9 @@ impl Session {
                         }
                     }
                 } else {
+                    if let Some(room) = self.watch_together.room.as_mut() {
+                        let _ = room.take_fresh_screening();
+                    }
                     self.load_watch_together_item(item_id, start_position_secs, autoplay, w, cx);
                 }
             }
@@ -2997,13 +3012,96 @@ mod tests {
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
                 assert!(v.watch.pending_sync_seek.is_none());
-                assert_eq!(v.watch.superseded_sync_seek, Some(1800.));
+                assert_eq!(
+                    v.watch.superseded_sync_seek.map(|(t, _)| t),
+                    Some(1800.)
+                );
                 assert!(v.watch_together.room.as_ref().unwrap().has_scheduled_play());
                 // Next poll fires PlayAt(0.), which consumes superseded_sync_seek(1800.)
                 // so a corrective seek to 0s is issued before resuming.
                 v.poll_watch_together_once(w, cx);
                 assert_eq!(v.watch.superseded_sync_seek, None);
                 assert_eq!(v.watch.pending_switch_paused, Some(false));
+
+                // Subcase E2: Direct PlayAt(1800.) followed immediately by PauseAt(0.) before
+                // the player snapshot advances from 0s must record the dispatched PlayAt target
+                // so PauseAt(0.) dispatches a corrective seek back to 0s.
+                v.watch.state.position = 0.;
+                v.watch.last_seek = None;
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 1800.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    v.watch.superseded_sync_seek.map(|(t, _)| t),
+                    Some(1800.)
+                );
+                v.apply_sync_directive(SyncDirective::PauseAt(0.), w, cx);
+                assert!(
+                    v.watch.last_seek.is_some(),
+                    "PauseAt(0.) must dispatch corrective seek after PlayAt(1800.) while snapshot is still 0s"
+                );
+                assert_eq!(v.watch.superseded_sync_seek, None);
+
+                // Subcase G: Restarting the same movie from 0s after/during an Ice Cream Break
+                // must recalculate the break mark from 0s, whereas an ordinary reconnect keeps
+                // an explicitly dismissed break suppressed.
+                v.watch
+                    .screening
+                    .set_metadata_intermission_for_test(5400., Some(2700.));
+                v.watch.state.position = 2700.;
+                v.watch.enter_group_intermission(2700., cx);
+                assert!(v.watch.screening.in_break());
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Skip break, then simulate an ordinary same-playlist reconnect: dismissal persists.
+                v.watch.dismiss_intermission(cx);
+                assert!(v.watch.screening.is_break_dismissed());
+                v.watch_together
+                    .room
+                    .as_mut()
+                    .unwrap()
+                    .force_reconcile_for_test();
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "Rejoin".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 600.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
 
                 // Subcase F: [SetCurrentItem(0.), Seek(300.)] while pre_show() is active must
                 // preserve the 300s target across restoring the trailer hold so finishing
