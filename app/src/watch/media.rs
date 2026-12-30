@@ -2009,12 +2009,29 @@ mod tests {
                 assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
                 v.poll_watch_together_once(w, cx);
                 assert!(!v.watch_together.room.as_ref().unwrap().local_buffering);
+            });
+        });
+        // Wait deterministically for the mock server to receive Ready before leaving,
+        // because leave() cancels queued worker requests that have not started yet.
+        let mut requests = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(req) = sent_rx.recv_timeout(Duration::from_millis(100)) {
+                let is_ready = req.contains("/SyncPlay/Ready");
+                requests.push(req);
+                if is_ready {
+                    break;
+                }
+            }
+        }
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
                 v.watch.engine = None;
                 v.leave_watch_together_group(cx);
             });
         });
         worker.join().unwrap();
-        let requests: Vec<String> = sent_rx.try_iter().collect();
+        requests.extend(sent_rx.try_iter());
         let buff_idx = requests
             .iter()
             .position(|r| r.contains("/SyncPlay/Buffering"))

@@ -682,18 +682,43 @@ impl Session {
         };
         self.watch.hold_playback =
             self.watch_together_controls_playback() && self.watch_together_holding_playback();
+        let has_scheduled_play = self
+            .watch_together
+            .room
+            .as_ref()
+            .is_some_and(|r| r.has_scheduled_play());
         for (idx, directive) in directives.iter().enumerate() {
             let later = &directives[idx + 1..];
-            if matches!(directive, SyncDirective::PauseAt(_))
+            // Skip any LoadItem completely superseded by a later LoadItem or Stop in the same batch.
+            if matches!(directive, SyncDirective::LoadItem { .. })
                 && later
                     .iter()
-                    .any(|d| matches!(d, SyncDirective::Seek(_) | SyncDirective::LoadItem { .. }))
+                    .any(|d| matches!(d, SyncDirective::LoadItem { .. } | SyncDirective::Stop))
             {
-                // CommandKind::Seek emits a synthetic PauseAt(current) before Seek(target),
-                // and any earlier PauseAt in the same poll batch is superseded by a later
-                // Seek or LoadItem. Only pause the active engine here so we do not trigger
-                // a superseded reload, cancellation, or seek.
-                if self.watch_together.loading_item.is_none()
+                continue;
+            }
+            if matches!(directive, SyncDirective::PauseAt(_))
+                && later.iter().any(|d| {
+                    matches!(
+                        d,
+                        SyncDirective::PauseAt(_)
+                            | SyncDirective::Seek(_)
+                            | SyncDirective::LoadItem { .. }
+                            | SyncDirective::PlayAt { .. }
+                            | SyncDirective::Stop
+                            | SyncDirective::EnterIntermission(_)
+                    )
+                })
+            {
+                // Superseded by a later position/state directive in the same poll batch
+                // (e.g., synthetic PauseAt before Seek, peer break PauseAt before
+                // EnterIntermission, or multiple Pause updates in one poll). Only pause
+                // the active engine when not followed by PlayAt.
+                let followed_by_play = later
+                    .iter()
+                    .any(|d| matches!(d, SyncDirective::PlayAt { .. }));
+                if !followed_by_play
+                    && self.watch_together.loading_item.is_none()
                     && self.watch_together_controls_playback()
                     && let Some(engine) = &self.watch.engine
                 {
@@ -703,15 +728,17 @@ impl Session {
                 continue;
             }
             let seek_superseded_in_batch = matches!(directive, SyncDirective::LoadItem { .. })
-                && later.iter().any(|d| {
-                    matches!(
-                        d,
-                        SyncDirective::PauseAt(_)
-                            | SyncDirective::Seek(_)
-                            | SyncDirective::PlayAt { .. }
-                            | SyncDirective::Stop
-                    )
-                });
+                && (has_scheduled_play
+                    || later.iter().any(|d| {
+                        matches!(
+                            d,
+                            SyncDirective::PauseAt(_)
+                                | SyncDirective::Seek(_)
+                                | SyncDirective::PlayAt { .. }
+                                | SyncDirective::Stop
+                                | SyncDirective::EnterIntermission(_)
+                        )
+                    }));
             self.apply_sync_directive_with_batch(
                 directive.clone(),
                 seek_superseded_in_batch,
@@ -724,7 +751,7 @@ impl Session {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn apply_sync_directive(
         &mut self,
         directive: SyncDirective,
@@ -2693,6 +2720,7 @@ mod tests {
         vcx.update(|w, app| {
             view.update(app, |v, cx| {
                 let mut room = WatchTogether::connect(server, group, socket);
+                room.connected = true;
                 room.playlist_item_id = "pl-1".into();
                 room.playing_item_id = Some("movie-1".into());
                 v.watch_together.room = Some(room);
@@ -2745,8 +2773,8 @@ mod tests {
                         if (target - 600.).abs() < 0.01
                 ));
 
-                // Subcase B: LoadItem(300.) followed by Unpause(300.) in the same poll.
-                // LoadItem must NOT resurrect a seek_wait already cleared by the newer Unpause.
+                // Subcase B: LoadItem(300.) followed by Unpause(600.) in the same poll.
+                // LoadItem must NOT dispatch a stale seek to 300s or resurrect seek_wait.
                 v.watch.pending_sync_seek = None;
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
@@ -2768,12 +2796,14 @@ mod tests {
                         group_id: "g1".into(),
                         playlist_item_id: Some("pl-1".into()),
                         command: CommandKind::Unpause,
-                        position_secs: Some(300.),
+                        position_secs: Some(600.),
                         when_utc_ms: None,
                         emitted_at_ms: None,
                     }))
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
+                assert!(v.watch.pending_sync_seek.is_none());
+                assert!(v.watch.pending_transcode_seek.is_none());
                 let room = v.watch_together.room.as_ref().unwrap();
                 assert!(room.has_scheduled_play());
                 assert!(!room.has_pending_seek_wait());
@@ -2783,5 +2813,180 @@ mod tests {
             });
         });
         let _ = worker.join();
+    }
+
+    #[gpui::test]
+    fn same_poll_multiple_pauses_and_peer_break_keep_final_target_and_ready_payload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jellyfin::socket::SocketEvent;
+        use crate::jellyfin::syncplay::{CommandKind, GroupUpdate, SyncPlayCommand};
+        let (view, vcx) = crate::tests::setup(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<(String, serde_json::Value)>();
+        let worker = std::thread::spawn(move || {
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let json: serde_json::Value =
+                    serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+                let _ = sent_tx.send((first_line.clone(), json));
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let server_id = server.id.clone();
+        let (socket, sock_tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server, group, socket);
+                room.connected = true;
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.state.duration = 5400.;
+                v.watch.state.seekable = true;
+                v.watch.state.position = 0.;
+                v.watch.state.paused = true;
+                v.watch.state.buffering = false;
+
+                // Subcase A: PauseAt(300.) followed by PauseAt(600.) in one poll.
+                // Both player seek and room confirmation target must be 600s, not 300s.
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(300.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(600.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().seek_wait_target(),
+                    Some(600.)
+                );
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForConfirm { target, .. })
+                        if (target - 600.).abs() < 0.01
+                ));
+
+                // Land at 600s -> outgoing Ready MUST report 600s (6_000_000_000 ticks).
+                v.watch.state.position = 600.;
+                v.watch.pending_sync_seek = None;
+                v.poll_watch_together_once(w, cx);
+            });
+        });
+
+        // Deterministically wait for the mock server to receive Ready before continuing.
+        let mut ready_ticks = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok((req, body)) = sent_rx.recv_timeout(Duration::from_millis(100))
+                && req.contains("/SyncPlay/Ready")
+            {
+                ready_ticks = body["PositionTicks"].as_i64();
+                break;
+            }
+        }
+        assert_eq!(
+            ready_ticks,
+            Some(6_000_000_000_i64),
+            "expected Ready at 600s after superseded PauseAt(300) -> PauseAt(600)"
+        );
+
+        // Subcase B: Same-poll peer Ice Cream Break [PauseAt(at + 1.0), EnterIntermission(at)]
+        // while local playback is >0.5s away must NOT orphan seek_wait or local_buffering.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let at = 2700.;
+                v.watch
+                    .screening
+                    .set_metadata_intermission_for_test(5400., Some(at));
+                v.watch.state.position = at - 2.0;
+                v.watch.state.paused = false;
+                v.watch.state.buffering = false;
+                v.watch.pending_sync_seek = None;
+                let room = v.watch_together.room.as_mut().unwrap();
+                room.group.state = GroupState::Playing;
+                room.local_buffering = false;
+                // Clear SeekWait::Group from Subcase A via StateUpdate(Paused) alongside peer pause.
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(at + 1.0),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::StateUpdate {
+                            state: GroupState::Paused,
+                            reason: "Pause".into(),
+                        },
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.screening.in_break());
+                let room = v.watch_together.room.as_ref().unwrap();
+                assert!(!room.has_pending_seek_wait());
+                assert!(!room.local_buffering);
+
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
     }
 }

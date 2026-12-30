@@ -695,7 +695,8 @@ impl WatchTogether {
     /// drift switches (where no `seek_wait` is pending) keep `local_buffering`
     /// intact so the next unbuffered tick sends `Ready` and unblocks the group.
     pub(crate) fn abort_seek_wait(&mut self) {
-        if self.seek_wait.take().is_some() {
+        if matches!(self.seek_wait, Some(SeekWait::Player { .. })) {
+            self.seek_wait = None;
             self.seek_failed = true;
             self.local_buffering = false;
             self.ready_reconcile_at = None;
@@ -705,14 +706,17 @@ impl WatchTogether {
 
     /// Tracks player confirmation for an already-loaded `LoadItem` or `PauseAt`
     /// reconciliation seek so readiness is not reported before the player reaches
-    /// `target` (or if it fails), without overwriting a newer same-poll `Seek`
-    /// or resurrecting a wait already cleared by a newer `Unpause`.
+    /// `target` (or if it fails), without overwriting a newer same-poll `Seek`,
+    /// resurrecting a wait already cleared by a newer `Unpause`, or arming a
+    /// wait during an active intermission or trailer pre-show.
     pub(crate) fn expect_seek_confirmation(&mut self, target: f64) {
         if self.ended
             || self.playlist_item_id.is_empty()
             || self.seek_wait.is_some()
             || self.scheduled_play.is_some()
             || self.expected_anchor.is_some()
+            || self.intermission != IntermissionReady::Inactive
+            || self.trailer_hold == TrailerHold::PlayingTrailers
         {
             return;
         }
@@ -739,7 +743,6 @@ impl WatchTogether {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn has_scheduled_play(&self) -> bool {
         self.scheduled_play.is_some()
     }
