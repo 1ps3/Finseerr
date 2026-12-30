@@ -638,6 +638,11 @@ impl WatchTogether {
         {
             return;
         }
+        // Preserve any same-poll Seek target that arrived after a queue restart
+        // before the UI re-asserted the pre-show hold.
+        if let Some(SeekWait::Player { target, .. }) = self.seek_wait.take() {
+            self.start_position = target;
+        }
         self.trailer_hold = TrailerHold::PlayingTrailers;
         self.state_changed = true;
         if self.group.state == GroupState::Paused || self.last_pause_pos.is_some() {
@@ -649,6 +654,22 @@ impl WatchTogether {
         self.local_buffering = !self.paused_for_trailers;
         self.expected_anchor = None;
         self.scheduled_play = None;
+    }
+
+    /// Updates the deferred feature target when a Seek arrives during pre-show
+    /// trailers so `finish_trailers_or_seek` seeks to `target` once trailers end.
+    pub(crate) fn set_pre_show_seek_target(&mut self, target: f64) {
+        if self.ended || !target.is_finite() || target < 0. {
+            return;
+        }
+        self.start_position = target;
+        self.state_changed = true;
+        if self.trailer_hold == TrailerHold::PlayingTrailers {
+            self.seek_wait = None;
+            if !self.paused_for_trailers {
+                self.status(true, target, false);
+            }
+        }
     }
 
     pub(crate) fn mark_trailers_ready(&mut self) {

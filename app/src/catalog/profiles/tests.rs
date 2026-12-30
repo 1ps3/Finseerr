@@ -896,7 +896,7 @@ fn requested_summary_is_one_line_without_server_addresses(cx: &mut TestAppContex
         ..movie.clone()
     };
     let mut hosted = Connection::sample();
-    hosted.client.name = "https://seer.bones-server.duckdns.org:4433".into();
+    hosted.client.name = "https://seerr.home.example.com:4433".into();
     let mut titled = Connection::sample();
     titled.client.title = Some("Family Cinema".into());
     let mut named = Connection::sample();
@@ -922,18 +922,18 @@ fn requested_summary_is_one_line_without_server_addresses(cx: &mut TestAppContex
                 catalog,
                 &movie,
                 "Requested",
-                "Requested from seer.bones-server.duckdns.org · tester",
+                "Requested from seerr.home.example.com · tester",
             );
 
             catalog.connections.extend([titled, named]);
             check(
                 catalog,
                 &movie,
-                "Requested on seer.bones-server.duckdns.org",
-                "Requested from seer.bones-server.duckdns.org · tester",
+                "Requested on seerr.home.example.com",
+                "Requested from seerr.home.example.com · tester",
             );
             catalog.mark_sent(1, false, 8, vec![]);
-            let two = "Requested from seer.bones-server.duckdns.org · tester, \
+            let two = "Requested from seerr.home.example.com · tester, \
                        Family Cinema · tester";
             catalog.active = 1;
             assert_eq!(

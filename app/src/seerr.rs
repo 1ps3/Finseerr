@@ -1084,8 +1084,8 @@ pub(crate) mod tests {
     fn short_host_drops_scheme_port_and_path() {
         for (url, host) in [
             (
-                "https://seer.bones-server.duckdns.org:4433",
-                "seer.bones-server.duckdns.org",
+                "https://seerr.home.example.com:4433",
+                "seerr.home.example.com",
             ),
             ("https://seerr.example.com/", "seerr.example.com"),
             ("http://127.0.0.1:5055/seerr", "127.0.0.1"),

@@ -374,6 +374,7 @@ pub struct Playback {
     toggle_pulse: Option<TogglePulse>,
     pub(super) pending_transcode_seek: Option<f64>,
     pub(super) pending_sync_seek: Option<PendingSyncSeek>,
+    pub(super) superseded_sync_seek: Option<f64>,
     pub(super) pending_switch_speed: Option<f64>,
     pending_switch_paused: Option<bool>,
     pub(crate) monitor_running: bool,
@@ -502,6 +503,7 @@ impl Playback {
             toggle_pulse: None,
             pending_transcode_seek: None,
             pending_sync_seek: None,
+            superseded_sync_seek: None,
             pending_switch_speed: None,
             pending_switch_paused: None,
             monitor_running: false,
@@ -534,6 +536,7 @@ impl Playback {
         self.toggle_pulse = None;
         self.pending_transcode_seek = None;
         self.pending_sync_seek = None;
+        self.superseded_sync_seek = None;
         self.pending_switch_speed = None;
         self.pending_switch_paused = None;
         self.monitor_generation = self.monitor_generation.wrapping_add(1);
@@ -1241,6 +1244,7 @@ impl Session {
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
         self.watch.pending_sync_seek = None;
+        self.watch.superseded_sync_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -1289,6 +1293,7 @@ impl Session {
         self.watch.toggle_pulse = None;
         self.watch.pending_transcode_seek = None;
         self.watch.pending_sync_seek = None;
+        self.watch.superseded_sync_seek = None;
         self.cursor.set_hidden(None, false);
     }
 
@@ -1706,6 +1711,7 @@ impl Session {
                     seconds.max(0.)
                 };
                 self.watch.pending_sync_seek = None;
+                self.watch.superseded_sync_seek = None;
                 room.seek(clamped);
                 self.watch.last_seek = Some(Instant::now());
                 self.watch.show();
