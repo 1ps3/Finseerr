@@ -814,7 +814,8 @@ impl Session {
                         PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                         PendingSyncSeek::WaitingForDuration { .. } => None,
                     })
-                    .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
+                    .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t))
+                    .or_else(|| self.watch.screening.pending_replacement_target());
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
                 self.watch.pending_transcode_crossing = None;
@@ -935,7 +936,8 @@ impl Session {
                                 PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                                 PendingSyncSeek::WaitingForDuration { .. } => None,
                             })
-                            .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
+                            .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t))
+                            .or_else(|| self.watch.screening.pending_replacement_target());
                         let supersedes_dispatched = previous_dispatched
                             .is_some_and(|target| (target - position_secs).abs() > 0.5);
                         self.watch.pending_sync_seek = None;
@@ -1034,6 +1036,12 @@ impl Session {
                     }
                     self.apply_local_seek_from_sync(position_secs, false);
                 }
+                if self
+                    .watch
+                    .upgrade_pending_seek_to_explicit(position_secs, cx)
+                {
+                    self.watch.last_seek = Some(Instant::now());
+                }
                 self.reconcile_break_seek_guard_for_sync(position_secs, false);
             }
             SyncDirective::DriftSeek(position_secs) => {
@@ -1045,6 +1053,7 @@ impl Session {
                     && !self.watch.screening.pre_show()
                     && !self.watch.screening.in_break()
                     && position_secs.is_finite()
+                    && position_secs >= 0.
                     && self.watch.state.duration > 0.
                 {
                     let clamped = position_secs.clamp(0., self.watch.state.duration);
@@ -1104,7 +1113,8 @@ impl Session {
                             PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                             PendingSyncSeek::WaitingForDuration { .. } => None,
                         })
-                        .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
+                        .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t))
+                        .or_else(|| self.watch.screening.pending_replacement_target());
                     self.watch.pending_sync_seek = None;
                     self.watch.pending_transcode_seek = None;
                     self.watch.pending_transcode_crossing = None;
@@ -3782,8 +3792,141 @@ mod tests {
                 v.poll_watch_together_once(w, cx);
                 assert!(!v.watch.screening.in_break());
                 assert!(v.media.switching_quality);
+                // If negotiation fails within 2s (media.rs error path: clear guard +
+                // abort_seek_wait), the consumed Pause(2702.) candidate must NOT trigger
+                // a delayed false peer intermission on the next poll.
                 v.media.switching_quality = false;
                 v.media.switch_target_secs = None;
+                v.watch.screening.clear_transcode_break_guard();
+                v.watch_together.room.as_mut().unwrap().abort_seek_wait();
+                v.poll_watch_together_once(w, cx);
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Preloading replacement at 2702s (preserved_crossing = (2700., 2698.9)):
+                // (a) Superseding socket Pause(0.) even on a 0s/buffering preload snapshot
+                //     must still see pending_replacement_target(2702.), queue replacement at
+                //     0s, clear crossing_origin, preserve at=2700., and stay guarded.
+                let break_opts = crate::cinema::Options {
+                    breaks: true,
+                    threshold: 60,
+                    ..Default::default()
+                };
+                let mut repl_movie = movie_meta.clone();
+                repl_movie.resume = 2702.;
+                v.prepare_screening(
+                    server.clone(),
+                    repl_movie.clone(),
+                    None,
+                    break_opts.clone(),
+                    screening::ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                v.watch.state.seekable = false;
+                v.watch.state.position = 0.;
+                v.watch.state.duration = 5400.;
+                v.watch.state.buffering = true;
+                v.watch.pending_transcode_seek = None;
+                v.watch_together.room.as_mut().unwrap().clear_seek_wait_for_test();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(0.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.pending_transcode_seek, Some(0.));
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), None);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().seek_wait_target(),
+                    Some(0.)
+                );
+                v.watch.pending_transcode_seek = None;
+
+                // (b) Matching socket Pause(2702.) during preload at 2702s must NOT queue
+                //     a redundant replacement and must dismiss the preserved break.
+                v.prepare_screening(
+                    server.clone(),
+                    repl_movie.clone(),
+                    None,
+                    break_opts.clone(),
+                    screening::ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                v.watch.state.seekable = false;
+                v.watch.state.position = 2702.;
+                v.watch.state.duration = 5400.;
+                v.watch.state.buffering = true;
+                v.watch.pending_transcode_seek = None;
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(2702.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.pending_transcode_seek, None);
+                assert!(v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                tick_snap(v, 2702., 5400., true, s0, cx);
+                assert!(!v.watch.screening.in_break());
+
+                // (c) Explicit socket Seek(2702.) during preload (duration == 0.) must also
+                //     upgrade/dismiss the preserved crossing so >2s startup never enters break.
+                v.prepare_screening(
+                    server.clone(),
+                    repl_movie,
+                    None,
+                    break_opts,
+                    screening::ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                v.watch.state.seekable = false;
+                v.watch.state.position = 2702.;
+                v.watch.state.duration = 0.;
+                v.watch.state.buffering = true;
+                v.watch.pending_sync_seek = None;
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(2702.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                tick_snap(v, 2702., 5400., true, s0, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
+                v.watch.pending_sync_seek = None;
                 v.watch.retry.clear();
                 let _ = s0;
 

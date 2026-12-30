@@ -129,8 +129,28 @@ impl Player {
         } else {
             0.
         };
+        let (timeline_offset, initial_duration) = match &media {
+            Media::Movie {
+                timeline: (offset, total),
+                ..
+            } => (
+                if offset.is_finite() {
+                    offset.max(0.)
+                } else {
+                    0.
+                },
+                if total.is_finite() && *total > 0. {
+                    *total
+                } else {
+                    0.
+                },
+            ),
+            Media::Trailer(_) => (0., 0.),
+        };
+        let initial_position = (start + timeline_offset).clamp(0., 1e8);
         let latest = Arc::new(Mutex::new(Snapshot {
-            position: start,
+            position: initial_position,
+            duration: initial_duration,
             aspect: 16. / 9.,
             buffering: true,
             ..Default::default()
@@ -1850,6 +1870,20 @@ mod tests {
         st.mark_dispatched(5, false, t0 + Duration::from_millis(300));
         assert_eq!(st.completed_seek_seq(), 5);
         assert!(!st.has_pending());
+
+        // Progressive streams initialize Snapshot.position from timeline offset
+        // so preload ticks never temporarily report 0s before the first frame.
+        let prog = Player::progressive(
+            "http://127.0.0.1:1/unused.mp4".into(),
+            String::new(),
+            2702.,
+            5400.,
+        );
+        let initial = prog.poll();
+        assert_eq!(initial.position, 2702.);
+        assert_eq!(initial.duration, 5400.);
+        assert!(initial.buffering);
+        drop(prog);
 
         // Invalid values are dropped before enqueueing.
         player.select_subtitle(Some(0));

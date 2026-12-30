@@ -718,6 +718,9 @@ impl WatchTogether {
     /// drift switches (where no `seek_wait` is pending) keep `local_buffering`
     /// intact so the next unbuffered tick sends `Ready` and unblocks the group.
     pub(crate) fn abort_seek_wait(&mut self) {
+        // Clear any pending peer-break pause candidate tied to the aborted seek so
+        // releasing the transcode guard cannot reinterpret it as a delayed peer break.
+        self.pending_break_pause = None;
         if matches!(self.seek_wait, Some(SeekWait::Player { .. })) {
             self.seek_wait = None;
             self.seek_failed = true;

@@ -466,6 +466,11 @@ impl Screening {
         self.break_seek_guard.crossing_origin.map(|(pos, _)| pos)
     }
 
+    pub(super) fn pending_replacement_target(&self) -> Option<f64> {
+        matches!(self.break_seek_guard.crossing_origin, Some((_, None)))
+            .then_some(self.section_start)
+    }
+
     pub(super) fn arm_seek_seq_guard(
         &mut self,
         seq: u64,
@@ -1573,7 +1578,8 @@ impl Playback {
     }
 
     /// Converts an in-flight automatic (`PlayAt` / `DriftSeek`) seek or pending seamless
-    /// transcode crossing into explicit member-seek suppression when `PauseAt` supersedes it.
+    /// transcode crossing into explicit member-seek suppression when `PauseAt` or `Seek`
+    /// supersedes it.
     pub(super) fn upgrade_pending_seek_to_explicit(
         &mut self,
         target_secs: f64,
@@ -1749,9 +1755,7 @@ impl Playback {
             s.break_seek_guard = BreakSeekGuard::default();
         }
         let pending_transcode_load = matches!(s.break_seek_guard.crossing_origin, Some((_, None)))
-            && (!state.duration.is_finite()
-                || state.duration <= 0.
-                || (state.buffering && state.position <= 0.));
+            && (!state.duration.is_finite() || state.duration <= 0. || state.buffering);
         if s.break_seek_guard.is_active() || pending_transcode_load {
             // Retire any completed seek-bound fields even while another guard
             // (`awaiting_deferred_seek` / `awaiting_transcode_replace`) keeps the
@@ -3704,7 +3708,7 @@ mod tests {
                 assert!(!v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
                 let preload_progressive = Snapshot {
-                    position: 0.,
+                    position: 2702.,
                     duration: 5400.,
                     buffering: true,
                     ..Default::default()
@@ -3713,6 +3717,7 @@ mod tests {
                 v.watch.state = preload_progressive;
                 assert!(!v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
+                assert_eq!(v.watch.screening.pending_replacement_target(), Some(2702.));
                 let confirmed = Snapshot {
                     position: 2702.,
                     duration: 5400.,
