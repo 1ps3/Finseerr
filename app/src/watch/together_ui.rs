@@ -1001,6 +1001,7 @@ impl Session {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
+                self.watch.reconcile_break_seek_guard(position_secs, None);
                 self.apply_local_seek_from_sync(position_secs, true);
             }
             SyncDirective::SetSpeed(speed) => {
@@ -3422,6 +3423,99 @@ mod tests {
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Combined cross-poll regression: snapshot at 2696s with an outstanding
+                // seek to 3000s -> Poll 1 SetCurrentItem(0.) arms `below` AND preserves
+                // `superseded_stale(3000.)`; Poll 2 Seek(2697.) before either seek lands
+                // clears `below` while keeping `superseded_stale(3000.)`, so a transient
+                // 3000s snapshot STILL cannot dismiss the break before 2697s lands.
+                v.watch.state.position = 2696.;
+                v.watch.state.paused = false;
+                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                    target: 3000.,
+                    since: Instant::now(),
+                });
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(2697.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                // Transient 3000s snapshot arrives before 2697s lands: must NOT dismiss break!
+                v.watch.intermission_tick(&transient_3000, cx);
+                v.watch.state.position = transient_3000.position;
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                // 2697s lands and re-arms the break; crossing 2700.5s enters intermission.
+                v.watch.intermission_tick(&landed_2697, cx);
+                v.watch.state.position = landed_2697.position;
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                v.watch.state.position = 2699.2;
+                v.watch.last_seek = None;
+                v.watch.intermission_tick(&crossing, cx);
+                assert!(v.watch.screening.in_break());
+                v.watch.finish_break_immediately(cx);
+
+                // Drift correction crossing the break within the 6s superseding-seek window:
+                // superseded 3000s -> PlayAt(2697.) -> playback at 2698.9s -> DriftSeek(2702.)
+                // must enter intermission cleanly instead of stranding `below(2700.)`.
+                v.watch
+                    .screening
+                    .set_metadata_intermission_for_test(5400., Some(2700.));
+                v.watch.align_screening_for_watch_together_at(0., true, cx);
+                v.watch.state.position = 0.;
+                v.watch.state.paused = false;
+                v.watch.last_seek = None;
+                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                    target: 3000.,
+                    since: Instant::now(),
+                });
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 2697.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                v.watch.intermission_tick(&landed_2697, cx);
+                v.watch.state.position = 2698.9;
+                v.watch.last_seek = None;
+                v.apply_sync_directive(SyncDirective::DriftSeek(2702.), w, cx);
+                assert!(v.watch.last_seek.is_none());
+                let drifted = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&drifted, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
 
                 // Unknown duration on restart at 3000s: PendingDuration resolves from
                 // section_start (0s) when duration arrives and stays guarded across stale 3000s.

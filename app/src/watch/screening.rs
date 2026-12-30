@@ -343,61 +343,50 @@ impl BreakResume {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum BreakSeekGuard {
-    /// Duration was unknown; compute the real guard once duration arrives.
-    PendingDuration {
-        target: f64,
-        stale_pos: Option<f64>,
-        since: Instant,
-    },
-    /// Keep the break mark unarmed until a playback snapshot drops strictly below this position.
-    Below(f64),
-    /// A previously dispatched seek (`stale_pos`) was superseded before its snapshot arrived.
-    /// Ignore a sudden jump into `>= limit` within the settle window, then hold until `< limit`.
-    SupersedingSeek {
-        limit: f64,
-        stale_pos: f64,
-        since: Instant,
-    },
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BreakSeekGuard {
+    /// Duration was unknown on seek/restart; holds the target to reconcile once duration arrives.
+    pending_duration_target: Option<f64>,
+    /// Stale current-position floor: hold break unarmed until a snapshot drops strictly below this.
+    below: Option<f64>,
+    /// Highest superseded dispatched seek target (`stale_pos`, `since`) still in mpv's seek queue.
+    superseded_stale: Option<(f64, Instant)>,
 }
 
-fn compute_break_seek_guard(
-    current_pos: f64,
-    target: f64,
-    stale_pos: Option<f64>,
-    since: Instant,
-    mark: Option<f64>,
-) -> Option<BreakSeekGuard> {
-    let mark = mark?;
-    if !target.is_finite() || target >= mark {
+fn compute_below_guard(current_pos: f64, target: f64, mark: f64, can_move: bool) -> Option<f64> {
+    if !can_move || !target.is_finite() || target >= mark {
         return None;
     }
     if current_pos >= mark {
-        return Some(BreakSeekGuard::Below(mark));
+        Some(mark)
+    } else if current_pos >= mark - 5.0 && current_pos > target + 1.0 {
+        Some(
+            ((current_pos + target) * 0.5)
+                .max(current_pos - 1.0)
+                .min(mark),
+        )
+    } else {
+        None
     }
-    if current_pos >= mark - 5.0 && current_pos > target + 1.0 {
-        return Some(BreakSeekGuard::Below((current_pos - 1.0).min(mark)));
+}
+
+fn compute_superseded_stale(
+    target: f64,
+    stale: Option<(f64, Instant)>,
+    mark: f64,
+) -> Option<(f64, Instant)> {
+    let (prev, since) = stale?;
+    if !prev.is_finite() || since.elapsed() >= Duration::from_secs(6) {
+        return None;
     }
-    if let Some(prev) = stale_pos.filter(|p| p.is_finite())
-        && since.elapsed() < Duration::from_secs(6)
-    {
-        if prev >= mark {
-            return Some(BreakSeekGuard::SupersedingSeek {
-                limit: mark,
-                stale_pos: prev,
-                since,
-            });
-        }
-        if prev >= mark - 5.0 && prev > target + 1.0 {
-            return Some(BreakSeekGuard::SupersedingSeek {
-                limit: (prev - 1.0).min(mark),
-                stale_pos: prev,
-                since,
-            });
-        }
+    if !target.is_finite() || target >= mark {
+        return None;
     }
-    None
+    if prev >= mark || (prev >= mark - 5.0 && prev > target + 1.0) {
+        Some((prev, since))
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -456,7 +445,7 @@ pub(super) struct Screening {
     is_episode: bool,
     pending_duration_break: bool,
     break_dismissed: bool,
-    break_seek_guard: Option<BreakSeekGuard>,
+    break_seek_guard: BreakSeekGuard,
     intermission_entered_at: Option<f64>,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
@@ -473,9 +462,12 @@ impl Screening {
     }
 
     pub(super) fn intermission_mark(&self) -> Option<f64> {
-        match self.break_seek_guard {
-            Some(BreakSeekGuard::PendingDuration { .. } | BreakSeekGuard::Below(_)) => None,
-            Some(BreakSeekGuard::SupersedingSeek { .. }) | None => self.at,
+        if self.break_seek_guard.pending_duration_target.is_some()
+            || self.break_seek_guard.below.is_some()
+        {
+            None
+        } else {
+            self.at
         }
     }
 
@@ -1342,7 +1334,7 @@ impl Playback {
         s.break_start = None;
         s.break_resume = None;
         s.break_dismissed = true;
-        s.break_seek_guard = None;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
@@ -1364,7 +1356,7 @@ impl Playback {
         s.break_start = None;
         s.break_resume = None;
         s.break_dismissed = true;
-        s.break_seek_guard = None;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
@@ -1382,7 +1374,7 @@ impl Playback {
         s.at = None;
         s.pending_duration_break = false;
         s.break_dismissed = true;
-        s.break_seek_guard = None;
+        s.break_seek_guard = BreakSeekGuard::default();
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(None, cx));
         cx.notify();
@@ -1430,7 +1422,7 @@ impl Playback {
             if s.is_episode || s.break_dismissed {
                 s.at = None;
                 s.pending_duration_break = false;
-                s.break_seek_guard = None;
+                s.break_seek_guard = BreakSeekGuard::default();
                 self.seek
                     .update(cx, |slider, cx| slider.set_intermission(None, cx));
             }
@@ -1459,13 +1451,15 @@ impl Playback {
             .update(cx, |slider, cx| slider.set_intermission(at, cx));
         if reset_break {
             self.reconcile_break_seek_guard(start, None);
-        } else if at.is_none()
-            || matches!(
-                self.screening.break_seek_guard,
-                Some(BreakSeekGuard::PendingDuration { .. })
-            )
+        } else if at.is_none() {
+            self.screening.break_seek_guard = BreakSeekGuard::default();
+        } else if self
+            .screening
+            .break_seek_guard
+            .pending_duration_target
+            .is_some()
         {
-            self.screening.break_seek_guard = None;
+            self.screening.break_seek_guard.pending_duration_target = None;
         }
     }
     pub(super) fn reconcile_break_seek_guard(
@@ -1473,9 +1467,12 @@ impl Playback {
         target_secs: f64,
         previous_dispatched: Option<f64>,
     ) {
+        let can_move =
+            self.can_seek() || self.retry.active_target().is_some() || self.state.duration <= 0.;
+        let current_pos = self.state.position;
         let s = &mut self.screening;
         if s.is_episode || s.break_dismissed || s.in_break() {
-            s.break_seek_guard = None;
+            s.break_seek_guard = BreakSeekGuard::default();
             return;
         }
         let target = if target_secs.is_finite() {
@@ -1483,36 +1480,42 @@ impl Playback {
         } else {
             0.
         };
-        let existing_stale = match s.break_seek_guard {
-            Some(BreakSeekGuard::SupersedingSeek {
-                stale_pos, since, ..
-            }) if since.elapsed() < Duration::from_secs(6) => Some((stale_pos, since)),
-            Some(BreakSeekGuard::PendingDuration {
-                stale_pos: Some(stale_pos),
-                since,
-                ..
-            }) if since.elapsed() < Duration::from_secs(6) => Some((stale_pos, since)),
-            _ => None,
-        };
+        let existing_stale = s
+            .break_seek_guard
+            .superseded_stale
+            .filter(|(_, since)| since.elapsed() < Duration::from_secs(6));
         let new_prev = previous_dispatched.filter(|p| p.is_finite());
-        let (stale_pos, since) = match (new_prev, existing_stale) {
-            (Some(new_p), Some((old_p, _))) => (Some(new_p.max(old_p)), Instant::now()),
-            (Some(new_p), None) => (Some(new_p), Instant::now()),
-            (None, Some((old_p, old_since))) => (Some(old_p), old_since),
-            (None, None) => (None, Instant::now()),
+        let merged_stale = match (new_prev, existing_stale) {
+            (Some(new_p), Some((old_p, old_since))) => {
+                if new_p >= old_p {
+                    Some((new_p, Instant::now()))
+                } else {
+                    Some((old_p, old_since))
+                }
+            }
+            (Some(new_p), None) => Some((new_p, Instant::now())),
+            (None, Some(old)) => Some(old),
+            (None, None) => None,
         };
         if s.pending_duration_break && s.at.is_none() {
-            let needs_guard =
-                self.state.position > target + 1.0 || stale_pos.is_some_and(|p| p > target + 1.0);
-            s.break_seek_guard = needs_guard.then_some(BreakSeekGuard::PendingDuration {
-                target,
-                stale_pos,
-                since,
-            });
+            let needs_below = can_move && current_pos > target + 1.0;
+            let kept_stale = merged_stale.filter(|(p, _)| *p > target + 1.0);
+            s.break_seek_guard = BreakSeekGuard {
+                pending_duration_target: (needs_below || kept_stale.is_some()).then_some(target),
+                below: None,
+                superseded_stale: kept_stale,
+            };
             return;
         }
-        s.break_seek_guard =
-            compute_break_seek_guard(self.state.position, target, stale_pos, since, s.at);
+        let Some(mark) = s.at else {
+            s.break_seek_guard = BreakSeekGuard::default();
+            return;
+        };
+        s.break_seek_guard = BreakSeekGuard {
+            pending_duration_target: None,
+            below: compute_below_guard(current_pos, target, mark, can_move),
+            superseded_stale: compute_superseded_stale(target, merged_stale, mark),
+        };
     }
     pub(super) fn cancel_screening_for_group_stop(
         &mut self,
@@ -1533,7 +1536,7 @@ impl Playback {
         s.lobby_slide = None;
         s.break_start = None;
         s.break_resume = None;
-        s.break_seek_guard = None;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.sound = None;
         s.ticket_rip_sound = None;
         s.audience_sound = None;
@@ -1558,7 +1561,7 @@ impl Playback {
         let s = &mut self.screening;
         s.at = None;
         s.break_dismissed = true;
-        s.break_seek_guard = None;
+        s.break_seek_guard = BreakSeekGuard::default();
         s.break_start = Some(Instant::now());
         s.break_resume = None;
         s.audience_sound = None;
@@ -1609,6 +1612,7 @@ impl Playback {
             }
             return;
         }
+        let can_move_snapshot = state.seekable || self.retry.active_target().is_some();
         if s.pending_duration_break
             && !s.is_episode
             && !s.break_dismissed
@@ -1619,39 +1623,42 @@ impl Playback {
         {
             s.pending_duration_break = false;
             s.movie_duration = state.duration;
-            let start = if matches!(
-                s.break_seek_guard,
-                Some(BreakSeekGuard::PendingDuration { .. })
-            ) {
+            let start = if s.break_seek_guard.pending_duration_target.is_some() {
                 s.section_start
             } else {
                 state.position.max(0.)
             };
             let at = cinema::intermission(&self.chapters, state.duration, start, &s.options);
             s.at = at;
-            if let Some(BreakSeekGuard::PendingDuration {
-                target,
-                stale_pos,
-                since,
-            }) = s.break_seek_guard
-            {
-                s.break_seek_guard =
-                    compute_break_seek_guard(state.position, target, stale_pos, since, at);
+            if let Some(target) = s.break_seek_guard.pending_duration_target.take() {
+                s.break_seek_guard.below = at.and_then(|mark| {
+                    compute_below_guard(state.position, target, mark, can_move_snapshot)
+                });
+                s.break_seek_guard.superseded_stale = at.and_then(|mark| {
+                    compute_superseded_stale(target, s.break_seek_guard.superseded_stale, mark)
+                });
             }
             self.seek
                 .update(cx, |slider, cx| slider.set_intermission(at, cx));
         }
-        match s.break_seek_guard {
-            Some(BreakSeekGuard::Below(limit)) if s.at.is_some() && state.position < limit => {
-                s.break_seek_guard = None;
+        if !s.pending_duration_break {
+            s.break_seek_guard.pending_duration_target = None;
+        }
+        if s.break_seek_guard.pending_duration_target.is_some() {
+            if s.gain < 1. {
+                s.gain = 1.;
+                s.gain_at = None;
+                let volume = self.effective_volume(cx);
+                if let Some(p) = &self.engine {
+                    p.volume(volume);
+                }
             }
-            Some(BreakSeekGuard::Below(_)) if s.at.is_none() => {
-                s.break_seek_guard = None;
-            }
-            Some(BreakSeekGuard::PendingDuration { .. }) if !s.pending_duration_break => {
-                s.break_seek_guard = None;
-            }
-            Some(BreakSeekGuard::Below(_) | BreakSeekGuard::PendingDuration { .. }) => {
+            return;
+        }
+        if let Some(limit) = s.break_seek_guard.below {
+            if s.at.is_none() || state.position < limit {
+                s.break_seek_guard.below = None;
+            } else {
                 // Hold the recalculated mark and audio gain unarmed until a snapshot proves
                 // playback has left the pre-restart region, preventing stale snapshots from
                 // dismissing or fading into the break.
@@ -1665,21 +1672,28 @@ impl Playback {
                 }
                 return;
             }
-            Some(BreakSeekGuard::SupersedingSeek {
-                limit,
-                stale_pos,
-                since,
-            }) => {
-                if s.at.is_none() || since.elapsed() >= Duration::from_secs(6) {
-                    s.break_seek_guard = None;
-                } else if state.position >= limit {
+        }
+        if let Some((stale_pos, since)) = s.break_seek_guard.superseded_stale {
+            if s.at.is_none() || since.elapsed() >= Duration::from_secs(6) {
+                s.break_seek_guard.superseded_stale = None;
+            } else if let Some(at) = s.at {
+                let limit = if stale_pos >= at {
+                    at
+                } else {
+                    (stale_pos - 1.0).min(at)
+                };
+                if state.position >= limit {
                     let jump = state.position - self.state.position;
-                    let is_stale_jump = state.seeking
-                        || (state.paused && jump > 0.1)
-                        || jump.abs() >= 1.5
-                        || (state.position >= stale_pos - 1.0 && jump >= 0.5);
+                    let near_stale = (state.position - stale_pos).abs() <= 10.0
+                        || (stale_pos >= at && state.position >= stale_pos - 10.0);
+                    let is_stale_jump = near_stale
+                        && (state.seeking
+                            || (state.paused && jump > 0.1)
+                            || jump.abs() >= 1.5
+                            || (state.position >= stale_pos - 1.0 && jump >= 0.5));
                     if is_stale_jump {
-                        s.break_seek_guard = Some(BreakSeekGuard::Below(limit));
+                        s.break_seek_guard.below = Some(limit);
+                        s.break_seek_guard.superseded_stale = None;
                         if s.gain < 1. {
                             s.gain = 1.;
                             s.gain_at = None;
@@ -1690,10 +1704,9 @@ impl Playback {
                         }
                         return;
                     }
-                    s.break_seek_guard = None;
+                    s.break_seek_guard.superseded_stale = None;
                 }
             }
-            None => {}
         }
         if let Some(at) = s.at {
             let left = at - state.position;
@@ -3291,6 +3304,27 @@ mod tests {
                 v.watch.finish_break_immediately(cx);
                 assert!(!v.watch.screening.in_break());
                 assert!(!v.watch.screening.resuming_break());
+
+                // Even with an active superseding-seek guard from a prior 3000s target,
+                // a corrective drift crossing into 2702s (far from 3000s) enters break cleanly.
+                v.watch.screening = Screening::default();
+                v.watch.screening.at = Some(2700.);
+                v.watch.screening.gain = 1.;
+                v.watch.state.position = 2698.9;
+                v.watch.state.duration = 5400.;
+                v.watch.last_seek = None;
+                v.watch.reconcile_break_seek_guard(2697., Some(3000.));
+                assert!(
+                    v.watch
+                        .screening
+                        .break_seek_guard
+                        .superseded_stale
+                        .is_some()
+                );
+                v.watch.intermission_tick(&state, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
 
                 // Explicit member seek sets last_seek and suppresses crossing `at`.
                 v.watch.screening.at = Some(2700.);
