@@ -122,14 +122,13 @@ impl Player {
     pub fn trailer(video: crate::trailers::Trailer) -> Self {
         Self::launch(Media::Trailer(video), 0.)
     }
-    fn launch(media: Media, start_seconds: f64) -> Self {
-        let (commands, rx) = mpsc::channel();
+    fn initial_snapshot(media: &Media, start_seconds: f64) -> Snapshot {
         let start = if start_seconds.is_finite() {
             start_seconds.clamp(0., 1e8)
         } else {
             0.
         };
-        let (timeline_offset, initial_duration) = match &media {
+        let (timeline_offset, initial_duration) = match media {
             Media::Movie {
                 timeline: (offset, total),
                 ..
@@ -148,13 +147,22 @@ impl Player {
             Media::Trailer(_) => (0., 0.),
         };
         let initial_position = (start + timeline_offset).clamp(0., 1e8);
-        let latest = Arc::new(Mutex::new(Snapshot {
+        Snapshot {
             position: initial_position,
             duration: initial_duration,
             aspect: 16. / 9.,
             buffering: true,
             ..Default::default()
-        }));
+        }
+    }
+    fn launch(media: Media, start_seconds: f64) -> Self {
+        let (commands, rx) = mpsc::channel();
+        let start = if start_seconds.is_finite() {
+            start_seconds.clamp(0., 1e8)
+        } else {
+            0.
+        };
+        let latest = Arc::new(Mutex::new(Self::initial_snapshot(&media, start)));
         let state = latest.clone();
         let surface = Arc::new(Surface::default());
         let render_surface = surface.clone();
@@ -1873,17 +1881,27 @@ mod tests {
 
         // Progressive streams initialize Snapshot.position from timeline offset
         // so preload ticks never temporarily report 0s before the first frame.
-        let prog = Player::progressive(
-            "http://127.0.0.1:1/unused.mp4".into(),
-            String::new(),
-            2702.,
-            5400.,
-        );
-        let initial = prog.poll();
+        // Test the pure initializer deterministically without racing a live worker thread.
+        let prog_media = Media::Movie {
+            url: "http://127.0.0.1:1/unused.mp4".into(),
+            authorization: String::new(),
+            hold: false,
+            timeline: (2702., 5400.),
+        };
+        let initial = Player::initial_snapshot(&prog_media, 0.);
         assert_eq!(initial.position, 2702.);
         assert_eq!(initial.duration, 5400.);
         assert!(initial.buffering);
-        drop(prog);
+        let open_media = Media::Movie {
+            url: "http://127.0.0.1:1/unused.mp4".into(),
+            authorization: String::new(),
+            hold: false,
+            timeline: (0., 0.),
+        };
+        let opened = Player::initial_snapshot(&open_media, 120.);
+        assert_eq!(opened.position, 120.);
+        assert_eq!(opened.duration, 0.);
+        assert!(opened.buffering);
 
         // Invalid values are dropped before enqueueing.
         player.select_subtitle(Some(0));

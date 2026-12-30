@@ -1195,6 +1195,16 @@ impl Session {
                             room.expect_seek_confirmation(effective_start);
                         }
                     }
+                    if !seek_superseded_in_batch
+                        && (!autoplay
+                            || supersedes_dispatched
+                            || (self.watch.state.position - effective_start).abs() > 1.0)
+                        && self
+                            .watch
+                            .upgrade_pending_seek_to_explicit(effective_start, cx)
+                    {
+                        self.watch.last_seek = Some(Instant::now());
+                    }
                     self.reconcile_break_seek_guard_for_sync(
                         guard_target,
                         seek_superseded_in_batch,
@@ -3894,9 +3904,9 @@ mod tests {
                 //     upgrade/dismiss the preserved crossing so >2s startup never enters break.
                 v.prepare_screening(
                     server.clone(),
-                    repl_movie,
+                    repl_movie.clone(),
                     None,
-                    break_opts,
+                    break_opts.clone(),
                     screening::ScreeningStart::Feature {
                         preserve_break_dismissed: false,
                         seamless_switch: true,
@@ -3926,6 +3936,91 @@ mod tests {
                 tick_snap(v, 2702., 5400., true, s0, cx);
                 assert!(!v.watch.screening.in_break());
                 assert!(v.watch.screening.is_break_dismissed());
+                v.watch.pending_sync_seek = None;
+
+                // (d) Fresh LoadItem(0.) during 2702s preload must clear crossing_origin
+                //     (so pending_replacement_target() does not report 0s) and if the 0s
+                //     replacement fails, finishing preload at 2702s must NOT falsely enter break.
+                v.prepare_screening(
+                    server.clone(),
+                    repl_movie.clone(),
+                    None,
+                    break_opts.clone(),
+                    screening::ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                v.watch.state.seekable = false;
+                v.watch.state.position = 2702.;
+                v.watch.state.duration = 5400.;
+                v.watch.state.buffering = true;
+                v.watch.pending_transcode_seek = None;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.pending_transcode_seek, Some(0.));
+                assert_eq!(v.watch.screening.crossing_origin_pos(), None);
+                assert_eq!(v.watch.screening.pending_replacement_target(), None);
+                // Simulate failed 0s replacement negotiation, then 2702s finishes buffering.
+                v.watch.pending_transcode_seek = None;
+                v.watch.screening.clear_transcode_break_guard();
+                v.watch_together.room.as_mut().unwrap().abort_seek_wait();
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                tick_snap(v, 2702., 5400., true, s0, cx);
+                assert!(!v.watch.screening.in_break());
+
+                // (e) Non-fresh LoadItem(2705., autoplay: false) during duration==0 preload
+                //     (unknown metadata + playback duration) must upgrade/dismiss the
+                //     preserved crossing so >2s startup never enters.
+                repl_movie.duration = 0.;
+                v.prepare_screening(
+                    server.clone(),
+                    repl_movie,
+                    None,
+                    break_opts,
+                    screening::ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                v.watch.state.seekable = false;
+                v.watch.state.position = 2702.;
+                v.watch.state.duration = 0.;
+                v.watch.state.buffering = true;
+                v.watch.pending_sync_seek = None;
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: 2705.,
+                        autoplay: false,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                assert_eq!(v.watch.screening.crossing_origin_pos(), None);
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                tick_snap(v, 2702., 5400., true, s0, cx);
+                assert!(!v.watch.screening.in_break());
                 v.watch.pending_sync_seek = None;
                 v.watch.retry.clear();
                 let _ = s0;

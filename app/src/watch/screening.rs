@@ -1452,6 +1452,7 @@ impl Playback {
             if reset_break && !s.is_episode {
                 s.break_dismissed = false;
                 s.section_start = start;
+                s.break_seek_guard.crossing_origin = None;
                 s.audience_cue = SectionAudience::Pending;
                 if s.gain < 1. {
                     s.gain = 1.;
@@ -1755,7 +1756,10 @@ impl Playback {
             s.break_seek_guard = BreakSeekGuard::default();
         }
         let pending_transcode_load = matches!(s.break_seek_guard.crossing_origin, Some((_, None)))
-            && (!state.duration.is_finite() || state.duration <= 0. || state.buffering);
+            && (!state.duration.is_finite()
+                || state.duration <= 0.
+                || state.buffering
+                || state.error.is_some());
         if s.break_seek_guard.is_active() || pending_transcode_load {
             // Retire any completed seek-bound fields even while another guard
             // (`awaiting_deferred_seek` / `awaiting_transcode_replace`) keeps the
@@ -1808,6 +1812,7 @@ impl Playback {
                     && prev_pos < at
                     && !suppress_crossing
                     && !state.ended
+                    && state.error.is_none()
                     && self
                         .last_seek
                         .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
@@ -3718,6 +3723,20 @@ mod tests {
                 assert!(!v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
                 assert_eq!(v.watch.screening.pending_replacement_target(), Some(2702.));
+                // If replacement startup fails before rendering (player sets error and
+                // clears buffering), the error snapshot must NOT confirm the crossing or
+                // enter intermission.
+                let failed_startup = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    buffering: false,
+                    error: Some("Cannot play this copy.".into()),
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&failed_startup, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
                 let confirmed = Snapshot {
                     position: 2702.,
                     duration: 5400.,
