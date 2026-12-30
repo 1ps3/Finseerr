@@ -357,12 +357,13 @@ struct BreakSeekGuard {
     /// Hold intermission evaluation unarmed while a non-seekable transcode stream
     /// replacement is queued or negotiating (launching the replacement builds a fresh `Screening`).
     awaiting_transcode_replace: bool,
-    /// Pre-guard playback position preserved for automatic drift/`PlayAt` crossings so
-    /// held pre-completion snapshots from libmpv cannot mask `prev_pos < at`.
-    crossing_origin: Option<f64>,
-    /// Set on explicit member seeks (`seek_to` / `Seek` / `PauseAt` / `LoadItem`) so a
-    /// slow (>2s) seek landing just past `at` still suppresses break entry.
-    suppress_crossing: bool,
+    /// Pre-guard playback position preserved for automatic drift/`PlayAt` crossings until
+    /// `state.seek_seq >= seq` completes, so held snapshots from libmpv cannot mask `prev_pos < at`.
+    crossing_origin: Option<(f64, u64)>,
+    /// Set on explicit member seeks (`seek_to` / `Seek` / `PauseAt` / `LoadItem`) until
+    /// `state.seek_seq >= seq` completes, so even a slow (>6s) seek landing just past `at`
+    /// still suppresses break entry after `awaiting_seek_seq` times out.
+    suppress_crossing_until_seq: Option<u64>,
 }
 
 impl BreakSeekGuard {
@@ -471,31 +472,26 @@ impl Screening {
             self.break_seek_guard.awaiting_seek_seq = Some((seq, since));
             if suppress_crossing {
                 self.break_seek_guard.crossing_origin = None;
-                self.break_seek_guard.suppress_crossing = true;
+                self.break_seek_guard.suppress_crossing_until_seq = Some(seq);
             } else {
-                self.break_seek_guard.suppress_crossing = false;
-                if self.break_seek_guard.crossing_origin.is_none() {
-                    self.break_seek_guard.crossing_origin = origin.filter(|p| p.is_finite());
-                }
+                self.break_seek_guard.suppress_crossing_until_seq = None;
+                let prev_origin = self
+                    .break_seek_guard
+                    .crossing_origin
+                    .map(|(pos, _)| pos)
+                    .or_else(|| origin.filter(|p| p.is_finite()));
+                self.break_seek_guard.crossing_origin = prev_origin.map(|pos| (pos, seq));
             }
         }
     }
 
     pub(super) fn clear_transcode_break_guard(&mut self) {
         self.break_seek_guard.awaiting_transcode_replace = false;
-        if !self.break_seek_guard.is_active() {
-            self.break_seek_guard.crossing_origin = None;
-            self.break_seek_guard.suppress_crossing = false;
-        }
     }
 
     pub(super) fn clear_deferred_break_guard(&mut self) {
         self.break_seek_guard.awaiting_deferred_seek = false;
         self.break_seek_guard.pending_duration = false;
-        if !self.break_seek_guard.is_active() {
-            self.break_seek_guard.crossing_origin = None;
-            self.break_seek_guard.suppress_crossing = false;
-        }
     }
 
     #[cfg(test)]
@@ -1517,11 +1513,17 @@ impl Playback {
         } else {
             None
         };
-        let prev_origin = s.break_seek_guard.crossing_origin;
-        let prev_suppress = s.break_seek_guard.suppress_crossing;
+        let prev_origin = s
+            .break_seek_guard
+            .crossing_origin
+            .filter(|&(_, seq)| seq > applied_seq);
+        let prev_suppress = s
+            .break_seek_guard
+            .suppress_crossing_until_seq
+            .filter(|&seq| seq > applied_seq);
         if s.pending_duration_break && s.at.is_none() {
             let needs_defer = defer_seek && (seek_in_flight || current_pos > target + 1.0);
-            let mut guard = BreakSeekGuard {
+            s.break_seek_guard = BreakSeekGuard {
                 pending_duration: seek_in_flight
                     || needs_defer
                     || duration_pending
@@ -1529,14 +1531,9 @@ impl Playback {
                 awaiting_seek_seq,
                 awaiting_deferred_seek: needs_defer || duration_pending,
                 awaiting_transcode_replace: transcode_pending,
-                crossing_origin: None,
-                suppress_crossing: false,
+                crossing_origin: prev_origin,
+                suppress_crossing_until_seq: prev_suppress,
             };
-            if guard.is_active() {
-                guard.crossing_origin = prev_origin;
-                guard.suppress_crossing = prev_suppress;
-            }
-            s.break_seek_guard = guard;
             return;
         }
         let Some(mark) = s.at else {
@@ -1548,19 +1545,14 @@ impl Playback {
             && (seek_in_flight
                 || current_pos >= mark
                 || (current_pos >= mark - 5.0 && current_pos > target + 1.0));
-        let mut guard = BreakSeekGuard {
+        s.break_seek_guard = BreakSeekGuard {
             pending_duration: false,
             awaiting_seek_seq,
             awaiting_deferred_seek: needs_defer || (duration_pending && target < mark),
             awaiting_transcode_replace: transcode_pending && target < mark,
-            crossing_origin: None,
-            suppress_crossing: false,
+            crossing_origin: prev_origin,
+            suppress_crossing_until_seq: prev_suppress,
         };
-        if guard.is_active() {
-            guard.crossing_origin = prev_origin;
-            guard.suppress_crossing = prev_suppress;
-        }
-        s.break_seek_guard = guard;
     }
     pub(super) fn cancel_screening_for_group_stop(
         &mut self,
@@ -1707,8 +1699,22 @@ impl Playback {
             }
             return;
         }
-        let crossing_origin = s.break_seek_guard.crossing_origin.take();
-        let suppress_crossing = std::mem::take(&mut s.break_seek_guard.suppress_crossing);
+        // Evaluate suppression and crossing origin BEFORE retiring them once
+        // `state.seek_seq` reaches their target sequence. If `awaiting_seek_seq`
+        // timed out after 6s while a seek is still pending, keep them intact until
+        // the seek actually completes.
+        let suppress_crossing = s.break_seek_guard.suppress_crossing_until_seq.is_some();
+        if let Some(seq) = s.break_seek_guard.suppress_crossing_until_seq
+            && state.seek_seq >= seq
+        {
+            s.break_seek_guard.suppress_crossing_until_seq = None;
+        }
+        let crossing_origin = s.break_seek_guard.crossing_origin.map(|(pos, _)| pos);
+        if let Some((_, seq)) = s.break_seek_guard.crossing_origin
+            && state.seek_seq >= seq
+        {
+            s.break_seek_guard.crossing_origin = None;
+        }
         if let Some(at) = s.at {
             let left = at - state.position;
             if left <= 0. {
@@ -3342,16 +3348,42 @@ mod tests {
                 assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
                 v.watch.finish_break_immediately(cx);
 
-                // A slow (>2s) explicit member seek across `at` must still dismiss rather
-                // than entering the break even after `last_seek`'s 2s window expires.
+                // A slow (>6s) explicit member seek whose `awaiting_seek_seq` guard timed
+                // out while still reporting a below-mark snapshot must KEEP suppression
+                // until `seek_seq` actually completes so the eventual landing past `at`
+                // dismisses instead of entering the break.
                 v.watch.screening = Screening::default();
                 v.watch.screening.at = Some(2700.);
                 v.watch.screening.gain = 1.;
                 v.watch.state.seekable = true;
                 v.watch.state.position = 2698.9;
                 v.watch.state.duration = 5400.;
-                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(3));
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(7));
                 v.watch.screening.arm_seek_seq_guard(4, None, true);
+                v.watch.screening.break_seek_guard.awaiting_seek_seq =
+                    Some((4, Instant::now() - Duration::from_secs(7)));
+                let stale_below_mark = Snapshot {
+                    position: 2698.9,
+                    duration: 5400.,
+                    seek_seq: 2,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&stale_below_mark, cx);
+                v.watch.state = stale_below_mark;
+                assert!(
+                    v.watch
+                        .screening
+                        .break_seek_guard
+                        .awaiting_seek_seq
+                        .is_none()
+                );
+                assert_eq!(
+                    v.watch
+                        .screening
+                        .break_seek_guard
+                        .suppress_crossing_until_seq,
+                    Some(4)
+                );
                 let slow_member = Snapshot {
                     position: 2702.0,
                     duration: 5400.,
@@ -3362,6 +3394,13 @@ mod tests {
                 assert!(!v.watch.screening.in_break());
                 assert!(v.watch.screening.is_break_dismissed());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
+                assert_eq!(
+                    v.watch
+                        .screening
+                        .break_seek_guard
+                        .suppress_crossing_until_seq,
+                    None
+                );
 
                 // Explicit member seek sets last_seek and suppresses crossing `at`.
                 v.watch.screening.at = Some(2700.);

@@ -1304,7 +1304,7 @@ fn control(
                 sampler.invalidate();
                 tracker.mark_text_dirty();
             }
-            seek_tracker.mark_dispatched(seq, accepted, now);
+            seek_tracker.mark_dispatched(seq, accepted, Instant::now());
         }
         // time-pos can already show the requested time before the new frame
         // is decoded. SyncPlay must wait for the paused seek to finish.

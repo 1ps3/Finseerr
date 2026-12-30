@@ -837,7 +837,10 @@ impl Session {
                                     .as_ref()
                                     .is_some_and(|r| r.can_defer_play_for_seek());
                             if can_defer_duration {
-                                self.apply_local_seek_from_sync(target, false);
+                                // PlayAt is an automatic playback alignment (not an explicit
+                                // member seek), so preserve automatic crossing semantics across
+                                // WaitingForDuration deferral.
+                                self.apply_local_seek_from_sync(target, true);
                             }
                             if self.watch.pending_transcode_seek.is_some() {
                                 // Non-seekable transcode: keep the stale stream paused until
@@ -939,6 +942,22 @@ impl Session {
                                     room.expect_seek_confirmation(position_secs);
                                 }
                             }
+                        }
+                    } else {
+                        // A matching WaitingForDuration may have originated from an automatic
+                        // PlayAt; an explicit PauseAt converts it to a member seek so landing
+                        // just past the break mark does not falsely enter intermission.
+                        if let Some(PendingSyncSeek::WaitingForDuration {
+                            record_user_seek, ..
+                        }) = &mut self.watch.pending_sync_seek
+                        {
+                            *record_user_seek = true;
+                        }
+                        if let Some(room) = self.watch_together.room.as_mut()
+                            && (self.watch.pending_sync_seek.is_some()
+                                || self.watch.pending_transcode_seek.is_some())
+                        {
+                            room.expect_seek_confirmation(position_secs);
                         }
                     }
                     self.reconcile_break_seek_guard_for_sync(position_secs, false);
@@ -3437,6 +3456,114 @@ mod tests {
                 assert!(v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
                 v.watch.finish_break_immediately(cx);
+
+                // Deferred PlayAt across the break while duration is initially unknown:
+                // PlayAt(2702.) from 2698.9s must preserve automatic crossing intent through
+                // WaitingForDuration -> flush_pending_sync_seek -> held 2702s -> landed 2702s.
+                let s0 = reset_subcase(v, 2698.9, true, cx);
+                v.watch.state.duration = 0.;
+                v.watch.last_seek = None;
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 2702.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(v.watch.last_seek.is_none());
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration {
+                        record_user_seek: false,
+                        ..
+                    })
+                ));
+                tick_snap(v, 2698.9, 5400., true, s0, cx);
+                v.flush_pending_sync_seek();
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                assert!(v.watch.last_seek.is_none());
+                tick_snap(v, 2702., 5400., false, s0, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                tick_snap(v, 2702., 5400., false, s1, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
+                v.watch_together.room.as_mut().unwrap().clear_deferred_play();
+
+                // If an explicit PauseAt supersedes that deferred PlayAt at the same target
+                // before duration arrives (so intermission_mark is still pending duration),
+                // it upgrades the deferred seek to a member seek so landing at 2702s
+                // dismisses the break instead of entering it.
+                let s0 = reset_subcase(v, 2698.9, true, cx);
+                v.watch.state.duration = 0.;
+                v.watch.screening.set_metadata_intermission_for_test(0., None);
+                v.watch.align_screening_for_watch_together_at(0., true, cx);
+                v.watch.last_seek = None;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::StateUpdate {
+                            state: GroupState::Playing,
+                            reason: "Unpause".into(),
+                        },
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(2702.),
+                        when_utc_ms: Some(0),
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration {
+                        record_user_seek: false,
+                        ..
+                    })
+                ));
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(2702.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration {
+                        record_user_seek: true,
+                        ..
+                    })
+                ));
+                assert!(
+                    v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+                tick_snap(v, 2698.9, 5400., true, s0, cx);
+                v.flush_pending_sync_seek();
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                // Even if >2s elapsed before landing, suppress_crossing_until_seq still
+                // suppresses break entry for the upgraded explicit PauseAt seek.
+                v.watch.last_seek = None;
+                tick_snap(v, 2702., 5400., true, s1, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
 
                 // 7. Arbitrary multi-seek bursts (overlapping targets, boundary straddling,
                 // intermediate pre-break targets, repeated targets with 3000.6s drift,
