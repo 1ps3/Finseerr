@@ -420,6 +420,7 @@ pub(super) struct Screening {
     break_theme: flavour::BreakTheme,
     seat_stub: flavour::SeatStub,
     ticket_rip_started: Option<Instant>,
+    ticket_rip_style: crate::tickets::TicketRipStyle,
     lobby_slide: Option<(Instant, usize)>,
     lobby_slide_count: usize,
     end_card: Option<TrailerEndCard>,
@@ -607,6 +608,9 @@ impl Screening {
     }
     pub(super) fn cinema_number(&self) -> u8 {
         self.seat_stub.screen
+    }
+    pub(super) fn seat_code(&self) -> String {
+        self.seat_stub.seat_code()
     }
     pub(super) fn pre_show(&self) -> bool {
         self.phase != Phase::Feature
@@ -968,6 +972,7 @@ impl Session {
         screening.break_theme = flavour::BreakTheme::random();
         screening.seat_stub = flavour::SeatStub::random(golden);
         screening.ticket_rip_started = cinema.then(Instant::now);
+        screening.ticket_rip_style = crate::tickets::TicketRipStyle::random();
         if play_rip {
             screening.ticket_rip_sound = curtains::Sound::play_ticket_rip(reduced_motion, volume);
         }
@@ -2778,22 +2783,15 @@ impl Session {
         if let Some(started) = s.ticket_rip_started {
             let ui = HikUiState::snapshot(cx);
             let elapsed = started.elapsed().as_secs_f32();
-            let st = flavour::TicketRipState::eval(elapsed, ui.reduced_motion);
+            let st = flavour::eval_ticket_rip(s.ticket_rip_style, elapsed, ui.reduced_motion);
             if !st.done && st.card_opacity > 0.005 {
                 let preview = self.tickets.rip_preview(
                     &self.watch.title,
                     s.cinema_number(),
+                    &s.seat_code(),
                     s.golden_curtains,
                 );
-                layer = layer.child(crate::tickets::rip_overlay(
-                    preview,
-                    st.card_opacity,
-                    st.rip_progress,
-                    st.stub_dx,
-                    st.stub_dy,
-                    st.stub_opacity,
-                    ui.reduced_motion,
-                ));
+                layer = layer.child(crate::tickets::rip_overlay(preview, st, ui.reduced_motion));
                 if !ui.reduced_motion && w.is_visible() && !hik_gpui::backend::system::resident(cx)
                 {
                     w.request_animation_frame();
@@ -3163,24 +3161,30 @@ mod tests {
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
         cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
 
-        // Ticket rip renders at screening start and clears after TICKET_RIP_DURATION.
-        cx.update(|_, app| {
-            view.update(app, |v, cx| {
-                v.page = PageId::Player;
-                v.watch.title = "Interstellar".into();
-                v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-                    image::Frame::new(image::RgbaImage::new(16, 9))
-                ])));
-                v.watch.screening.phase = Phase::Opening;
-                v.watch.screening.golden_curtains = true;
-                v.watch.screening.seat_stub = flavour::SeatStub::from_roll(0, true);
-                v.watch.screening.ticket_rip_started =
-                    Some(Instant::now() - Duration::from_millis(800));
-                cx.notify();
+        // Every ticket rip style renders cleanly at screening start and clears after TICKET_RIP_DURATION.
+        for style in crate::tickets::TicketRipStyle::ALL {
+            cx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.page = PageId::Player;
+                    v.watch.title = "Interstellar".into();
+                    v.watch.image = Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                        image::Frame::new(image::RgbaImage::new(16, 9))
+                    ])));
+                    v.watch.screening.phase = Phase::Opening;
+                    v.watch.screening.golden_curtains = style == crate::tickets::TicketRipStyle::HingeTear;
+                    v.watch.screening.seat_stub = flavour::SeatStub::from_roll(0, true);
+                    v.watch.screening.ticket_rip_style = style;
+                    v.watch.screening.ticket_rip_started =
+                        Some(Instant::now() - Duration::from_millis(800));
+                    cx.notify();
+                });
             });
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("cinema-ticket-rip").is_some());
+            draw(cx);
+            assert!(
+                cx.debug_bounds("cinema-ticket-rip").is_some(),
+                "missing ticket rip for {style:?}"
+            );
+        }
 
         cx.update(|_, app| {
             view.update(app, |v, cx| {

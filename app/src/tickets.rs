@@ -14,6 +14,63 @@ mod plate;
 mod ui;
 pub(crate) use ui::{box_office_marquee, rip_overlay};
 
+/// Visual choreography for the opening Cinema Mode ticket rip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TicketRipStyle {
+    /// Stiff cardstock pivots open around the bottom notch in a crisp V-wedge
+    /// with perforation-tooth micro-snaps, main-ticket recoil, and clean release.
+    #[default]
+    HingeTear,
+    /// Top corner of the stub flexes and curls forward with a soft paper-crease
+    /// highlight as it unzips down, then uncurls into a gentle fluttering drop.
+    PeelAndCurl,
+    /// Snappy two-handed opposing twist & downward shear with a crisp
+    /// perforation-fleck burst and a springy hand-back settle on the main ticket.
+    CounterSnap,
+    /// Classic clean vertical zipper tear with a warm golden perforation glint,
+    /// subtle main-ticket tug, and gentle organic release.
+    ClassicGlint,
+}
+
+impl TicketRipStyle {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::HingeTear,
+        Self::PeelAndCurl,
+        Self::CounterSnap,
+        Self::ClassicGlint,
+    ];
+
+    pub(crate) const fn from_roll(sample: u128) -> Self {
+        Self::ALL[((sample >> 24) as usize) % Self::ALL.len()]
+    }
+
+    pub(crate) fn random() -> Self {
+        Self::from_roll(uuid::Uuid::new_v4().as_u128())
+    }
+}
+
+/// Per-frame physical pose for the opening ticket-rip animation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TicketRipPose {
+    pub(crate) style: TicketRipStyle,
+    pub(crate) elapsed: f32,
+    pub(crate) card_opacity: f32,
+    pub(crate) rip_progress: f32,
+    pub(crate) tear_start: f32,
+    pub(crate) tear_end: f32,
+    pub(crate) fleck_boost: f32,
+    pub(crate) show_spark: bool,
+    pub(crate) main_dx: f32,
+    pub(crate) main_dy: f32,
+    pub(crate) main_rot_deg: f32,
+    pub(crate) stub_dx: f32,
+    pub(crate) stub_dy: f32,
+    pub(crate) stub_rot_deg: f32,
+    pub(crate) stub_curl_u: f32,
+    pub(crate) stub_opacity: f32,
+    pub(crate) done: bool,
+}
+
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
@@ -21,6 +78,21 @@ fn is_zero_u8(v: &u8) -> bool {
 /// Roll a random theatre auditorium / cinema number in `1..=12`.
 pub(crate) const fn roll_cinema_number(sample: u128) -> u8 {
     ((sample % 12) as u8) + 1
+}
+
+/// Roll a random theatre seat `(row, number)` such as `('G', 12)`.
+/// Golden screenings receive the VIP front-center seat `('A', 1)`.
+pub(crate) const fn roll_seat(sample: u128, golden: bool) -> (char, u8) {
+    if golden {
+        return ('A', 1);
+    }
+    let row = (b'C' + ((sample >> 8) % 10) as u8) as char;
+    let seat = (((sample >> 16) % 20) as u8) + 3;
+    (row, seat)
+}
+
+pub(crate) fn format_seat(row: char, seat: u8) -> String {
+    format!("{row}{seat}")
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -72,6 +144,8 @@ struct Ticket {
     golden: bool,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     cinema_number: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    seat: String,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     stamp_seed: u64,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
@@ -97,6 +171,26 @@ impl Ticket {
         }
         h ^= h >> 30;
         ((h % 12) as u8) + 1
+    }
+
+    /// Seat code printed on the stub (e.g. `"G12"`, or `"A1"` for Golden screenings).
+    /// Legacy tickets without a persisted seat derive a stable varied value.
+    fn display_seat(&self) -> String {
+        if !self.seat.is_empty() {
+            return self.seat.clone();
+        }
+        if self.golden {
+            return format_seat('A', 1);
+        }
+        let mut h =
+            (self.serial as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d;
+        for b in self.key.bytes().chain(self.date.bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h ^= h >> 30;
+        let sample = u128::from(h) | (u128::from(h.rotate_left(17)) << 16);
+        let (row, num) = roll_seat(sample, false);
+        format_seat(row, num)
     }
 
     /// Permanent seed controlling this ticket's stamp position, tilt, and ink fade.
@@ -246,6 +340,8 @@ struct Coverage {
     golden: bool,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     cinema_number: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    seat: String,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     stamp_seed: u64,
     // Integer milliseconds, sorted and disjoint. Never count a replayed
@@ -603,10 +699,16 @@ impl Book {
             progress.golden = false;
             let roll = uuid::Uuid::new_v4().as_u128();
             progress.cinema_number = roll_cinema_number(roll);
+            let (row, num) = roll_seat(roll, false);
+            progress.seat = format_seat(row, num);
             progress.stamp_seed = ((roll >> 64) as u64).max(1);
         } else {
             if progress.cinema_number == 0 {
                 progress.cinema_number = roll_cinema_number(uuid::Uuid::new_v4().as_u128());
+            }
+            if progress.seat.is_empty() {
+                let (row, num) = roll_seat(uuid::Uuid::new_v4().as_u128(), progress.golden);
+                progress.seat = format_seat(row, num);
             }
             if progress.stamp_seed == 0 {
                 progress.stamp_seed = ((uuid::Uuid::new_v4().as_u128() >> 64) as u64).max(1);
@@ -629,6 +731,7 @@ impl Book {
         &self,
         fallback_title: &str,
         cinema_number: u8,
+        seat: &str,
         golden: bool,
     ) -> RipPreview {
         let serial = self.ledger.issued.len() + 1;
@@ -644,6 +747,16 @@ impl Book {
             } else {
                 cinema_number
             };
+            let is_golden = s.progress.golden || golden;
+            let seat_code = if is_golden {
+                format_seat('A', 1)
+            } else if !s.progress.seat.is_empty() {
+                s.progress.seat.clone()
+            } else if !seat.is_empty() {
+                seat.to_owned()
+            } else {
+                format_seat('G', 12)
+            };
             return RipPreview {
                 ticket: Ticket {
                     account: s.progress.account.clone(),
@@ -651,8 +764,9 @@ impl Book {
                     title: s.title.clone(),
                     quality: s.quality.clone(),
                     cinema: true,
-                    golden: s.progress.golden || golden,
+                    golden: is_golden,
                     cinema_number: num,
+                    seat: seat_code,
                     stamp_seed: s.progress.stamp_seed,
                     rating: 0,
                     note: String::new(),
@@ -672,6 +786,13 @@ impl Book {
         } else {
             fallback_title.to_owned()
         };
+        let seat_code = if golden {
+            format_seat('A', 1)
+        } else if !seat.is_empty() {
+            seat.to_owned()
+        } else {
+            format_seat('G', 12)
+        };
         RipPreview {
             ticket: Ticket {
                 account: String::new(),
@@ -681,6 +802,7 @@ impl Book {
                 cinema: true,
                 golden,
                 cinema_number,
+                seat: seat_code,
                 stamp_seed: 0,
                 rating: 0,
                 note: String::new(),
@@ -694,16 +816,20 @@ impl Book {
             sparkle_epoch: self.sparkle_epoch,
         }
     }
-    pub(crate) fn set_cinema_number(&mut self, number: u8) {
-        if number > 0
-            && let Some(s) = self.active.as_mut().filter(|s| !s.progress.awarded)
-        {
-            s.progress.cinema_number = number;
+    pub(crate) fn set_cinema_seat(&mut self, number: u8, seat: String) {
+        if let Some(s) = self.active.as_mut().filter(|s| !s.progress.awarded) {
+            if number > 0 {
+                s.progress.cinema_number = number;
+            }
+            if !s.progress.golden && !seat.is_empty() {
+                s.progress.seat = seat;
+            }
         }
     }
     pub(crate) fn mark_golden(&mut self) {
         if let Some(s) = self.active.as_mut().filter(|s| !s.progress.awarded) {
             s.progress.golden = true;
+            s.progress.seat = format_seat('A', 1);
         }
     }
     pub(crate) fn supply_poster(&mut self, art: artwork::Artwork) {
@@ -747,6 +873,14 @@ impl Book {
             } else {
                 roll_cinema_number(uuid::Uuid::new_v4().as_u128())
             };
+            let seat = if s.progress.golden {
+                format_seat('A', 1)
+            } else if !s.progress.seat.is_empty() {
+                s.progress.seat.clone()
+            } else {
+                let (row, num) = roll_seat(uuid::Uuid::new_v4().as_u128(), false);
+                format_seat(row, num)
+            };
             let stamp_seed = if s.progress.stamp_seed != 0 {
                 s.progress.stamp_seed
             } else {
@@ -759,6 +893,7 @@ impl Book {
                 cinema: s.progress.cinema,
                 golden: s.progress.golden,
                 cinema_number,
+                seat,
                 stamp_seed,
                 rating: 0,
                 note: String::new(),

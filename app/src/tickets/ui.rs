@@ -254,7 +254,7 @@ fn paint_ticket_highlight(
 impl Ticket {
     pub(super) fn caption(&self) -> String {
         format!(
-            "{}, {} cinema {:02}, screening {}, {} at {}, {}, ticket {:05}",
+            "{}, {} cinema {:02}, seat {}, screening {}, {} at {}, {}",
             self.title,
             if self.golden {
                 "Golden Cinema Edition"
@@ -264,11 +264,11 @@ impl Ticket {
                 "standard"
             },
             self.display_cinema_number(),
+            self.display_seat(),
             self.screening,
             self.date,
             self.time,
             self.quality,
-            self.serial
         )
     }
 
@@ -400,6 +400,9 @@ impl Ticket {
             let _ = title.paint(origin, line_height, align, None, w, cx);
         }
 
+        if !self.cinema && only != Some(plate::Piece::Main) {
+            self.paint_barcode(offset, scale, pose, w);
+        }
         let mut label = |text: &str,
                          x: f32,
                          y: f32,
@@ -469,6 +472,7 @@ impl Ticket {
         let body = (19. * scale).max(12.).min(35. * scale);
         let number = (25. * scale).max(13.).min(36. * scale);
         let cinema_num = format!("{:02}", self.display_cinema_number());
+        let seat = self.display_seat();
         if self.cinema {
             label(
                 if self.golden {
@@ -508,7 +512,7 @@ impl Ticket {
             label("✦", 628., 121., 20. * scale, 28., false, GOLD, false);
             if compact {
                 label(
-                    &format!("#{:05}", self.serial),
+                    &format!("SEAT {seat}"),
                     628.,
                     156.,
                     body,
@@ -518,17 +522,8 @@ impl Ticket {
                     false,
                 );
             } else {
-                label("TICKET", 628., 142., small, 116., false, GOLD, false);
-                label(
-                    &format!("{:05}", self.serial),
-                    628.,
-                    168.,
-                    number,
-                    116.,
-                    false,
-                    WHITE,
-                    false,
-                );
+                label("SEAT", 628., 142., small, 116., false, GOLD, false);
+                label(&seat, 628., 168., number, 116., false, WHITE, false);
             }
             label(&self.quality, 628., 197., small, 116., false, GOLD, false);
         } else {
@@ -555,7 +550,7 @@ impl Ticket {
                 false,
             );
             label(
-                &format!("Nº {:05}", self.serial),
+                &format!("SEAT {seat}"),
                 630.,
                 204.,
                 body,
@@ -564,6 +559,66 @@ impl Ticket {
                 0xffffff,
                 false,
             );
+        }
+    }
+
+    pub(super) fn barcode_bars(
+        serial: usize,
+        offset: gpui::Point<Pixels>,
+        scale: f32,
+        pose: Option<plate::TearPose>,
+        dpr: f32,
+    ) -> Vec<Bounds<Pixels>> {
+        if scale <= 0. {
+            return Vec::new();
+        }
+        let dpr = dpr.max(1.);
+        let snap = |v: f32| (v * dpr).round() / dpr;
+        let (cx, cy) = pose.map_or((630., 162.), |p| {
+            p.map_point(plate::Piece::Stub, 630., 162.)
+        });
+        let top = snap(offset.y.as_f32() + (cy - 18.) * scale);
+        let bottom = snap(offset.y.as_f32() + (cy + 18.) * scale);
+        let bar_h = (bottom - top).max(1. / dpr);
+        let pitch_dev = 4. * scale * dpr;
+        let stride = if pitch_dev < 3. {
+            (3. / pitch_dev.max(0.25)).ceil() as usize
+        } else {
+            1
+        };
+        let count = 29usize.div_ceil(stride);
+        let span = ((count.saturating_sub(1)) * stride) as f32 * 4.;
+        let eff_pitch_dev = pitch_dev * stride as f32;
+        let max_wide_dev = (eff_pitch_dev.floor() - 1.).max(1.);
+        let wide_dev = (eff_pitch_dev * 0.56).round().clamp(1., max_wide_dev);
+        let thin_dev = (eff_pitch_dev * 0.24)
+            .round()
+            .clamp(1., if wide_dev >= 2. { wide_dev - 1. } else { 1. });
+        let mut bars = Vec::with_capacity(count);
+        for idx in 0..count {
+            let i = (idx * stride) as u32;
+            let wide = (serial.rotate_left(i) % 7) < 3;
+            let bar_w = (if wide { wide_dev } else { thin_dev }) / dpr;
+            let center_x = offset.x.as_f32() + (cx - span * 0.5 + i as f32 * 4.) * scale;
+            let left = snap(center_x - bar_w * 0.5);
+            bars.push(Bounds::new(
+                point(px(left), px(top)),
+                gpui::size(px(bar_w), px(bar_h)),
+            ));
+        }
+        bars
+    }
+
+    fn paint_barcode(
+        &self,
+        offset: gpui::Point<Pixels>,
+        scale: f32,
+        pose: Option<plate::TearPose>,
+        w: &mut Window,
+    ) {
+        let ink: Hsla = rgb(0xf6f3ea).into();
+        for bar in Self::barcode_bars(self.serial, offset, scale, pose, w.scale_factor()) {
+            w.paint_quad(gpui::fill(bar, ink));
         }
     }
 
@@ -836,18 +891,135 @@ impl Ticket {
 #[derive(gpui::IntoElement)]
 struct RipTicketElement {
     preview: RipPreview,
-    card_opacity: f32,
-    rip_progress: f32,
-    stub_dx: f32,
-    stub_dy: f32,
-    stub_opacity: f32,
+    pose: TicketRipPose,
     reduced_motion: bool,
+}
+
+fn paint_rip_flecks(
+    serial: usize,
+    seam_origin: gpui::Point<Pixels>,
+    scale: f32,
+    pose: &TicketRipPose,
+    w: &mut Window,
+) {
+    let dur = pose.tear_end - pose.tear_start;
+    if dur <= 0.01 || pose.fleck_boost <= 0. || pose.card_opacity <= 0.01 {
+        return;
+    }
+    let base_seed = plate::splitmix32((serial as u32).wrapping_mul(0x9e37_79b9) ^ 0x1234_5678);
+    for i in 0..16u32 {
+        let s = plate::splitmix32(base_seed ^ (i + 1).wrapping_mul(0x9e37_79b9));
+        let spawn_at = 0.04 + (i as f32 / 16.) * 0.90;
+        let birth = pose.tear_start + spawn_at * dur;
+        let age = pose.elapsed - birth;
+        let life = 0.42 + plate::hash01(s, 6) * 0.36;
+        if age < 0. || age > life {
+            continue;
+        }
+        let u = age / life;
+        let alpha = (1. - u * u) * 0.88 * pose.card_opacity;
+        if alpha <= 0.02 {
+            continue;
+        }
+        let y0 = plate::TEAR_NOTCH
+            + ((i as f32 + 0.35) / 16.) * (plate::TICKET_H - plate::TEAR_NOTCH * 2.);
+        let vx = (22. + plate::hash01(s, 1) * 64.) * pose.fleck_boost;
+        let vy = (-24. - plate::hash01(s, 2) * 36.) * pose.fleck_boost;
+        let spin = (plate::hash01(s, 3) - 0.5) * 11.;
+        let fw = (2.3 + plate::hash01(s, 4) * 2.8) * scale * 0.5;
+        let fh = (1.4 + plate::hash01(s, 5) * 1.9) * scale * 0.5;
+        let x = plate::tear_x(serial, y0) + vx * age;
+        let y = y0 + vy * age + 135. * age * age;
+        let center = seam_origin + point(px(x * scale), px(y * scale));
+        let ang = spin * age;
+        let (c, sn) = (ang.cos(), ang.sin());
+        let pt = |dx: f32, dy: f32| {
+            point(
+                center.x + px(dx * c - dy * sn),
+                center.y + px(dx * sn + dy * c),
+            )
+        };
+        let mut quad = PathBuilder::fill();
+        quad.move_to(pt(-fw, -fh));
+        quad.line_to(pt(fw, -fh));
+        quad.line_to(pt(fw, fh));
+        quad.line_to(pt(-fw, fh));
+        quad.close();
+        if let Ok(path) = quad.build() {
+            let color = if i.is_multiple_of(3) { GOLD } else { 0xefe3c8 };
+            w.paint_path(path, Hsla::from(rgb(color)).opacity(alpha));
+        }
+    }
+}
+
+fn paint_tear_seam_cue(
+    serial: usize,
+    seam_origin: gpui::Point<Pixels>,
+    scale: f32,
+    pose: &TicketRipPose,
+    w: &mut Window,
+) {
+    let rip = pose.rip_progress;
+    if rip <= 0.02 || rip >= 0.98 || pose.card_opacity <= 0.01 {
+        return;
+    }
+    let pulse = (rip * std::f32::consts::PI).sin();
+    let y_rip = plate::TEAR_NOTCH + rip * (plate::TICKET_H - plate::TEAR_NOTCH * 2.);
+    let x_rip = plate::tear_x(serial, y_rip);
+    let center = seam_origin + point(px(x_rip * scale), px(y_rip * scale));
+    if pose.show_spark {
+        let arm = px(6.5 * pulse);
+        let waist = arm * 0.28;
+        let mut spark = PathBuilder::fill();
+        spark.move_to(point(center.x, center.y - arm));
+        spark.line_to(point(center.x + waist, center.y - waist));
+        spark.line_to(point(center.x + arm, center.y));
+        spark.line_to(point(center.x + waist, center.y + waist));
+        spark.line_to(point(center.x, center.y + arm));
+        spark.line_to(point(center.x - waist, center.y + waist));
+        spark.line_to(point(center.x - arm, center.y));
+        spark.line_to(point(center.x - waist, center.y - waist));
+        spark.close();
+        if let Ok(path) = spark.build() {
+            w.paint_path(
+                path,
+                Hsla::from(rgb(0xffe082)).opacity(0.92 * pulse * pose.card_opacity),
+            );
+        }
+        return;
+    }
+    // Soft two-ring warm paper-fiber tension cue at the tearing perforation tooth.
+    for (radius_mul, color, alpha) in [(11.5, GOLD, 0.20), (5.0, WHITE, 0.58)] {
+        let r = px(radius_mul * scale * (0.65 + 0.35 * pulse));
+        let mut circle = PathBuilder::fill();
+        let steps = 16usize;
+        for s in 0..steps {
+            let a = (s as f32 / steps as f32) * std::f32::consts::TAU;
+            let p = point(center.x + r * a.cos(), center.y + r * a.sin());
+            if s == 0 {
+                circle.move_to(p);
+            } else {
+                circle.line_to(p);
+            }
+        }
+        circle.close();
+        if let Ok(path) = circle.build() {
+            w.paint_path(
+                path,
+                Hsla::from(rgb(color)).opacity(alpha * pulse * pose.card_opacity),
+            );
+        }
+    }
 }
 
 impl RenderOnce for RipTicketElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let serial = self.preview.ticket.serial;
         let cinema = self.preview.ticket.cinema;
+        let cinema_number = self.preview.ticket.display_cinema_number();
+        let seat = self.preview.ticket.display_seat();
+        let quality = self.preview.ticket.quality.clone();
+        let style = self.pose.style;
         let art = self.preview.art.clone();
         let art_rev = self.preview.art_revision;
         let rip_stamps: Vec<StampKind> = self
@@ -861,16 +1033,23 @@ impl RenderOnce for RipTicketElement {
         let scale = 378. / plate::TICKET_W;
         let display_scale = scale * window.scale_factor();
         let key = gpui::SharedString::from(format!(
-            "ticket-rip-halves-{serial}-{art_rev}-{display_scale}"
+            "ticket-rip-halves-{serial}-{art_rev}-{}-{cinema_number}-{seat}-{quality}-{display_scale}",
+            style as u8
         ));
         let halves = window.use_keyed_state(
             key,
             cx,
             |window, cx: &mut Context<Option<plate::RipHalves>>| {
+                let seat_bg = seat.clone();
+                let quality_bg = quality.clone();
                 let work = cx.background_executor().spawn(async move {
                     plate::render_rip_halves(
                         serial,
                         cinema,
+                        cinema_number,
+                        &seat_bg,
+                        &quality_bg,
+                        style,
                         art.as_ref(),
                         &rip_stamps,
                         rip_seed,
@@ -900,74 +1079,120 @@ impl RenderOnce for RipTicketElement {
         );
         let total_w = plate::RIP_TOTAL_W * scale;
         let total_h = plate::RIP_TOTAL_H * scale;
-        let main_w = plate::RIP_MAIN_W * scale;
-        let stub_left = plate::RIP_STUB_LEFT * scale;
-        let stub_w = plate::RIP_STUB_W * scale;
-        let pad = plate::RIP_PAD * scale;
-        let slide_y = if self.reduced_motion {
-            0.
-        } else {
-            (1. - self.card_opacity) * 14.
-        };
-        let main_art = halves.read(cx).as_ref().map(|h| h.main.clone());
-        let stub_art = halves.read(cx).as_ref().map(|h| h.stub.clone());
+        let pose = self.pose;
+        let (main_art, main_frame, main_frame_deg, stub_art, stub_frame) =
+            if let Some(h) = halves.read(cx).as_ref() {
+                let mf = plate::rip_main_frame_index(pose.main_rot_deg, h.main_frames);
+                let mdeg = plate::rip_main_frame_deg(mf, h.main_frames);
+                let sf = plate::rip_stub_frame_index(&pose, h.stub_frames);
+                (
+                    Some(h.main.clone()),
+                    mf,
+                    mdeg,
+                    Some(h.stub.clone()),
+                    sf,
+                )
+            } else {
+                (None, 0, 0., None, 0)
+            };
         let main_ticket = self.preview.ticket.clone();
         let stub_ticket = self.preview.ticket.clone();
         let epoch = self.preview.sparkle_epoch;
         let reduced = self.reduced_motion;
-        let rip_progress = self.rip_progress;
+        let stub_pivot = plate::rip_stub_pivot(pose.style);
+        let main_tear_pose = plate::TearPose::for_rip(main_frame_deg, stub_pivot, 0.);
+        let stub_tear_pose = plate::TearPose::for_rip(0., stub_pivot, pose.stub_rot_deg);
 
+        let main_left = (plate::RIP_PAD + plate::RIP_MAIN_LEFT + pose.main_dx) * scale;
+        let main_top = (plate::RIP_PAD + plate::RIP_MAIN_TOP + pose.main_dy) * scale;
         let main_layer = div()
             .absolute()
-            .left_0()
-            .top_0()
-            .w(px(main_w))
-            .h(px(total_h))
-            .opacity(self.card_opacity)
-            .when_some(main_art, |el, art| el.child(img(art).size_full()))
+            .left(px(main_left))
+            .top(px(main_top))
+            .w(px(plate::RIP_MAIN_W * scale))
+            .h(px(plate::RIP_MAIN_H * scale))
+            .opacity(pose.card_opacity)
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, w, cx| {
+                        if let Some(art) = &main_art {
+                            let _ = w.paint_image(
+                                bounds,
+                                bounds,
+                                Default::default(),
+                                art.clone(),
+                                main_frame,
+                                false,
+                            );
+                        }
                         let shimmer = if main_ticket.golden && !reduced {
                             epoch.elapsed().as_secs_f32()
                         } else {
                             0.
                         };
-                        let origin = bounds.origin + point(px(pad), px(pad));
+                        let ticket_origin = bounds.origin
+                            - point(
+                                px(plate::RIP_MAIN_LEFT * scale),
+                                px(plate::RIP_MAIN_TOP * scale),
+                            );
                         main_ticket.paint_piece(
                             Some(plate::Piece::Main),
-                            origin,
+                            ticket_origin,
                             scale,
-                            None,
+                            Some(main_tear_pose),
                             shimmer,
                             w,
                             cx,
                         );
-                        // Subtle warm gold spark zipping down the real jagged perforation as it rips.
-                        if rip_progress > 0.02 && rip_progress < 0.96 {
-                            let seam_glow = (rip_progress * std::f32::consts::PI).sin();
-                            let y_rip = rip_progress * plate::TICKET_H;
-                            let x_rip = plate::tear_x(main_ticket.serial, y_rip);
-                            let center = origin + point(px(x_rip * scale), px(y_rip * scale));
-                            let arm = px(6.5 * seam_glow);
-                            let waist = arm * 0.28;
-                            let mut spark = PathBuilder::fill();
-                            spark.move_to(point(center.x, center.y - arm));
-                            spark.line_to(point(center.x + waist, center.y - waist));
-                            spark.line_to(point(center.x + arm, center.y));
-                            spark.line_to(point(center.x + waist, center.y + waist));
-                            spark.line_to(point(center.x, center.y + arm));
-                            spark.line_to(point(center.x - waist, center.y + waist));
-                            spark.line_to(point(center.x - arm, center.y));
-                            spark.line_to(point(center.x - waist, center.y - waist));
-                            spark.close();
-                            if let Ok(path) = spark.build() {
-                                w.paint_path(
-                                    path,
-                                    Hsla::from(rgb(0xffe082)).opacity(0.92 * seam_glow),
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+        let stub_left = (plate::RIP_PAD + plate::RIP_STUB_LEFT + pose.stub_dx) * scale;
+        let stub_top = (plate::RIP_PAD + plate::RIP_STUB_TOP + pose.stub_dy) * scale;
+        let stub_layer = div()
+            .absolute()
+            .left(px(stub_left))
+            .top(px(stub_top))
+            .w(px(plate::RIP_STUB_W * scale))
+            .h(px(plate::RIP_STUB_H * scale))
+            .opacity(pose.stub_opacity)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, w, _| {
+                        if let Some(art) = &stub_art {
+                            let _ = w.paint_image(
+                                bounds,
+                                bounds,
+                                Default::default(),
+                                art.clone(),
+                                stub_frame,
+                                false,
+                            );
+                        }
+                        if stub_ticket.golden {
+                            let shimmer = if !reduced {
+                                epoch.elapsed().as_secs_f32()
+                            } else {
+                                0.
+                            };
+                            let ticket_origin = bounds.origin
+                                - point(
+                                    px(plate::RIP_STUB_LEFT * scale),
+                                    px(plate::RIP_STUB_TOP * scale),
                                 );
-                            }
+                            stub_ticket.paint_sparkles(
+                                Some(plate::Piece::Stub),
+                                ticket_origin,
+                                scale,
+                                Some(stub_tear_pose),
+                                shimmer,
+                                w,
+                            );
                         }
                     },
                 )
@@ -975,38 +1200,23 @@ impl RenderOnce for RipTicketElement {
                 .inset_0(),
             );
 
-        let stub_layer = div()
-            .absolute()
-            .left(px(stub_left + self.stub_dx))
-            .top(px(self.stub_dy))
-            .w(px(stub_w))
-            .h(px(total_h))
-            .opacity(self.stub_opacity)
-            .when_some(stub_art, |el, art| el.child(img(art).size_full()))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, cx| {
-                        let shimmer = if stub_ticket.golden && !reduced {
-                            epoch.elapsed().as_secs_f32()
-                        } else {
-                            0.
-                        };
-                        let origin = bounds.origin + point(px(pad - stub_left), px(pad));
-                        stub_ticket.paint_piece(
-                            Some(plate::Piece::Stub),
-                            origin,
-                            scale,
-                            None,
-                            shimmer,
-                            w,
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+        let fx_layer = canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                if reduced {
+                    return;
+                }
+                let seam_origin = bounds.origin
+                    + point(
+                        px((plate::RIP_PAD + pose.main_dx) * scale),
+                        px((plate::RIP_PAD + pose.main_dy) * scale),
+                    );
+                paint_tear_seam_cue(serial, seam_origin, scale, &pose, w);
+                paint_rip_flecks(serial, seam_origin, scale, &pose, w);
+            },
+        )
+        .absolute()
+        .inset_0();
 
         div()
             .debug_selector(|| "cinema-ticket-rip".into())
@@ -1014,7 +1224,6 @@ impl RenderOnce for RipTicketElement {
             .bottom(px(48.))
             .left_0()
             .right_0()
-            .mt(px(slide_y))
             .flex()
             .items_center()
             .justify_center()
@@ -1024,7 +1233,8 @@ impl RenderOnce for RipTicketElement {
                     .w(px(total_w))
                     .h(px(total_h))
                     .child(main_layer)
-                    .child(stub_layer),
+                    .child(stub_layer)
+                    .child(fx_layer),
             )
     }
 }
@@ -1033,20 +1243,12 @@ impl RenderOnce for RipTicketElement {
 /// real jagged perforation at the start of a Cinema Mode screening.
 pub(crate) fn rip_overlay(
     preview: RipPreview,
-    card_opacity: f32,
-    rip_progress: f32,
-    stub_dx: f32,
-    stub_dy: f32,
-    stub_opacity: f32,
+    pose: TicketRipPose,
     reduced_motion: bool,
 ) -> gpui::Div {
     div().absolute().inset_0().child(RipTicketElement {
         preview,
-        card_opacity,
-        rip_progress,
-        stub_dx,
-        stub_dy,
-        stub_opacity,
+        pose,
         reduced_motion,
     })
 }
@@ -1359,9 +1561,9 @@ impl Session {
                                         .text_role(TextRole::Eyebrow, &t)
                                         .text_color(card_muted)
                                         .child(format!(
-                                            "CINEMA {:02}  ·  TICKET Nº {:05}  ·  SCREENING #{}",
+                                            "CINEMA {:02}  ·  SEAT {}  ·  SCREENING #{}",
                                             ticket.display_cinema_number(),
-                                            ticket.serial,
+                                            ticket.display_seat(),
                                             ticket.screening
                                         )),
                                 )
@@ -1572,7 +1774,8 @@ impl Session {
                             || ticket.title.to_lowercase().contains(&book.query)
                             || ticket.date.to_lowercase().contains(&book.query)
                             || ticket.quality.to_lowercase().contains(&book.query)
-                            || ticket.note.to_lowercase().contains(&book.query);
+                            || ticket.note.to_lowercase().contains(&book.query)
+                            || ticket.display_seat().to_lowercase().contains(&book.query);
                         edition_ok && query_ok
                     })
                     .collect();
@@ -1607,6 +1810,7 @@ impl Session {
 
         let mut root = div()
             .id("ticket-book")
+            .debug_selector(|| "ticket-book".into())
             .role(gpui::Role::Group)
             .aria_label("Ticket Book")
             .relative()
@@ -1642,16 +1846,21 @@ impl Session {
         if groups.is_empty() {
             if book.query.is_empty() && book.filter == TicketFilter::All {
                 return root.child(
-                    div().id("ticket-empty").max_w(px(540.)).child(
-                        box_office_marquee(
-                            "BOX OFFICE  ·  TICKET BOOK",
-                            "Your First Ticket Awaits",
-                            Some(
-                                "Watch 90% of a movie in FinSeerr to collect a torn stub. Resume later and your watched portions still count."
-                                    .into(),
-                            ),
-                            t,
-                        ),
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .id("ticket-empty")
+                            .debug_selector(|| "ticket-empty".into())
+                            .w_full()
+                            .max_w(px(540.))
+                            .child(box_office_marquee(
+                                "BOX OFFICE  ·  TICKET BOOK",
+                                "Your First Ticket Awaits",
+                                Some(
+                                    "Watch 90% of a movie in FinSeerr to collect a torn stub. Resume later and your watched portions still count."
+                                        .into(),
+                                ),
+                                t,
+                            )),
                     ),
                 );
             }

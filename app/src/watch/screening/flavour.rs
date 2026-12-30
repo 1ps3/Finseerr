@@ -78,27 +78,21 @@ impl Default for SeatStub {
 impl SeatStub {
     pub(super) fn from_roll(sample: u128, golden: bool) -> Self {
         let screen = crate::tickets::roll_cinema_number(sample);
-        if golden {
-            return Self {
-                screen,
-                row: 'A',
-                seat: 1,
-                golden: true,
-            };
-        }
-        let row_idx = ((sample >> 8) % 10) as u8;
-        let row = (b'C' + row_idx) as char;
-        let seat = (((sample >> 16) % 20) as u8) + 3;
+        let (row, seat) = crate::tickets::roll_seat(sample, golden);
         Self {
             screen,
             row,
             seat,
-            golden: false,
+            golden,
         }
     }
 
     pub(super) fn random(golden: bool) -> Self {
         Self::from_roll(uuid::Uuid::new_v4().as_u128(), golden)
+    }
+
+    pub(super) fn seat_code(self) -> String {
+        crate::tickets::format_seat(self.row, self.seat)
     }
 
     pub(super) fn label(self) -> String {
@@ -443,58 +437,329 @@ pub(super) fn paint_break_layer(
 pub(super) const TICKET_RIP_DURATION: f32 = 2.45;
 pub(super) const TICKET_RIP_REDUCED_DURATION: f32 = 1.45;
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TicketRipState {
-    pub(super) card_opacity: f32,
-    pub(super) rip_progress: f32,
-    pub(super) stub_dx: f32,
-    pub(super) stub_dy: f32,
-    pub(super) stub_opacity: f32,
-    pub(super) done: bool,
+pub(super) type TicketRipState = crate::tickets::TicketRipPose;
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
-impl TicketRipState {
-    pub(super) fn eval(elapsed: f32, reduced_motion: bool) -> Self {
-        let t = if elapsed.is_finite() {
-            elapsed.max(0.)
-        } else {
+fn ease_out_cubic(x: f32) -> f32 {
+    let t = x.clamp(0., 1.);
+    1. - (1. - t).powi(3)
+}
+
+fn ease_in_out_cubic(x: f32) -> f32 {
+    let t = x.clamp(0., 1.);
+    if t < 0.5 {
+        4. * t * t * t
+    } else {
+        1. - (-2. * t + 2.).powi(3) * 0.5
+    }
+}
+
+fn ease_out_back(x: f32, s: f32) -> f32 {
+    let t = x.clamp(0., 1.) - 1.;
+    1. + (s + 1.) * t * t * t + s * t * t
+}
+
+/// Perforation tooth micro-resistance: slight organic ripple as teeth snap down the seam.
+fn tooth_rip_progress(u: f32) -> f32 {
+    let t = u.clamp(0., 1.);
+    let base = t.powf(0.88);
+    let ripple = (base * 14. * std::f32::consts::TAU).sin()
+        * (0.012 * (base * std::f32::consts::PI).sin());
+    (base + ripple).clamp(0., 1.)
+}
+
+pub(super) fn eval_ticket_rip(
+    style: crate::tickets::TicketRipStyle,
+    elapsed: f32,
+    reduced_motion: bool,
+) -> TicketRipState {
+    use crate::tickets::TicketRipStyle;
+    let t = if elapsed.is_finite() {
+        elapsed.max(0.)
+    } else {
+        0.
+    };
+    if reduced_motion {
+        let done = t >= TICKET_RIP_REDUCED_DURATION;
+        let op = if done {
             0.
-        };
-        if reduced_motion {
-            let done = t >= TICKET_RIP_REDUCED_DURATION;
-            let op = if done {
-                0.
-            } else if t < 0.2 {
-                t / 0.2
-            } else if t > 1.15 {
-                1. - (t - 1.15) / 0.30
-            } else {
-                1.
-            };
-            return Self {
-                card_opacity: op.clamp(0., 1.),
-                rip_progress: if t >= 0.45 { 1. } else { 0. },
-                stub_dx: if t >= 0.45 { 14. } else { 0. },
-                stub_dy: if t >= 0.45 { 8. } else { 0. },
-                stub_opacity: if t >= 0.45 { 0.35 * op } else { op }.clamp(0., 1.),
-                done,
-            };
+        } else if t < 0.2 {
+            t / 0.2
+        } else if t > 1.15 {
+            1. - (t - 1.15) / 0.30
+        } else {
+            1.
         }
-        let ease = |from: f32, to: f32| {
-            Curve::MaterialInOut.eval(((t - from) / (to - from)).clamp(0., 1.))
+        .clamp(0., 1.);
+        let torn = t >= 0.45;
+        return TicketRipState {
+            style,
+            elapsed: t,
+            card_opacity: op,
+            rip_progress: if torn { 1. } else { 0. },
+            tear_start: 0.45,
+            tear_end: 0.45,
+            fleck_boost: 0.,
+            show_spark: false,
+            main_dx: 0.,
+            main_dy: 0.,
+            main_rot_deg: 0.,
+            stub_dx: if torn { 26. } else { 0. },
+            stub_dy: if torn { 14. } else { 0. },
+            stub_rot_deg: 0.,
+            stub_curl_u: 0.,
+            stub_opacity: if torn { 0.35 * op } else { op }.clamp(0., 1.),
+            done,
         };
-        let enter = ease(0.0, 0.34);
-        let exit = 1. - ease(1.75, TICKET_RIP_DURATION);
-        let card_opacity = (enter * exit).clamp(0., 1.);
-        let rip = ease(0.55, 1.38);
-        let stub_fade = 1. - ease(0.95, 1.62);
-        Self {
-            card_opacity,
-            rip_progress: rip,
-            stub_dx: 34. * rip,
-            stub_dy: 22. * rip * rip,
-            stub_opacity: (card_opacity * stub_fade).clamp(0., 1.),
-            done: t >= TICKET_RIP_DURATION,
+    }
+
+    let pi = std::f32::consts::PI;
+    match style {
+        TicketRipStyle::HingeTear => {
+            let enter = ease_out_back(t / 0.36, 0.9);
+            let enter_op = smoothstep(0., 0.24, t);
+            let exit = 1. - smoothstep(1.82, TICKET_RIP_DURATION, t);
+            let op = (enter_op * exit).clamp(0., 1.);
+            let tension = smoothstep(0.40, 0.52, t) * (1. - smoothstep(0.52, 0.62, t));
+            let rip_raw = ((t - 0.52) / 0.52).clamp(0., 1.);
+            let rip = tooth_rip_progress(rip_raw);
+            let free_t = (t - 1.04).max(0.);
+            let snap_kick = if free_t > 0. {
+                (-free_t * 7.5).exp() * (free_t * 18.).sin()
+            } else {
+                0.
+            };
+            let main_rot = if rip_raw < 1. {
+                -2.4 * (rip * pi * 0.85).sin() - 0.7 * tension
+            } else {
+                -0.9 + snap_kick * 1.4
+            };
+            let main_dx = -6. * (rip * pi).sin()
+                - if free_t > 0. {
+                    5. * ease_out_cubic(free_t / 0.24)
+                } else {
+                    0.
+                }
+                - 2. * tension;
+            let main_dy = (1. - enter) * 26. + (1. - exit) * -14. + 3. * (rip * pi).sin();
+            let stub_fade = 1. - smoothstep(1.26, 1.82, t);
+            let u_free = (free_t / 0.76).clamp(0., 1.);
+            let hinge_deg = 13.5 * rip.powf(1.08) + 1.2 * tension;
+            let stub_rot = if rip_raw < 1. {
+                hinge_deg
+            } else {
+                13.5 + 18. * ease_out_cubic(u_free)
+            };
+            let stub_dx = main_dx
+                + 2. * tension
+                + if rip_raw < 1. {
+                    3. * rip
+                } else {
+                    3. + 64. * ease_out_cubic(u_free)
+                };
+            let stub_dy = main_dy
+                + if rip_raw < 1. {
+                    3. * rip * rip
+                } else {
+                    3. + 22. * u_free + 112. * u_free * u_free
+                };
+            TicketRipState {
+                style,
+                elapsed: t,
+                card_opacity: op,
+                rip_progress: rip,
+                tear_start: 0.52,
+                tear_end: 1.04,
+                fleck_boost: 1.0,
+                show_spark: false,
+                main_dx,
+                main_dy,
+                main_rot_deg: main_rot,
+                stub_dx,
+                stub_dy,
+                stub_rot_deg: stub_rot,
+                stub_curl_u: 0.,
+                stub_opacity: (op * stub_fade).clamp(0., 1.),
+                done: t >= TICKET_RIP_DURATION,
+            }
+        }
+        TicketRipStyle::PeelAndCurl => {
+            let enter = ease_out_cubic(t / 0.36);
+            let exit = 1. - smoothstep(1.85, TICKET_RIP_DURATION, t);
+            let op = (smoothstep(0., 0.22, t) * exit).clamp(0., 1.);
+            let pre_lift = smoothstep(0.38, 0.52, t);
+            let rip_raw = ((t - 0.52) / 0.54).clamp(0., 1.);
+            let rip = tooth_rip_progress(rip_raw);
+            let free_t = (t - 1.06).max(0.);
+            let main_dx = -4. * (rip * pi).sin();
+            let main_dy = (1. - enter) * 20. + (1. - exit) * -12.;
+            let main_rot = -1.5 * (rip * pi).sin()
+                - if free_t > 0. {
+                    0.5 * (-free_t * 5.).exp()
+                } else {
+                    0.
+                };
+            let stub_fade = 1. - smoothstep(1.30, 1.88, t);
+            let u_free = (free_t / 0.82).clamp(0., 1.);
+            let sway = (free_t * 9.0).sin() * (-free_t * 2.2).exp();
+            // Continuous 0..=1 curl timeline mapping directly to the 24 pre-baked PeelAndCurl frames:
+            //   0.00..0.08 = subtle corner pre-lift
+            //   0.08..0.60 = progressive 3D cardstock peel down the perforation
+            //   0.60..1.00 = uncurl + gentle fluttering sway
+            let curl_u = if rip_raw <= 0. {
+                0.08 * pre_lift
+            } else if rip_raw < 1. {
+                0.08 + 0.52 * rip
+            } else {
+                0.60 + 0.40 * u_free
+            };
+            let (stub_dx, stub_dy, stub_rot) = if rip_raw < 1. {
+                (main_dx + 4. * rip, main_dy + 2. * rip, 12. * rip)
+            } else {
+                (
+                    main_dx + 4. + 64. * ease_out_cubic(u_free) + sway * 14.,
+                    main_dy + 2. + 108. * u_free.powf(1.45),
+                    12. + 12. * u_free + sway * 13.,
+                )
+            };
+            TicketRipState {
+                style,
+                elapsed: t,
+                card_opacity: op,
+                rip_progress: rip,
+                tear_start: 0.52,
+                tear_end: 1.06,
+                fleck_boost: 0.8,
+                show_spark: false,
+                main_dx,
+                main_dy,
+                main_rot_deg: main_rot,
+                stub_dx,
+                stub_dy,
+                stub_rot_deg: stub_rot,
+                stub_curl_u: curl_u.clamp(0., 1.),
+                stub_opacity: (op * stub_fade).clamp(0., 1.),
+                done: t >= TICKET_RIP_DURATION,
+            }
+        }
+        TicketRipStyle::CounterSnap => {
+            let enter = ease_out_back(t / 0.30, 1.15);
+            let exit = 1. - smoothstep(1.78, TICKET_RIP_DURATION, t);
+            let op = (smoothstep(0., 0.18, t) * exit).clamp(0., 1.);
+            let windup = smoothstep(0.38, 0.50, t) * (1. - smoothstep(0.50, 0.58, t));
+            let rip_raw = ((t - 0.51) / 0.36).clamp(0., 1.);
+            let rip = tooth_rip_progress(rip_raw);
+            let free_t = (t - 0.87).max(0.);
+            let spring = if free_t > 0. {
+                (-free_t * 8.5).exp() * (free_t * 22.).cos()
+            } else {
+                0.
+            };
+            let main_rot = if rip_raw < 1. {
+                1.0 * windup - 3.2 * ease_in_out_cubic(rip)
+            } else {
+                -0.9 - 2.3 * spring
+            };
+            let main_dx = 4. * windup
+                - 12. * ease_out_cubic(rip)
+                - if free_t > 0. {
+                    4. * (1. - (-free_t * 6.).exp())
+                } else {
+                    0.
+                };
+            let main_dy =
+                (1. - enter) * 26. + (1. - exit) * -12. - 5. * (rip * pi).sin() + 3. * spring;
+            let stub_fade = 1. - smoothstep(1.08, 1.56, t);
+            let u_free = (free_t / 0.68).clamp(0., 1.);
+            let stub_rot = if rip_raw < 1. {
+                14. * ease_in_out_cubic(rip) - 1.5 * windup
+            } else {
+                14. + 24. * ease_out_cubic(u_free)
+            };
+            let stub_dx = main_dx
+                + if rip_raw < 1. {
+                    10. * rip
+                } else {
+                    10. + 92. * ease_out_cubic(u_free)
+                };
+            let stub_dy = main_dy
+                + if rip_raw < 1. {
+                    14. * ease_in_out_cubic(rip) - 3. * windup
+                } else {
+                    14. + 40. * u_free + 125. * u_free * u_free
+                };
+            TicketRipState {
+                style,
+                elapsed: t,
+                card_opacity: op,
+                rip_progress: rip,
+                tear_start: 0.51,
+                tear_end: 0.87,
+                fleck_boost: 1.35,
+                show_spark: false,
+                main_dx,
+                main_dy,
+                main_rot_deg: main_rot,
+                stub_dx,
+                stub_dy,
+                stub_rot_deg: stub_rot,
+                stub_curl_u: 0.,
+                stub_opacity: (op * stub_fade).clamp(0., 1.),
+                done: t >= TICKET_RIP_DURATION,
+            }
+        }
+        TicketRipStyle::ClassicGlint => {
+            let enter = ease_out_cubic(t / 0.34);
+            let exit = 1. - smoothstep(1.78, TICKET_RIP_DURATION, t);
+            let op = (smoothstep(0., 0.24, t) * exit).clamp(0., 1.);
+            let rip_raw = ((t - 0.52) / 0.53).clamp(0., 1.);
+            let rip = tooth_rip_progress(rip_raw);
+            let free_t = (t - 1.05).max(0.);
+            let u_free = (free_t / 0.68).clamp(0., 1.);
+            let main_dx = -3. * (rip * pi).sin();
+            let main_dy = (1. - enter) * 20. + (1. - exit) * -10.;
+            let main_rot = -0.9 * (rip * pi).sin();
+            let stub_fade = 1. - smoothstep(1.18, 1.74, t);
+            let stub_rot = if rip_raw < 1. {
+                4.5 * rip.powf(1.2)
+            } else {
+                4.5 + 7.5 * ease_out_cubic(u_free)
+            };
+            let stub_dx = main_dx
+                + if rip_raw < 1. {
+                    18. * rip
+                } else {
+                    18. + 46. * ease_out_cubic(u_free)
+                };
+            let stub_dy = main_dy
+                + if rip_raw < 1. {
+                    6. * rip * rip
+                } else {
+                    6. + 18. * u_free + 72. * u_free * u_free
+                };
+            TicketRipState {
+                style,
+                elapsed: t,
+                card_opacity: op,
+                rip_progress: rip,
+                tear_start: 0.52,
+                tear_end: 1.05,
+                fleck_boost: 0.55,
+                show_spark: true,
+                main_dx,
+                main_dy,
+                main_rot_deg: main_rot,
+                stub_dx,
+                stub_dy,
+                stub_rot_deg: stub_rot,
+                stub_curl_u: 0.,
+                stub_opacity: (op * stub_fade).clamp(0., 1.),
+                done: t >= TICKET_RIP_DURATION,
+            }
         }
     }
 }
@@ -686,16 +951,38 @@ mod tests {
 
     #[test]
     fn ticket_rip_tears_stub_away_and_finishes_cleanly() {
+        use crate::tickets::TicketRipStyle;
         let seat = SeatStub::from_roll(42, false);
         assert!(seat.label().contains("SCREEN"));
         assert!(SeatStub::from_roll(0, true).label().contains("GOLD CLASS"));
 
-        let start = TicketRipState::eval(0.1, false);
-        assert!(start.card_opacity > 0. && start.rip_progress == 0. && !start.done);
-        let mid = TicketRipState::eval(1.0, false);
-        assert!(mid.rip_progress > 0.3 && mid.stub_dx > 5. && mid.stub_dy > 1.);
-        let end = TicketRipState::eval(TICKET_RIP_DURATION + 0.1, false);
-        assert!(end.done && end.card_opacity == 0.);
+        let mut rolled = std::collections::HashSet::new();
+        for i in 0u128..64 {
+            rolled.insert(TicketRipStyle::from_roll(i << 24));
+        }
+        assert_eq!(rolled.len(), TicketRipStyle::ALL.len());
+
+        for style in TicketRipStyle::ALL {
+            let start = eval_ticket_rip(style, 0.1, false);
+            assert!(
+                start.card_opacity > 0. && start.rip_progress == 0. && !start.done,
+                "{style:?}"
+            );
+            let mid = eval_ticket_rip(style, 0.78, false);
+            assert!(mid.rip_progress > 0.3, "{style:?} mid={mid:?}");
+            let post = eval_ticket_rip(style, 1.28, false);
+            assert!(
+                post.rip_progress >= 0.99 && post.stub_dx > 12. && post.stub_dy > 8.,
+                "{style:?} post={post:?}"
+            );
+            let end = eval_ticket_rip(style, TICKET_RIP_DURATION + 0.1, false);
+            assert!(end.done && end.card_opacity == 0., "{style:?}");
+
+            let rm_mid = eval_ticket_rip(style, 0.6, true);
+            assert!(rm_mid.rip_progress == 1. && rm_mid.stub_dx > 0. && !rm_mid.done);
+            let rm_end = eval_ticket_rip(style, TICKET_RIP_REDUCED_DURATION + 0.1, true);
+            assert!(rm_end.done && rm_end.card_opacity == 0.);
+        }
     }
 
     #[test]

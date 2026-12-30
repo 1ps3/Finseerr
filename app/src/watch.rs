@@ -892,8 +892,10 @@ impl Session {
             cx,
         );
         if !is_episode && cinema {
-            self.tickets
-                .set_cinema_number(self.watch.screening.cinema_number());
+            self.tickets.set_cinema_seat(
+                self.watch.screening.cinema_number(),
+                self.watch.screening.seat_code(),
+            );
             if self.watch.screening.golden_curtains {
                 self.tickets.mark_golden();
             }

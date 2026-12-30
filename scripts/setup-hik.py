@@ -14,8 +14,9 @@ LOCAL_PATCHES = [
     ROOT / "scripts/patches/hik-hover-zoom.patch",
     ROOT / "scripts/patches/hik-blur-transition.patch",
     ROOT / "scripts/patches/hik-opaque-card-corners.patch",
+    ROOT / "scripts/patches/hik-settings-no-sidebar-title.patch",
 ]
-PATCHED_KIT_SHA256 = "37ab1523d96d0b0673818b12aafbfe2e0cf75c0d6b23e754dac05650a79c75fb"
+PATCHED_KIT_SHA256 = "f37e2431177afaa53f840de171a53e2bbf45c0f1fac34785d34c879359571619"
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 

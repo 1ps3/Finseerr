@@ -149,24 +149,30 @@ fn golden_screening_persists_across_resume_and_reads_legacy_tickets() {
         assert_eq!(watch(&mut book, 50, 90), 1);
         assert!(book.ledger.issued[0].cinema);
         assert!(book.ledger.issued[0].golden);
+        assert_eq!(book.ledger.issued[0].display_seat(), "A1");
         assert!(
             book.ledger.issued[0]
                 .caption()
                 .contains("Golden Cinema Edition")
         );
+        assert!(book.ledger.issued[0].caption().contains("seat A1"));
+        assert!(!book.ledger.issued[0].caption().contains("ticket 00001"));
 
         // A subsequent non-golden rewatch starts clean.
         movie.resume = 0.;
         book.start("s:u", &movie, true, "1080p".into(), None);
         assert_eq!(watch(&mut book, 0, 90), 1);
         assert!(!book.ledger.issued[1].golden);
+        assert_ne!(book.ledger.issued[1].display_seat(), "A1");
         book.finish_writes().unwrap().join().unwrap();
     }
     let reopened = Book::open(Some(dir.path().to_owned()));
     assert!(reopened.ledger.issued[0].golden);
+    assert_eq!(reopened.ledger.issued[0].display_seat(), "A1");
     assert!(!reopened.ledger.issued[1].golden);
+    assert!(!reopened.ledger.issued[1].seat.is_empty());
 
-    // Legacy JSON without the `golden` field still deserializes cleanly.
+    // Legacy JSON without the `golden` or `seat` fields still deserializes cleanly.
     let legacy = json!({
         "issued": [{
             "account": "s:u",
@@ -184,6 +190,11 @@ fn golden_screening_persists_across_resume_and_reads_legacy_tickets() {
     let parsed: Ledger = serde_json::from_value(legacy).unwrap();
     assert_eq!(parsed.issued.len(), 1);
     assert!(!parsed.issued[0].golden);
+    let legacy_seat = parsed.issued[0].display_seat();
+    let row = legacy_seat.chars().next().unwrap();
+    let num: u8 = legacy_seat[1..].parse().unwrap();
+    assert!(('C'..='L').contains(&row), "unexpected row in {legacy_seat}");
+    assert!((3..=22).contains(&num), "unexpected num in {legacy_seat}");
 }
 
 #[cfg(debug_assertions)]
@@ -398,6 +409,7 @@ fn golden_ticket_paints_sparkles_in_ticket_book(cx: &mut gpui::TestAppContext) {
         cinema: true,
         golden: true,
         cinema_number: 7,
+        seat: "A1".into(),
         stamp_seed: 42,
         rating: 5,
         note: "Great night".into(),
@@ -491,6 +503,7 @@ fn torn_pose_tilts_pieces_cleanly_within_bounds_and_varies_cinema_numbers() {
             cinema: true,
             golden: false,
             cinema_number: 0,
+            seat: String::new(),
             stamp_seed: 0,
             rating: 0,
             note: String::new(),
@@ -517,19 +530,27 @@ fn torn_pose_tilts_pieces_cleanly_within_bounds_and_varies_cinema_numbers() {
     assert_eq!(img.size(0).width.0, 1560);
     assert_eq!(img.size(0).height.0, 608);
 
-    // Opening rip halves split the exact real ticket cleanly into main + stub.
-    let halves = plate::render_rip_halves(
-        7,
-        true,
-        None,
-        &[StampKind::Halloween, StampKind::Marathon],
-        77,
-        2.,
-    );
-    assert_eq!(halves.main.size(0).width.0, 1124);
-    assert_eq!(halves.main.size(0).height.0, 528);
-    assert_eq!(halves.stub.size(0).width.0, 404);
-    assert_eq!(halves.stub.size(0).height.0, 528);
+    // Opening rip halves build multi-frame sprites cleanly for every random rip style.
+    for style in TicketRipStyle::ALL {
+        let halves = plate::render_rip_halves(
+            7,
+            true,
+            8,
+            "G12",
+            "4K UHD",
+            style,
+            None,
+            &[StampKind::Halloween, StampKind::Marathon],
+            77,
+            1.0,
+        );
+        assert_eq!(halves.main_frames, plate::RIP_MAIN_FRAMES);
+        assert!(halves.stub_frames >= 13, "{style:?}");
+        assert_eq!(halves.main.size(0).width.0, plate::RIP_MAIN_W as i32);
+        assert_eq!(halves.main.size(0).height.0, plate::RIP_MAIN_H as i32);
+        assert_eq!(halves.stub.size(0).width.0, plate::RIP_STUB_W as i32);
+        assert_eq!(halves.stub.size(0).height.0, plate::RIP_STUB_H as i32);
+    }
 }
 
 #[test]
@@ -605,6 +626,7 @@ fn holiday_month_stamps_milestones_and_annotations_persist() {
         cinema: true,
         golden: false,
         cinema_number: 5,
+        seat: "G12".into(),
         stamp_seed: 123,
         rating: 0,
         note: String::new(),
@@ -670,4 +692,74 @@ fn holiday_month_stamps_milestones_and_annotations_persist() {
         make("24 DEC 2026", "8:00 PM", 1).month_year(),
         "December 2026"
     );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn empty_ticket_book_marquee_is_horizontally_centered(cx: &mut gpui::TestAppContext) {
+    let (server, worker) = crate::jellyfin::syncplay::mock_room_server(0);
+    worker.join().unwrap();
+    let (view, cx) = crate::tests::setup(cx);
+    view.update(cx, |session, cx| {
+        session.library.push_account_for_test(server);
+        session.go(PageId::Tickets, cx);
+    });
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    draw(cx);
+
+    let book = cx.debug_bounds("ticket-book").unwrap();
+    let empty = cx.debug_bounds("ticket-empty").unwrap();
+    assert!(book.size.width > empty.size.width);
+    assert!(
+        (empty.center().x - book.center().x).abs() <= px(1.5),
+        "expected empty marquee centered in ticket-book: empty={empty:?}, book={book:?}"
+    );
+}
+
+#[test]
+fn standard_ticket_barcode_bars_are_straight_uniform_and_separated() {
+    for dpr in [1.0_f32, 1.5, 2.0] {
+        for scale in [0.27_f32, 0.44, 0.62, 0.75] {
+            for serial in [1usize, 2, 7, 42] {
+                let pose = plate::TearPose::for_ticket(serial);
+                let bars = Ticket::barcode_bars(
+                    serial,
+                    gpui::point(px(12.5), px(8.25)),
+                    scale,
+                    Some(pose),
+                    dpr,
+                );
+                assert!(!bars.is_empty());
+                let first_top = bars[0].origin.y;
+                let first_h = bars[0].size.height;
+                assert!(first_h > px(0.));
+                for pair in bars.windows(2) {
+                    assert_eq!(pair[0].origin.y, first_top);
+                    assert_eq!(pair[1].origin.y, first_top);
+                    assert_eq!(pair[0].size.height, first_h);
+                    assert_eq!(pair[1].size.height, first_h);
+                    assert!(
+                        pair[1].left() - pair[0].right() >= px(0.95 / dpr),
+                        "bars overlapped or touched: dpr={dpr} scale={scale} serial={serial} {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cinema_seat_assignment_persists_on_ticket_and_rip_preview() {
+    let mut book = Book::new();
+    book.start("s:u", &film(), true, "2160p".into(), None);
+    book.set_cinema_seat(8, "H14".into());
+    let preview = book.rip_preview("The Last Tram", 8, "H14", false);
+    assert_eq!(preview.ticket.display_cinema_number(), 8);
+    assert_eq!(preview.ticket.display_seat(), "H14");
+    assert_eq!(watch(&mut book, 0, 90), 1);
+    assert_eq!(book.ledger.issued[0].display_cinema_number(), 8);
+    assert_eq!(book.ledger.issued[0].display_seat(), "H14");
 }

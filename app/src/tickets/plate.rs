@@ -412,12 +412,21 @@ pub(super) const TEAR_PITCH: usize = 8;
 pub(super) const TORN_W: f32 = 780.;
 pub(super) const TORN_H: f32 = 304.;
 pub(super) const RIP_PAD: f32 = 12.;
-pub(super) const RIP_SPLIT_MARGIN: f32 = 10.;
+pub(super) const RIP_MAIN_LEFT: f32 = -28.;
+pub(super) const RIP_MAIN_TOP: f32 = -32.;
+pub(super) const RIP_MAIN_W: f32 = 592.;
+pub(super) const RIP_MAIN_H: f32 = 304.;
+pub(super) const RIP_MAIN_PIVOT: (f32, f32) = (260., 125.);
+pub(super) const RIP_MAIN_MIN_DEG: f32 = -3.2;
+pub(super) const RIP_MAIN_MAX_DEG: f32 = 1.6;
+pub(super) const RIP_MAIN_FRAMES: usize = 7;
+
+pub(super) const RIP_STUB_LEFT: f32 = TEAR_X - 48.;
+pub(super) const RIP_STUB_TOP: f32 = -56.;
+pub(super) const RIP_STUB_W: f32 = 360.;
+pub(super) const RIP_STUB_H: f32 = 420.;
 pub(super) const RIP_TOTAL_W: f32 = TICKET_W + RIP_PAD * 2.;
 pub(super) const RIP_TOTAL_H: f32 = TICKET_H + RIP_PAD * 2.;
-pub(super) const RIP_MAIN_W: f32 = RIP_PAD + TEAR_X + RIP_SPLIT_MARGIN;
-pub(super) const RIP_STUB_LEFT: f32 = RIP_PAD + TEAR_X - RIP_SPLIT_MARGIN;
-pub(super) const RIP_STUB_W: f32 = RIP_TOTAL_W - RIP_STUB_LEFT;
 type Colour = [u8; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,22 +445,41 @@ pub(super) struct TearPose {
     main_sin: f32,
     stub_cos: f32,
     stub_sin: f32,
+    main_src: (f32, f32),
+    stub_src: (f32, f32),
     main_dst: (f32, f32),
     stub_dst: (f32, f32),
 }
 
-fn splitmix32(mut x: u32) -> u32 {
+pub(super) fn splitmix32(mut x: u32) -> u32 {
     x = x.wrapping_add(0x9e37_79b9);
     x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
     x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
     x ^ (x >> 16)
 }
 
-fn hash01(seed: u32, salt: u32) -> f32 {
+pub(super) fn hash01(seed: u32, salt: u32) -> f32 {
     splitmix32(seed ^ salt.wrapping_mul(0x9e37_79b9)) as f32 / u32::MAX as f32
 }
 
 impl TearPose {
+    pub(super) fn for_rip(main_deg: f32, stub_pivot: (f32, f32), stub_deg: f32) -> Self {
+        let main_rad = main_deg.to_radians();
+        let stub_rad = stub_deg.to_radians();
+        Self {
+            main_rad,
+            stub_rad,
+            main_cos: main_rad.cos(),
+            main_sin: main_rad.sin(),
+            stub_cos: stub_rad.cos(),
+            stub_sin: stub_rad.sin(),
+            main_src: RIP_MAIN_PIVOT,
+            stub_src: stub_pivot,
+            main_dst: RIP_MAIN_PIVOT,
+            stub_dst: stub_pivot,
+        }
+    }
+
     pub(super) fn for_ticket(serial: usize) -> Self {
         let seed = splitmix32((serial as u32).wrapping_mul(0x517c_c1b7) ^ 0x6c8e_9cf5);
         // Soft, subtle resting tilt so the ticket feels natural and handwritten
@@ -486,6 +514,8 @@ impl TearPose {
             main_sin: main_rad.sin(),
             stub_cos: stub_rad.cos(),
             stub_sin: stub_rad.sin(),
+            main_src: (270., 120.),
+            stub_src: (630., 120.),
             main_dst: (pad_x - half_gap + 270., pad_y + 120. + main_dy),
             stub_dst: (pad_x + half_gap + 630., pad_y + 120. + stub_dy),
         }
@@ -501,8 +531,8 @@ impl TearPose {
     /// Forward map from untorn `720×240` ticket space into `780×304` torn canvas space.
     pub(super) fn map_point(&self, piece: Piece, sx: f32, sy: f32) -> (f32, f32) {
         let ((src_px, src_py), (dst_px, dst_py), c, s) = match piece {
-            Piece::Main => ((270., 120.), self.main_dst, self.main_cos, self.main_sin),
-            Piece::Stub => ((630., 120.), self.stub_dst, self.stub_cos, self.stub_sin),
+            Piece::Main => (self.main_src, self.main_dst, self.main_cos, self.main_sin),
+            Piece::Stub => (self.stub_src, self.stub_dst, self.stub_cos, self.stub_sin),
         };
         let rx = sx - src_px;
         let ry = sy - src_py;
@@ -512,8 +542,8 @@ impl TearPose {
     /// Inverse map from `780×304` torn canvas space back into untorn `720×240` ticket space.
     pub(super) fn unmap_point(&self, piece: Piece, dx: f32, dy: f32) -> (f32, f32) {
         let ((src_px, src_py), (dst_px, dst_py), c, s) = match piece {
-            Piece::Main => ((270., 120.), self.main_dst, self.main_cos, self.main_sin),
-            Piece::Stub => ((630., 120.), self.stub_dst, self.stub_cos, self.stub_sin),
+            Piece::Main => (self.main_src, self.main_dst, self.main_cos, self.main_sin),
+            Piece::Stub => (self.stub_src, self.stub_dst, self.stub_cos, self.stub_sin),
         };
         let rx = dx - dst_px;
         let ry = dy - dst_py;
@@ -771,7 +801,7 @@ impl Plate {
     }
 }
 
-fn render(serial: usize, cinema: bool, art: Option<&artwork::Artwork>) -> RgbaImage {
+fn render(cinema: bool, art: Option<&artwork::Artwork>) -> RgbaImage {
     let poster = art.and_then(|a| Poster::new(a, cinema));
     let mut image = Plate(RgbaImage::from_fn(1440, 480, |i, j| {
         let x = i as f32 / SCALE;
@@ -792,16 +822,6 @@ fn render(serial: usize, cinema: bool, art: Option<&artwork::Artwork>) -> RgbaIm
         image.deco();
     } else {
         image.line((33., 163.), (278., 163.), 1., [94, 102, 112]);
-        for i in 0..29 {
-            let x = 573. + 4. * i as f32;
-            let wide = (serial.rotate_left(i) % 7) < 3;
-            image.line(
-                (x, 144.),
-                (x, 180.),
-                if wide { 2.8 } else { 1. },
-                [246, 243, 234],
-            );
-        }
     }
     for dy in (14..224).step_by(8) {
         image.line(
@@ -812,6 +832,19 @@ fn render(serial: usize, cinema: bool, art: Option<&artwork::Artwork>) -> RgbaIm
         );
     }
     image.0
+}
+// Remove the old rasterized barcode baked into previously saved standard plates
+// so the stub paints a crisp, straight native barcode over clean cardstock.
+fn strip_legacy_barcode(image: &mut RgbaImage) {
+    let paper = [11, 23, 38];
+    for y in 284..=364 {
+        for x in 1142..=1374 {
+            let pixel = image.get_pixel_mut(x, y);
+            if pixel[3] > 0 {
+                pixel.0[..3].copy_from_slice(&paper);
+            }
+        }
+    }
 }
 // Normalize older cached standard plates in memory. The previous renderer
 // shaded even fully transparent artwork at the left boundary. Never rewrite
@@ -1015,7 +1048,7 @@ pub(super) fn compose_torn(raw: &RgbaImage, serial: usize, cinema: bool) -> Rgba
     out
 }
 
-fn load_raw(path: Option<&Path>, serial: usize, cinema: bool) -> RgbaImage {
+fn load_raw(path: Option<&Path>, cinema: bool) -> RgbaImage {
     let mut pixels = path
         .filter(|p| {
             fs::symlink_metadata(p)
@@ -1035,9 +1068,10 @@ fn load_raw(path: Option<&Path>, serial: usize, cinema: bool) -> RgbaImage {
         })
         .filter(|i| i.width() == 1440 && i.height() == 480)
         .map(|i| i.into_rgba8())
-        .unwrap_or_else(|| render(serial, cinema, None));
+        .unwrap_or_else(|| render(cinema, None));
     if !cinema {
         soften_legacy(&mut pixels);
+        strip_legacy_barcode(&mut pixels);
     }
     pixels
 }
@@ -1045,121 +1079,943 @@ fn load_raw(path: Option<&Path>, serial: usize, cinema: bool) -> RgbaImage {
 pub(super) struct RipHalves {
     pub(super) main: Arc<gpui::RenderImage>,
     pub(super) stub: Arc<gpui::RenderImage>,
+    pub(super) main_frames: usize,
+    pub(super) stub_frames: usize,
 }
 
-/// Render the actual ticket artwork for this screening and split it along its
-/// exact jagged perforation line (`tear_x`) into seamless left and right halves
-/// with a shared outer drop shadow, ready for the opening Cinema Mode rip.
+pub(super) fn rip_main_frame_index(rot_deg: f32, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let u = ((rot_deg - RIP_MAIN_MIN_DEG) / (RIP_MAIN_MAX_DEG - RIP_MAIN_MIN_DEG)).clamp(0., 1.);
+    (u * (count - 1) as f32).round() as usize
+}
+
+pub(super) fn rip_main_frame_deg(frame: usize, count: usize) -> f32 {
+    if count <= 1 {
+        return 0.;
+    }
+    let u = (frame.min(count - 1) as f32) / (count - 1) as f32;
+    RIP_MAIN_MIN_DEG + (RIP_MAIN_MAX_DEG - RIP_MAIN_MIN_DEG) * u
+}
+
+pub(super) fn rip_stub_frame_index(pose: &TicketRipPose, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let u = match pose.style {
+        TicketRipStyle::HingeTear => (pose.stub_rot_deg / 32.0).clamp(0., 1.),
+        TicketRipStyle::CounterSnap => ((pose.stub_rot_deg + 2.0) / 40.0).clamp(0., 1.),
+        TicketRipStyle::ClassicGlint => (pose.stub_rot_deg / 12.0).clamp(0., 1.),
+        TicketRipStyle::PeelAndCurl => pose.stub_curl_u.clamp(0., 1.),
+    };
+    (u * (count - 1) as f32).round() as usize
+}
+
+pub(super) fn rip_stub_pivot(style: TicketRipStyle) -> (f32, f32) {
+    match style {
+        TicketRipStyle::CounterSnap => (TEAR_X + 6., TICKET_H - 18.),
+        TicketRipStyle::PeelAndCurl => (615., 135.),
+        TicketRipStyle::HingeTear | TicketRipStyle::ClassicGlint => (TEAR_X, TICKET_H - 8.),
+    }
+}
+
+enum GlyphPrim {
+    Seg(f32, f32, f32, f32),
+    Arc(f32, f32, f32, f32, f32, f32),
+}
+
+fn glyph_strokes(ch: char) -> &'static [GlyphPrim] {
+    use GlyphPrim::{Arc, Seg};
+    match ch {
+        '0' => &[Arc(0.50, 0.50, 0.36, 0.44, 0., 360.)],
+        '1' => &[
+            Seg(0.54, 0.07, 0.54, 0.93),
+            Seg(0.28, 0.22, 0.54, 0.07),
+            Seg(0.24, 0.93, 0.84, 0.93),
+        ],
+        '2' => &[
+            Arc(0.50, 0.30, 0.34, 0.24, 195., 380.),
+            Seg(0.81, 0.38, 0.16, 0.93),
+            Seg(0.16, 0.93, 0.86, 0.93),
+        ],
+        '3' => &[
+            Arc(0.48, 0.28, 0.33, 0.22, 200., 450.),
+            Arc(0.48, 0.71, 0.35, 0.23, 270., 530.),
+        ],
+        '4' => &[
+            Seg(0.68, 0.07, 0.14, 0.67),
+            Seg(0.14, 0.67, 0.88, 0.67),
+            Seg(0.68, 0.07, 0.68, 0.93),
+        ],
+        '5' => &[
+            Seg(0.82, 0.07, 0.22, 0.07),
+            Seg(0.22, 0.07, 0.21, 0.51),
+            Arc(0.50, 0.68, 0.34, 0.25, 212., 520.),
+        ],
+        '6' => &[
+            Arc(0.54, 0.48, 0.38, 0.42, 150., 325.),
+            Arc(0.50, 0.69, 0.34, 0.25, 0., 360.),
+        ],
+        '7' => &[Seg(0.14, 0.07, 0.86, 0.07), Seg(0.86, 0.07, 0.36, 0.93)],
+        '8' => &[
+            Arc(0.50, 0.28, 0.31, 0.21, 0., 360.),
+            Arc(0.50, 0.71, 0.35, 0.23, 0., 360.),
+        ],
+        '9' => &[
+            Arc(0.50, 0.31, 0.34, 0.25, 0., 360.),
+            Arc(0.46, 0.52, 0.38, 0.42, -30., 145.),
+        ],
+        'A' => &[
+            Seg(0.14, 0.93, 0.50, 0.07),
+            Seg(0.50, 0.07, 0.86, 0.93),
+            Seg(0.27, 0.64, 0.73, 0.64),
+        ],
+        'B' => &[
+            Seg(0.18, 0.07, 0.18, 0.93),
+            Seg(0.18, 0.07, 0.54, 0.07),
+            Seg(0.18, 0.49, 0.56, 0.49),
+            Seg(0.18, 0.93, 0.56, 0.93),
+            Arc(0.54, 0.28, 0.26, 0.21, -90., 90.),
+            Arc(0.56, 0.71, 0.28, 0.22, -90., 90.),
+        ],
+        'C' => &[Arc(0.54, 0.50, 0.38, 0.43, 42., 318.)],
+        'D' => &[
+            Seg(0.18, 0.07, 0.18, 0.93),
+            Seg(0.18, 0.07, 0.46, 0.07),
+            Seg(0.18, 0.93, 0.46, 0.93),
+            Arc(0.46, 0.50, 0.38, 0.43, -90., 90.),
+        ],
+        'E' => &[
+            Seg(0.20, 0.07, 0.20, 0.93),
+            Seg(0.20, 0.07, 0.82, 0.07),
+            Seg(0.20, 0.49, 0.74, 0.49),
+            Seg(0.20, 0.93, 0.82, 0.93),
+        ],
+        'F' => &[
+            Seg(0.20, 0.07, 0.20, 0.93),
+            Seg(0.20, 0.07, 0.82, 0.07),
+            Seg(0.20, 0.49, 0.72, 0.49),
+        ],
+        'G' => &[
+            Arc(0.52, 0.50, 0.38, 0.43, 30., 325.),
+            Seg(0.54, 0.54, 0.86, 0.54),
+            Seg(0.86, 0.54, 0.86, 0.84),
+        ],
+        'H' => &[
+            Seg(0.18, 0.07, 0.18, 0.93),
+            Seg(0.82, 0.07, 0.82, 0.93),
+            Seg(0.18, 0.50, 0.82, 0.50),
+        ],
+        'I' => &[
+            Seg(0.50, 0.07, 0.50, 0.93),
+            Seg(0.28, 0.07, 0.72, 0.07),
+            Seg(0.28, 0.93, 0.72, 0.93),
+        ],
+        'J' => &[
+            Seg(0.72, 0.07, 0.72, 0.68),
+            Arc(0.46, 0.68, 0.26, 0.25, 0., 175.),
+        ],
+        'K' => &[
+            Seg(0.20, 0.07, 0.20, 0.93),
+            Seg(0.82, 0.07, 0.22, 0.54),
+            Seg(0.38, 0.43, 0.84, 0.93),
+        ],
+        'L' => &[Seg(0.20, 0.07, 0.20, 0.93), Seg(0.20, 0.93, 0.82, 0.93)],
+        'M' => &[
+            Seg(0.14, 0.93, 0.14, 0.07),
+            Seg(0.14, 0.07, 0.50, 0.62),
+            Seg(0.50, 0.62, 0.86, 0.07),
+            Seg(0.86, 0.07, 0.86, 0.93),
+        ],
+        'N' => &[
+            Seg(0.18, 0.93, 0.18, 0.07),
+            Seg(0.18, 0.07, 0.82, 0.93),
+            Seg(0.82, 0.93, 0.82, 0.07),
+        ],
+        'O' => &[Arc(0.50, 0.50, 0.36, 0.43, 0., 360.)],
+        'P' => &[
+            Seg(0.20, 0.07, 0.20, 0.93),
+            Seg(0.20, 0.07, 0.54, 0.07),
+            Seg(0.20, 0.53, 0.54, 0.53),
+            Arc(0.54, 0.30, 0.28, 0.23, -90., 90.),
+        ],
+        'Q' => &[
+            Arc(0.50, 0.50, 0.36, 0.43, 0., 360.),
+            Seg(0.58, 0.66, 0.88, 0.95),
+        ],
+        'R' => &[
+            Seg(0.20, 0.07, 0.20, 0.93),
+            Seg(0.20, 0.07, 0.54, 0.07),
+            Seg(0.20, 0.52, 0.54, 0.52),
+            Arc(0.54, 0.295, 0.28, 0.225, -90., 90.),
+            Seg(0.54, 0.52, 0.84, 0.93),
+        ],
+        'S' => &[
+            Arc(0.50, 0.28, 0.32, 0.21, 90., 340.),
+            Arc(0.50, 0.71, 0.34, 0.22, -90., 165.),
+        ],
+        'T' => &[Seg(0.12, 0.07, 0.88, 0.07), Seg(0.50, 0.07, 0.50, 0.93)],
+        'U' => &[
+            Seg(0.18, 0.07, 0.18, 0.66),
+            Seg(0.82, 0.07, 0.82, 0.66),
+            Arc(0.50, 0.66, 0.32, 0.27, 0., 180.),
+        ],
+        'V' => &[Seg(0.14, 0.07, 0.50, 0.93), Seg(0.50, 0.93, 0.86, 0.07)],
+        'W' => &[
+            Seg(0.10, 0.07, 0.28, 0.93),
+            Seg(0.28, 0.93, 0.50, 0.36),
+            Seg(0.50, 0.36, 0.72, 0.93),
+            Seg(0.72, 0.93, 0.90, 0.07),
+        ],
+        'X' => &[Seg(0.16, 0.07, 0.84, 0.93), Seg(0.84, 0.07, 0.16, 0.93)],
+        'Y' => &[
+            Seg(0.14, 0.07, 0.50, 0.52),
+            Seg(0.86, 0.07, 0.50, 0.52),
+            Seg(0.50, 0.52, 0.50, 0.93),
+        ],
+        'Z' => &[
+            Seg(0.16, 0.07, 0.84, 0.07),
+            Seg(0.84, 0.07, 0.16, 0.93),
+            Seg(0.16, 0.93, 0.84, 0.93),
+        ],
+        _ => &[],
+    }
+}
+
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 1e-6 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let cx = ax + dx * t;
+    let cy = ay + dy * t;
+    (px - cx).hypot(py - cy)
+}
+
+fn glyph_advance(ch: char) -> f32 {
+    match ch {
+        ' ' => 0.42,
+        'I' => 0.48,
+        '1' => 0.62,
+        'M' | 'W' => 0.88,
+        _ => 0.72,
+    }
+}
+
+/// Engrave crisp anti-aliased Art Deco vector text onto the stub portion of
+/// `raw` (`1440×480` at `SCALE = 2.0`) so lettering rotates and curls locked
+/// to the cardstock during the opening rip animation.
+fn engrave_centered_text(
+    raw: &mut RgbaImage,
+    text: &str,
+    (cx, cy): (f32, f32),
+    height: f32,
+    max_w: f32,
+    stroke_ratio: f32,
+    color: Colour,
+) {
+    let chars: Vec<char> = text.chars().map(|c| c.to_ascii_uppercase()).collect();
+    if chars.is_empty() {
+        return;
+    }
+    let gap = 0.14;
+    let total_units: f32 = chars.iter().map(|&c| glyph_advance(c)).sum::<f32>()
+        + gap * (chars.len().saturating_sub(1)) as f32;
+    let h = if total_units * height > max_w && total_units > 0. {
+        max_w / total_units
+    } else {
+        height
+    };
+    let total_w = total_units * h;
+    let start_x = cx - total_w * 0.5;
+    let start_y = cy - h * 0.5;
+    let radius_px = (h * stroke_ratio * 0.5 * SCALE).max(1.0);
+
+    // Flatten every glyph into pixel-space line segments once, then evaluate exact
+    // Euclidean SDF inside each glyph's tight pixel bounds.
+    let mut cursor = start_x;
+    let mut segs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for ch in chars {
+        let adv = glyph_advance(ch) * h;
+        let prims = glyph_strokes(ch);
+        if !prims.is_empty() {
+            segs.clear();
+            let gx = cursor;
+            let gy = start_y;
+            let gw = adv;
+            for prim in prims {
+                match *prim {
+                    GlyphPrim::Seg(x0, y0, x1, y1) => {
+                        segs.push((
+                            (gx + x0 * gw) * SCALE,
+                            (gy + y0 * h) * SCALE,
+                            (gx + x1 * gw) * SCALE,
+                            (gy + y1 * h) * SCALE,
+                        ));
+                    }
+                    GlyphPrim::Arc(acx, acy, rx, ry, a0, a1) => {
+                        let steps = 14usize;
+                        let r0 = a0.to_radians();
+                        let r1 = a1.to_radians();
+                        let mut prev = (
+                            (gx + (acx + rx * r0.cos()) * gw) * SCALE,
+                            (gy + (acy + ry * r0.sin()) * h) * SCALE,
+                        );
+                        for s in 1..=steps {
+                            let a = r0 + (r1 - r0) * (s as f32 / steps as f32);
+                            let cur = (
+                                (gx + (acx + rx * a.cos()) * gw) * SCALE,
+                                (gy + (acy + ry * a.sin()) * h) * SCALE,
+                            );
+                            segs.push((prev.0, prev.1, cur.0, cur.1));
+                            prev = cur;
+                        }
+                    }
+                }
+            }
+            let x0 = ((gx * SCALE - radius_px - 2.).floor().max(0.)) as u32;
+            let x1 = (((gx + gw) * SCALE + radius_px + 2.)
+                .ceil()
+                .min((raw.width() - 1) as f32)) as u32;
+            let y0 = ((gy * SCALE - radius_px - 2.).floor().max(0.)) as u32;
+            let y1 = (((gy + h) * SCALE + radius_px + 4.)
+                .ceil()
+                .min((raw.height() - 1) as f32)) as u32;
+            for py in y0..=y1 {
+                let fy = py as f32 + 0.5;
+                for px_i in x0..=x1 {
+                    let dst = raw.get_pixel_mut(px_i, py);
+                    if dst.0[3] < 24 {
+                        continue;
+                    }
+                    let fx = px_i as f32 + 0.5;
+                    let mut d_ink = f32::MAX;
+                    let mut d_sh = f32::MAX;
+                    for &(ax, ay, bx, by) in &segs {
+                        let di = dist_to_segment(fx, fy, ax, ay, bx, by);
+                        if di < d_ink {
+                            d_ink = di;
+                        }
+                        let ds = dist_to_segment(fx, fy - 1.5, ax, ay, bx, by);
+                        if ds < d_sh {
+                            d_sh = ds;
+                        }
+                    }
+                    let sh_a = (radius_px + 0.9 - d_sh).clamp(0., 1.) * 0.72;
+                    let ink_a = (radius_px + 0.65 - d_ink).clamp(0., 1.);
+                    if sh_a <= 0.01 && ink_a <= 0.01 {
+                        continue;
+                    }
+                    let mut rgb = [f32::from(dst.0[0]), f32::from(dst.0[1]), f32::from(dst.0[2])];
+                    if sh_a > 0.01 {
+                        for c in &mut rgb {
+                            *c *= 1. - sh_a;
+                        }
+                    }
+                    if ink_a > 0.01 {
+                        for (c, &ic) in rgb.iter_mut().zip(&color) {
+                            *c += (f32::from(ic) - *c) * ink_a;
+                        }
+                    }
+                    dst.0[0] = rgb[0].round().clamp(0., 255.) as u8;
+                    dst.0[1] = rgb[1].round().clamp(0., 255.) as u8;
+                    dst.0[2] = rgb[2].round().clamp(0., 255.) as u8;
+                }
+            }
+        }
+        cursor += adv + gap * h;
+    }
+}
+
+fn engrave_star(raw: &mut RgbaImage, cx: f32, cy: f32, arm: f32, color: Colour) {
+    let scx = cx * SCALE;
+    let scy = cy * SCALE;
+    let r = arm * SCALE;
+    let x0 = ((scx - r - 2.).floor().max(0.)) as u32;
+    let x1 = ((scx + r + 2.).ceil().min((raw.width() - 1) as f32)) as u32;
+    let y0 = ((scy - r - 2.).floor().max(0.)) as u32;
+    let y1 = ((scy + r + 2.).ceil().min((raw.height() - 1) as f32)) as u32;
+    for py in y0..=y1 {
+        let dy = (py as f32 + 0.5 - scy).abs() / r;
+        for px_i in x0..=x1 {
+            let dst = raw.get_pixel_mut(px_i, py);
+            if dst.0[3] < 24 {
+                continue;
+            }
+            let dx = (px_i as f32 + 0.5 - scx).abs() / r;
+            // Concave 4-point astroid star (x^0.6 + y^0.6 <= 1).
+            let val = dx.powf(0.62) + dy.powf(0.62);
+            let a = ((1.0 - val) * r * 0.65).clamp(0., 1.);
+            if a <= 0.01 {
+                continue;
+            }
+            for c in 0..3 {
+                let bg = f32::from(dst.0[c]);
+                dst.0[c] = (bg + (f32::from(color[c]) - bg) * a)
+                    .round()
+                    .clamp(0., 255.) as u8;
+            }
+        }
+    }
+}
+
+fn engrave_stub_labels(
+    raw: &mut RgbaImage,
+    cinema: bool,
+    cinema_number: u8,
+    seat: &str,
+    quality: &str,
+) {
+    let num = format!("{cinema_number:02}");
+    if cinema {
+        let gold = [231, 199, 140];
+        let cream = [255, 240, 204];
+        engrave_centered_text(raw, "CINEMA", (628., 44.), 13.5, 112., 0.16, gold);
+        engrave_centered_text(raw, &num, (628., 84.), 41., 98., 0.15, cream);
+        engrave_star(raw, 628., 121., 8.5, gold);
+        engrave_centered_text(raw, "SEAT", (628., 143.), 13., 110., 0.16, gold);
+        engrave_centered_text(raw, seat, (628., 169.), 22., 110., 0.16, cream);
+        engrave_centered_text(raw, quality, (628., 197.), 12.5, 110., 0.15, gold);
+    } else {
+        let white = [255, 255, 255];
+        let muted = [228, 220, 210];
+        engrave_centered_text(raw, "CINEMA", (630., 39.), 14., 130., 0.16, muted);
+        engrave_centered_text(raw, &num, (630., 91.), 58., 124., 0.15, white);
+        engrave_centered_text(
+            raw,
+            &format!("SEAT {seat}"),
+            (630., 204.),
+            16.,
+            140.,
+            0.16,
+            white,
+        );
+    }
+}
+
+struct SoftShadow {
+    data: Vec<f32>,
+    w: usize,
+    h: usize,
+    ox: f32,
+    oy: f32,
+}
+
+impl SoftShadow {
+    fn build(raw: &RgbaImage, serial: usize, is_main: bool) -> Self {
+        let ox = if is_main { -18. } else { TEAR_X - 24. };
+        let oy = -18.;
+        let w = if is_main {
+            (TEAR_X + 36.) as usize
+        } else {
+            (TICKET_W - TEAR_X + 42.) as usize
+        };
+        let h = (TICKET_H + 36.) as usize;
+        let mut mask = vec![0f32; w * h];
+        for my in 0..h {
+            let ty = oy + my as f32 + 0.5;
+            if !(0. ..TICKET_H).contains(&ty) {
+                continue;
+            }
+            let ry = ((ty * SCALE).floor() as u32).min(raw.height() - 1);
+            let boundary = tear_x(serial, ty);
+            for mx in 0..w {
+                let tx = ox + mx as f32 + 0.5;
+                if !(0. ..TICKET_W).contains(&tx) {
+                    continue;
+                }
+                let dist = if is_main {
+                    boundary - tx
+                } else {
+                    tx - boundary
+                };
+                if dist < 0. {
+                    continue;
+                }
+                let rx = ((tx * SCALE).floor() as u32).min(raw.width() - 1);
+                mask[my * w + mx] = f32::from(raw.get_pixel(rx, ry).0[3]) / 255.;
+            }
+        }
+        let b1 = box_blur_separable(&mask, w, h, 4);
+        let data = box_blur_separable(&b1, w, h, 4);
+        Self {
+            data,
+            w,
+            h,
+            ox,
+            oy,
+        }
+    }
+
+    fn sample(&self, tx: f32, ty: f32) -> f32 {
+        let fx = tx - self.ox - 0.5;
+        let fy = ty - self.oy - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        if x0 < 0 || y0 < 0 || x0 + 1 >= self.w as i32 || y0 + 1 >= self.h as i32 {
+            return 0.;
+        }
+        let ux = fx - x0 as f32;
+        let uy = fy - y0 as f32;
+        let x0 = x0 as usize;
+        let y0 = y0 as usize;
+        let r0 = y0 * self.w;
+        let r1 = (y0 + 1) * self.w;
+        let top = self.data[r0 + x0] * (1. - ux) + self.data[r0 + x0 + 1] * ux;
+        let bot = self.data[r1 + x0] * (1. - ux) + self.data[r1 + x0 + 1] * ux;
+        top * (1. - uy) + bot * uy
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_rigid_frame(
+    raw: &RgbaImage,
+    shadow: &SoftShadow,
+    serial: usize,
+    is_main: bool,
+    fiber_ink: [f32; 3],
+    frame_left: f32,
+    frame_top: f32,
+    out_w: u32,
+    out_h: u32,
+    display_scale: f32,
+    pivot: (f32, f32),
+    rot_deg: f32,
+    scale_x: f32,
+    skew_y: f32,
+    sheen: f32,
+    sh_dx: f32,
+    sh_dy: f32,
+    sh_opacity: f32,
+) -> RgbaImage {
+    let mut out = RgbaImage::new(out_w, out_h);
+    let rad = rot_deg.to_radians();
+    let (c, s) = (rad.cos(), rad.sin());
+    let inv_scale_x = 1. / scale_x.max(0.5);
+    let inv_disp = 1. / display_scale;
+    let unmap = |dx: f32, dy: f32| -> (f32, f32) {
+        let rx = dx - pivot.0;
+        let ry = dy - pivot.1;
+        // Inverse of rotate(rad) * affine(scale_x, skew_y)
+        let lx = rx * c + ry * s;
+        let ly = -rx * s + ry * c;
+        let ux = lx * inv_scale_x;
+        let uy = ly - ux * skew_y;
+        (pivot.0 + ux, pivot.1 + uy)
+    };
+    let (min_x, max_x) = if is_main {
+        (-1., TEAR_X + 10.)
+    } else {
+        (TEAR_X - 10., TICKET_W + 1.)
+    };
+    for oy in 0..out_h {
+        let dy = frame_top + (oy as f32 + 0.5) * inv_disp;
+        for ox in 0..out_w {
+            let dx = frame_left + (ox as f32 + 0.5) * inv_disp;
+            let (sx, sy) = unmap(dx, dy);
+            let mut paper_a = 0.;
+            let mut rgb = [0f32; 3];
+            if (min_x..=max_x).contains(&sx) && (-1. ..=TICKET_H + 1.).contains(&sy) {
+                let boundary = tear_x(serial, sy);
+                let dist = if is_main {
+                    boundary - sx
+                } else {
+                    sx - boundary
+                };
+                if dist >= -0.75 {
+                    let edge_cov = (dist * 2.0 + 0.75).clamp(0., 1.);
+                    if edge_cov > 0. {
+                        let sample = sample_bilinear(raw, sx * SCALE - 0.5, sy * SCALE - 0.5);
+                        paper_a = sample[3] * edge_cov;
+                        if paper_a > 0.004 {
+                            rgb = [sample[0], sample[1], sample[2]];
+                            if (0. ..1.6).contains(&dist) {
+                                let f = ((1.6 - dist) / 1.6) * 0.26;
+                                for ch in 0..3 {
+                                    rgb[ch] += (fiber_ink[ch] - rgb[ch]) * f;
+                                }
+                            }
+                            if sheen > 0.02 && !is_main {
+                                let diag = (((sx - TEAR_X) / (TICKET_W - TEAR_X)) * 0.55
+                                    + (sy / TICKET_H) * 0.45)
+                                    .clamp(0., 1.);
+                                if diag < 0.45 {
+                                    let hi = (1. - diag / 0.45) * sheen * 0.22;
+                                    for (ch, target) in rgb.iter_mut().zip([255., 244., 214.]) {
+                                        *ch += (target - *ch) * hi;
+                                    }
+                                } else {
+                                    let lo = ((diag - 0.45) / 0.55) * sheen * 0.24;
+                                    for ch in &mut rgb {
+                                        *ch *= 1. - lo;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let sh_a = if paper_a < 0.995 && sh_opacity > 0.004 {
+                let (ssx, ssy) = unmap(dx - sh_dx, dy - sh_dy);
+                (shadow.sample(ssx, ssy) * sh_opacity).clamp(0., sh_opacity)
+            } else {
+                0.
+            };
+            let out_a = paper_a + sh_a * (1. - paper_a);
+            if out_a <= 1e-4 {
+                continue;
+            }
+            let k = paper_a / out_a;
+            // Write BGRA directly for GPUI RenderImage.
+            out.put_pixel(
+                ox,
+                oy,
+                Rgba([
+                    (rgb[2] * k).round().clamp(0., 255.) as u8,
+                    (rgb[1] * k).round().clamp(0., 255.) as u8,
+                    (rgb[0] * k).round().clamp(0., 255.) as u8,
+                    (out_a * 255.).round().clamp(0., 255.) as u8,
+                ]),
+            );
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_curled_stub_frame(
+    raw: &RgbaImage,
+    shadow: &SoftShadow,
+    serial: usize,
+    fiber_ink: [f32; 3],
+    out_w: u32,
+    out_h: u32,
+    display_scale: f32,
+    progress: f32,
+    curl: f32,
+    open_deg: f32,
+) -> RgbaImage {
+    let mut out = RgbaImage::new(out_w, out_h);
+    let inv_disp = 1. / display_scale;
+    let split_y = TEAR_NOTCH + progress * (TICKET_H - TEAR_NOTCH * 2.);
+    let unmap = |dx: f32, dy: f32| -> (f32, f32, f32) {
+        let mut sy = dy;
+        let mut sx = dx;
+        let mut above = 0.;
+        for _ in 0..3 {
+            above = ((split_y - sy).max(0.) / TICKET_H).clamp(0., 1.);
+            let bend = above * above * (open_deg * 1.45 + curl * 28.);
+            let scale_x = (1. - curl * above.powf(1.15) * 0.24).max(0.5);
+            let skew_y = if above > 0. {
+                above * (open_deg * 0.011 + curl * 0.14)
+            } else {
+                0.
+            };
+            let lift_y = -curl * above.powf(1.4) * 14. + bend * 0.18;
+            sx = TEAR_X + (dx - TEAR_X - bend) / scale_x;
+            sy = dy - lift_y - (sx - TEAR_X).max(0.) * skew_y;
+        }
+        (sx, sy, above)
+    };
+    let sh_dx = 3.5 + curl * 5.5;
+    let sh_dy = 6. + curl * 8.;
+    let sh_opacity = 0.46;
+    for oy in 0..out_h {
+        let dy = RIP_STUB_TOP + (oy as f32 + 0.5) * inv_disp;
+        for ox in 0..out_w {
+            let dx = RIP_STUB_LEFT + (ox as f32 + 0.5) * inv_disp;
+            let (sx, sy, above) = unmap(dx, dy);
+            let mut paper_a = 0.;
+            let mut rgb = [0f32; 3];
+            if (TEAR_X - 10. ..=TICKET_W + 1.).contains(&sx) && (-1. ..=TICKET_H + 1.).contains(&sy)
+            {
+                let boundary = tear_x(serial, sy);
+                let dist = sx - boundary;
+                if dist >= -0.75 {
+                    let edge_cov = (dist * 2.0 + 0.75).clamp(0., 1.);
+                    if edge_cov > 0. {
+                        let sample = sample_bilinear(raw, sx * SCALE - 0.5, sy * SCALE - 0.5);
+                        paper_a = sample[3] * edge_cov;
+                        if paper_a > 0.004 {
+                            rgb = [sample[0], sample[1], sample[2]];
+                            if (0. ..1.6).contains(&dist) {
+                                let f = ((1.6 - dist) / 1.6) * 0.26;
+                                for ch in 0..3 {
+                                    rgb[ch] += (fiber_ink[ch] - rgb[ch]) * f;
+                                }
+                            }
+                            if curl > 0.02 && above > 0. && above < 0.42 {
+                                let crest =
+                                    ((above / 0.42) * std::f32::consts::PI).sin() * curl * 0.24;
+                                for (ch, target) in rgb.iter_mut().zip([255., 244., 214.]) {
+                                    *ch += (target - *ch) * crest;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let sh_a = if paper_a < 0.995 {
+                let (ssx, ssy, _) = unmap(dx - sh_dx, dy - sh_dy);
+                (shadow.sample(ssx, ssy) * sh_opacity).clamp(0., sh_opacity)
+            } else {
+                0.
+            };
+            let out_a = paper_a + sh_a * (1. - paper_a);
+            if out_a <= 1e-4 {
+                continue;
+            }
+            let k = paper_a / out_a;
+            out.put_pixel(
+                ox,
+                oy,
+                Rgba([
+                    (rgb[2] * k).round().clamp(0., 255.) as u8,
+                    (rgb[1] * k).round().clamp(0., 255.) as u8,
+                    (rgb[0] * k).round().clamp(0., 255.) as u8,
+                    (out_a * 255.).round().clamp(0., 255.) as u8,
+                ]),
+            );
+        }
+    }
+    out
+}
+
+fn frames_to_render_image(images: Vec<RgbaImage>) -> Arc<gpui::RenderImage> {
+    let frames: smallvec::SmallVec<[image::Frame; 1]> =
+        images.into_iter().map(image::Frame::new).collect();
+    Arc::new(gpui::RenderImage::new(frames))
+}
+
+/// Render the actual ticket artwork for this screening and build multi-frame
+/// GPU sprites for both halves tailored to `style` (hinge rotation, 3D cardstock
+/// peel/curl, counter-snap twist, or classic glint), ready for 60/120 fps playback.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_rip_halves(
     serial: usize,
     cinema: bool,
+    cinema_number: u8,
+    seat: &str,
+    quality: &str,
+    style: TicketRipStyle,
     art: Option<&artwork::Artwork>,
     stamps: &[StampKind],
     stamp_seed: u64,
     display_scale: f32,
 ) -> RipHalves {
-    let mut raw = render(serial, cinema, art);
+    let mut raw = render(cinema, art);
     apply_stub_stamps(&mut raw, stamps, stamp_seed);
-    let pad_px = (RIP_PAD * SCALE) as u32;
-    let total_w = (RIP_TOTAL_W * SCALE) as u32;
-    let total_h = (RIP_TOTAL_H * SCALE) as u32;
+    engrave_stub_labels(&mut raw, cinema, cinema_number, seat, quality);
 
-    // Build a padded ticket silhouette with a soft outer paper shadow so both
-    // halves align seamlessly at rip_progress = 0 and stay grounded while tearing.
-    let mask_w = RIP_TOTAL_W as usize;
-    let mask_h = RIP_TOTAL_H as usize;
-    let mut mask = vec![0f32; mask_w * mask_h];
-    for y in 0..raw.height() {
-        let my = ((y + pad_px) as usize / 2).min(mask_h - 1);
-        for x in 0..raw.width() {
-            let a = f32::from(raw.get_pixel(x, y).0[3]) / 255.;
-            if a > 0. {
-                let mx = ((x + pad_px) as usize / 2).min(mask_w - 1);
-                mask[my * mask_w + mx] += a * 0.25;
-            }
-        }
-    }
-    let blur1 = box_blur_separable(&mask, mask_w, mask_h, 4);
-    let blur2 = box_blur_separable(&blur1, mask_w, mask_h, 4);
-
+    let main_shadow = SoftShadow::build(&raw, serial, true);
+    let stub_shadow = SoftShadow::build(&raw, serial, false);
     let fiber_ink = if cinema {
         [232f32, 214., 180.]
     } else {
         [218f32, 224., 232.]
     };
-    let main_w = (RIP_MAIN_W * SCALE) as u32;
-    let stub_left_px = (RIP_STUB_LEFT * SCALE) as u32;
-    let stub_w = (RIP_STUB_W * SCALE) as u32;
-    let mut main_img = RgbaImage::new(main_w, total_h);
-    let mut stub_img = RgbaImage::new(stub_w, total_h);
 
-    for oy in 0..total_h {
-        let ticket_y = (oy as f32 + 0.5) / SCALE - RIP_PAD;
-        let boundary = tear_x(serial, ticket_y);
-        let sy = ((oy as f32 + 0.5) / SCALE - 4.0).round() as i32;
-        let srow = (sy >= 0 && sy < mask_h as i32).then(|| sy as usize * mask_w);
-        for ox in 0..total_w {
-            let ticket_x = (ox as f32 + 0.5) / SCALE - RIP_PAD;
-            let raw_px = if ox >= pad_px
-                && oy >= pad_px
-                && ox - pad_px < raw.width()
-                && oy - pad_px < raw.height()
-            {
-                raw.get_pixel(ox - pad_px, oy - pad_px).0
-            } else {
-                [0; 4]
-            };
-            let sh_a = srow
-                .and_then(|row| {
-                    let sx = ((ox as f32 + 0.5) / SCALE - 2.0).round() as i32;
-                    (sx >= 0 && sx < mask_w as i32)
-                        .then(|| (blur2[row + sx as usize] * 0.46).clamp(0., 0.46))
-                })
-                .unwrap_or(0.);
+    let scale = display_scale.max(0.1);
+    let main_w = (RIP_MAIN_W * scale).round().max(1.) as u32;
+    let main_h = (RIP_MAIN_H * scale).round().max(1.) as u32;
+    let stub_w = (RIP_STUB_W * scale).round().max(1.) as u32;
+    let stub_h = (RIP_STUB_H * scale).round().max(1.) as u32;
 
-            let compose_side = |dist: f32| -> Rgba<u8> {
-                let cov = (dist * 2.0 + 0.5).clamp(0., 1.);
-                if cov <= 0. {
-                    return Rgba([0; 4]);
-                }
-                let sa = (f32::from(raw_px[3]) / 255.) * cov;
-                let side_sh = sh_a * cov;
-                let out_a = sa + side_sh * (1. - sa);
-                if out_a <= 1e-4 {
-                    return Rgba([0; 4]);
-                }
-                let mut rgb = [
-                    f32::from(raw_px[0]),
-                    f32::from(raw_px[1]),
-                    f32::from(raw_px[2]),
-                ];
-                if raw_px[3] > 0 && (0. ..1.5).contains(&dist) {
-                    let f = ((1.5 - dist) / 1.5) * 0.24;
-                    for c in 0..3 {
-                        rgb[c] += (fiber_ink[c] - rgb[c]) * f;
-                    }
-                }
-                let k = sa / out_a;
-                Rgba([
-                    (rgb[0] * k).round().clamp(0., 255.) as u8,
-                    (rgb[1] * k).round().clamp(0., 255.) as u8,
-                    (rgb[2] * k).round().clamp(0., 255.) as u8,
-                    (out_a * 255.).round().clamp(0., 255.) as u8,
-                ])
-            };
-
-            if ox < main_w {
-                main_img.put_pixel(ox, oy, compose_side(boundary - ticket_x));
-            }
-            if ox >= stub_left_px {
-                stub_img.put_pixel(ox - stub_left_px, oy, compose_side(ticket_x - boundary));
-            }
-        }
+    let mut main_imgs = Vec::with_capacity(RIP_MAIN_FRAMES);
+    for idx in 0..RIP_MAIN_FRAMES {
+        let u = idx as f32 / (RIP_MAIN_FRAMES - 1) as f32;
+        let deg = RIP_MAIN_MIN_DEG + (RIP_MAIN_MAX_DEG - RIP_MAIN_MIN_DEG) * u;
+        main_imgs.push(raster_rigid_frame(
+            &raw,
+            &main_shadow,
+            serial,
+            true,
+            fiber_ink,
+            RIP_MAIN_LEFT,
+            RIP_MAIN_TOP,
+            main_w,
+            main_h,
+            scale,
+            RIP_MAIN_PIVOT,
+            deg,
+            1.,
+            0.,
+            0.,
+            2.5,
+            5.0,
+            0.46,
+        ));
     }
 
+    let pivot = rip_stub_pivot(style);
+    let stub_imgs: Vec<RgbaImage> = match style {
+        TicketRipStyle::HingeTear => (0..22usize)
+            .map(|idx| {
+                let u = idx as f32 / 21.;
+                let deg = 32.0 * u;
+                raster_rigid_frame(
+                    &raw,
+                    &stub_shadow,
+                    serial,
+                    false,
+                    fiber_ink,
+                    RIP_STUB_LEFT,
+                    RIP_STUB_TOP,
+                    stub_w,
+                    stub_h,
+                    scale,
+                    pivot,
+                    deg,
+                    1.,
+                    0.,
+                    0.,
+                    2.5 + 4.5 * u,
+                    5.0 + 10.0 * u,
+                    0.46 * (1. - 0.35 * u),
+                )
+            })
+            .collect(),
+        TicketRipStyle::CounterSnap => (0..21usize)
+            .map(|idx| {
+                let u = idx as f32 / 20.;
+                let deg = -2.0 + 40.0 * u;
+                raster_rigid_frame(
+                    &raw,
+                    &stub_shadow,
+                    serial,
+                    false,
+                    fiber_ink,
+                    RIP_STUB_LEFT,
+                    RIP_STUB_TOP,
+                    stub_w,
+                    stub_h,
+                    scale,
+                    pivot,
+                    deg,
+                    1.,
+                    0.,
+                    0.,
+                    2.5 + 5.0 * u,
+                    5.0 + 11.0 * u,
+                    0.46 * (1. - 0.4 * u),
+                )
+            })
+            .collect(),
+        TicketRipStyle::ClassicGlint => (0..13usize)
+            .map(|idx| {
+                let u = idx as f32 / 12.;
+                let deg = 12.0 * u;
+                raster_rigid_frame(
+                    &raw,
+                    &stub_shadow,
+                    serial,
+                    false,
+                    fiber_ink,
+                    RIP_STUB_LEFT,
+                    RIP_STUB_TOP,
+                    stub_w,
+                    stub_h,
+                    scale,
+                    pivot,
+                    deg,
+                    1.,
+                    0.,
+                    0.,
+                    2.5 + 3.0 * u,
+                    5.0 + 7.0 * u,
+                    0.46 * (1. - 0.25 * u),
+                )
+            })
+            .collect(),
+        TicketRipStyle::PeelAndCurl => (0..24usize)
+            .map(|idx| {
+                let u = idx as f32 / 23.;
+                if idx == 0 {
+                    raster_rigid_frame(
+                        &raw,
+                        &stub_shadow,
+                        serial,
+                        false,
+                        fiber_ink,
+                        RIP_STUB_LEFT,
+                        RIP_STUB_TOP,
+                        stub_w,
+                        stub_h,
+                        scale,
+                        pivot,
+                        0.,
+                        1.,
+                        0.,
+                        0.,
+                        2.5,
+                        5.0,
+                        0.46,
+                    )
+                } else if u <= 0.60 {
+                    let (progress, curl, open_deg) = if u <= 0.08 {
+                        let pre = u / 0.08;
+                        (0.01, 0.16 * pre, 1.5 * pre)
+                    } else {
+                        let rip = (u - 0.08) / 0.52;
+                        let curl =
+                            (0.16 + 0.84 * (rip * std::f32::consts::PI * 0.72).sin()).clamp(0., 1.);
+                        (rip.max(0.01), curl, 14. * rip + 1.5)
+                    };
+                    raster_curled_stub_frame(
+                        &raw,
+                        &stub_shadow,
+                        serial,
+                        fiber_ink,
+                        stub_w,
+                        stub_h,
+                        scale,
+                        progress,
+                        curl,
+                        open_deg,
+                    )
+                } else {
+                    let u_free = (u - 0.60) / 0.40;
+                    let free_t = u_free * 0.82;
+                    let sway = (free_t * 9.0).sin() * (-free_t * 2.2).exp();
+                    let uncurl = (-free_t * 4.2).exp() * 0.62;
+                    let deg = 12. + 12. * u_free + sway * 13.;
+                    raster_rigid_frame(
+                        &raw,
+                        &stub_shadow,
+                        serial,
+                        false,
+                        fiber_ink,
+                        RIP_STUB_LEFT,
+                        RIP_STUB_TOP,
+                        stub_w,
+                        stub_h,
+                        scale,
+                        pivot,
+                        deg,
+                        1. - uncurl * 0.14,
+                        uncurl * 0.08,
+                        uncurl,
+                        4.0 + 5.0 * u_free,
+                        9.0 + 10.0 * u_free,
+                        0.42 * (1. - 0.45 * u_free),
+                    )
+                }
+            })
+            .collect(),
+    };
+
+    let main_frames = main_imgs.len();
+    let stub_frames = stub_imgs.len();
     RipHalves {
-        main: display_image(main_img, (RIP_MAIN_W * display_scale).round() as u32),
-        stub: display_image(stub_img, (RIP_STUB_W * display_scale).round() as u32),
+        main: frames_to_render_image(main_imgs),
+        stub: frames_to_render_image(stub_imgs),
+        main_frames,
+        stub_frames,
     }
 }
 
@@ -1209,7 +2065,7 @@ pub(super) fn load(
     torn: Option<(&[StampKind], u64)>,
     width: u32,
 ) -> Arc<gpui::RenderImage> {
-    let mut raw = load_raw(path, serial, cinema);
+    let mut raw = load_raw(path, cinema);
     if let Some((stamps, seed)) = torn {
         apply_stub_stamps(&mut raw, stamps, seed);
         raw = compose_torn(&raw, serial, cinema);
@@ -1227,7 +2083,7 @@ pub(super) fn save(
     art: Option<&artwork::Artwork>,
 ) -> io::Result<()> {
     let temp = tempfile::NamedTempFile::new_in(dir)?;
-    render(serial, cinema, art)
+    render(cinema, art)
         .save_with_format(temp.path(), image::ImageFormat::Png)
         .map_err(io::Error::other)?;
     temp.as_file().sync_all()?;
@@ -1260,12 +2116,28 @@ fn thumbnail_filters_fine_ink_without_transparent_fringes() {
 #[test]
 fn printable_plates_preserve_perforations_and_edition() {
     for cinema in [false, true] {
-        let image = render(427, cinema, None);
+        let image = render(cinema, None);
         assert_eq!(image.get_pixel(1080, 3)[3], 0);
         assert_eq!(image.get_pixel(6, 240)[3], 0);
         assert_eq!(image.get_pixel(600, 240)[3], 255);
         assert_eq!(image.get_pixel(400, 28)[0] > 140, cinema);
+        if !cinema {
+            // Standard barcode is rendered natively in GPUI rather than baked into the rotated plate.
+            assert_eq!(image.get_pixel(1260, 324).0, [11, 23, 38, 255]);
+        }
     }
+}
+
+#[test]
+fn legacy_cached_barcode_is_stripped_without_affecting_other_stub_pixels() {
+    let mut image = RgbaImage::from_pixel(1440, 480, Rgba([11, 23, 38, 255]));
+    image.put_pixel(1146, 320, Rgba([246, 243, 234, 255]));
+    image.put_pixel(1370, 360, Rgba([246, 243, 234, 255]));
+    image.put_pixel(1200, 420, Rgba([90, 40, 24, 255]));
+    strip_legacy_barcode(&mut image);
+    assert_eq!(image.get_pixel(1146, 320).0, [11, 23, 38, 255]);
+    assert_eq!(image.get_pixel(1370, 360).0, [11, 23, 38, 255]);
+    assert_eq!(image.get_pixel(1200, 420).0, [90, 40, 24, 255]);
 }
 
 #[test]
