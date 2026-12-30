@@ -1637,9 +1637,11 @@ mod tests {
         vcx.update(|w, app| {
             view.update(app, |v, cx| {
                 let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.connected = true;
                 room.playlist_item_id = "pl-1".into();
                 room.playing_item_id = Some("m1".into());
                 v.watch_together.room = Some(room);
+                v.watch_together.pending_room_load = true;
                 v.launch_feature_with_options(
                     initial_stream,
                     (server, movie, source),
@@ -1649,6 +1651,7 @@ mod tests {
                     w,
                     cx,
                 );
+                v.watch_together.pending_room_load = false;
                 v.watch.state.duration = 3600.;
                 v.watch.state.seekable = false;
                 v.watch.state.buffering = false;
@@ -1795,9 +1798,11 @@ mod tests {
         vcx.update(|w, app| {
             view.update(app, |v, cx| {
                 let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.connected = true;
                 room.playlist_item_id = "pl-1".into();
                 room.playing_item_id = Some("m1".into());
                 v.watch_together.room = Some(room);
+                v.watch_together.pending_room_load = true;
                 v.launch_feature_with_options(
                     initial_stream,
                     (server, movie, source),
@@ -1807,6 +1812,7 @@ mod tests {
                     w,
                     cx,
                 );
+                v.watch_together.pending_room_load = false;
                 v.watch.state.duration = 3600.;
                 v.watch.state.seekable = false;
                 v.watch.state.buffering = false;
@@ -1873,6 +1879,153 @@ mod tests {
         assert!(
             !requests.iter().any(|r| r.contains("/SyncPlay/Ready")),
             "failed reconciliation transcode seek must not send false Ready, got {requests:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn failed_manual_quality_switch_still_sends_ready_in_syncplay(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let _ = sent_tx.send(first_line.clone());
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,"Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        ("500 Internal Server Error", "quality switch failed")
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        let (socket, _sock_tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+        let group = crate::jellyfin::syncplay::SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: crate::jellyfin::syncplay::GroupState::Playing,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.connected = true;
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("m1".into());
+                v.watch_together.room = Some(room);
+                v.watch_together.pending_room_load = true;
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.watch_together.pending_room_load = false;
+                v.watch.state.duration = 3600.;
+                v.watch.state.seekable = true;
+                v.watch.state.buffering = false;
+                v.watch.state.paused = false;
+                v.watch.state.position = 120.;
+
+                // User initiates an ordinary manual quality switch (no pending SyncPlay seek).
+                v.switch_quality(QualityTier::P720_4, None, w, cx);
+                assert!(v.media.switching_quality);
+                // Polling while switching sends POST /SyncPlay/Buffering.
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+            });
+        });
+        // Wait for the /PlaybackInfo 500 error callback to roll back the manual quality switch.
+        vcx.run_until_parked();
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.media.switching_quality);
+                assert_eq!(v.media.quality_tier, QualityTier::Auto);
+                // Original stream is still usable at 120s: local_buffering must remain true
+                // until this poll sends POST /SyncPlay/Ready to unblock the group.
+                assert!(v.watch_together.room.as_ref().unwrap().local_buffering);
+                v.poll_watch_together_once(w, cx);
+                assert!(!v.watch_together.room.as_ref().unwrap().local_buffering);
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
+        let requests: Vec<String> = sent_rx.try_iter().collect();
+        let buff_idx = requests
+            .iter()
+            .position(|r| r.contains("/SyncPlay/Buffering"))
+            .expect("expected Buffering during manual quality switch");
+        let ready_idx = requests
+            .iter()
+            .position(|r| r.contains("/SyncPlay/Ready"))
+            .expect("expected Ready after failed manual quality switch rollback");
+        assert!(
+            ready_idx > buff_idx,
+            "Ready must follow Buffering, got {requests:?}"
         );
     }
 }

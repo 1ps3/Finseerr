@@ -689,21 +689,31 @@ impl WatchTogether {
         None
     }
 
-    /// Records a failed transcode/stream switch so neither the 6-second keyframe
+    /// Records a failed synchronized seek so neither the 6-second keyframe
     /// fallback, the next unbuffered tick, nor a same-position reconnect can
-    /// report false readiness at an unreached target.
+    /// report false readiness at an unreached target. Ordinary manual quality or
+    /// drift switches (where no `seek_wait` is pending) keep `local_buffering`
+    /// intact so the next unbuffered tick sends `Ready` and unblocks the group.
     pub(crate) fn abort_seek_wait(&mut self) {
-        self.seek_wait = None;
-        self.seek_failed = true;
-        self.local_buffering = false;
-        self.ready_reconcile_at = None;
-        self.state_changed = true;
+        if self.seek_wait.take().is_some() {
+            self.seek_failed = true;
+            self.local_buffering = false;
+            self.ready_reconcile_at = None;
+            self.state_changed = true;
+        }
     }
 
-    /// Tracks player confirmation for an already-loaded `LoadItem` reconciliation seek
-    /// so readiness is not reported before the player reaches `target` (or if it fails).
+    /// Tracks player confirmation for an already-loaded `LoadItem` or `PauseAt`
+    /// reconciliation seek so readiness is not reported before the player reaches
+    /// `target` (or if it fails), without overwriting a newer same-poll `Seek`
+    /// or resurrecting a wait already cleared by a newer `Unpause`.
     pub(crate) fn expect_seek_confirmation(&mut self, target: f64) {
-        if self.ended || self.playlist_item_id.is_empty() {
+        if self.ended
+            || self.playlist_item_id.is_empty()
+            || self.seek_wait.is_some()
+            || self.scheduled_play.is_some()
+            || self.expected_anchor.is_some()
+        {
             return;
         }
         self.seek_failed = false;
@@ -718,6 +728,15 @@ impl WatchTogether {
     #[cfg(test)]
     pub(crate) fn has_pending_seek_wait(&self) -> bool {
         self.seek_wait.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seek_wait_target(&self) -> Option<f64> {
+        match self.seek_wait {
+            Some(SeekWait::Player { target, .. }) => Some(target),
+            Some(SeekWait::Group { position, .. }) => Some(position),
+            None => None,
+        }
     }
 
     #[cfg(test)]
@@ -1391,9 +1410,7 @@ impl WatchTogether {
                     self.seek_wait = None;
                     self.local_buffering = false;
                     self.state_changed = true;
-                    if self.group.state != GroupState::Paused {
-                        self.status(false, ready, false);
-                    }
+                    self.status(false, ready, false);
                     if !matches!(self.group.state, GroupState::Paused | GroupState::Playing) {
                         self.ready_reconcile_at = Some(now + Duration::from_millis(1500));
                     }
@@ -1426,15 +1443,15 @@ impl WatchTogether {
             let ready = if landed { pos } else { target };
             self.local_buffering = false;
             self.state_changed = true;
-            if self.group.state == GroupState::Paused {
-                self.seek_wait = None;
+            self.seek_wait = if self.group.state == GroupState::Paused {
+                None
             } else {
-                self.seek_wait = Some(SeekWait::Group {
+                Some(SeekWait::Group {
                     position: ready,
                     retry_at: Some(now + Duration::from_secs(3)),
-                });
-                self.status(false, ready, false);
-            }
+                })
+            };
+            self.status(false, ready, false);
             return;
         }
         if let Some(SeekWait::Group { position, retry_at }) = self.seek_wait {
@@ -3624,8 +3641,7 @@ mod tests {
         );
         assert!(room.has_pending_seek_wait());
 
-        // 5. Group returns to Waiting and retry lands at 300s -> Ready(300s) is sent.
-        room.group.state = GroupState::Waiting;
+        // 5. Retry lands at 300s even while local group state is still Paused -> Ready(300s) is sent.
         assert!(room.poll_events(300., true, false, true, None).is_empty());
         assert!(!room.has_pending_seek_wait());
 
@@ -3638,5 +3654,61 @@ mod tests {
             .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
             .collect();
         assert_eq!(ready, vec![0, 3_000_000_000_i64]);
+    }
+
+    #[test]
+    fn rejoin_paused_group_with_seek_sends_ready_without_state_update() {
+        let (mut room, tx, requests) = room(2);
+        room.rejoining = true;
+        room.force_queue_reconcile = true;
+
+        // Jellyfin sends GroupJoined { state: Paused } followed by PlayQueue(300s)
+        // without sending StateUpdate(Waiting) to the joining session.
+        tx.send(group_event(GroupUpdate::GroupJoined(SyncPlayGroup {
+            group_id: "room".into(),
+            group_name: "Movie night".into(),
+            state: GroupState::Paused,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        })))
+        .unwrap();
+        tx.send(group_event(GroupUpdate::PlayQueue(PlayQueueUpdate {
+            reason: "Rejoin".into(),
+            playing_item_index: Some(0),
+            start_position_secs: 300.,
+            is_playing: false,
+            playlist: vec![PlayQueueItem {
+                item_id: "item".into(),
+                playlist_item_id: "playlist".into(),
+            }],
+        })))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::LoadItem {
+                item_id: "item".into(),
+                start_position_secs: 300.,
+                autoplay: false,
+            }]
+        );
+        assert_eq!(room.group.state, GroupState::Paused);
+
+        // UI arms confirmation for the reconciliation seek to 300s.
+        room.expect_seek_confirmation(300.);
+        assert!(room.has_pending_seek_wait());
+
+        // Once the player lands at 300s, Ready(300s) MUST be sent even though local
+        // group.state is still Paused, and seek_wait must clear (no SeekWait::Group retries).
+        assert!(room.poll_events(300., true, false, true, None).is_empty());
+        assert!(!room.has_pending_seek_wait());
+        assert!(!room.local_buffering);
+
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[2].0.starts_with("POST /base/SyncPlay/Ready "));
+        assert_eq!(sent[2].1["PositionTicks"], 3_000_000_000_i64);
+        assert!(sent[3].0.starts_with("POST /base/SyncPlay/Leave "));
     }
 }
