@@ -237,6 +237,33 @@ fn local(
     })
 }
 
+pub(super) fn unchecked_libraries_note(unchecked: &[&str]) -> Option<String> {
+    if unchecked.is_empty() {
+        return None;
+    }
+    let mut names = Vec::new();
+    for raw in unchecked {
+        let name = raw
+            .split(|c: char| c.is_control() || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let summary = match names.as_slice() {
+        [] => "Couldn’t check one or more libraries for this title.".to_owned(),
+        [one] => format!("Couldn’t check {one} for this title."),
+        [first, second] => format!("Couldn’t check {first} and {second} for this title."),
+        [rest @ .., last] => format!(
+            "Couldn’t check {} and {last} for this title.",
+            rest.join(", ")
+        ),
+    };
+    Some(format!("{summary} Refresh to check again."))
+}
+
 fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View, String> {
     let info = if tv {
         client.series(id)?
@@ -255,7 +282,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
             .collect(),
     });
     let m = info.movie;
-    let mut incomplete = false;
+    let mut unchecked = Vec::new();
     let mut existing = false;
     for (i, server) in servers.iter().enumerate() {
         if tv {
@@ -265,7 +292,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
                     break;
                 }
                 Ok(false) => {}
-                Err(_) => incomplete = true,
+                Err(_) => unchecked.push(server.name.as_str()),
             }
         } else {
             match server.by_tmdb(id, &m.title) {
@@ -276,27 +303,20 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
                         return Ok(View { reported, ..view });
                     }
                 }
-                Err(_) => incomplete = true,
+                Err(_) => unchecked.push(server.name.as_str()),
             }
         }
     }
-    let action = if existing
-        && !(tv
-            && info
-                .seasons
-                .iter()
-                .any(|season| season.unavailable.is_none()))
-    {
+    let has_requestable_seasons = info
+        .seasons
+        .iter()
+        .any(|season| season.unavailable.is_none());
+    let action = if existing && !(tv && has_requestable_seasons) {
         Action::Status("In your Jellyfin library".into())
     } else if let Some(status) = info.status
-        && !info
-            .seasons
-            .iter()
-            .any(|season| season.unavailable.is_none())
+        && !has_requestable_seasons
     {
         Action::Status(status)
-    } else if incomplete {
-        Action::Status("Couldn’t check all libraries".into())
     } else {
         Action::Request(Request {
             title: m.title.clone(),
@@ -330,8 +350,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
             })
             .collect(),
         tiles: vec![],
-        note: incomplete
-            .then(|| "One or more library checks failed. Refresh to check again.".into()),
+        note: unchecked_libraries_note(&unchecked),
         reported,
     })
 }
