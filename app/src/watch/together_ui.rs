@@ -542,6 +542,7 @@ impl Session {
         self.watch_together.cancel_in_flight();
         self.watch.pending_sync_seek = None;
         self.watch.superseded_sync_seek = None;
+        self.watch.screening.clear_deferred_break_guard();
         if !self.media.switching_quality && self.watch.pending_transcode_seek.is_none() {
             self.watch.pending_switch_paused = None;
         }
@@ -806,8 +807,6 @@ impl Session {
                 if self.watch.screening.in_break() {
                     self.watch.finish_break_immediately(cx);
                 }
-                self.watch
-                    .reconcile_break_seek_guard(position_secs, previous_dispatched);
                 if let Some(engine) = &self.watch.engine {
                     let target = if self.watch.state.duration > 0. {
                         position_secs.clamp(0., self.watch.state.duration)
@@ -863,6 +862,7 @@ impl Session {
                         self.watch.pending_switch_paused = Some(false);
                     }
                 }
+                self.reconcile_break_seek_guard_for_sync(position_secs, false);
             }
             SyncDirective::PauseAt(position_secs) => {
                 if let Some(pending) = self.watch_together.loading_item.clone() {
@@ -914,8 +914,6 @@ impl Session {
                         self.watch.pending_sync_seek = None;
                         self.watch.pending_transcode_seek = None;
                         self.watch.superseded_sync_seek = None;
-                        self.watch
-                            .reconcile_break_seek_guard(position_secs, previous_dispatched);
                         let switch_matches = self.media.switching_quality
                             && self
                                 .media
@@ -937,9 +935,8 @@ impl Session {
                                 }
                             }
                         }
-                    } else {
-                        self.watch.reconcile_break_seek_guard(position_secs, None);
                     }
+                    self.reconcile_break_seek_guard_for_sync(position_secs, false);
                 }
             }
             SyncDirective::Seek(position_secs) => {
@@ -972,19 +969,9 @@ impl Session {
                     engine.pause();
                     self.watch.pending_switch_paused = Some(true);
                 }
-                let previous_dispatched = self
-                    .watch
-                    .pending_sync_seek
-                    .and_then(|p| match p {
-                        PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
-                        PendingSyncSeek::WaitingForDuration { .. } => None,
-                    })
-                    .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
                 self.watch.superseded_sync_seek = None;
-                self.watch
-                    .reconcile_break_seek_guard(position_secs, previous_dispatched);
                 let switch_matches = self.media.switching_quality
                     && self
                         .media
@@ -996,13 +983,14 @@ impl Session {
                     }
                     self.apply_local_seek_from_sync(position_secs, false);
                 }
+                self.reconcile_break_seek_guard_for_sync(position_secs, false);
             }
             SyncDirective::DriftSeek(position_secs) => {
                 if !self.watch_together_controls_playback() {
                     return;
                 }
-                self.watch.reconcile_break_seek_guard(position_secs, None);
                 self.apply_local_seek_from_sync(position_secs, true);
+                self.reconcile_break_seek_guard_for_sync(position_secs, false);
             }
             SyncDirective::SetSpeed(speed) => {
                 if !self.watch_together_controls_playback() {
@@ -1119,10 +1107,6 @@ impl Session {
                     } else {
                         effective_start
                     };
-                    let guard_prev = previous_dispatched
-                        .or_else(|| self.watch.superseded_sync_seek.map(|(t, _)| t));
-                    self.watch
-                        .reconcile_break_seek_guard(guard_target, guard_prev);
                     let supersedes_dispatched = previous_dispatched
                         .is_some_and(|prev| (prev - effective_start).abs() > 1.0);
                     if !seek_superseded_in_batch
@@ -1137,6 +1121,10 @@ impl Session {
                             room.expect_seek_confirmation(effective_start);
                         }
                     }
+                    self.reconcile_break_seek_guard_for_sync(
+                        guard_target,
+                        seek_superseded_in_batch,
+                    );
                     if let Some(engine) = &self.watch.engine {
                         if autoplay && !self.watch_together_holding_playback() {
                             engine.resume();
@@ -1179,6 +1167,7 @@ impl Session {
                 self.watch_together.room = None;
                 self.watch.pending_sync_seek = None;
                 self.watch.superseded_sync_seek = None;
+                self.watch.screening.clear_deferred_break_guard();
                 if !self.media.switching_quality && self.watch.pending_transcode_seek.is_none() {
                     self.watch.pending_switch_paused = None;
                 }
@@ -1189,6 +1178,17 @@ impl Session {
                 self.push_watch_together_toast(reason, ToastTone::Warn, cx);
             }
         }
+    }
+
+    pub(super) fn reconcile_break_seek_guard_for_sync(
+        &mut self,
+        target_secs: f64,
+        defer_seek: bool,
+    ) {
+        let transcode_pending =
+            self.watch.pending_transcode_seek.is_some() || self.media.switching_quality;
+        self.watch
+            .reconcile_break_seek_guard(target_secs, defer_seek, transcode_pending);
     }
 
     pub(super) fn apply_local_seek_from_sync(&mut self, seconds: f64, drift: bool) {
@@ -3112,14 +3112,46 @@ mod tests {
                 assert_eq!(v.watch.superseded_sync_seek, None);
 
                 // Subcase G: Restarting the same movie from 0s during/past an Ice Cream Break
-                // must recalculate the break mark from 0s and keep it unarmed across stale
-                // pre-seek snapshots (including [SetCurrentItem(0), Unpause(0)] and transcode
-                // negotiation) until playback drops below the mark, whereas an ordinary reconnect
-                // keeps an explicitly dismissed break suppressed.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.state.position = 2700.;
+                // must recalculate the break mark from 0s and keep it unarmed via monotonic
+                // `Player::seek_seq` (plus deferred/transcode guards) across every stale or
+                // superseded snapshot until the final seek completes, whereas an ordinary
+                // reconnect keeps an explicitly dismissed break suppressed.
+                let tick_snap =
+                    |v: &mut Session, pos: f64, dur: f64, paused: bool, seq: u64, cx: &mut Context<Session>| {
+                        let snap = Snapshot {
+                            position: pos,
+                            duration: dur,
+                            paused,
+                            seekable: v.watch.state.seekable,
+                            seek_seq: seq,
+                            ..Default::default()
+                        };
+                        v.watch.intermission_tick(&snap, cx);
+                        v.watch.state.position = snap.position;
+                        v.watch.state.duration = snap.duration;
+                        v.watch.state.paused = snap.paused;
+                        v.watch.state.seek_seq = snap.seek_seq;
+                    };
+                let reset_subcase = |v: &mut Session, pos: f64, paused: bool, cx: &mut Context<Session>| {
+                    let cur_seq = v.watch.engine.as_ref().unwrap().seek_seq();
+                    v.watch.pending_sync_seek = None;
+                    v.watch.pending_transcode_seek = None;
+                    v.watch.superseded_sync_seek = None;
+                    v.watch.last_seek = None;
+                    v.watch.state.seekable = true;
+                    v.watch.state.duration = 5400.;
+                    v.watch.state.position = pos;
+                    v.watch.state.paused = paused;
+                    v.watch.state.seek_seq = cur_seq;
+                    v.watch
+                        .screening
+                        .set_metadata_intermission_for_test(5400., Some(2700.));
+                    v.watch.align_screening_for_watch_together_at(0., true, cx);
+                    cur_seq
+                };
+
+                // 1. Direct-play restart during active break at 2700s.
+                let s0 = reset_subcase(v, 2700., true, cx);
                 v.watch.enter_group_intermission(2700., cx);
                 assert!(v.watch.screening.in_break());
                 sock_tx
@@ -3138,22 +3170,17 @@ mod tests {
                     })
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
                 assert!(!v.watch.screening.in_break());
                 assert!(!v.watch.screening.is_break_dismissed());
-                // While snapshot is still at 2700s, mark stays unarmed so WatchTogether::tick
-                // cannot falsely re-enter intermission and stale ticks cannot dismiss it.
                 assert_eq!(v.watch.screening.intermission_mark(), None);
                 for stale_pos in [2700., 3000.] {
-                    let stale = Snapshot {
-                        position: stale_pos,
-                        duration: 5400.,
-                        ..Default::default()
-                    };
-                    v.watch.intermission_tick(&stale, cx);
+                    tick_snap(v, stale_pos, 5400., true, s0, cx);
                     assert!(!v.watch.screening.is_break_dismissed());
                     assert!(!v.watch.screening.in_break());
                 }
-                // Even if playback resumes briefly before snapshot updates, stale 2700.5s
+                // Even if playback resumes briefly before snapshot catches up, stale 2700.5s
                 // poll must NOT trigger EnterIntermission.
                 v.watch.state.position = 2700.5;
                 v.watch.state.paused = false;
@@ -3161,30 +3188,19 @@ mod tests {
                 v.watch.pending_sync_seek = None;
                 v.poll_watch_together_once(w, cx);
                 assert!(!v.watch.screening.in_break());
-                // Once seek lands at 0s, the guard clears and the 2700s break arms cleanly.
-                let landed = Snapshot {
-                    position: 0.,
-                    duration: 5400.,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&landed, cx);
+                // Once seek `s1` completes at 0s, the guard clears and the 2700s break arms.
+                tick_snap(v, 0., 5400., false, s1, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
                 // Crossing 2700s later triggers the Ice Cream Break normally.
                 v.watch.state.position = 2699.2;
                 v.watch.last_seek = None;
-                let crossing = Snapshot {
-                    position: 2700.5,
-                    duration: 5400.,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&crossing, cx);
+                tick_snap(v, 2700.5, 5400., false, s1, cx);
                 assert!(v.watch.screening.in_break());
                 v.watch.finish_break_immediately(cx);
 
-                // Same-poll [SetCurrentItem(0.), Unpause(0.)] while past the break (3000s)
-                // leaves pending_sync_seek = None yet still survives stale 3000s ticks.
-                v.watch.state.position = 3000.;
-                v.watch.state.paused = true;
+                // 2. Same-poll [SetCurrentItem(0.), Unpause(0.)] while past the break (3000s):
+                // Poll 1 defers seek to Poll 2's PlayAt(0.), holding stale 3000s ticks unarmed.
+                let s0 = reset_subcase(v, 3000., true, cx);
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3213,19 +3229,22 @@ mod tests {
                 v.poll_watch_together_once(w, cx);
                 assert!(v.watch.pending_sync_seek.is_none());
                 assert!(!v.watch.screening.is_break_dismissed());
-                let stale_3000 = Snapshot {
-                    position: 3000.,
-                    duration: 5400.,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&stale_3000, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                tick_snap(v, 3000., 5400., true, s0, cx);
                 assert!(!v.watch.screening.is_break_dismissed());
-                v.watch.intermission_tick(&landed, cx);
+                // Poll 2 dispatches PlayAt(0.) -> engine.seek(0.) advances seek_seq -> s1.
+                v.poll_watch_together_once(w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                tick_snap(v, 3000., 5400., false, s0, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                tick_snap(v, 0., 5400., false, s1, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Non-seekable transcode restart at 3000s with an active retry target:
-                // must actually queue pending_transcode_seek(0.), survive stale 3000s ticks
-                // during negotiation, and inherit a live break across seamless replacement.
+                // 3. Non-seekable transcode restart at 3000s with an active retry target:
+                // queues pending_transcode_seek(0.) and survives stale 3000s ticks until
+                // seamless replacement (or cancellation) clears the transcode guard.
+                let s0 = reset_subcase(v, 3000., true, cx);
                 v.watch.retry.capture(
                     &server,
                     &movie_meta,
@@ -3234,8 +3253,6 @@ mod tests {
                     None,
                 );
                 v.watch.state.seekable = false;
-                v.watch.state.position = 3000.;
-                v.watch.pending_transcode_seek = None;
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3253,23 +3270,22 @@ mod tests {
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
                 assert_eq!(v.watch.pending_transcode_seek, Some(0.));
-                v.watch.intermission_tick(&stale_3000, cx);
+                tick_snap(v, 3000., 5400., true, s0, cx);
                 assert!(!v.watch.screening.is_break_dismissed());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
                 v.watch.pending_transcode_seek = None;
+                v.watch.screening.clear_transcode_break_guard();
                 v.watch.state.seekable = true;
-                v.watch.intermission_tick(&landed, cx);
+                tick_snap(v, 0., 5400., true, s0, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Outstanding dispatched seek to 3000s while snapshot still reads 0s:
-                // fresh restart to 0s must guard against the transient 3000s snapshot
-                // arriving before the corrective 0s seek settles.
-                v.watch.state.position = 0.;
-                v.watch.state.paused = true;
-                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
-                    target: 3000.,
-                    since: Instant::now(),
-                });
+                // 4. Outstanding dispatched seek to 3000s while snapshot still reads 0s:
+                // fresh restart to 0s advances seek_seq -> s2; pre-jump (s0) and transient
+                // 3000s (s1) snapshots stay unarmed, and corrective 0s (s2) arms 2700s.
+                let s0 = reset_subcase(v, 0., true, cx);
+                v.apply_sync_directive(SyncDirective::Seek(3000.), w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3286,38 +3302,21 @@ mod tests {
                     })
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
-                // Pre-seek 0.02s tick must NOT clear the superseding-seek guard.
-                let pre_jump = Snapshot {
-                    position: 0.02,
-                    duration: 5400.,
-                    paused: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&pre_jump, cx);
-                v.watch.state.position = pre_jump.position;
-                // Transient 3000s snapshot from the superseded seek arrives first:
-                // must NOT dismiss the break, and must disarm intermission_mark until < 2700s.
-                let transient_3000 = Snapshot {
-                    position: 3000.,
-                    duration: 5400.,
-                    paused: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&transient_3000, cx);
-                v.watch.state.position = transient_3000.position;
+                let s2 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s2 > s1);
+                tick_snap(v, 0.02, 5400., true, s0, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                tick_snap(v, 3000., 5400., true, s1, cx);
                 assert!(!v.watch.screening.is_break_dismissed());
                 assert!(!v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
-                // Corrective 0s snapshot lands and re-arms the 2700s break.
-                v.watch.intermission_tick(&landed, cx);
-                v.watch.state.position = landed.position;
+                tick_snap(v, 0., 5400., true, s2, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Superseding seek at 2696s: same-poll [SetCurrentItem(0.), Seek(2697.)]
-                // must reconcile the guard to 2697s so normal playback crossing 2700s
-                // still enters intermission instead of stranding Below(2695.).
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = false;
+                // 5. Same-poll [SetCurrentItem(0.), Seek(2697.)] and [SetCurrentItem(0.), Unpause(2697.)]
+                // at 2696s (including with an outstanding 2700.2s seek): no stranded guard,
+                // and normal crossing at 2700.5s enters intermission cleanly.
+                let s0 = reset_subcase(v, 2696., false, cx);
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3344,58 +3343,23 @@ mod tests {
                     }))
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                tick_snap(v, 2697., 5400., true, s1, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-                let landed_2697 = Snapshot {
-                    position: 2697.,
-                    duration: 5400.,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&landed_2697, cx);
                 v.watch.state.position = 2699.2;
                 v.watch.last_seek = None;
-                v.watch.intermission_tick(&crossing, cx);
+                tick_snap(v, 2700.5, 5400., false, s1, cx);
                 assert!(v.watch.screening.in_break());
                 v.watch.finish_break_immediately(cx);
 
-                // Cross-poll superseding: SetCurrentItem(0.) at 2696s arms Below(2695.),
-                // then a follow-up Seek(2697.) before 0s lands clears the guard.
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = false;
-                sock_tx
-                    .send(SocketEvent::GroupUpdate {
-                        group_id: Some("g1".into()),
-                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
-                            reason: "SetCurrentItem".into(),
-                            playing_item_index: Some(0),
-                            start_position_secs: 0.,
-                            is_playing: false,
-                            playlist: vec![PlayQueueItem {
-                                item_id: "movie-1".into(),
-                                playlist_item_id: "pl-1".into(),
-                            }],
-                        }),
-                    })
-                    .unwrap();
-                v.poll_watch_together_once(w, cx);
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                sock_tx
-                    .send(SocketEvent::Command(SyncPlayCommand {
-                        group_id: "g1".into(),
-                        playlist_item_id: Some("pl-1".into()),
-                        command: CommandKind::Seek,
-                        position_secs: Some(2697.),
-                        when_utc_ms: None,
-                        emitted_at_ms: None,
-                    }))
-                    .unwrap();
-                v.poll_watch_together_once(w, cx);
-                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-
-                // Same-poll [SetCurrentItem(0.), Unpause(2697.)] at 2696s must also
-                // reconcile immediately against scheduled_play_position (2697s) so no
-                // Below(2695.) guard is stranded.
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = false;
+                // [SetCurrentItem(0.), Unpause(2697.)] at 2696s with pending 2700.2s seek:
+                // Poll 1 holds stale 2700.2s (s1), Poll 2 PlayAt(2697.) advances to s2,
+                // landing at 2697.6s (s2) clears immediately without any phantom duplicate.
+                let s0 = reset_subcase(v, 2696., true, cx);
+                v.apply_sync_directive(SyncDirective::Seek(2700.2), w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3422,78 +3386,25 @@ mod tests {
                     }))
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
-                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-
-                // Combined cross-poll regression: snapshot at 2696s with an outstanding
-                // seek to 3000s -> Poll 1 SetCurrentItem(0.) arms `below` AND preserves
-                // `superseded_stale(3000.)`; Poll 2 Seek(2697.) before either seek lands
-                // clears `below` while keeping `superseded_stale(3000.)`, so a transient
-                // 3000s snapshot STILL cannot dismiss the break before 2697s lands.
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = false;
-                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
-                    target: 3000.,
-                    since: Instant::now(),
-                });
-                sock_tx
-                    .send(SocketEvent::GroupUpdate {
-                        group_id: Some("g1".into()),
-                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
-                            reason: "SetCurrentItem".into(),
-                            playing_item_index: Some(0),
-                            start_position_secs: 0.,
-                            is_playing: false,
-                            playlist: vec![PlayQueueItem {
-                                item_id: "movie-1".into(),
-                                playlist_item_id: "pl-1".into(),
-                            }],
-                        }),
-                    })
-                    .unwrap();
-                v.poll_watch_together_once(w, cx);
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                sock_tx
-                    .send(SocketEvent::Command(SyncPlayCommand {
-                        group_id: "g1".into(),
-                        playlist_item_id: Some("pl-1".into()),
-                        command: CommandKind::Seek,
-                        position_secs: Some(2697.),
-                        when_utc_ms: None,
-                        emitted_at_ms: None,
-                    }))
-                    .unwrap();
-                v.poll_watch_together_once(w, cx);
-                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-                // Transient 3000s snapshot arrives before 2697s lands: must NOT dismiss break!
-                v.watch.intermission_tick(&transient_3000, cx);
-                v.watch.state.position = transient_3000.position;
+                tick_snap(v, 2700.2, 5400., true, s1, cx);
                 assert!(!v.watch.screening.is_break_dismissed());
-                assert!(!v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
-                // 2697s lands and re-arms the break; crossing 2700.5s enters intermission.
-                v.watch.intermission_tick(&landed_2697, cx);
-                v.watch.state.position = landed_2697.position;
+                v.poll_watch_together_once(w, cx);
+                let s2 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s2 > s1);
+                tick_snap(v, 2697.6, 5400., false, s2, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
                 v.watch.state.position = 2699.2;
                 v.watch.last_seek = None;
-                v.watch.intermission_tick(&crossing, cx);
+                tick_snap(v, 2700.5, 5400., false, s2, cx);
                 assert!(v.watch.screening.in_break());
                 v.watch.finish_break_immediately(cx);
 
-                // Drift correction crossing the break within the 6s superseding-seek window:
-                // superseded 3000s -> PlayAt(2697.) -> playback at 2698.9s -> DriftSeek(2702.)
-                // must enter intermission cleanly instead of stranding `below(2700.)`.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.align_screening_for_watch_together_at(0., true, cx);
-                v.watch.state.position = 0.;
-                v.watch.state.paused = false;
-                v.watch.last_seek = None;
-                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
-                    target: 3000.,
-                    since: Instant::now(),
-                });
+                // 6. Drift correction crossing the break right after superseded 3000s -> PlayAt(2697.):
+                let s0 = reset_subcase(v, 0., false, cx);
+                v.apply_sync_directive(SyncDirective::Seek(3000.), w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
                 v.apply_sync_directive(
                     SyncDirective::PlayAt {
                         position_secs: 2697.,
@@ -3502,33 +3413,27 @@ mod tests {
                     w,
                     cx,
                 );
-                v.watch.intermission_tick(&landed_2697, cx);
+                let s2 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s2 > s1);
+                tick_snap(v, 2697., 5400., false, s2, cx);
                 v.watch.state.position = 2698.9;
                 v.watch.last_seek = None;
                 v.apply_sync_directive(SyncDirective::DriftSeek(2702.), w, cx);
+                let s3 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s3 > s2);
                 assert!(v.watch.last_seek.is_none());
-                let drifted = Snapshot {
-                    position: 2702.,
-                    duration: 5400.,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&drifted, cx);
+                tick_snap(v, 2702., 5400., false, s3, cx);
                 assert!(v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
                 v.watch.finish_break_immediately(cx);
 
-                // Overlapping seeks across separate polls: at 2696s,
-                // Seek(2800) -> Seek(3000) -> Seek(2697) before any updated snapshot arrives
-                // must preserve BOTH 2800s and 3000s as stale targets so a delayed 2800s
-                // snapshot cannot dismiss the 2700s break.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.align_screening_for_watch_together_at(0., true, cx);
-                v.watch.state.seekable = true;
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = true;
-                for target in [2800., 3000., 2697.] {
+                // 7. Arbitrary multi-seek bursts (overlapping targets, boundary straddling,
+                // intermediate pre-break targets, repeated targets with 3000.6s drift,
+                // and coalesced bursts): every snapshot with seek_seq < final_seq is held,
+                // and landing on final_seq immediately arms the break with zero leftovers.
+                let s0 = reset_subcase(v, 2696., true, cx);
+                let mut seqs = Vec::new();
+                for target in [2697.9, 2600., 3000., 2698.6, 2697.] {
                     sock_tx
                         .send(SocketEvent::Command(SyncPlayCommand {
                             group_id: "g1".into(),
@@ -3540,225 +3445,108 @@ mod tests {
                         }))
                         .unwrap();
                     v.poll_watch_together_once(w, cx);
+                    seqs.push(v.watch.engine.as_ref().unwrap().seek_seq());
                 }
-                let delayed_2800 = Snapshot {
-                    position: 2800.,
-                    duration: 5400.,
-                    paused: true,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&delayed_2800, cx);
-                v.watch.state.position = delayed_2800.position;
-                assert!(!v.watch.screening.is_break_dismissed());
-                assert!(!v.watch.screening.in_break());
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                v.watch.intermission_tick(&transient_3000, cx);
-                v.watch.state.position = transient_3000.position;
-                assert!(!v.watch.screening.is_break_dismissed());
-                v.watch.intermission_tick(&landed_2697, cx);
-                v.watch.state.position = landed_2697.position;
+                assert!(seqs[0] > s0);
+                let final_seq = *seqs.last().unwrap();
+                for (&pos, &seq) in [2697.9, 2600., 3000., 2698.6].iter().zip(&seqs[..4]) {
+                    tick_snap(v, pos, 5400., true, seq, cx);
+                    assert!(!v.watch.screening.is_break_dismissed());
+                    assert!(!v.watch.screening.in_break());
+                    assert_eq!(v.watch.screening.intermission_mark(), None);
+                }
+                tick_snap(v, 2697., 5400., false, final_seq, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
                 v.watch.state.position = 2699.2;
                 v.watch.last_seek = None;
-                v.watch.intermission_tick(&crossing, cx);
+                tick_snap(v, 2700.5, 5400., false, final_seq, cx);
                 assert!(v.watch.screening.in_break());
                 v.watch.finish_break_immediately(cx);
 
-                // Balanced margin when converting a short superseded seek into `below`:
-                // superseded 2699.9s -> target 2698.8s -> transient 2699.9s arms midpoint
-                // below(2699.35), so a first playing snapshot at 2698.95s clears immediately.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.align_screening_for_watch_together_at(0., true, cx);
-                v.watch.state.seekable = true;
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = true;
-                for target in [2699.9, 2698.8] {
-                    sock_tx
-                        .send(SocketEvent::Command(SyncPlayCommand {
-                            group_id: "g1".into(),
-                            playlist_item_id: Some("pl-1".into()),
-                            command: CommandKind::Seek,
-                            position_secs: Some(target),
-                            when_utc_ms: None,
-                            emitted_at_ms: None,
-                        }))
-                        .unwrap();
-                    v.poll_watch_together_once(w, cx);
+                // PlayAt(3000) -> PlayAt(2699.8) -> PlayAt(2697): intermediate unpaused
+                // 2699.8 -> 2700.05 tick (older seek_seq) must NOT prematurely enter break.
+                let _ = reset_subcase(v, 2600., false, cx);
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 3000.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 2699.8,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                let s2 = v.watch.engine.as_ref().unwrap().seek_seq();
+                v.apply_sync_directive(
+                    SyncDirective::PlayAt {
+                        position_secs: 2697.,
+                        delay: Duration::ZERO,
+                    },
+                    w,
+                    cx,
+                );
+                let s3 = v.watch.engine.as_ref().unwrap().seek_seq();
+                for (pos, seq) in [(3000., s1), (2699.8, s2), (2700.05, s2)] {
+                    tick_snap(v, pos, 5400., false, seq, cx);
+                    assert!(!v.watch.screening.is_break_dismissed());
+                    assert!(!v.watch.screening.in_break());
+                    assert_eq!(v.watch.screening.intermission_mark(), None);
                 }
-                let transient_2699_9 = Snapshot {
-                    position: 2699.9,
-                    duration: 5400.,
-                    paused: true,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&transient_2699_9, cx);
-                v.watch.state.position = transient_2699_9.position;
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                let landed_2698_95 = Snapshot {
-                    position: 2698.95,
-                    duration: 5400.,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&landed_2698_95, cx);
-                v.watch.state.position = landed_2698_95.position;
+                tick_snap(v, 2697., 5400., false, s3, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Distinct targets straddling the 2700s break boundary:
-                // Seek(2700.1) -> Seek(2699.8) -> Seek(2698.9) must NOT collapse 2700.1
-                // into 2699.8; a delayed 2700.1 snapshot must not dismiss the break.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.align_screening_for_watch_together_at(0., true, cx);
-                v.watch.state.seekable = true;
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = true;
-                for target in [2700.1, 2699.8, 2698.9] {
-                    sock_tx
-                        .send(SocketEvent::Command(SyncPlayCommand {
-                            group_id: "g1".into(),
-                            playlist_item_id: Some("pl-1".into()),
-                            command: CommandKind::Seek,
-                            position_secs: Some(target),
-                            when_utc_ms: None,
-                            emitted_at_ms: None,
-                        }))
-                        .unwrap();
-                    v.poll_watch_together_once(w, cx);
+                // Coalesced Seek(2700.2) -> Seek(2697) where libmpv skips 2700.2 entirely
+                // and publishes only 2697 at final_seq: crossing 2700.5s enters break cleanly.
+                let _ = reset_subcase(v, 2696., true, cx);
+                for target in [2700.2, 2697.] {
+                    v.apply_sync_directive(SyncDirective::Seek(target), w, cx);
                 }
-                let delayed_2700_1 = Snapshot {
-                    position: 2700.1,
-                    duration: 5400.,
-                    paused: true,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&delayed_2700_1, cx);
-                v.watch.state.position = delayed_2700_1.position;
-                assert!(!v.watch.screening.is_break_dismissed());
-                assert!(!v.watch.screening.in_break());
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                let landed_2698_9 = Snapshot {
-                    position: 2698.9,
-                    duration: 5400.,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&landed_2698_9, cx);
-                v.watch.state.position = landed_2698_9.position;
-                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-
-                // Already-observed stale targets while `below` holds:
-                // Seek(3000) -> Seek(2700.2) -> Seek(2697) with snapshots 3000 -> 2700.2 -> 2697
-                // must consume 2700.2 while `below(2700)` holds so a subsequent 2699.2 -> 2700.5
-                // crossing enters intermission instead of stranding `below(2700)`.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.align_screening_for_watch_together_at(0., true, cx);
-                v.watch.state.seekable = true;
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = true;
-                for target in [3000., 2700.2, 2697.] {
-                    sock_tx
-                        .send(SocketEvent::Command(SyncPlayCommand {
-                            group_id: "g1".into(),
-                            playlist_item_id: Some("pl-1".into()),
-                            command: CommandKind::Seek,
-                            position_secs: Some(target),
-                            when_utc_ms: None,
-                            emitted_at_ms: None,
-                        }))
-                        .unwrap();
-                    v.poll_watch_together_once(w, cx);
-                }
-                v.watch.intermission_tick(&transient_3000, cx);
-                v.watch.state.position = transient_3000.position;
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                let held_2700_2 = Snapshot {
-                    position: 2700.2,
-                    duration: 5400.,
-                    paused: true,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&held_2700_2, cx);
-                v.watch.state.position = held_2700_2.position;
-                assert!(!v.watch.screening.is_break_dismissed());
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                v.watch.intermission_tick(&landed_2697, cx);
-                v.watch.state.position = landed_2697.position;
+                let final_seq = v.watch.engine.as_ref().unwrap().seek_seq();
+                tick_snap(v, 2697., 5400., false, final_seq, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
                 v.watch.state.position = 2699.2;
                 v.watch.last_seek = None;
-                v.watch.intermission_tick(&crossing, cx);
+                tick_snap(v, 2700.5, 5400., false, final_seq, cx);
                 assert!(v.watch.screening.in_break());
                 v.watch.finish_break_immediately(cx);
 
-                // Burst with repeated high target across an intermediate low target:
-                // Seek(3000) -> Seek(2600) -> Seek(3000) -> Seek(2697) with snapshots
-                // 3000 -> 3000.016 -> 2600 -> 3000 -> 2697 must preserve the second 3000.
-                v.watch
-                    .screening
-                    .set_metadata_intermission_for_test(5400., Some(2700.));
-                v.watch.align_screening_for_watch_together_at(0., true, cx);
-                v.watch.state.seekable = true;
-                v.watch.state.position = 2696.;
-                v.watch.state.paused = true;
+                // Repeated burst Seek(3000) -> Seek(2600) -> Seek(3000) -> Seek(2697)
+                // with 3000.6s forward drift tick on the first 3000: second 3000 still held.
+                let _ = reset_subcase(v, 2696., true, cx);
+                let mut burst_seqs = Vec::new();
                 for target in [3000., 2600., 3000., 2697.] {
-                    sock_tx
-                        .send(SocketEvent::Command(SyncPlayCommand {
-                            group_id: "g1".into(),
-                            playlist_item_id: Some("pl-1".into()),
-                            command: CommandKind::Seek,
-                            position_secs: Some(target),
-                            when_utc_ms: None,
-                            emitted_at_ms: None,
-                        }))
-                        .unwrap();
-                    v.poll_watch_together_once(w, cx);
+                    v.apply_sync_directive(SyncDirective::Seek(target), w, cx);
+                    burst_seqs.push(v.watch.engine.as_ref().unwrap().seek_seq());
                 }
-                v.watch.intermission_tick(&transient_3000, cx);
-                v.watch.state.position = transient_3000.position;
-                let repeat_3000 = Snapshot {
-                    position: 3000.016,
-                    duration: 5400.,
-                    paused: true,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&repeat_3000, cx);
-                v.watch.state.position = repeat_3000.position;
-                let mid_2600 = Snapshot {
-                    position: 2600.,
-                    duration: 5400.,
-                    paused: true,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&mid_2600, cx);
-                v.watch.state.position = mid_2600.position;
-                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-                v.watch.intermission_tick(&transient_3000, cx);
-                v.watch.state.position = transient_3000.position;
-                assert!(!v.watch.screening.is_break_dismissed());
-                assert_eq!(v.watch.screening.intermission_mark(), None);
-                v.watch.intermission_tick(&landed_2697, cx);
-                v.watch.state.position = landed_2697.position;
+                let final_seq = burst_seqs[3];
+                for (pos, seq) in [
+                    (3000., burst_seqs[0]),
+                    (3000.6, burst_seqs[0]),
+                    (2600., burst_seqs[1]),
+                    (3000., burst_seqs[2]),
+                ] {
+                    tick_snap(v, pos, 5400., false, seq, cx);
+                    assert!(!v.watch.screening.is_break_dismissed());
+                    assert!(!v.watch.screening.in_break());
+                }
+                tick_snap(v, 2697., 5400., false, final_seq, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Unknown duration on restart at 3000s: PendingDuration resolves from
-                // section_start (0s) when duration arrives and stays guarded across stale 3000s.
+                // 8. Unknown duration on restart at 3000s: PendingDuration resolves from
+                // section_start (0s) when duration arrives, flush_pending_sync_seek dispatches
+                // the seek (advancing seek_seq), and landing at 0s arms 2700s.
+                let s0 = reset_subcase(v, 3000., true, cx);
                 v.watch
                     .screening
                     .set_metadata_intermission_for_test(0., None);
                 v.watch.state.duration = 0.;
-                v.watch.state.position = 3000.;
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3775,23 +3563,20 @@ mod tests {
                     })
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
-                let stale_3000_seekable = Snapshot {
-                    position: 3000.,
-                    duration: 5400.,
-                    seekable: true,
-                    ..Default::default()
-                };
-                v.watch.intermission_tick(&stale_3000_seekable, cx);
+                tick_snap(v, 3000., 5400., true, s0, cx);
                 assert!(!v.watch.screening.is_break_dismissed());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
-                v.watch.state.duration = 5400.;
-                v.watch.intermission_tick(&landed, cx);
+                v.flush_pending_sync_seek();
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
+                tick_snap(v, 3000., 5400., true, s0, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                tick_snap(v, 0., 5400., true, s1, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Restart right before the break mark (2699.6s) while playing: a stale
-                // pre-seek snapshot crossing 2700.2s must NOT dismiss or enter the break.
-                v.watch.state.position = 2699.6;
-                v.watch.state.paused = false;
+                // 9. Restart right before the break mark (2699.6s) while playing: stale
+                // pre-seek snapshots crossing 2700.2s at s0 must NOT dismiss or enter break.
+                let s0 = reset_subcase(v, 2699.6, false, cx);
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
                         group_id: Some("g1".into()),
@@ -3808,18 +3593,15 @@ mod tests {
                     })
                     .unwrap();
                 v.poll_watch_together_once(w, cx);
+                let s1 = v.watch.engine.as_ref().unwrap().seek_seq();
+                assert!(s1 > s0);
                 assert_eq!(v.watch.screening.intermission_mark(), None);
                 for stale_pos in [2699.8, 2700.2] {
-                    let stale = Snapshot {
-                        position: stale_pos,
-                        duration: 5400.,
-                        ..Default::default()
-                    };
-                    v.watch.intermission_tick(&stale, cx);
+                    tick_snap(v, stale_pos, 5400., false, s0, cx);
                     assert!(!v.watch.screening.is_break_dismissed());
                     assert!(!v.watch.screening.in_break());
                 }
-                v.watch.intermission_tick(&landed, cx);
+                tick_snap(v, 0., 5400., true, s1, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
                 // Skip break, then simulate an ordinary same-playlist reconnect: dismissal persists.

@@ -1731,6 +1731,7 @@ impl Session {
         if !self.watch_together_controls_playback() {
             self.watch.pending_sync_seek = None;
             self.watch.superseded_sync_seek = None;
+            self.watch.screening.clear_deferred_break_guard();
             return;
         }
         if let Some((target, since)) = self.watch.superseded_sync_seek
@@ -1767,9 +1768,11 @@ impl Session {
                             since: Instant::now(),
                         });
                     }
+                    self.reconcile_break_seek_guard_for_sync(clamped, false);
                 } else if since.elapsed() >= Duration::from_secs(6) {
                     // Bounded fallback for streams that never report duration.
                     self.watch.pending_sync_seek = None;
+                    self.reconcile_break_seek_guard_for_sync(target, false);
                 }
             }
             Some(PendingSyncSeek::WaitingForConfirm { target, since })
@@ -2326,6 +2329,7 @@ impl Playback {
             && let Some(player) = &self.engine
         {
             player.seek(seconds.clamp(0., self.state.duration));
+            self.screening.arm_seek_seq_guard(player.seek_seq());
             self.last_seek = Some(Instant::now());
             self.show();
         }
@@ -2336,6 +2340,7 @@ impl Playback {
             && let Some(player) = &self.engine
         {
             player.seek(seconds.clamp(0., self.state.duration));
+            self.screening.arm_seek_seq_guard(player.seek_seq());
         }
     }
     pub(super) fn effective_volume(&self, cx: &App) -> f64 {

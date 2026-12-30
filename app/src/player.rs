@@ -15,7 +15,7 @@ use std::{
     ptr::{self, null_mut},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -40,6 +40,9 @@ pub struct Snapshot {
     pub seekable: bool,
     pub paused: bool,
     pub seeking: bool,
+    /// Highest `Player::seek` sequence number whose seek has completed and is
+    /// reflected in `position`.
+    pub seek_seq: u64,
     pub buffering: bool,
     pub ended: bool,
     pub error: Option<String>,
@@ -53,7 +56,7 @@ enum Command {
     Pause,
     Resume,
     FrameStep(bool),
-    Seek(f64),
+    Seek(f64, u64),
     Volume(f64),
     SelectSubtitle(Option<i64>),
     SelectAudio(i64),
@@ -70,6 +73,7 @@ pub struct Player {
     commands: mpsc::Sender<Command>,
     worker: thread::Thread,
     latest: Arc<Mutex<Snapshot>>,
+    seek_seq: AtomicU64,
 }
 
 enum Media {
@@ -148,6 +152,7 @@ impl Player {
             commands,
             worker,
             latest,
+            seek_seq: AtomicU64::new(0),
         }
     }
     pub fn detect_bars(&self, enabled: bool) {
@@ -181,8 +186,12 @@ impl Player {
     }
     pub fn seek(&self, seconds: f64) {
         if seconds.is_finite() {
-            self.send(Command::Seek(seconds.max(0.)));
+            let seq = self.seek_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            self.send(Command::Seek(seconds.max(0.), seq));
         }
+    }
+    pub fn seek_seq(&self) -> u64 {
+        self.seek_seq.load(Ordering::Acquire)
     }
     pub fn volume(&self, percent: f64) {
         if percent.is_finite() {
@@ -949,6 +958,132 @@ enum StatsUpdate {
     Set(Telemetry),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeekPhase {
+    Idle,
+    Queued(Instant),
+    Seeking,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep renderer and subtitle callback lifetimes scoped to the native playback worker"
+)]
+fn drain_mpv_events(
+    core: &Core,
+    source: Option<&Source>,
+    is_trailer: bool,
+    split_audio: bool,
+    subtitles: &tracks::SubtitleStore,
+    surface: &Surface,
+    state: &Mutex<Snapshot>,
+    total: f64,
+    tracker: &mut tracks::Tracker,
+    sampler: &mut stats::Sampler,
+    configure: &mut bool,
+    seek_phase: &mut SeekPhase,
+) -> Result<bool> {
+    const FAILED: &str = "Cannot play this copy. Check your connection or choose another source.";
+    loop {
+        // SAFETY: event data belongs to this handle until the next wait.
+        let event = unsafe { &*(core.api.wait_event)(core.handle, 0.) };
+        match event.id {
+            0 => return Ok(true),
+            7 => {
+                // MPV_EVENT_END_FILE, reason is the first i32.
+                if source.is_some_and(Source::resume_blocked) {
+                    return Err(
+                        "This server doesn’t support byte ranges, so FinSeerr can’t resume this copy. Your saved position is unchanged.",
+                    );
+                }
+                if event.data.is_null()
+                    || unsafe { *event.data.cast::<i32>() } != 0
+                    || source.is_some_and(|s| s.failed.load(Ordering::Acquire))
+                    || !surface.rendered.load(Ordering::Acquire)
+                {
+                    if is_trailer {
+                        // mpv_event_end_file begins with reason and error (two C ints).
+                        let code = if event.data.is_null() {
+                            0
+                        } else {
+                            // SAFETY: valid until the next mpv_wait_event on this handle.
+                            unsafe { *event.data.cast::<i32>().add(1) }
+                        };
+                        return Err(match code {
+                            -13 => "Couldn’t open the trailer stream.",
+                            -14 => "Couldn’t start audio output for this trailer.",
+                            -15 => "Couldn’t start video output for this trailer.",
+                            -16 => "This trailer has no playable tracks.",
+                            -17 | -18 => "The trailer format is unsupported.",
+                            _ => "Trailer playback was interrupted.",
+                        });
+                    }
+                    return Err(FAILED);
+                }
+                let mut s = state.lock().unwrap();
+                // A chunked transcode can close cleanly when its upstream
+                // encoder fails. Keep the last real frame for recovery.
+                if source.is_some_and(|source| !source.seekable())
+                    && premature_eof(s.position, total)
+                {
+                    return Err(FAILED);
+                }
+                s.ended = true;
+                s.buffering = false;
+                if s.duration > 0. {
+                    s.position = s.duration;
+                }
+                return Ok(false);
+            }
+            8 => {
+                // MPV_EVENT_FILE_LOADED
+                // An inaccessible external audio stream can otherwise
+                // look like successful video-only playback.
+                if split_audio && core.count(c"aid").is_none() {
+                    return Err("Couldn’t load the trailer audio.");
+                }
+                tracker.on_file_loaded(core, subtitles);
+                sampler.invalidate();
+            }
+            17 => {
+                *configure = true; // MPV_EVENT_VIDEO_RECONFIG
+                sampler.invalidate();
+            }
+            18 => {
+                // MPV_EVENT_AUDIO_RECONFIG
+                tracker.mark_tracks_dirty();
+                sampler.invalidate();
+            }
+            20 => {
+                // MPV_EVENT_SEEK
+                tracker.mark_text_dirty();
+                if matches!(*seek_phase, SeekPhase::Queued(_)) {
+                    *seek_phase = SeekPhase::Seeking;
+                }
+            }
+            21 => {
+                // MPV_EVENT_PLAYBACK_RESTART
+                tracker.mark_text_dirty();
+                if *seek_phase == SeekPhase::Seeking {
+                    *seek_phase = SeekPhase::Idle;
+                }
+            }
+            22 => {
+                // MPV_EVENT_PROPERTY_CHANGE
+                tracker.on_property_change(event.userdata);
+            }
+            24 => {
+                // MPV_EVENT_QUEUE_OVERFLOW
+                tracker.on_queue_overflow();
+                if !core.flag(c"seeking") {
+                    *seek_phase = SeekPhase::Idle;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Keep renderer and subtitle callback lifetimes scoped to the native playback worker"
@@ -976,13 +1111,16 @@ fn control(
     }
     let mut configure = true;
     let mut sampler = stats::Sampler::default();
+    let mut pending_seek_seq = 0u64;
+    let mut completed_seek_seq = 0u64;
+    let mut seek_phase = SeekPhase::Idle;
     loop {
         if renderer.is_finished() {
             return Err(FAILED);
         }
         // Collapse drag updates to avoid queuing a decoder seek at every
         // intermediate position while the user is still moving the slider.
-        let mut target = None;
+        let mut target: Option<(f64, u64)> = None;
         let mut speed_target = None;
         let mut delay_target = None;
         let can_seek = if is_trailer {
@@ -1014,7 +1152,7 @@ fn control(
                         tracker.mark_text_dirty();
                     }
                 }
-                Command::Seek(s) => target = Some(s),
+                Command::Seek(s, seq) => target = Some((s, seq)),
                 Command::Volume(v) => {
                     core.command(&[c"set", c"volume", &CString::new(v.to_string()).unwrap()]);
                 }
@@ -1044,101 +1182,57 @@ fn control(
         if let Some(seconds) = delay_target {
             tracker.set_delay(core, seconds);
         }
-        if let Some(s) = target
-            && can_seek
-        {
-            core.command(&[
-                c"seek",
-                &CString::new(format!("{s:.3}")).unwrap(),
-                c"absolute+exact",
-            ]);
-            sampler.invalidate();
-            tracker.mark_text_dirty();
-        }
-        loop {
-            // SAFETY: event data belongs to this handle until the next wait.
-            let event = unsafe { &*(core.api.wait_event)(core.handle, 0.) };
-            match event.id {
-                0 => break,
-                7 => {
-                    // MPV_EVENT_END_FILE, reason is the first i32.
-                    if source.is_some_and(Source::resume_blocked) {
-                        return Err(
-                            "This server doesn’t support byte ranges, so FinSeerr can’t resume this copy. Your saved position is unchanged.",
-                        );
-                    }
-                    if event.data.is_null()
-                        || unsafe { *event.data.cast::<i32>() } != 0
-                        || source.is_some_and(|s| s.failed.load(Ordering::Acquire))
-                        || !surface.rendered.load(Ordering::Acquire)
-                    {
-                        if is_trailer {
-                            // mpv_event_end_file begins with reason and error (two C ints).
-                            let code = if event.data.is_null() {
-                                0
-                            } else {
-                                // SAFETY: valid until the next mpv_wait_event on this handle.
-                                unsafe { *event.data.cast::<i32>().add(1) }
-                            };
-                            return Err(match code {
-                                -13 => "Couldn’t open the trailer stream.",
-                                -14 => "Couldn’t start audio output for this trailer.",
-                                -15 => "Couldn’t start video output for this trailer.",
-                                -16 => "This trailer has no playable tracks.",
-                                -17 | -18 => "The trailer format is unsupported.",
-                                _ => "Trailer playback was interrupted.",
-                            });
-                        }
-                        return Err(FAILED);
-                    }
-                    let mut s = state.lock().unwrap();
-                    // A chunked transcode can close cleanly when its upstream
-                    // encoder fails. Keep the last real frame for recovery.
-                    if source.is_some_and(|source| !source.seekable())
-                        && premature_eof(s.position, total)
-                    {
-                        return Err(FAILED);
-                    }
-                    s.ended = true;
-                    s.buffering = false;
-                    if s.duration > 0. {
-                        s.position = s.duration;
-                    }
-                    return Ok(());
-                }
-                8 => {
-                    // MPV_EVENT_FILE_LOADED
-                    // An inaccessible external audio stream can otherwise
-                    // look like successful video-only playback.
-                    if split_audio && core.count(c"aid").is_none() {
-                        return Err("Couldn’t load the trailer audio.");
-                    }
-                    tracker.on_file_loaded(core, subtitles);
-                    sampler.invalidate();
-                }
-                17 => {
-                    configure = true; // MPV_EVENT_VIDEO_RECONFIG
-                    sampler.invalidate();
-                }
-                18 => {
-                    // MPV_EVENT_AUDIO_RECONFIG
-                    tracker.mark_tracks_dirty();
-                    sampler.invalidate();
-                }
-                20 | 21 => {
-                    // MPV_EVENT_SEEK | MPV_EVENT_PLAYBACK_RESTART
-                    tracker.mark_text_dirty();
-                }
-                22 => {
-                    // MPV_EVENT_PROPERTY_CHANGE
-                    tracker.on_property_change(event.userdata);
-                }
-                24 => {
-                    // MPV_EVENT_QUEUE_OVERFLOW
-                    tracker.on_queue_overflow();
-                }
-                _ => {}
+        if let Some((s, seq)) = target {
+            // Drain any stale seek/restart events from earlier seeks before issuing `seq`
+            // so earlier events cannot prematurely complete `seq`.
+            if !drain_mpv_events(
+                core,
+                source,
+                is_trailer,
+                split_audio,
+                subtitles,
+                surface,
+                state,
+                total,
+                &mut tracker,
+                &mut sampler,
+                &mut configure,
+                &mut seek_phase,
+            )? {
+                return Ok(());
             }
+            if can_seek
+                && core.command(&[
+                    c"seek",
+                    &CString::new(format!("{s:.3}")).unwrap(),
+                    c"absolute+exact",
+                ])
+            {
+                pending_seek_seq = seq;
+                seek_phase = SeekPhase::Queued(Instant::now());
+                sampler.invalidate();
+                tracker.mark_text_dirty();
+            } else {
+                pending_seek_seq = seq;
+                completed_seek_seq = seq;
+                seek_phase = SeekPhase::Idle;
+            }
+        }
+        if !drain_mpv_events(
+            core,
+            source,
+            is_trailer,
+            split_audio,
+            subtitles,
+            surface,
+            state,
+            total,
+            &mut tracker,
+            &mut sampler,
+            &mut configure,
+            &mut seek_phase,
+        )? {
+            return Ok(());
         }
         if configure
             && let (Some(w), Some(h)) = (core.number(c"dwidth"), core.number(c"dheight"))
@@ -1153,12 +1247,37 @@ fn control(
             configure = false;
             renderer.thread().unpark();
         }
+        // Read `seeking` before `time-pos` so a `false` seeking flag guarantees
+        // `position` already reflects the completed seek.
+        let mpv_seeking = core.flag(c"seeking");
         let position = core.number(c"time-pos");
         let duration = core.number(c"duration");
         let paused = core.flag(c"pause");
         // time-pos can already show the requested time before the new frame
         // is decoded. SyncPlay must wait for the paused seek to finish.
-        let seeking = paused && core.flag(c"seeking");
+        let seeking = paused && mpv_seeking;
+        match seek_phase {
+            SeekPhase::Idle => {
+                if pending_seek_seq > completed_seek_seq && !mpv_seeking && position.is_some() {
+                    completed_seek_seq = pending_seek_seq;
+                }
+            }
+            SeekPhase::Queued(queued_at) => {
+                if !mpv_seeking
+                    && position.is_some()
+                    && queued_at.elapsed() >= Duration::from_millis(250)
+                {
+                    seek_phase = SeekPhase::Idle;
+                    completed_seek_seq = pending_seek_seq;
+                }
+            }
+            SeekPhase::Seeking => {
+                if !mpv_seeking && position.is_some() {
+                    seek_phase = SeekPhase::Idle;
+                    completed_seek_seq = pending_seek_seq;
+                }
+            }
+        }
         let rendered = surface.rendered.load(Ordering::Acquire);
         let paused_for_cache = rendered && core.flag(c"paused-for-cache");
         let buffering = !rendered || paused_for_cache;
@@ -1191,6 +1310,7 @@ fn control(
             }
             s.paused = paused;
             s.seeking = seeking;
+            s.seek_seq = completed_seek_seq;
             s.buffering = buffering;
             match stats_update {
                 StatsUpdate::Set(telemetry) if surface.stats_enabled.load(Ordering::Acquire) => {
@@ -1207,8 +1327,10 @@ fn control(
         }
         // Render and event callbacks wake us immediately. A delayed first
         // frame is never treated as a failure, even with a zero-length cache.
-        if paused && !buffering && !seeking {
+        if paused && !buffering && !seeking && completed_seek_seq == pending_seek_seq {
             thread::park();
+        } else if completed_seek_seq < pending_seek_seq {
+            thread::park_timeout(Duration::from_millis(50));
         } else {
             thread::park_timeout(Duration::from_millis(150));
         }
@@ -1626,17 +1748,32 @@ mod tests {
                 }),
                 error: Some("notice".into()),
                 tracks: Arc::clone(&shared),
+                seek_seq: 7,
                 ..Default::default()
             })),
+            seek_seq: AtomicU64::new(7),
         };
 
         let first = player.poll();
         assert!(first.frame.is_some());
         assert_eq!(first.error.as_deref(), Some("notice"));
+        assert_eq!(first.seek_seq, 7);
         assert!(Arc::ptr_eq(&first.tracks, &shared));
         let second = player.poll();
         assert!(second.frame.is_none());
+        assert_eq!(second.seek_seq, 7);
         assert!(Arc::ptr_eq(&second.tracks, &shared));
+
+        // Monotonic seek_seq ignores non-finite seeks and increments on finite seeks.
+        player.seek(f64::NAN);
+        player.seek(f64::INFINITY);
+        assert_eq!(player.seek_seq(), 7);
+        player.seek(12.5);
+        assert_eq!(player.seek_seq(), 8);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Seek(pos, 8)) if (pos - 12.5).abs() < 1e-6
+        ));
 
         // Invalid values are dropped before enqueueing.
         player.select_subtitle(Some(0));
