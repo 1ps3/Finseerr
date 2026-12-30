@@ -806,6 +806,8 @@ impl Session {
                 if self.watch.screening.in_break() {
                     self.watch.finish_break_immediately(cx);
                 }
+                self.watch
+                    .reconcile_break_seek_guard(position_secs, previous_dispatched);
                 if let Some(engine) = &self.watch.engine {
                     let target = if self.watch.state.duration > 0. {
                         position_secs.clamp(0., self.watch.state.duration)
@@ -899,18 +901,21 @@ impl Session {
                         || effective_transcode_target
                             .is_some_and(|t| (t - position_secs).abs() <= 0.5);
                     if !pending_matches {
-                        let supersedes_dispatched = self
+                        let previous_dispatched = self
                             .watch
                             .pending_sync_seek
                             .and_then(|p| match p {
                                 PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
                                 PendingSyncSeek::WaitingForDuration { .. } => None,
                             })
-                            .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t))
+                            .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
+                        let supersedes_dispatched = previous_dispatched
                             .is_some_and(|target| (target - position_secs).abs() > 0.5);
                         self.watch.pending_sync_seek = None;
                         self.watch.pending_transcode_seek = None;
                         self.watch.superseded_sync_seek = None;
+                        self.watch
+                            .reconcile_break_seek_guard(position_secs, previous_dispatched);
                         let switch_matches = self.media.switching_quality
                             && self
                                 .media
@@ -932,6 +937,8 @@ impl Session {
                                 }
                             }
                         }
+                    } else {
+                        self.watch.reconcile_break_seek_guard(position_secs, None);
                     }
                 }
             }
@@ -965,9 +972,19 @@ impl Session {
                     engine.pause();
                     self.watch.pending_switch_paused = Some(true);
                 }
+                let previous_dispatched = self
+                    .watch
+                    .pending_sync_seek
+                    .and_then(|p| match p {
+                        PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
+                        PendingSyncSeek::WaitingForDuration { .. } => None,
+                    })
+                    .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
                 self.watch.superseded_sync_seek = None;
+                self.watch
+                    .reconcile_break_seek_guard(position_secs, previous_dispatched);
                 let switch_matches = self.media.switching_quality
                     && self
                         .media
@@ -1092,6 +1109,19 @@ impl Session {
                         fresh_screening,
                         cx,
                     );
+                    let guard_target = if seek_superseded_in_batch {
+                        self.watch_together
+                            .room
+                            .as_ref()
+                            .and_then(|r| r.scheduled_play_position())
+                            .unwrap_or(effective_start)
+                    } else {
+                        effective_start
+                    };
+                    let guard_prev = previous_dispatched
+                        .or_else(|| self.watch.superseded_sync_seek.map(|(t, _)| t));
+                    self.watch
+                        .reconcile_break_seek_guard(guard_target, guard_prev);
                     let supersedes_dispatched = previous_dispatched
                         .is_some_and(|prev| (prev - effective_start).abs() > 1.0);
                     if !seek_superseded_in_batch
@@ -2757,6 +2787,11 @@ mod tests {
                     )
                 } else if first_line.contains("/System/Info") {
                     ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    (
+                        "200 OK",
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/movie-1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                    )
                 } else {
                     ("204 No Content", "")
                 };
@@ -2772,6 +2807,33 @@ mod tests {
         });
         let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
         let server_id = server.id.clone();
+        let movie_meta = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "movie-1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 54_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let movie_source = movie_meta.sources[0].clone();
+        let transcode_stream = match server
+            .negotiate_stream(
+                &movie_meta,
+                &movie_source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
         let (socket, sock_tx) = SyncSocket::test_channel();
         let group = SyncPlayGroup {
             group_id: "g1".into(),
@@ -2782,7 +2844,7 @@ mod tests {
         };
         vcx.update(|w, app| {
             view.update(app, |v, cx| {
-                let mut room = WatchTogether::connect(server, group, socket);
+                let mut room = WatchTogether::connect(server.clone(), group, socket);
                 room.connected = true;
                 room.playlist_item_id = "pl-1".into();
                 room.playing_item_id = Some("movie-1".into());
@@ -3160,9 +3222,213 @@ mod tests {
                 v.watch.intermission_tick(&landed, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
-                // Non-seekable transcode restart at 3000s: stale ticks during negotiation
-                // keep break_dismissed = false so seamless replacement inherits a live break.
+                // Non-seekable transcode restart at 3000s with an active retry target:
+                // must actually queue pending_transcode_seek(0.), survive stale 3000s ticks
+                // during negotiation, and inherit a live break across seamless replacement.
+                v.watch.retry.capture(
+                    &server,
+                    &movie_meta,
+                    &movie_source,
+                    &transcode_stream,
+                    None,
+                );
                 v.watch.state.seekable = false;
+                v.watch.state.position = 3000.;
+                v.watch.pending_transcode_seek = None;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.pending_transcode_seek, Some(0.));
+                v.watch.intermission_tick(&stale_3000, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                v.watch.pending_transcode_seek = None;
+                v.watch.state.seekable = true;
+                v.watch.intermission_tick(&landed, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Outstanding dispatched seek to 3000s while snapshot still reads 0s:
+                // fresh restart to 0s must guard against the transient 3000s snapshot
+                // arriving before the corrective 0s seek settles.
+                v.watch.state.position = 0.;
+                v.watch.state.paused = true;
+                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                    target: 3000.,
+                    since: Instant::now(),
+                });
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                // Pre-seek 0.02s tick must NOT clear the superseding-seek guard.
+                let pre_jump = Snapshot {
+                    position: 0.02,
+                    duration: 5400.,
+                    paused: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&pre_jump, cx);
+                v.watch.state.position = pre_jump.position;
+                // Transient 3000s snapshot from the superseded seek arrives first:
+                // must NOT dismiss the break, and must disarm intermission_mark until < 2700s.
+                let transient_3000 = Snapshot {
+                    position: 3000.,
+                    duration: 5400.,
+                    paused: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&transient_3000, cx);
+                v.watch.state.position = transient_3000.position;
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                // Corrective 0s snapshot lands and re-arms the 2700s break.
+                v.watch.intermission_tick(&landed, cx);
+                v.watch.state.position = landed.position;
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Superseding seek at 2696s: same-poll [SetCurrentItem(0.), Seek(2697.)]
+                // must reconcile the guard to 2697s so normal playback crossing 2700s
+                // still enters intermission instead of stranding Below(2695.).
+                v.watch.state.position = 2696.;
+                v.watch.state.paused = false;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(2697.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                let landed_2697 = Snapshot {
+                    position: 2697.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&landed_2697, cx);
+                v.watch.state.position = 2699.2;
+                v.watch.last_seek = None;
+                v.watch.intermission_tick(&crossing, cx);
+                assert!(v.watch.screening.in_break());
+                v.watch.finish_break_immediately(cx);
+
+                // Cross-poll superseding: SetCurrentItem(0.) at 2696s arms Below(2695.),
+                // then a follow-up Seek(2697.) before 0s lands clears the guard.
+                v.watch.state.position = 2696.;
+                v.watch.state.paused = false;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(2697.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Same-poll [SetCurrentItem(0.), Unpause(2697.)] at 2696s must also
+                // reconcile immediately against scheduled_play_position (2697s) so no
+                // Below(2695.) guard is stranded.
+                v.watch.state.position = 2696.;
+                v.watch.state.paused = false;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: true,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(2697.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Unknown duration on restart at 3000s: PendingDuration resolves from
+                // section_start (0s) when duration arrives and stays guarded across stale 3000s.
+                v.watch
+                    .screening
+                    .set_metadata_intermission_for_test(0., None);
+                v.watch.state.duration = 0.;
                 v.watch.state.position = 3000.;
                 sock_tx
                     .send(SocketEvent::GroupUpdate {
@@ -3182,7 +3448,8 @@ mod tests {
                 v.poll_watch_together_once(w, cx);
                 v.watch.intermission_tick(&stale_3000, cx);
                 assert!(!v.watch.screening.is_break_dismissed());
-                v.watch.state.seekable = true;
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                v.watch.state.duration = 5400.;
                 v.watch.intermission_tick(&landed, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 

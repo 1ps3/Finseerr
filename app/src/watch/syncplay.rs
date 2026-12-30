@@ -770,6 +770,10 @@ impl WatchTogether {
         self.scheduled_play.is_some()
     }
 
+    pub(crate) fn scheduled_play_position(&self) -> Option<f64> {
+        self.scheduled_play.map(|(_, pos)| pos)
+    }
+
     pub(crate) fn take_fresh_screening(&mut self) -> bool {
         std::mem::take(&mut self.fresh_screening)
     }
