@@ -635,6 +635,7 @@ impl Session {
                         || v.watch.engine.is_none()
                     {
                         v.watch.pending_transcode_seek = None;
+                        v.watch.pending_switch_paused = None;
                         v.media.quality_tier = previous_tier;
                         v.media
                             .quality
@@ -666,6 +667,7 @@ impl Session {
                         }
                         Err(err) => {
                             v.watch.pending_transcode_seek = None;
+                            v.watch.pending_switch_paused = None;
                             if v.watch_together_controls_playback()
                                 && let Some(room) = v.watch_together.room.as_mut()
                             {
@@ -1676,7 +1678,7 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Advance well past the 6s keyframe fallback and poll again: must NEVER send Ready.
+        // Verify seek_wait was cleared so the 6s fallback cannot fire and no Ready is sent.
         vcx.update(|w, app| {
             view.update(app, |v, cx| {
                 assert!(!v.media.switching_quality);

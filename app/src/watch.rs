@@ -1742,7 +1742,7 @@ impl Session {
                     if self.watch.pending_transcode_seek.is_some()
                         && let Some(room) = self.watch_together.room.as_mut()
                     {
-                        room.clear_scheduled_play();
+                        room.clear_deferred_play();
                     }
                     if can_seek
                         && !self.media.switching_quality

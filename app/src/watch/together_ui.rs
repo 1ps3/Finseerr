@@ -2416,4 +2416,137 @@ mod tests {
         });
         let _ = worker.join();
     }
+
+    #[gpui::test]
+    fn deferred_seek_resolving_to_transcode_preserves_newer_unpause(cx: &mut gpui::TestAppContext) {
+        use crate::jellyfin::socket::SocketEvent;
+        use crate::jellyfin::syncplay::{CommandKind, SyncPlayCommand};
+        let (view, vcx) = crate::tests::setup(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    (
+                        "200 OK",
+                        r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/movie-1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                    )
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let server_id = server.id.clone();
+        let (socket, sock_tx) = SyncSocket::test_channel();
+        let group = SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "movie-1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 54_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = WatchTogether::connect(server.clone(), group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("movie-1".into());
+                v.watch_together.room = Some(room);
+                v.watch.identity = Some((server_id, "movie-1".into()));
+                v.watch
+                    .retry
+                    .capture(&server, &movie, &source, &stream, None);
+                v.watch.engine = Some(crate::player::Player::open(
+                    "http://127.0.0.1:1/unused.mp4".into(),
+                    String::new(),
+                    0.,
+                ));
+                v.watch.state.duration = 0.;
+                v.watch.state.seekable = false;
+                v.watch.state.position = 0.;
+                v.watch.state.paused = true;
+
+                // 1. Seek(300.) arrives before duration is known -> WaitingForDuration + paused.
+                v.apply_sync_directive(SyncDirective::Seek(300.), w, cx);
+                assert!(matches!(
+                    v.watch.pending_sync_seek,
+                    Some(PendingSyncSeek::WaitingForDuration { target, .. })
+                        if (target - 300.).abs() < 0.01
+                ));
+                assert_eq!(v.watch.pending_switch_paused, Some(true));
+
+                // 2. Authoritative Unpause arrives while still WaitingForDuration.
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(300.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().has_scheduled_play());
+
+                // 3. Duration arrives on a non-seekable transcode: flush_pending_sync_seek
+                //    queues pending_transcode_seek(300.) and MUST preserve scheduled_play.
+                v.watch.state.duration = 5400.;
+                v.flush_pending_sync_seek();
+                assert_eq!(v.watch.pending_transcode_seek, Some(300.));
+                assert!(v.watch_together.room.as_ref().unwrap().has_scheduled_play());
+
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        let _ = worker.join();
+    }
 }
