@@ -343,6 +343,24 @@ impl BreakResume {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BreakSeekGuard {
+    /// Duration was unknown on restart; compute the threshold once duration arrives.
+    PendingDuration,
+    /// Keep the break mark unarmed until a playback snapshot drops strictly below this position.
+    Below(f64),
+}
+
+fn break_seek_guard(old_pos: f64, start: f64, mark: f64) -> Option<BreakSeekGuard> {
+    if old_pos >= mark {
+        Some(BreakSeekGuard::Below(mark))
+    } else if old_pos >= mark - 5.0 && old_pos > start + 1.0 {
+        Some(BreakSeekGuard::Below((old_pos - 1.0).min(mark)))
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Screening {
     glow: Glow,
@@ -399,6 +417,7 @@ pub(super) struct Screening {
     is_episode: bool,
     pending_duration_break: bool,
     break_dismissed: bool,
+    break_seek_guard: Option<BreakSeekGuard>,
     intermission_entered_at: Option<f64>,
     trivia: trivia::TriviaSession,
     prep: preparation::Preparation,
@@ -415,7 +434,11 @@ impl Screening {
     }
 
     pub(super) fn intermission_mark(&self) -> Option<f64> {
-        self.at
+        if self.break_seek_guard.is_some() {
+            None
+        } else {
+            self.at
+        }
     }
 
     #[cfg(test)]
@@ -1281,6 +1304,7 @@ impl Playback {
         s.break_start = None;
         s.break_resume = None;
         s.break_dismissed = true;
+        s.break_seek_guard = None;
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
@@ -1302,6 +1326,7 @@ impl Playback {
         s.break_start = None;
         s.break_resume = None;
         s.break_dismissed = true;
+        s.break_seek_guard = None;
         s.section_start = self.state.position.max(0.);
         s.audience_cue = SectionAudience::Pending;
         s.gain = 1.;
@@ -1319,6 +1344,7 @@ impl Playback {
         s.at = None;
         s.pending_duration_break = false;
         s.break_dismissed = true;
+        s.break_seek_guard = None;
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(None, cx));
         cx.notify();
@@ -1332,21 +1358,42 @@ impl Playback {
         reset_break: bool,
         cx: &mut Context<Session>,
     ) {
-        let s = &mut self.screening;
-        s.options.minutes = 0;
         let start = if start_secs.is_finite() {
             start_secs.max(0.)
         } else {
             0.
         };
-        if reset_break && !s.is_episode {
-            s.break_dismissed = false;
-            s.section_start = start;
+        let restore_gain = {
+            let s = &mut self.screening;
+            s.options.minutes = 0;
+            if reset_break && !s.is_episode {
+                s.break_dismissed = false;
+                s.section_start = start;
+                s.audience_cue = SectionAudience::Pending;
+                s.break_seek_guard = None;
+                if s.gain < 1. {
+                    s.gain = 1.;
+                    s.gain_at = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if restore_gain {
+            let volume = self.effective_volume(cx);
+            if let Some(p) = &self.engine {
+                p.volume(volume);
+            }
         }
+        let s = &mut self.screening;
         if s.is_episode || s.break_dismissed || s.in_break() {
             if s.is_episode || s.break_dismissed {
                 s.at = None;
                 s.pending_duration_break = false;
+                s.break_seek_guard = None;
                 self.seek
                     .update(cx, |slider, cx| slider.set_intermission(None, cx));
             }
@@ -1361,6 +1408,8 @@ impl Playback {
             if reset_break {
                 s.at = None;
                 s.pending_duration_break = true;
+                s.break_seek_guard =
+                    (self.state.position > start + 1.0).then_some(BreakSeekGuard::PendingDuration);
                 self.seek
                     .update(cx, |slider, cx| slider.set_intermission(None, cx));
             }
@@ -1370,6 +1419,14 @@ impl Playback {
         let at = cinema::intermission(&self.chapters, duration, start, &s.options);
         s.at = at;
         s.pending_duration_break = false;
+        if reset_break {
+            s.break_seek_guard =
+                at.and_then(|mark| break_seek_guard(self.state.position, start, mark));
+        } else if at.is_none()
+            || matches!(s.break_seek_guard, Some(BreakSeekGuard::PendingDuration))
+        {
+            s.break_seek_guard = None;
+        }
         self.seek
             .update(cx, |slider, cx| slider.set_intermission(at, cx));
     }
@@ -1392,6 +1449,7 @@ impl Playback {
         s.lobby_slide = None;
         s.break_start = None;
         s.break_resume = None;
+        s.break_seek_guard = None;
         s.sound = None;
         s.ticket_rip_sound = None;
         s.audience_sound = None;
@@ -1416,6 +1474,7 @@ impl Playback {
         let s = &mut self.screening;
         s.at = None;
         s.break_dismissed = true;
+        s.break_seek_guard = None;
         s.break_start = Some(Instant::now());
         s.break_resume = None;
         s.audience_sound = None;
@@ -1476,15 +1535,45 @@ impl Playback {
         {
             s.pending_duration_break = false;
             s.movie_duration = state.duration;
-            let at = cinema::intermission(
-                &self.chapters,
-                state.duration,
-                state.position.max(0.),
-                &s.options,
-            );
+            let start = if s.break_seek_guard.is_some() {
+                s.section_start
+            } else {
+                state.position.max(0.)
+            };
+            let at = cinema::intermission(&self.chapters, state.duration, start, &s.options);
             s.at = at;
+            if s.break_seek_guard.is_some() {
+                s.break_seek_guard =
+                    at.and_then(|mark| break_seek_guard(state.position, start, mark));
+            }
             self.seek
                 .update(cx, |slider, cx| slider.set_intermission(at, cx));
+        }
+        match s.break_seek_guard {
+            Some(BreakSeekGuard::Below(limit)) if s.at.is_some() && state.position < limit => {
+                s.break_seek_guard = None;
+            }
+            Some(BreakSeekGuard::Below(_)) if s.at.is_none() => {
+                s.break_seek_guard = None;
+            }
+            Some(BreakSeekGuard::PendingDuration) if !s.pending_duration_break => {
+                s.break_seek_guard = None;
+            }
+            Some(_) => {
+                // Hold the recalculated mark and audio gain unarmed until a snapshot proves
+                // playback has left the pre-restart region, preventing stale snapshots from
+                // dismissing or fading into the break.
+                if s.gain < 1. {
+                    s.gain = 1.;
+                    s.gain_at = None;
+                    let volume = self.effective_volume(cx);
+                    if let Some(p) = &self.engine {
+                        p.volume(volume);
+                    }
+                }
+                return;
+            }
+            None => {}
         }
         if let Some(at) = s.at {
             let left = at - state.position;
@@ -2506,9 +2595,10 @@ impl Session {
             return None;
         }
         // Episodes have no scheduled break and leave the shared gain at zero.
+        let armed_at = s.intermission_mark();
         let changeover =
-            s.at.and_then(|at| flavour::reel_changeover_mark(at - self.watch.state.position));
-        if s.at.is_some() && s.gain < 1. {
+            armed_at.and_then(|at| flavour::reel_changeover_mark(at - self.watch.state.position));
+        if armed_at.is_some() && s.gain < 1. {
             let live_gain = if !self.watch.state.paused
                 && let Some(updated) = s.gain_at
             {
@@ -2549,7 +2639,7 @@ impl Session {
             .items_center()
             .gap(px(10.))
             .text_size(px(14.));
-        if let Some(at) = s.at
+        if let Some(at) = armed_at
             && s.options.warning
         {
             let remaining = (at - self.watch.state.position).ceil() as i32;

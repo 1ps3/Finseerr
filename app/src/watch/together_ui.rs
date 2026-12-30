@@ -799,6 +799,7 @@ impl Session {
                     .or_else(|| self.watch.superseded_sync_seek.take().map(|(t, _)| t));
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                self.watch.superseded_sync_seek = None;
                 if self.watch.screening.pre_show() {
                     self.watch.finish_pre_show_immediately(w, cx);
                 }
@@ -3047,9 +3048,11 @@ mod tests {
                 );
                 assert_eq!(v.watch.superseded_sync_seek, None);
 
-                // Subcase G: Restarting the same movie from 0s after/during an Ice Cream Break
-                // must recalculate the break mark from 0s, whereas an ordinary reconnect keeps
-                // an explicitly dismissed break suppressed.
+                // Subcase G: Restarting the same movie from 0s during/past an Ice Cream Break
+                // must recalculate the break mark from 0s and keep it unarmed across stale
+                // pre-seek snapshots (including [SetCurrentItem(0), Unpause(0)] and transcode
+                // negotiation) until playback drops below the mark, whereas an ordinary reconnect
+                // keeps an explicitly dismissed break suppressed.
                 v.watch
                     .screening
                     .set_metadata_intermission_for_test(5400., Some(2700.));
@@ -3074,6 +3077,147 @@ mod tests {
                 v.poll_watch_together_once(w, cx);
                 assert!(!v.watch.screening.in_break());
                 assert!(!v.watch.screening.is_break_dismissed());
+                // While snapshot is still at 2700s, mark stays unarmed so WatchTogether::tick
+                // cannot falsely re-enter intermission and stale ticks cannot dismiss it.
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                for stale_pos in [2700., 3000.] {
+                    let stale = Snapshot {
+                        position: stale_pos,
+                        duration: 5400.,
+                        ..Default::default()
+                    };
+                    v.watch.intermission_tick(&stale, cx);
+                    assert!(!v.watch.screening.is_break_dismissed());
+                    assert!(!v.watch.screening.in_break());
+                }
+                // Even if playback resumes briefly before snapshot updates, stale 2700.5s
+                // poll must NOT trigger EnterIntermission.
+                v.watch.state.position = 2700.5;
+                v.watch.state.paused = false;
+                v.watch.state.buffering = false;
+                v.watch.pending_sync_seek = None;
+                v.poll_watch_together_once(w, cx);
+                assert!(!v.watch.screening.in_break());
+                // Once seek lands at 0s, the guard clears and the 2700s break arms cleanly.
+                let landed = Snapshot {
+                    position: 0.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&landed, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                // Crossing 2700s later triggers the Ice Cream Break normally.
+                v.watch.state.position = 2699.2;
+                v.watch.last_seek = None;
+                let crossing = Snapshot {
+                    position: 2700.5,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&crossing, cx);
+                assert!(v.watch.screening.in_break());
+                v.watch.finish_break_immediately(cx);
+
+                // Same-poll [SetCurrentItem(0.), Unpause(0.)] while past the break (3000s)
+                // leaves pending_sync_seek = None yet still survives stale 3000s ticks.
+                v.watch.state.position = 3000.;
+                v.watch.state.paused = true;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: true,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(0.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.pending_sync_seek.is_none());
+                assert!(!v.watch.screening.is_break_dismissed());
+                let stale_3000 = Snapshot {
+                    position: 3000.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&stale_3000, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                v.watch.intermission_tick(&landed, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Non-seekable transcode restart at 3000s: stale ticks during negotiation
+                // keep break_dismissed = false so seamless replacement inherits a live break.
+                v.watch.state.seekable = false;
+                v.watch.state.position = 3000.;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                v.watch.intermission_tick(&stale_3000, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                v.watch.state.seekable = true;
+                v.watch.intermission_tick(&landed, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+
+                // Restart right before the break mark (2699.6s) while playing: a stale
+                // pre-seek snapshot crossing 2700.2s must NOT dismiss or enter the break.
+                v.watch.state.position = 2699.6;
+                v.watch.state.paused = false;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                for stale_pos in [2699.8, 2700.2] {
+                    let stale = Snapshot {
+                        position: stale_pos,
+                        duration: 5400.,
+                        ..Default::default()
+                    };
+                    v.watch.intermission_tick(&stale, cx);
+                    assert!(!v.watch.screening.is_break_dismissed());
+                    assert!(!v.watch.screening.in_break());
+                }
+                v.watch.intermission_tick(&landed, cx);
                 assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
 
                 // Skip break, then simulate an ordinary same-playlist reconnect: dismissal persists.
