@@ -541,6 +541,9 @@ impl Session {
         self.watch_together.poll_task = None;
         self.watch_together.cancel_in_flight();
         self.watch.pending_sync_seek = None;
+        if !self.media.switching_quality && self.watch.pending_transcode_seek.is_none() {
+            self.watch.pending_switch_paused = None;
+        }
         if let Some(mut room) = self.watch_together.room.take() {
             let name = room.group.group_name.clone();
             room.leave();
@@ -905,6 +908,7 @@ impl Session {
                 self.watch_together.loading_item = None;
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                self.watch.pending_switch_paused = None;
                 if self.media.switching_quality {
                     self.media.cancel_quality_switch_with_rollback(cx);
                 }
@@ -926,6 +930,7 @@ impl Session {
                 });
                 self.watch.pending_sync_seek = None;
                 self.watch.pending_transcode_seek = None;
+                self.watch.pending_switch_paused = None;
                 if self.media.switching_quality {
                     self.media.cancel_quality_switch_with_rollback(cx);
                 }
@@ -975,12 +980,20 @@ impl Session {
                         || (self.watch.state.position - effective_start).abs() > 1.0
                     {
                         self.apply_local_seek_from_sync(effective_start, false);
+                        if let Some(room) = self.watch_together.room.as_mut()
+                            && (self.watch.pending_sync_seek.is_some()
+                                || self.watch.pending_transcode_seek.is_some())
+                        {
+                            room.expect_seek_confirmation(effective_start);
+                        }
                     }
                     if let Some(engine) = &self.watch.engine {
                         if autoplay && !self.watch_together_holding_playback() {
                             engine.resume();
+                            self.watch.pending_switch_paused = Some(false);
                         } else {
                             engine.pause();
+                            self.watch.pending_switch_paused = Some(true);
                         }
                     }
                 } else {
@@ -991,6 +1004,7 @@ impl Session {
                 if self.watch_together_controls_playback() {
                     self.watch.pending_sync_seek = None;
                     self.watch.pending_transcode_seek = None;
+                    self.watch.pending_switch_paused = None;
                     if self.media.switching_quality {
                         self.media.cancel_quality_switch_with_rollback(cx);
                     }
@@ -1010,6 +1024,9 @@ impl Session {
                 self.watch_together.cancel_in_flight();
                 self.watch_together.room = None;
                 self.watch.pending_sync_seek = None;
+                if !self.media.switching_quality && self.watch.pending_transcode_seek.is_none() {
+                    self.watch.pending_switch_paused = None;
+                }
                 if let Some(engine) = &self.watch.engine {
                     engine.speed(1.0);
                 }
@@ -2410,8 +2427,49 @@ mod tests {
                 assert_eq!(v.watch.pending_transcode_seek, Some(300.));
                 assert_eq!(v.watch.pending_switch_paused, Some(false));
 
+                // Cancelling that PlayAt transcode switch via LoadItem { autoplay: false }
+                // must NOT leave pending_switch_paused = Some(false) to auto-play the restart.
+                v.media.switching_quality = true;
+                v.apply_sync_directive(
+                    SyncDirective::LoadItem {
+                        item_id: "movie-1".into(),
+                        start_position_secs: 600.,
+                        autoplay: false,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(!v.media.switching_quality);
+                assert_eq!(v.watch.pending_transcode_seek, Some(600.));
+                assert_eq!(v.watch.pending_switch_paused, Some(true));
+                assert!(
+                    v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+
+                // Stop and EnterIntermission must also clear any dangling pending_switch_paused.
+                v.watch.pending_switch_paused = Some(false);
+                v.apply_sync_directive(SyncDirective::Stop, w, cx);
+                assert_eq!(v.watch.pending_switch_paused, None);
+
+                v.watch.pending_switch_paused = Some(false);
+                v.apply_sync_directive(SyncDirective::EnterIntermission(1800.), w, cx);
+                assert_eq!(v.watch.pending_switch_paused, None);
+
+                // Leaving while WaitingForDuration held pending_switch_paused = Some(false)
+                // must clear it so solo play/pause is not inverted.
+                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForDuration {
+                    target: 300.,
+                    record_user_seek: false,
+                    since: Instant::now(),
+                });
+                v.watch.pending_switch_paused = Some(false);
                 v.watch.engine = None;
                 v.leave_watch_together_group(cx);
+                assert_eq!(v.watch.pending_switch_paused, None);
             });
         });
         let _ = worker.join();

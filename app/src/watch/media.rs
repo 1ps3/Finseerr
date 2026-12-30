@@ -1703,4 +1703,176 @@ mod tests {
             "failed transcode seek must not send false Ready, got {requests:?}"
         );
     }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn failed_reconciliation_transcode_seek_does_not_send_false_ready(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, vcx) = setup_player(cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            let mut playback_calls = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let _ = sent_tx.send(first_line.clone());
+                let (status, body) = if first_line.contains("AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"User":{"Id":"u1","Name":"Alex"},"ServerId":"s1","AccessToken":"tok"}"#,
+                    )
+                } else if first_line.contains("/System/Info") {
+                    ("200 OK", r#"{"Id":"s1","ServerName":"Home"}"#)
+                } else if first_line.contains("/PlaybackInfo") {
+                    playback_calls += 1;
+                    if playback_calls == 1 {
+                        (
+                            "200 OK",
+                            r#"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/Videos/m1/stream.ts?PlaySessionId=ps1&VideoCodec=h264","Container":"mkv"}]}"#,
+                        )
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            "reconciliation transcode failed",
+                        )
+                    }
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                if first_line.contains("/SyncPlay/Leave") {
+                    break;
+                }
+            }
+        });
+        let server = jellyfin::Server::login(&addr, "Alex", "pw").unwrap();
+        let movie = jellyfin::Movie::parse(
+            &serde_json::json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "RunTimeTicks": 36_000_000_000u64,
+                "MediaSources": [{"Id": "src-1", "Name": "1080p", "Container": "mkv"}]
+            }),
+            &server.id,
+        )
+        .unwrap();
+        let source = movie.sources[0].clone();
+        let initial_stream = match server
+            .negotiate_stream(
+                &movie,
+                &source,
+                jellyfin::StreamRequest {
+                    mode: jellyfin::QualityMode::Auto,
+                    max_bitrate_bps: None,
+                    allow_conversion: true,
+                },
+            )
+            .unwrap()
+        {
+            jellyfin::StreamOffer::Ready(s)
+            | jellyfin::StreamOffer::ConversionRequired { stream: s, .. } => s,
+        };
+        let (socket, sock_tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+        let group = crate::jellyfin::syncplay::SyncPlayGroup {
+            group_id: "g1".into(),
+            group_name: "Movie Night".into(),
+            state: crate::jellyfin::syncplay::GroupState::Waiting,
+            participants: vec!["Alex".into()],
+            last_updated_at: None,
+        };
+
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.playlist_item_id = "pl-1".into();
+                room.playing_item_id = Some("m1".into());
+                v.watch_together.room = Some(room);
+                v.launch_feature_with_options(
+                    initial_stream,
+                    (server, movie, source),
+                    false,
+                    None,
+                    false,
+                    w,
+                    cx,
+                );
+                v.watch.state.duration = 3600.;
+                v.watch.state.seekable = false;
+                v.watch.state.buffering = false;
+                v.watch.state.paused = true;
+                v.watch.state.position = 0.;
+
+                // Queue restart / reconciliation on an already-loaded non-seekable transcode at 0s
+                // targeting 1800s must arm seek confirmation and dispatch a transcode seek.
+                sock_tx
+                    .send(crate::jellyfin::socket::SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: crate::jellyfin::syncplay::GroupUpdate::PlayQueue(
+                            crate::jellyfin::syncplay::PlayQueueUpdate {
+                                reason: "SetCurrentItem".into(),
+                                playing_item_index: Some(0),
+                                start_position_secs: 1800.,
+                                is_playing: false,
+                                playlist: vec![crate::jellyfin::syncplay::PlayQueueItem {
+                                    item_id: "m1".into(),
+                                    playlist_item_id: "pl-1".into(),
+                                }],
+                            },
+                        ),
+                    })
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(
+                    v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+                let target = v
+                    .watch
+                    .pending_transcode_seek
+                    .take()
+                    .expect("reconciliation transcode seek");
+                assert!((target - 1800.).abs() < 0.1);
+                v.switch_quality_at(v.media.quality_tier, None, target, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Transcode failed -> seek_wait cleared, local_buffering cleared, and next unbuffered
+        // poll at 0s must NOT send false Ready.
+        vcx.update(|w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.media.switching_quality);
+                assert!(
+                    !v.watch_together
+                        .room
+                        .as_ref()
+                        .unwrap()
+                        .has_pending_seek_wait()
+                );
+                v.poll_watch_together_once(w, cx);
+                v.watch.engine = None;
+                v.leave_watch_together_group(cx);
+            });
+        });
+        worker.join().unwrap();
+        let requests: Vec<String> = sent_rx.try_iter().collect();
+        assert!(
+            !requests.iter().any(|r| r.contains("/SyncPlay/Ready")),
+            "failed reconciliation transcode seek must not send false Ready, got {requests:?}"
+        );
+    }
 }

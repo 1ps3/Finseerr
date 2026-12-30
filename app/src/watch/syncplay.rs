@@ -689,15 +689,30 @@ impl WatchTogether {
         None
     }
 
-    /// Cancels an active seek wait after a failed transcode/stream switch so the
-    /// 6-second keyframe timeout cannot report false readiness at an unreached target.
+    /// Records a failed transcode/stream switch so neither the 6-second keyframe
+    /// fallback, the next unbuffered tick, nor a same-position reconnect can
+    /// report false readiness at an unreached target.
     pub(crate) fn abort_seek_wait(&mut self) {
-        if self.seek_wait.take().is_some() {
-            self.seek_failed = true;
-            self.local_buffering = false;
-            self.ready_reconcile_at = None;
-            self.state_changed = true;
+        self.seek_wait = None;
+        self.seek_failed = true;
+        self.local_buffering = false;
+        self.ready_reconcile_at = None;
+        self.state_changed = true;
+    }
+
+    /// Tracks player confirmation for an already-loaded `LoadItem` reconciliation seek
+    /// so readiness is not reported before the player reaches `target` (or if it fails).
+    pub(crate) fn expect_seek_confirmation(&mut self, target: f64) {
+        if self.ended || self.playlist_item_id.is_empty() {
+            return;
         }
+        self.seek_failed = false;
+        self.seek_wait = Some(SeekWait::Player {
+            target,
+            since: Instant::now(),
+        });
+        self.local_buffering = true;
+        self.state_changed = true;
     }
 
     #[cfg(test)]
@@ -962,7 +977,10 @@ impl WatchTogether {
             GroupUpdate::StateUpdate { state, .. } => {
                 self.group.state = state;
                 self.state_generation = self.state_generation.wrapping_add(1);
-                if matches!(state, GroupState::Idle | GroupState::Paused) {
+                if state == GroupState::Idle
+                    || (state == GroupState::Paused
+                        && matches!(self.seek_wait, Some(SeekWait::Group { .. })))
+                {
                     self.seek_wait = None;
                 }
                 if matches!(
@@ -1032,7 +1050,21 @@ impl WatchTogether {
                 }
                 if self.group.state != GroupState::Waiting {
                     self.group.state = GroupState::Paused;
-                    self.seek_wait = None;
+                    match self.seek_wait {
+                        Some(SeekWait::Group { .. }) => self.seek_wait = None,
+                        Some(SeekWait::Player { target, .. }) if (target - pos).abs() > 0.5 => {
+                            self.seek_wait = Some(SeekWait::Player {
+                                target: pos,
+                                since: Instant::now(),
+                            });
+                            self.local_buffering = true;
+                            if self.trailer_hold == TrailerHold::ReadyWaitingForGroup {
+                                self.start_position = pos;
+                                self.ready_reconcile_at = None;
+                            }
+                        }
+                        Some(SeekWait::Player { .. }) | None => {}
+                    }
                 } else if let Some(SeekWait::Group { retry_at, position }) = &mut self.seek_wait {
                     if (*position - pos).abs() > 0.5 {
                         self.seek_wait = Some(SeekWait::Player {
@@ -1359,7 +1391,9 @@ impl WatchTogether {
                     self.seek_wait = None;
                     self.local_buffering = false;
                     self.state_changed = true;
-                    self.status(false, ready, false);
+                    if self.group.state != GroupState::Paused {
+                        self.status(false, ready, false);
+                    }
                     if !matches!(self.group.state, GroupState::Paused | GroupState::Playing) {
                         self.ready_reconcile_at = Some(now + Duration::from_millis(1500));
                     }
@@ -1392,11 +1426,15 @@ impl WatchTogether {
             let ready = if landed { pos } else { target };
             self.local_buffering = false;
             self.state_changed = true;
-            self.seek_wait = Some(SeekWait::Group {
-                position: ready,
-                retry_at: Some(now + Duration::from_secs(3)),
-            });
-            self.status(false, ready, false);
+            if self.group.state == GroupState::Paused {
+                self.seek_wait = None;
+            } else {
+                self.seek_wait = Some(SeekWait::Group {
+                    position: ready,
+                    retry_at: Some(now + Duration::from_secs(3)),
+                });
+                self.status(false, ready, false);
+            }
             return;
         }
         if let Some(SeekWait::Group { position, retry_at }) = self.seek_wait {
@@ -3511,6 +3549,94 @@ mod tests {
             .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
             .collect();
         // First Ready was mark_trailers_ready (0s), second Ready only after retry landed at 300s.
+        assert_eq!(ready, vec![0, 3_000_000_000_i64]);
+    }
+
+    #[test]
+    fn trailer_seek_paused_then_failed_does_not_send_false_ready_on_reconnect() {
+        let (mut room, tx, requests) = room(4);
+        room.group.state = GroupState::Waiting;
+        room.begin_trailer_hold();
+        room.mark_trailers_ready();
+
+        // 1. Seek(300.) arms SeekWait::Player.
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Seek,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(300.),
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::Seek(300.)]
+        );
+        assert!(room.has_pending_seek_wait());
+
+        // 2. Group transitions to Paused and sends Pause(300.) while transcode is still in flight.
+        tx.send(group_event(GroupUpdate::StateUpdate {
+            state: GroupState::Paused,
+            reason: "Pause".into(),
+        }))
+        .unwrap();
+        tx.send(SocketEvent::Command(SyncPlayCommand {
+            group_id: "room".into(),
+            playlist_item_id: Some("playlist".into()),
+            command: CommandKind::Pause,
+            when_utc_ms: None,
+            emitted_at_ms: None,
+            position_secs: Some(300.),
+        }))
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, true, true, None),
+            [SyncDirective::PauseAt(300.)]
+        );
+        // Pending player confirmation must survive Pause.
+        assert!(room.has_pending_seek_wait());
+
+        // 3. Transcode negotiation fails -> abort_seek_wait records seek_failed.
+        room.abort_seek_wait();
+        assert!(!room.has_pending_seek_wait());
+
+        // 4. Same-position reconnect at 300s must NOT send false Ready(300s);
+        //    it must re-arm SeekWait::Player and emit Seek(300s).
+        room.force_queue_reconcile = true;
+        tx.send(SocketEvent::GroupUpdate {
+            group_id: Some("room".into()),
+            update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                reason: "Rejoin".into(),
+                playing_item_index: Some(0),
+                start_position_secs: 300.,
+                is_playing: false,
+                playlist: vec![PlayQueueItem {
+                    item_id: "item".into(),
+                    playlist_item_id: "playlist".into(),
+                }],
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            room.poll_events(0., true, false, true, None),
+            [SyncDirective::Seek(300.)]
+        );
+        assert!(room.has_pending_seek_wait());
+
+        // 5. Group returns to Waiting and retry lands at 300s -> Ready(300s) is sent.
+        room.group.state = GroupState::Waiting;
+        assert!(room.poll_events(300., true, false, true, None).is_empty());
+        assert!(!room.has_pending_seek_wait());
+
+        flush(&room);
+        room.leave();
+        let sent = requests.join().unwrap();
+        let ready: Vec<i64> = sent
+            .iter()
+            .filter(|(req, _)| req.contains("/SyncPlay/Ready"))
+            .map(|(_, body)| body["PositionTicks"].as_i64().unwrap())
+            .collect();
         assert_eq!(ready, vec![0, 3_000_000_000_i64]);
     }
 }
