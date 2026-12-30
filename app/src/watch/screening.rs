@@ -497,8 +497,8 @@ impl Screening {
         }
     }
 
-    pub(super) fn clear_transcode_break_guard(&mut self) {
-        self.break_seek_guard.awaiting_transcode_replace = false;
+    pub(super) fn clear_transcode_break_guard(&mut self) -> bool {
+        std::mem::replace(&mut self.break_seek_guard.awaiting_transcode_replace, false)
     }
 
     pub(super) fn clear_deferred_break_guard(&mut self) {

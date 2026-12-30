@@ -730,6 +730,14 @@ impl WatchTogether {
         }
     }
 
+    /// Marks a failed SyncPlay-guarded transcode relocation (such as `PlayAt` or
+    /// `DriftSeek` where no `SeekWait::Player` was armed) so the pre-tick room poll
+    /// cannot initiate a false intermission on the stale stream position, without
+    /// altering `local_buffering`.
+    pub(crate) fn mark_seek_failed(&mut self) {
+        self.seek_failed = true;
+    }
+
     /// Tracks player confirmation for an already-loaded `LoadItem` or `PauseAt`
     /// reconciliation seek so readiness is not reported before the player reaches
     /// `target` (or if it fails), without overwriting a newer same-poll `Seek`,

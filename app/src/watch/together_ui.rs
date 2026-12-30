@@ -3807,7 +3807,7 @@ mod tests {
                 // a delayed false peer intermission on the next poll.
                 v.media.switching_quality = false;
                 v.media.switch_target_secs = None;
-                v.watch.screening.clear_transcode_break_guard();
+                let _ = v.watch.screening.clear_transcode_break_guard();
                 v.watch_together.room.as_mut().unwrap().abort_seek_wait();
                 v.poll_watch_together_once(w, cx);
                 assert!(!v.watch.screening.in_break());
@@ -3977,6 +3977,20 @@ mod tests {
                             }),
                         })
                         .unwrap();
+                    let expected_state = if is_playing {
+                        GroupState::Playing
+                    } else {
+                        GroupState::Paused
+                    };
+                    sock_tx
+                        .send(SocketEvent::GroupUpdate {
+                            group_id: Some("g1".into()),
+                            update: GroupUpdate::StateUpdate {
+                                state: expected_state,
+                                reason: if is_playing { "Unpause" } else { "Pause" }.into(),
+                            },
+                        })
+                        .unwrap();
                     v.poll_watch_together_once(w, cx);
                     assert_eq!(v.watch.pending_transcode_seek, Some(0.));
                     assert_eq!(v.watch.screening.crossing_origin_pos(), None);
@@ -3990,8 +4004,12 @@ mod tests {
                     // Simulate failed 0s replacement negotiation, then poll WatchTogether
                     // BEFORE another player tick runs.
                     v.watch.pending_transcode_seek = None;
-                    v.watch.screening.clear_transcode_break_guard();
-                    v.watch_together.room.as_mut().unwrap().abort_seek_wait();
+                    let had_guard = v.watch.screening.clear_transcode_break_guard();
+                    assert!(had_guard);
+                    let room = v.watch_together.room.as_mut().unwrap();
+                    assert!(room.has_pending_seek_wait());
+                    room.abort_seek_wait();
+                    assert_eq!(room.group.state, expected_state);
                     assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
                     v.poll_watch_together_once(w, cx);
                     assert!(!v.watch.screening.in_break());
@@ -4000,6 +4018,91 @@ mod tests {
                     tick_snap(v, 2702., 5400., false, s0, cx);
                     assert!(!v.watch.screening.in_break());
                 }
+
+                // (d2) Same-poll [SetCurrentItem(0., is_playing: true), Unpause(0.)] ->
+                //      PlayAt(0.) on a non-seekable transcode does NOT arm SeekWait::Player,
+                //      while group.state == Playing. If that guarded transcode negotiation
+                //      fails after an unpaused/unbuffered 2702s snapshot, mark_seek_failed
+                //      must still suppress a false room-level break on the pre-tick poll.
+                v.prepare_screening(
+                    server.clone(),
+                    repl_movie.clone(),
+                    None,
+                    break_opts.clone(),
+                    screening::ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                v.watch.state.seekable = false;
+                v.watch.state.position = 2702.;
+                v.watch.state.duration = 5400.;
+                v.watch.state.paused = false;
+                v.watch.state.buffering = false;
+                v.watch.pending_transcode_seek = None;
+                v.watch.pending_sync_seek = None;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: true,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(0.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::StateUpdate {
+                            state: GroupState::Playing,
+                            reason: "Unpause".into(),
+                        },
+                    })
+                    .unwrap();
+                // Poll 1: LoadItem defers seek to scheduled PlayAt(0.).
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch_together.room.as_ref().unwrap().has_scheduled_play());
+                // Poll 2: PlayAt(0.) queues pending_transcode_seek(~0.) with no SeekWait::Player.
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.pending_transcode_seek.is_some_and(|t| t < 1.0));
+                assert!(!v.watch_together.room.as_ref().unwrap().has_pending_seek_wait());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                // Old stream publishes unpaused/unbuffered 2702s snapshot while negotiating.
+                tick_snap(v, 2702., 5400., false, s0, cx);
+                v.watch.state.buffering = false;
+                // Negotiation fails: clear_transcode_break_guard returns true -> mark_seek_failed.
+                v.watch.pending_transcode_seek = None;
+                let had_guard = v.watch.screening.clear_transcode_break_guard();
+                assert!(had_guard);
+                let room = v.watch_together.room.as_mut().unwrap();
+                room.abort_seek_wait();
+                room.mark_seek_failed();
+                assert_eq!(room.group.state, GroupState::Playing);
+                assert!(!room.has_pending_seek_wait());
+                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                v.poll_watch_together_once(w, cx);
+                assert!(!v.watch.screening.in_break());
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                tick_snap(v, 2702., 5400., false, s0, cx);
+                assert!(!v.watch.screening.in_break());
 
                 // (e) Non-fresh LoadItem(2705., autoplay: false) during duration==0 preload
                 //     (unknown metadata + playback duration) must upgrade/dismiss the

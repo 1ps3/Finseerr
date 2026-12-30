@@ -637,7 +637,7 @@ impl Session {
                         v.watch.pending_transcode_seek = None;
                         v.watch.pending_transcode_crossing = None;
                         v.watch.pending_switch_paused = None;
-                        v.watch.screening.clear_transcode_break_guard();
+                        let _ = v.watch.screening.clear_transcode_break_guard();
                         v.media.quality_tier = previous_tier;
                         v.media
                             .quality
@@ -671,11 +671,15 @@ impl Session {
                             v.watch.pending_transcode_seek = None;
                             v.watch.pending_transcode_crossing = None;
                             v.watch.pending_switch_paused = None;
-                            v.watch.screening.clear_transcode_break_guard();
+                            let had_transcode_guard =
+                                v.watch.screening.clear_transcode_break_guard();
                             if v.watch_together_controls_playback()
                                 && let Some(room) = v.watch_together.room.as_mut()
                             {
                                 room.abort_seek_wait();
+                                if had_transcode_guard {
+                                    room.mark_seek_failed();
+                                }
                             }
                             v.media.quality_tier = previous_tier;
                             v.media
