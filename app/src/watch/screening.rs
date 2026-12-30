@@ -449,7 +449,9 @@ impl Screening {
     }
 
     pub(super) fn intermission_mark(&self) -> Option<f64> {
-        if self.break_seek_guard.is_active() {
+        if self.break_seek_guard.is_active()
+            || matches!(self.break_seek_guard.crossing_origin, Some((_, None)))
+        {
             None
         } else {
             self.at
@@ -487,36 +489,6 @@ impl Screening {
                     .or_else(|| origin.filter(|p| p.is_finite()));
                 self.break_seek_guard.crossing_origin = prev_origin.map(|pos| (pos, Some(seq)));
             }
-        }
-    }
-
-    /// Converts an in-flight automatic (`PlayAt` / `DriftSeek`) seek or pending seamless
-    /// transcode crossing into explicit member-seek suppression when `PauseAt` supersedes it.
-    pub(super) fn upgrade_pending_seek_to_explicit(
-        &mut self,
-        latest_seq: u64,
-        applied_seq: u64,
-    ) -> bool {
-        if self.is_episode || self.break_dismissed || self.in_break() {
-            return false;
-        }
-        let target_seq = self
-            .break_seek_guard
-            .awaiting_seek_seq
-            .unwrap_or(0)
-            .max(latest_seq);
-        if target_seq > applied_seq {
-            if self.at.is_some() || self.pending_duration_break {
-                self.break_seek_guard.awaiting_seek_seq = Some(target_seq);
-                self.break_seek_guard.crossing_origin = None;
-                self.break_seek_guard.suppress_crossing_until_seq = Some(target_seq);
-            }
-            true
-        } else if matches!(self.break_seek_guard.crossing_origin, Some((_, None))) {
-            self.break_seek_guard.crossing_origin = None;
-            true
-        } else {
-            false
         }
     }
 
@@ -1594,10 +1566,55 @@ impl Playback {
             pending_duration: false,
             awaiting_seek_seq,
             awaiting_deferred_seek: needs_defer || (duration_pending && target < mark),
-            awaiting_transcode_replace: transcode_pending && target < mark,
+            awaiting_transcode_replace: transcode_pending,
             crossing_origin: prev_origin,
             suppress_crossing_until_seq: prev_suppress,
         };
+    }
+
+    /// Converts an in-flight automatic (`PlayAt` / `DriftSeek`) seek or pending seamless
+    /// transcode crossing into explicit member-seek suppression when `PauseAt` supersedes it.
+    pub(super) fn upgrade_pending_seek_to_explicit(
+        &mut self,
+        target_secs: f64,
+        cx: &mut Context<Session>,
+    ) -> bool {
+        let latest_seq = self
+            .engine
+            .as_ref()
+            .map_or(0, crate::player::Player::seek_seq);
+        let applied_seq = self.state.seek_seq;
+        let s = &mut self.screening;
+        if s.is_episode || s.break_dismissed || s.in_break() {
+            return false;
+        }
+        let target_seq = s
+            .break_seek_guard
+            .awaiting_seek_seq
+            .unwrap_or(0)
+            .max(latest_seq);
+        if target_seq > applied_seq {
+            if s.at.is_some() || s.pending_duration_break {
+                s.break_seek_guard.awaiting_seek_seq = Some(target_seq);
+                s.break_seek_guard.crossing_origin = None;
+                s.break_seek_guard.suppress_crossing_until_seq = Some(target_seq);
+            }
+            true
+        } else if matches!(s.break_seek_guard.crossing_origin, Some((_, None))) {
+            s.break_seek_guard.crossing_origin = None;
+            if s.at
+                .is_some_and(|at| target_secs.is_finite() && target_secs >= at)
+            {
+                s.at = None;
+                s.break_dismissed = true;
+                s.break_seek_guard = BreakSeekGuard::default();
+                self.seek
+                    .update(cx, |slider, cx| slider.set_intermission(None, cx));
+            }
+            true
+        } else {
+            false
+        }
     }
     pub(super) fn cancel_screening_for_group_stop(
         &mut self,
@@ -1731,7 +1748,11 @@ impl Playback {
         if s.at.is_none() && !s.pending_duration_break {
             s.break_seek_guard = BreakSeekGuard::default();
         }
-        if s.break_seek_guard.is_active() {
+        let pending_transcode_load = matches!(s.break_seek_guard.crossing_origin, Some((_, None)))
+            && (!state.duration.is_finite()
+                || state.duration <= 0.
+                || (state.buffering && state.position <= 0.));
+        if s.break_seek_guard.is_active() || pending_transcode_load {
             // Retire any completed seek-bound fields even while another guard
             // (`awaiting_deferred_seek` / `awaiting_transcode_replace`) keeps the
             // break unarmed, so a subsequent seek cannot inherit a stale origin.
@@ -1759,7 +1780,7 @@ impl Playback {
         }
         // Evaluate suppression and crossing origin BEFORE retiring them once
         // `state.seek_seq` reaches their target sequence (or once a replacement
-        // transcode stream publishes a valid duration snapshot).
+        // transcode stream publishes a confirmed non-preload snapshot).
         let suppress_crossing = s.break_seek_guard.suppress_crossing_until_seq.is_some();
         if let Some(seq) = s.break_seek_guard.suppress_crossing_until_seq
             && state.seek_seq >= seq
@@ -1768,7 +1789,7 @@ impl Playback {
         }
         let crossing_origin = s.break_seek_guard.crossing_origin.map(|(pos, _)| pos);
         if let Some((_, seq)) = s.break_seek_guard.crossing_origin
-            && seq.map_or(state.duration > 0., |seq| state.seek_seq >= seq)
+            && seq.is_none_or(|seq| state.seek_seq >= seq)
         {
             s.break_seek_guard.crossing_origin = None;
         }
@@ -3653,10 +3674,65 @@ mod tests {
 
                 // Automatic transcode alignment (`PlayAt` from 2698.9s -> 2702s on a
                 // non-seekable transcode) preserves break-crossing intent through
-                // seamless replacement and enters intermission once the replacement
-                // stream confirms 2702s.
+                // seamless replacement, holds across preload snapshots (both duration==0
+                // and progressive 0s/buffering), and enters intermission once the
+                // replacement stream confirms 2702s.
                 movie.resume = 2702.;
                 v.watch.state = Snapshot::default();
+                v.watch.last_seek = None;
+                v.prepare_screening(
+                    server.clone(),
+                    movie.clone(),
+                    None,
+                    options.clone(),
+                    ScreeningStart::Feature {
+                        preserve_break_dismissed: false,
+                        seamless_switch: true,
+                        preserved_crossing: Some((2700., 2698.9)),
+                    },
+                    cx,
+                );
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                let preload_zero_dur = Snapshot {
+                    position: 2702.,
+                    duration: 0.,
+                    buffering: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&preload_zero_dur, cx);
+                v.watch.state = preload_zero_dur;
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
+                let preload_progressive = Snapshot {
+                    position: 0.,
+                    duration: 5400.,
+                    buffering: true,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&preload_progressive, cx);
+                v.watch.state = preload_progressive;
+                assert!(!v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
+                let confirmed = Snapshot {
+                    position: 2702.,
+                    duration: 5400.,
+                    ..Default::default()
+                };
+                v.watch.intermission_tick(&confirmed, cx);
+                assert!(v.watch.screening.in_break());
+                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.finish_break_immediately(cx);
+
+                // If PauseAt(2702.) arrives after replacement launch while the progressive
+                // transcode is still preloading, upgrade_pending_seek_to_explicit dismisses
+                // the preserved break so slow (>2s) FFmpeg startup never enters intermission.
+                movie.resume = 2702.;
+                v.watch.state = Snapshot {
+                    position: 2702.,
+                    duration: 0.,
+                    buffering: true,
+                    ..Default::default()
+                };
                 v.watch.last_seek = None;
                 v.prepare_screening(
                     server,
@@ -3670,24 +3746,27 @@ mod tests {
                     },
                     cx,
                 );
-                assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
-                let preload = Snapshot {
+                assert!(v.watch.upgrade_pending_seek_to_explicit(2702., cx));
+                assert!(v.watch.screening.is_break_dismissed());
+                assert_eq!(v.watch.screening.intermission_mark(), None);
+                let preload_prog = Snapshot {
                     position: 0.,
-                    duration: 0.,
+                    duration: 5400.,
+                    buffering: true,
                     ..Default::default()
                 };
-                v.watch.intermission_tick(&preload, cx);
-                v.watch.state = preload;
-                assert!(!v.watch.screening.in_break());
-                assert_eq!(v.watch.screening.crossing_origin_pos(), Some(2698.9));
-                let confirmed = Snapshot {
+                v.watch.intermission_tick(&preload_prog, cx);
+                v.watch.state = preload_prog;
+                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                let late_paused = Snapshot {
                     position: 2702.,
                     duration: 5400.,
+                    paused: true,
                     ..Default::default()
                 };
-                v.watch.intermission_tick(&confirmed, cx);
-                assert!(v.watch.screening.in_break());
-                assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
+                v.watch.intermission_tick(&late_paused, cx);
+                assert!(!v.watch.screening.in_break());
+                assert!(v.watch.screening.is_break_dismissed());
             });
         });
         let _ = worker.join();

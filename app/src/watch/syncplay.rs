@@ -752,9 +752,12 @@ impl WatchTogether {
         self.state_changed = true;
     }
 
-    #[cfg(test)]
     pub(crate) fn has_pending_seek_wait(&self) -> bool {
         self.seek_wait.is_some()
+    }
+
+    pub(crate) fn has_expected_anchor(&self) -> bool {
+        self.expected_anchor.is_some()
     }
 
     #[cfg(test)]
