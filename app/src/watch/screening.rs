@@ -377,15 +377,10 @@ fn compute_below_guard(current_pos: f64, target: f64, mark: f64, can_move: bool)
 fn record_superseded_stale(stale: &mut Vec<(f64, Instant)>, previous_dispatched: Option<f64>) {
     stale.retain(|(p, since)| p.is_finite() && since.elapsed() < Duration::from_secs(6));
     if let Some(prev) = previous_dispatched.filter(|p| p.is_finite()) {
-        let now = Instant::now();
-        if let Some(existing) = stale.iter_mut().find(|(p, _)| (*p - prev).abs() <= 0.5) {
-            *existing = (prev, now);
-        } else {
-            if stale.len() >= MAX_SUPERSEDED_STALE_TARGETS {
-                stale.remove(0);
-            }
-            stale.push((prev, now));
+        if stale.len() >= MAX_SUPERSEDED_STALE_TARGETS {
+            stale.remove(0);
         }
+        stale.push((prev, Instant::now()));
     }
 }
 
@@ -1646,7 +1641,36 @@ impl Playback {
         if let Some(limit) = s.break_seek_guard.below {
             if s.at.is_none() || state.position < limit {
                 s.break_seek_guard.below = None;
+                if s.at.is_none() {
+                    s.break_seek_guard.superseded_stale.clear();
+                } else if let Some(idx) = s
+                    .break_seek_guard
+                    .superseded_stale
+                    .iter()
+                    .position(|&(stale_pos, _)| (state.position - stale_pos).abs() <= 0.5)
+                {
+                    s.break_seek_guard.superseded_stale.drain(..=idx);
+                } else if s
+                    .break_seek_guard
+                    .active_target
+                    .is_some_and(|target| (state.position - target).abs() <= 0.5)
+                {
+                    // Landing on `active_target` after dropping below `limit` means mpv's
+                    // FIFO seek queue has passed every earlier superseded seek.
+                    s.break_seek_guard.superseded_stale.clear();
+                }
             } else {
+                // Consume any queued stale target observed when a held snapshot moves to
+                // another seek position so it cannot later misfire on a real break crossing.
+                if (state.position - self.state.position).abs() > 0.5
+                    && let Some(idx) = s
+                        .break_seek_guard
+                        .superseded_stale
+                        .iter()
+                        .position(|&(stale_pos, _)| (state.position - stale_pos).abs() <= 2.0)
+                {
+                    s.break_seek_guard.superseded_stale.drain(..=idx);
+                }
                 // Hold the recalculated mark and audio gain unarmed until a snapshot proves
                 // playback has left the pre-restart region, preventing stale snapshots from
                 // dismissing or fading into the break.
@@ -1692,7 +1716,7 @@ impl Playback {
                         is_stale_jump.then_some((idx, limit))
                     });
                 if let Some((idx, limit)) = matched {
-                    s.break_seek_guard.superseded_stale.remove(idx);
+                    s.break_seek_guard.superseded_stale.drain(..=idx);
                     s.break_seek_guard.below = Some(limit);
                     if s.gain < 1. {
                         s.gain = 1.;
