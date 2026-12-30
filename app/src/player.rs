@@ -958,11 +958,93 @@ enum StatsUpdate {
     Set(Telemetry),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum SeekPhase {
+    #[default]
     Idle,
     Queued(Instant),
     Seeking,
+}
+
+/// Serializes native `libmpv` seeks so at most one `seek` command is in flight
+/// inside mpv at a time, while coalescing newer UI seeks into a single pending
+/// target. This guarantees events from an earlier seek can never complete a
+/// newer `seek_seq`.
+#[derive(Debug, Default)]
+struct SeekTracker {
+    active_seek: Option<u64>,
+    queued_seek: Option<(f64, u64)>,
+    completed_seek_seq: u64,
+    phase: SeekPhase,
+}
+
+impl SeekTracker {
+    fn enqueue(&mut self, seconds: f64, seq: u64) {
+        self.queued_seek = Some((seconds, seq));
+    }
+
+    fn on_seek_event(&mut self) {
+        if self.active_seek.is_some() && matches!(self.phase, SeekPhase::Queued(_)) {
+            self.phase = SeekPhase::Seeking;
+        }
+    }
+
+    fn on_playback_restart(&mut self) {
+        if self.active_seek.is_some() && self.phase == SeekPhase::Seeking {
+            self.phase = SeekPhase::Idle;
+        }
+    }
+
+    fn on_queue_overflow(&mut self, mpv_seeking: bool) {
+        if self.active_seek.is_some() && self.phase == SeekPhase::Seeking && !mpv_seeking {
+            self.phase = SeekPhase::Idle;
+        }
+    }
+
+    fn settle_active(&mut self, mpv_seeking: bool, has_position: bool, now: Instant) {
+        let Some(active_seq) = self.active_seek else {
+            return;
+        };
+        let done = has_position
+            && !mpv_seeking
+            && match self.phase {
+                SeekPhase::Idle | SeekPhase::Seeking => true,
+                SeekPhase::Queued(queued_at) => {
+                    now.saturating_duration_since(queued_at) >= Duration::from_millis(250)
+                }
+            };
+        if done {
+            self.active_seek = None;
+            self.phase = SeekPhase::Idle;
+            self.completed_seek_seq = active_seq;
+        }
+    }
+
+    fn next_native_seek(&mut self) -> Option<(f64, u64)> {
+        if self.active_seek.is_none() {
+            self.queued_seek.take()
+        } else {
+            None
+        }
+    }
+
+    fn mark_dispatched(&mut self, seq: u64, accepted: bool, now: Instant) {
+        if accepted {
+            self.active_seek = Some(seq);
+            self.phase = SeekPhase::Queued(now);
+        } else {
+            self.completed_seek_seq = seq;
+            self.phase = SeekPhase::Idle;
+        }
+    }
+
+    fn completed_seek_seq(&self) -> u64 {
+        self.completed_seek_seq
+    }
+
+    fn has_pending(&self) -> bool {
+        self.active_seek.is_some() || self.queued_seek.is_some()
+    }
 }
 
 #[allow(
@@ -981,7 +1063,7 @@ fn drain_mpv_events(
     tracker: &mut tracks::Tracker,
     sampler: &mut stats::Sampler,
     configure: &mut bool,
-    seek_phase: &mut SeekPhase,
+    seek_tracker: &mut SeekTracker,
 ) -> Result<bool> {
     const FAILED: &str = "Cannot play this copy. Check your connection or choose another source.";
     loop {
@@ -1057,16 +1139,12 @@ fn drain_mpv_events(
             20 => {
                 // MPV_EVENT_SEEK
                 tracker.mark_text_dirty();
-                if matches!(*seek_phase, SeekPhase::Queued(_)) {
-                    *seek_phase = SeekPhase::Seeking;
-                }
+                seek_tracker.on_seek_event();
             }
             21 => {
                 // MPV_EVENT_PLAYBACK_RESTART
                 tracker.mark_text_dirty();
-                if *seek_phase == SeekPhase::Seeking {
-                    *seek_phase = SeekPhase::Idle;
-                }
+                seek_tracker.on_playback_restart();
             }
             22 => {
                 // MPV_EVENT_PROPERTY_CHANGE
@@ -1075,9 +1153,7 @@ fn drain_mpv_events(
             24 => {
                 // MPV_EVENT_QUEUE_OVERFLOW
                 tracker.on_queue_overflow();
-                if !core.flag(c"seeking") {
-                    *seek_phase = SeekPhase::Idle;
-                }
+                seek_tracker.on_queue_overflow(core.flag(c"seeking"));
             }
             _ => {}
         }
@@ -1111,16 +1187,13 @@ fn control(
     }
     let mut configure = true;
     let mut sampler = stats::Sampler::default();
-    let mut pending_seek_seq = 0u64;
-    let mut completed_seek_seq = 0u64;
-    let mut seek_phase = SeekPhase::Idle;
+    let mut seek_tracker = SeekTracker::default();
     loop {
         if renderer.is_finished() {
             return Err(FAILED);
         }
         // Collapse drag updates to avoid queuing a decoder seek at every
         // intermediate position while the user is still moving the slider.
-        let mut target: Option<(f64, u64)> = None;
         let mut speed_target = None;
         let mut delay_target = None;
         let can_seek = if is_trailer {
@@ -1152,7 +1225,7 @@ fn control(
                         tracker.mark_text_dirty();
                     }
                 }
-                Command::Seek(s, seq) => target = Some((s, seq)),
+                Command::Seek(s, seq) => seek_tracker.enqueue(s, seq),
                 Command::Volume(v) => {
                     core.command(&[c"set", c"volume", &CString::new(v.to_string()).unwrap()]);
                 }
@@ -1182,42 +1255,6 @@ fn control(
         if let Some(seconds) = delay_target {
             tracker.set_delay(core, seconds);
         }
-        if let Some((s, seq)) = target {
-            // Drain any stale seek/restart events from earlier seeks before issuing `seq`
-            // so earlier events cannot prematurely complete `seq`.
-            if !drain_mpv_events(
-                core,
-                source,
-                is_trailer,
-                split_audio,
-                subtitles,
-                surface,
-                state,
-                total,
-                &mut tracker,
-                &mut sampler,
-                &mut configure,
-                &mut seek_phase,
-            )? {
-                return Ok(());
-            }
-            if can_seek
-                && core.command(&[
-                    c"seek",
-                    &CString::new(format!("{s:.3}")).unwrap(),
-                    c"absolute+exact",
-                ])
-            {
-                pending_seek_seq = seq;
-                seek_phase = SeekPhase::Queued(Instant::now());
-                sampler.invalidate();
-                tracker.mark_text_dirty();
-            } else {
-                pending_seek_seq = seq;
-                completed_seek_seq = seq;
-                seek_phase = SeekPhase::Idle;
-            }
-        }
         if !drain_mpv_events(
             core,
             source,
@@ -1230,7 +1267,7 @@ fn control(
             &mut tracker,
             &mut sampler,
             &mut configure,
-            &mut seek_phase,
+            &mut seek_tracker,
         )? {
             return Ok(());
         }
@@ -1253,36 +1290,30 @@ fn control(
         let position = core.number(c"time-pos");
         let duration = core.number(c"duration");
         let paused = core.flag(c"pause");
+        let now = Instant::now();
+        seek_tracker.settle_active(mpv_seeking, position.is_some(), now);
+        // Only issue the next coalesced seek once no native seek is active in libmpv.
+        if let Some((s, seq)) = seek_tracker.next_native_seek() {
+            let accepted = can_seek
+                && core.command(&[
+                    c"seek",
+                    &CString::new(format!("{s:.3}")).unwrap(),
+                    c"absolute+exact",
+                ]);
+            if accepted {
+                sampler.invalidate();
+                tracker.mark_text_dirty();
+            }
+            seek_tracker.mark_dispatched(seq, accepted, now);
+        }
         // time-pos can already show the requested time before the new frame
         // is decoded. SyncPlay must wait for the paused seek to finish.
-        let seeking = paused && mpv_seeking;
-        match seek_phase {
-            SeekPhase::Idle => {
-                if pending_seek_seq > completed_seek_seq && !mpv_seeking && position.is_some() {
-                    completed_seek_seq = pending_seek_seq;
-                }
-            }
-            SeekPhase::Queued(queued_at) => {
-                if !mpv_seeking
-                    && position.is_some()
-                    && queued_at.elapsed() >= Duration::from_millis(250)
-                {
-                    seek_phase = SeekPhase::Idle;
-                    completed_seek_seq = pending_seek_seq;
-                }
-            }
-            SeekPhase::Seeking => {
-                if !mpv_seeking && position.is_some() {
-                    seek_phase = SeekPhase::Idle;
-                    completed_seek_seq = pending_seek_seq;
-                }
-            }
-        }
+        let seeking = paused && (mpv_seeking || seek_tracker.has_pending());
         let rendered = surface.rendered.load(Ordering::Acquire);
         let paused_for_cache = rendered && core.flag(c"paused-for-cache");
         let buffering = !rendered || paused_for_cache;
         let stats_update = if surface.stats_enabled.load(Ordering::Acquire) {
-            if sampler.sample_due(Instant::now()) {
+            if sampler.sample_due(now) {
                 StatsUpdate::Set(stats::sample(core, position, rendered, paused_for_cache))
             } else {
                 StatsUpdate::Keep
@@ -1310,7 +1341,7 @@ fn control(
             }
             s.paused = paused;
             s.seeking = seeking;
-            s.seek_seq = completed_seek_seq;
+            s.seek_seq = seek_tracker.completed_seek_seq();
             s.buffering = buffering;
             match stats_update {
                 StatsUpdate::Set(telemetry) if surface.stats_enabled.load(Ordering::Acquire) => {
@@ -1327,10 +1358,10 @@ fn control(
         }
         // Render and event callbacks wake us immediately. A delayed first
         // frame is never treated as a failure, even with a zero-length cache.
-        if paused && !buffering && !seeking && completed_seek_seq == pending_seek_seq {
+        if paused && !buffering && !seeking && !seek_tracker.has_pending() {
             thread::park();
-        } else if completed_seek_seq < pending_seek_seq {
-            thread::park_timeout(Duration::from_millis(50));
+        } else if seek_tracker.has_pending() {
+            thread::park_timeout(Duration::from_millis(20));
         } else {
             thread::park_timeout(Duration::from_millis(150));
         }
@@ -1774,6 +1805,51 @@ mod tests {
             rx.try_recv(),
             Ok(Command::Seek(pos, 8)) if (pos - 12.5).abs() < 1e-6
         ));
+
+        // SeekTracker serializes native libmpv seeks while coalescing newer targets so
+        // an earlier seek's SEEK/PLAYBACK_RESTART can never complete a newer seek_seq.
+        let t0 = Instant::now();
+        let mut st = SeekTracker::default();
+        st.enqueue(3000.0, 1);
+        assert_eq!(st.next_native_seek(), Some((3000.0, 1)));
+        st.mark_dispatched(1, true, t0);
+        // Newer seeks arrive while seek 1 is still active: coalesced, NOT dispatched yet.
+        st.enqueue(2600.0, 2);
+        st.enqueue(2697.0, 3);
+        assert_eq!(st.next_native_seek(), None);
+        // Queue overflow while Queued must NOT prematurely settle seek 1.
+        st.on_queue_overflow(false);
+        st.settle_active(false, true, t0 + Duration::from_millis(5));
+        assert_eq!(st.completed_seek_seq(), 0);
+        // Seek 1 emits SEEK + PLAYBACK_RESTART at time-pos = 3000: completes ONLY seq 1,
+        // then immediately dispatches the coalesced seek 3 (skipping seq 2).
+        st.on_seek_event();
+        st.on_playback_restart();
+        st.settle_active(false, true, t0 + Duration::from_millis(10));
+        assert_eq!(st.completed_seek_seq(), 1);
+        assert_eq!(st.next_native_seek(), Some((2697.0, 3)));
+        st.mark_dispatched(3, true, t0 + Duration::from_millis(10));
+        assert_eq!(st.completed_seek_seq(), 1);
+        // Seek 3 completes: now completed_seek_seq advances to 3.
+        st.on_seek_event();
+        st.on_playback_restart();
+        st.settle_active(false, true, t0 + Duration::from_millis(20));
+        assert_eq!(st.completed_seek_seq(), 3);
+        assert!(!st.has_pending());
+        // No-op seek fallback (no SEEK event) settles after 250ms when !mpv_seeking.
+        st.enqueue(2697.0, 4);
+        assert_eq!(st.next_native_seek(), Some((2697.0, 4)));
+        st.mark_dispatched(4, true, t0 + Duration::from_millis(30));
+        st.settle_active(false, true, t0 + Duration::from_millis(279));
+        assert_eq!(st.completed_seek_seq(), 3);
+        st.settle_active(false, true, t0 + Duration::from_millis(280));
+        assert_eq!(st.completed_seek_seq(), 4);
+        // Rejected / non-seekable seek advances immediately so callers never strand.
+        st.enqueue(10.0, 5);
+        assert_eq!(st.next_native_seek(), Some((10.0, 5)));
+        st.mark_dispatched(5, false, t0 + Duration::from_millis(300));
+        assert_eq!(st.completed_seek_seq(), 5);
+        assert!(!st.has_pending());
 
         // Invalid values are dropped before enqueueing.
         player.select_subtitle(Some(0));

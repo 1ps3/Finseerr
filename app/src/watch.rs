@@ -2329,7 +2329,8 @@ impl Playback {
             && let Some(player) = &self.engine
         {
             player.seek(seconds.clamp(0., self.state.duration));
-            self.screening.arm_seek_seq_guard(player.seek_seq());
+            self.screening
+                .arm_seek_seq_guard(player.seek_seq(), None, true);
             self.last_seek = Some(Instant::now());
             self.show();
         }
@@ -2340,7 +2341,8 @@ impl Playback {
             && let Some(player) = &self.engine
         {
             player.seek(seconds.clamp(0., self.state.duration));
-            self.screening.arm_seek_seq_guard(player.seek_seq());
+            self.screening
+                .arm_seek_seq_guard(player.seek_seq(), Some(self.state.position), false);
         }
     }
     pub(super) fn effective_volume(&self, cx: &App) -> f64 {

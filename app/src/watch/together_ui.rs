@@ -819,6 +819,11 @@ impl Session {
                     if needs_seek {
                         if self.watch.can_seek() {
                             engine.seek(target);
+                            self.watch.screening.arm_seek_seq_guard(
+                                engine.seek_seq(),
+                                Some(self.watch.state.position),
+                                false,
+                            );
                             engine.resume();
                             self.watch.pending_switch_paused = Some(false);
                             if (self.watch.state.position - target).abs() > 0.5 {
@@ -3422,6 +3427,12 @@ mod tests {
                 let s3 = v.watch.engine.as_ref().unwrap().seek_seq();
                 assert!(s3 > s2);
                 assert!(v.watch.last_seek.is_none());
+                // libmpv reports 2702s while still seeking (at old seek_seq s2) before
+                // playback restarts at s3; held tick replaces self.state.position = 2702
+                // yet preserving crossing_origin (2698.9) lets the s3 tick enter break.
+                tick_snap(v, 2702., 5400., false, s2, cx);
+                assert!(!v.watch.screening.is_break_dismissed());
+                assert!(!v.watch.screening.in_break());
                 tick_snap(v, 2702., 5400., false, s3, cx);
                 assert!(v.watch.screening.in_break());
                 assert_eq!(v.watch.screening.take_intermission_entered(), Some(2700.));
