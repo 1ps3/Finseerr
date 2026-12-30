@@ -1579,8 +1579,8 @@ impl Playback {
     }
 
     /// Converts an in-flight automatic (`PlayAt` / `DriftSeek`) seek or pending seamless
-    /// transcode crossing into explicit member-seek suppression when `PauseAt` or `Seek`
-    /// supersedes it.
+    /// transcode crossing into explicit member-seek suppression when `PauseAt`, `Seek`,
+    /// or `LoadItem` supersedes it.
     pub(super) fn upgrade_pending_seek_to_explicit(
         &mut self,
         target_secs: f64,

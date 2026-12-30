@@ -1548,6 +1548,8 @@ impl WatchTogether {
             }
             if !paused
                 && !buffering
+                && !self.seek_failed
+                && (self.group.state == GroupState::Playing || self.expected_anchor.is_some())
                 && pos >= at
                 && pos - at < 3.0
                 && !out.iter().any(|d| matches!(d, SyncDirective::PauseAt(_)))

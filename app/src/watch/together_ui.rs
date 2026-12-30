@@ -3939,51 +3939,67 @@ mod tests {
                 v.watch.pending_sync_seek = None;
 
                 // (d) Fresh LoadItem(0.) during 2702s preload must clear crossing_origin
-                //     (so pending_replacement_target() does not report 0s) and if the 0s
-                //     replacement fails, finishing preload at 2702s must NOT falsely enter break.
-                v.prepare_screening(
-                    server.clone(),
-                    repl_movie.clone(),
-                    None,
-                    break_opts.clone(),
-                    screening::ScreeningStart::Feature {
-                        preserve_break_dismissed: false,
-                        seamless_switch: true,
-                        preserved_crossing: Some((2700., 2698.9)),
-                    },
-                    cx,
-                );
-                v.watch.state.seekable = false;
-                v.watch.state.position = 2702.;
-                v.watch.state.duration = 5400.;
-                v.watch.state.buffering = true;
-                v.watch.pending_transcode_seek = None;
-                sock_tx
-                    .send(SocketEvent::GroupUpdate {
-                        group_id: Some("g1".into()),
-                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
-                            reason: "SetCurrentItem".into(),
-                            playing_item_index: Some(0),
-                            start_position_secs: 0.,
-                            is_playing: false,
-                            playlist: vec![PlayQueueItem {
-                                item_id: "movie-1".into(),
-                                playlist_item_id: "pl-1".into(),
-                            }],
-                        }),
-                    })
-                    .unwrap();
-                v.poll_watch_together_once(w, cx);
-                assert_eq!(v.watch.pending_transcode_seek, Some(0.));
-                assert_eq!(v.watch.screening.crossing_origin_pos(), None);
-                assert_eq!(v.watch.screening.pending_replacement_target(), None);
-                // Simulate failed 0s replacement negotiation, then 2702s finishes buffering.
-                v.watch.pending_transcode_seek = None;
-                v.watch.screening.clear_transcode_break_guard();
-                v.watch_together.room.as_mut().unwrap().abort_seek_wait();
-                v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
-                tick_snap(v, 2702., 5400., true, s0, cx);
-                assert!(!v.watch.screening.in_break());
+                //     (so pending_replacement_target() does not report 0s), and if the old
+                //     stream publishes an unpaused/unbuffered 2702s snapshot before pause
+                //     and the 0s replacement fails, polling WatchTogether before the next
+                //     player tick must NOT enter a false room-level intermission (even if
+                //     the group is in Playing state).
+                for is_playing in [false, true] {
+                    v.prepare_screening(
+                        server.clone(),
+                        repl_movie.clone(),
+                        None,
+                        break_opts.clone(),
+                        screening::ScreeningStart::Feature {
+                            preserve_break_dismissed: false,
+                            seamless_switch: true,
+                            preserved_crossing: Some((2700., 2698.9)),
+                        },
+                        cx,
+                    );
+                    v.watch.state.seekable = false;
+                    v.watch.state.position = 2702.;
+                    v.watch.state.duration = 5400.;
+                    v.watch.state.buffering = true;
+                    v.watch.pending_transcode_seek = None;
+                    sock_tx
+                        .send(SocketEvent::GroupUpdate {
+                            group_id: Some("g1".into()),
+                            update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                                reason: "SetCurrentItem".into(),
+                                playing_item_index: Some(0),
+                                start_position_secs: 0.,
+                                is_playing,
+                                playlist: vec![PlayQueueItem {
+                                    item_id: "movie-1".into(),
+                                    playlist_item_id: "pl-1".into(),
+                                }],
+                            }),
+                        })
+                        .unwrap();
+                    v.poll_watch_together_once(w, cx);
+                    assert_eq!(v.watch.pending_transcode_seek, Some(0.));
+                    assert_eq!(v.watch.screening.crossing_origin_pos(), None);
+                    assert_eq!(v.watch.screening.pending_replacement_target(), None);
+                    // While replacement negotiation is pending, the old stream publishes an
+                    // unpaused, unbuffered 2702s snapshot before processing the async pause.
+                    tick_snap(v, 2702., 5400., false, s0, cx);
+                    v.watch.state.buffering = false;
+                    assert!(!v.watch.screening.in_break());
+                    assert_eq!(v.watch.screening.intermission_mark(), None);
+                    // Simulate failed 0s replacement negotiation, then poll WatchTogether
+                    // BEFORE another player tick runs.
+                    v.watch.pending_transcode_seek = None;
+                    v.watch.screening.clear_transcode_break_guard();
+                    v.watch_together.room.as_mut().unwrap().abort_seek_wait();
+                    assert_eq!(v.watch.screening.intermission_mark(), Some(2700.));
+                    v.poll_watch_together_once(w, cx);
+                    assert!(!v.watch.screening.in_break());
+                    // Subsequent player tick at stale 2702s must also dismiss without entering.
+                    v.watch.last_seek = Some(Instant::now() - Duration::from_secs(5));
+                    tick_snap(v, 2702., 5400., false, s0, cx);
+                    assert!(!v.watch.screening.in_break());
+                }
 
                 // (e) Non-fresh LoadItem(2705., autoplay: false) during duration==0 preload
                 //     (unknown metadata + playback duration) must upgrade/dismiss the
