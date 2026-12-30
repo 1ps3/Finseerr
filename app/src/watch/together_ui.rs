@@ -689,35 +689,47 @@ impl Session {
             .is_some_and(|r| r.has_scheduled_play());
         for (idx, directive) in directives.iter().enumerate() {
             let later = &directives[idx + 1..];
-            // Skip any LoadItem completely superseded by a later LoadItem or Stop in the same batch.
+            // Skip any LoadItem completely superseded by a later LoadItem, Stop, or GroupEnded.
             if matches!(directive, SyncDirective::LoadItem { .. })
-                && later
-                    .iter()
-                    .any(|d| matches!(d, SyncDirective::LoadItem { .. } | SyncDirective::Stop))
-            {
-                continue;
-            }
-            if matches!(directive, SyncDirective::PauseAt(_))
                 && later.iter().any(|d| {
                     matches!(
                         d,
-                        SyncDirective::PauseAt(_)
-                            | SyncDirective::Seek(_)
-                            | SyncDirective::LoadItem { .. }
-                            | SyncDirective::PlayAt { .. }
+                        SyncDirective::LoadItem { .. }
                             | SyncDirective::Stop
-                            | SyncDirective::EnterIntermission(_)
+                            | SyncDirective::GroupEnded(_)
                     )
                 })
             {
-                // Superseded by a later position/state directive in the same poll batch
-                // (e.g., synthetic PauseAt before Seek, peer break PauseAt before
-                // EnterIntermission, or multiple Pause updates in one poll). Only pause
-                // the active engine when not followed by PlayAt.
-                let followed_by_play = later
-                    .iter()
-                    .any(|d| matches!(d, SyncDirective::PlayAt { .. }));
-                if !followed_by_play
+                continue;
+            }
+            let later_position_directive = later.iter().any(|d| {
+                matches!(
+                    d,
+                    SyncDirective::PauseAt(_)
+                        | SyncDirective::Seek(_)
+                        | SyncDirective::LoadItem { .. }
+                        | SyncDirective::PlayAt { .. }
+                        | SyncDirective::Stop
+                        | SyncDirective::EnterIntermission(_)
+                        | SyncDirective::GroupEnded(_)
+                )
+            });
+            if matches!(
+                directive,
+                SyncDirective::PauseAt(_) | SyncDirective::Seek(_)
+            ) && (has_scheduled_play || later_position_directive)
+            {
+                // Superseded by a later position/state directive or newer scheduled Unpause
+                // in the same poll batch. Pause the active engine only when not followed by
+                // PlayAt / scheduled play / GroupEnded.
+                let followed_by_play_or_end = has_scheduled_play
+                    || later.iter().any(|d| {
+                        matches!(
+                            d,
+                            SyncDirective::PlayAt { .. } | SyncDirective::GroupEnded(_)
+                        )
+                    });
+                if !followed_by_play_or_end
                     && self.watch_together.loading_item.is_none()
                     && self.watch_together_controls_playback()
                     && let Some(engine) = &self.watch.engine
@@ -727,21 +739,18 @@ impl Session {
                 }
                 continue;
             }
+            // Keep pending_sync_seek intact across an already-loaded LoadItem when a later
+            // position directive in this same batch will actually execute and consume it.
+            let preserve_pending_seek_in_batch =
+                matches!(directive, SyncDirective::LoadItem { .. })
+                    && !has_scheduled_play
+                    && later_position_directive;
             let seek_superseded_in_batch = matches!(directive, SyncDirective::LoadItem { .. })
-                && (has_scheduled_play
-                    || later.iter().any(|d| {
-                        matches!(
-                            d,
-                            SyncDirective::PauseAt(_)
-                                | SyncDirective::Seek(_)
-                                | SyncDirective::PlayAt { .. }
-                                | SyncDirective::Stop
-                                | SyncDirective::EnterIntermission(_)
-                        )
-                    }));
+                && (has_scheduled_play || later_position_directive);
             self.apply_sync_directive_with_batch(
                 directive.clone(),
                 seek_superseded_in_batch,
+                preserve_pending_seek_in_batch,
                 w,
                 cx,
             );
@@ -758,13 +767,14 @@ impl Session {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.apply_sync_directive_with_batch(directive, false, w, cx);
+        self.apply_sync_directive_with_batch(directive, false, false, w, cx);
     }
 
     fn apply_sync_directive_with_batch(
         &mut self,
         directive: SyncDirective,
         seek_superseded_in_batch: bool,
+        preserve_pending_seek_in_batch: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -984,16 +994,6 @@ impl Session {
                 start_position_secs,
                 autoplay,
             } => {
-                let previous_dispatched = self.watch.pending_sync_seek.and_then(|p| match p {
-                    PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
-                    PendingSyncSeek::WaitingForDuration { .. } => None,
-                });
-                self.watch.pending_sync_seek = None;
-                self.watch.pending_transcode_seek = None;
-                self.watch.pending_switch_paused = None;
-                if self.media.switching_quality {
-                    self.media.cancel_quality_switch_with_rollback(cx);
-                }
                 let already_loaded = self.watch.identity.as_ref().is_some_and(|(sid, id)| {
                     self.watch_together
                         .room
@@ -1003,6 +1003,21 @@ impl Session {
                 }) && self.watch.engine.is_some()
                     && !self.watch.state.ended
                     && self.watch.state.error.is_none();
+                let previous_dispatched = if already_loaded && preserve_pending_seek_in_batch {
+                    None
+                } else {
+                    let prev = self.watch.pending_sync_seek.and_then(|p| match p {
+                        PendingSyncSeek::WaitingForConfirm { target, .. } => Some(target),
+                        PendingSyncSeek::WaitingForDuration { .. } => None,
+                    });
+                    self.watch.pending_sync_seek = None;
+                    self.watch.pending_transcode_seek = None;
+                    self.watch.pending_switch_paused = None;
+                    if self.media.switching_quality {
+                        self.media.cancel_quality_switch_with_rollback(cx);
+                    }
+                    prev
+                };
                 if already_loaded {
                     // Cancel any superseded in-flight negotiation.
                     self.watch_together.load_gen = self.watch_together.load_gen.wrapping_add(1);
@@ -2808,6 +2823,106 @@ mod tests {
                 assert!(room.has_scheduled_play());
                 assert!(!room.has_pending_seek_wait());
 
+                // Subcase C: [LoadItem(0.), PauseAt(0.)] with an outstanding dispatched seek
+                // to 1800s while snapshot is still 0s must preserve the outstanding target for
+                // PauseAt(0.) so PauseAt dispatches a corrective seek back to 0s.
+                v.watch.pending_sync_seek = Some(PendingSyncSeek::WaitingForConfirm {
+                    target: 1800.,
+                    since: Instant::now(),
+                });
+                v.watch.last_seek = None;
+                v.watch.state.position = 0.;
+                sock_tx
+                    .send(SocketEvent::GroupUpdate {
+                        group_id: Some("g1".into()),
+                        update: GroupUpdate::PlayQueue(PlayQueueUpdate {
+                            reason: "SetCurrentItem".into(),
+                            playing_item_index: Some(0),
+                            start_position_secs: 0.,
+                            is_playing: false,
+                            playlist: vec![PlayQueueItem {
+                                item_id: "movie-1".into(),
+                                playlist_item_id: "pl-1".into(),
+                            }],
+                        }),
+                    })
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(0.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(
+                    v.watch.last_seek.is_some(),
+                    "PauseAt(0.) must dispatch corrective seek after LoadItem(0.) preserved WaitingForConfirm(1800.)"
+                );
+                assert!(v.watch.pending_sync_seek.is_none());
+
+                // Subcase D: [Pause(300.), Unpause(600., future)] and [Seek(300.), Unpause(600.)]
+                // in one poll must NOT dispatch a stale seek to 300s while scheduled_play(600.) is armed.
+                let future_utc_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+                    + 5_000;
+                v.watch.pending_sync_seek = None;
+                v.watch.last_seek = None;
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Pause,
+                        position_secs: Some(300.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(600.),
+                        when_utc_ms: Some(future_utc_ms),
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.pending_sync_seek.is_none());
+                assert!(v.watch.last_seek.is_none());
+                assert!(v.watch_together.room.as_ref().unwrap().has_scheduled_play());
+
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Seek,
+                        position_secs: Some(300.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                sock_tx
+                    .send(SocketEvent::Command(SyncPlayCommand {
+                        group_id: "g1".into(),
+                        playlist_item_id: Some("pl-1".into()),
+                        command: CommandKind::Unpause,
+                        position_secs: Some(600.),
+                        when_utc_ms: None,
+                        emitted_at_ms: None,
+                    }))
+                    .unwrap();
+                v.poll_watch_together_once(w, cx);
+                assert!(v.watch.pending_sync_seek.is_none());
+                assert!(v.watch.last_seek.is_none());
+                assert!(v.watch_together.room.as_ref().unwrap().has_scheduled_play());
+
                 v.watch.engine = None;
                 v.leave_watch_together_group(cx);
             });
@@ -2826,15 +2941,34 @@ mod tests {
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let (sent_tx, sent_rx) = std::sync::mpsc::channel::<(String, serde_json::Value)>();
         let worker = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
             loop {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("").to_owned();
-                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut first_line = String::new();
+                let _ = reader.read_line(&mut first_line);
+                let first_line = first_line.trim_end().to_owned();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_buf = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body_buf);
+                }
                 let json: serde_json::Value =
-                    serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+                    serde_json::from_slice(&body_buf).unwrap_or(serde_json::Value::Null);
                 let _ = sent_tx.send((first_line.clone(), json));
                 let (status, body) = if first_line.contains("AuthenticateByName") {
                     (
@@ -2850,7 +2984,8 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(resp.as_bytes());
                 if first_line.contains("/SyncPlay/Leave") {
                     break;
                 }

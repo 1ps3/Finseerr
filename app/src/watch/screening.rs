@@ -699,7 +699,10 @@ impl Screening {
 #[derive(Clone, Copy)]
 pub(super) enum ScreeningStart {
     Cinema,
-    Feature { preserve_break_dismissed: bool },
+    Feature {
+        preserve_break_dismissed: bool,
+        seamless_switch: bool,
+    },
 }
 
 impl Session {
@@ -712,11 +715,12 @@ impl Session {
         start: ScreeningStart,
         cx: &mut Context<Self>,
     ) {
-        let (cinema, preserve_break_dismissed) = match start {
-            ScreeningStart::Cinema => (true, false),
+        let (cinema, preserve_break_dismissed, seamless_switch) = match start {
+            ScreeningStart::Cinema => (true, false, false),
             ScreeningStart::Feature {
                 preserve_break_dismissed,
-            } => (false, preserve_break_dismissed),
+                seamless_switch,
+            } => (false, preserve_break_dismissed, seamless_switch),
         };
         let epoch = self.watch.screening_id;
         if movie.is_episode() {
@@ -861,7 +865,8 @@ impl Session {
         }
         screening.trivia = trivia::TriviaSession::new(uuid::Uuid::new_v4().as_u128());
         self.watch.screening = screening;
-        if let Some(room) = self.watch_together.room.as_mut()
+        if !seamless_switch
+            && let Some(room) = self.watch_together.room.as_mut()
             && room.initiated_trailer_pause_item.is_none()
             && room
                 .playing_item_id
@@ -3098,7 +3103,7 @@ mod tests {
     #[gpui::test]
     fn seamless_stream_replacement_preserves_dismissed_break(cx: &mut gpui::TestAppContext) {
         let (view, cx) = crate::tests::setup(cx);
-        let (server, _worker) = crate::jellyfin::syncplay::mock_room_server(0);
+        let (server, worker) = crate::jellyfin::syncplay::mock_room_server(1);
         cx.update(|_, app| {
             view.update(app, |v, cx| {
                 let options = crate::cinema::Options {
@@ -3122,6 +3127,7 @@ mod tests {
                     options.clone(),
                     ScreeningStart::Feature {
                         preserve_break_dismissed: false,
+                        seamless_switch: false,
                     },
                     cx,
                 );
@@ -3132,6 +3138,20 @@ mod tests {
                 assert!(v.watch.screening.is_break_dismissed());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
 
+                // Also verify that a seamless replacement preserves TrailerHold::ReadyWaitingForGroup.
+                let (socket, _tx) = crate::jellyfin::socket::SyncSocket::test_channel();
+                let group = crate::jellyfin::syncplay::SyncPlayGroup {
+                    group_id: "g1".into(),
+                    group_name: "Movie Night".into(),
+                    state: crate::jellyfin::syncplay::GroupState::Paused,
+                    participants: vec!["Alex".into()],
+                    last_updated_at: None,
+                };
+                let mut room = syncplay::WatchTogether::connect(server.clone(), group, socket);
+                room.playing_item_id = Some("film-1".into());
+                room.trailer_hold = syncplay::TrailerHold::ReadyWaitingForGroup;
+                v.watch_together.room = Some(room);
+
                 let preserved = v.watch.screening.is_break_dismissed();
                 movie.resume = 1200.;
                 v.prepare_screening(
@@ -3141,11 +3161,17 @@ mod tests {
                     options,
                     ScreeningStart::Feature {
                         preserve_break_dismissed: preserved,
+                        seamless_switch: true,
                     },
                     cx,
                 );
                 assert!(v.watch.screening.is_break_dismissed());
                 assert_eq!(v.watch.screening.intermission_mark(), None);
+                assert_eq!(
+                    v.watch_together.room.as_ref().unwrap().trailer_hold,
+                    syncplay::TrailerHold::ReadyWaitingForGroup
+                );
+                v.watch_together.room = None;
 
                 // Neither subsequent ticks nor SyncPlay reconnect alignment re-arms the dismissed break.
                 let state = Snapshot {
@@ -3158,5 +3184,6 @@ mod tests {
                 assert_eq!(v.watch.screening.intermission_mark(), None);
             });
         });
+        let _ = worker.join();
     }
 }

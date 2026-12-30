@@ -875,6 +875,7 @@ impl Session {
             } else {
                 screening::ScreeningStart::Feature {
                     preserve_break_dismissed: preserved_break_dismissed,
+                    seamless_switch,
                 }
             },
             cx,
