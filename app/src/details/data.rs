@@ -43,14 +43,14 @@ impl Target {
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub(crate) enum Art {
-    Jellyfin(usize, String, &'static str, u32),
+    Jellyfin(usize, String, &'static str, u32, Option<String>),
     Seerr(String, u32),
     Network(&'static str, u32),
 }
 
 impl Art {
-    fn photo(i: usize, id: &str, has: bool, width: u32) -> Option<Self> {
-        has.then(|| Self::Jellyfin(i, id.into(), "Primary", width))
+    fn photo(i: usize, id: &str, has: bool, tag: Option<&str>, width: u32) -> Option<Self> {
+        has.then(|| Self::Jellyfin(i, id.into(), "Primary", width, tag.map(str::to_owned)))
     }
     fn remote(path: &str, width: u32) -> Option<Self> {
         (!path.is_empty()).then(|| Self::Seerr(path.into(), width))
@@ -62,7 +62,10 @@ impl Art {
         renderer: gpui::SvgRenderer,
     ) -> Option<artwork::Artwork> {
         let bytes = match self {
-            Self::Jellyfin(i, id, kind, width) => servers.get(*i)?.art(id, kind, *width).ok()?,
+            Self::Jellyfin(i, id, kind, width, tag) => servers
+                .get(*i)?
+                .art_with_tag(id, kind, *width, tag.as_deref())
+                .ok()?,
             Self::Seerr(path, width) => catalog?.art(path, *width).ok()?,
             Self::Network(path, tint) => {
                 let image = artwork::Artwork::decode(catalog?.art(path, 500).ok()?, renderer)?;
@@ -70,7 +73,7 @@ impl Art {
             }
         };
         let backdrop = match self {
-            Self::Jellyfin(_, _, kind, width) => *kind != "Primary" || *width >= 780,
+            Self::Jellyfin(_, _, kind, width, _) => *kind != "Primary" || *width >= 780,
             Self::Seerr(_, width) => *width >= 780,
             Self::Network(_, _) => false,
         };
@@ -98,7 +101,13 @@ impl Tile {
         let crew = movie.crew_credit(id).map(String::from);
         Self {
             name: movie.title.clone(),
-            image: Art::photo(i, &movie.id, movie.has_poster, 342),
+            image: Art::photo(
+                i,
+                &movie.id,
+                movie.has_poster,
+                movie.poster_tag.as_deref(),
+                342,
+            ),
             date: movie.year.clone(),
             score: movie.score(),
             acting,
@@ -189,7 +198,7 @@ fn local(
     .join("   ·   ");
     let background = info
         .landscape
-        .map(|(id, kind)| Art::Jellyfin(i, id, kind, 1920))
+        .map(|(id, kind)| Art::Jellyfin(i, id, kind, 1920, info.landscape_tag.clone()))
         .or_else(|| remote_backdrop.and_then(|path| Art::remote(path, 1600)))
         .or_else(|| {
             let client = catalog?;
@@ -216,7 +225,13 @@ fn local(
         } else {
             format!("Directed by {}", info.directors.join(", "))
         },
-        photo: Art::photo(i, &m.id, m.has_poster || movie.has_poster, 500),
+        photo: Art::photo(
+            i,
+            &m.id,
+            m.has_poster || movie.has_poster,
+            m.poster_tag.as_deref().or(movie.poster_tag.as_deref()),
+            500,
+        ),
         background,
         action: if m.series {
             Action::Status("In your Jellyfin library".into())
@@ -227,7 +242,7 @@ fn local(
             .cast
             .into_iter()
             .map(|p| {
-                let art = Art::photo(i, &p.id, p.has_image, 300);
+                let art = Art::photo(i, &p.id, p.has_image, p.image_tag.as_deref(), 300);
                 Tile::actor(Target::Person(i, p.id), p.name, p.role, art)
             })
             .collect(),
@@ -440,7 +455,7 @@ fn profile(
     let mut art = person
         .as_ref()
         .zip(origin)
-        .and_then(|(p, (i, _))| Art::photo(i, &p.id, p.has_image, 500));
+        .and_then(|(p, (i, _))| Art::photo(i, &p.id, p.has_image, p.image_tag.as_deref(), 500));
     let (mut name, mut bio, mut born, mut died, mut place) = person
         .map(|p| (p.name, p.biography, p.born, p.died, p.birthplace))
         .unwrap_or_default();

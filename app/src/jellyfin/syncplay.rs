@@ -549,7 +549,7 @@ impl Server {
         {
             return Err(INVALID.into());
         }
-        Movie::parse(&v, &self.id)
+        self.parse_movie(&v)
     }
 }
 

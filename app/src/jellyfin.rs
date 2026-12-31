@@ -9,8 +9,10 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::Read,
     net::IpAddr,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -56,6 +58,46 @@ pub struct Pairing {
     api: Api,
 }
 
+const IMAGE_TAG_GEN_LIMIT: usize = 8_192;
+
+#[derive(Default)]
+struct ImageTagCache {
+    current: HashMap<(String, &'static str), String>,
+    previous: HashMap<(String, &'static str), String>,
+}
+
+impl ImageTagCache {
+    fn record(&mut self, id: &str, kind: &'static str, tag: &str) {
+        if !valid_id(id) || !valid_id(tag) {
+            return;
+        }
+        let key = (id.to_owned(), kind);
+        self.previous.remove(&key);
+        if self.current.len() >= IMAGE_TAG_GEN_LIMIT && !self.current.contains_key(&key) {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, tag.to_owned());
+    }
+
+    fn get(&self, id: &str, kind: &'static str) -> Option<String> {
+        let key = (id.to_owned(), kind);
+        self.current
+            .get(&key)
+            .or_else(|| self.previous.get(&key))
+            .cloned()
+    }
+}
+
+fn static_image_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "Primary" => Some("Primary"),
+        "Backdrop" => Some("Backdrop"),
+        "Thumb" => Some("Thumb"),
+        "Screenshot" => Some("Screenshot"),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     pub name: String,
@@ -67,6 +109,9 @@ pub struct Server {
     device_id: String,
     token: String,
     api: Api,
+    image_tags: Arc<Mutex<ImageTagCache>>,
+    #[cfg(test)]
+    art_cache: Option<Arc<crate::artwork::cache::ArtworkDiskCache>>,
 }
 
 /// Private stream fields are constructed only from the authenticated API
@@ -110,9 +155,14 @@ pub struct Movie {
     pub duration: f64,
     pub chapters: Vec<(f64, String)>,
     pub has_poster: bool,
+    pub poster_tag: Option<String>,
     pub has_backdrop: bool,
+    pub backdrop_tag: Option<String>,
     pub parent_backdrop_id: Option<String>,
+    pub parent_backdrop_tag: Option<String>,
     pub has_thumb: bool,
+    pub thumb_tag: Option<String>,
+    pub series_poster_tag: Option<String>,
     episode: bool,
     score: Option<f64>,
     credit: Option<Box<details::Credit>>,
@@ -128,6 +178,7 @@ pub struct MovieInfo {
     pub certification: String,
     pub has_backdrop: bool,
     pub landscape: Option<(String, &'static str)>,
+    pub landscape_tag: Option<String>,
 }
 
 #[derive(Clone)]
@@ -136,6 +187,7 @@ pub struct CastMember {
     pub name: String,
     pub role: String,
     pub has_image: bool,
+    pub image_tag: Option<String>,
 }
 
 #[derive(Clone)]
@@ -148,6 +200,7 @@ pub struct Person {
     pub died: String,
     pub tmdb: Option<u64>,
     pub has_image: bool,
+    pub image_tag: Option<String>,
 }
 
 #[derive(Clone)]
@@ -233,6 +286,19 @@ pub(crate) fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub(super) fn valid_tag(value: &str) -> Option<String> {
+    valid_id(value).then(|| value.to_owned())
+}
+
+pub(super) fn first_valid_tag(v: &Value) -> Option<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find_map(valid_tag)
 }
 
 impl Api {
@@ -504,6 +570,9 @@ impl Server {
             device_id,
             token: token.into(),
             api,
+            image_tags: Arc::new(Mutex::new(ImageTagCache::default())),
+            #[cfg(test)]
+            art_cache: None,
         })
     }
 
@@ -573,7 +642,85 @@ impl Server {
             device_id,
             token: token.into(),
             api,
+            image_tags: Arc::new(Mutex::new(ImageTagCache::default())),
+            #[cfg(test)]
+            art_cache: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_art_cache(
+        mut self,
+        cache: Arc<crate::artwork::cache::ArtworkDiskCache>,
+    ) -> Self {
+        self.art_cache = Some(cache);
+        self
+    }
+
+    pub(super) fn artwork_cache(&self) -> Option<&crate::artwork::cache::ArtworkDiskCache> {
+        #[cfg(test)]
+        {
+            self.art_cache.as_deref()
+        }
+        #[cfg(not(test))]
+        {
+            crate::artwork::cache::ArtworkDiskCache::global()
+        }
+    }
+
+    pub(super) fn remember_image_tag(&self, id: &str, kind: &str, tag: &str) {
+        let Some(kind) = static_image_kind(kind) else {
+            return;
+        };
+        let mut cache = self.image_tags.lock().unwrap_or_else(|e| e.into_inner());
+        cache.record(id, kind, tag);
+    }
+
+    pub(super) fn cached_image_tag(&self, id: &str, kind: &str) -> Option<String> {
+        let kind = static_image_kind(kind)?;
+        let cache = self.image_tags.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(id, kind)
+    }
+
+    pub(super) fn record_movie_tags(&self, movie: &Movie) {
+        let mut cache = self.image_tags.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tag) = movie.poster_tag.as_deref() {
+            cache.record(&movie.id, "Primary", tag);
+        }
+        if let Some(tag) = movie.backdrop_tag.as_deref() {
+            cache.record(&movie.id, "Backdrop", tag);
+        }
+        if let (Some(parent), Some(tag)) = (
+            movie.parent_backdrop_id.as_deref(),
+            movie.parent_backdrop_tag.as_deref(),
+        ) {
+            cache.record(parent, "Backdrop", tag);
+        }
+        if let Some(tag) = movie.thumb_tag.as_deref() {
+            cache.record(&movie.id, "Thumb", tag);
+        }
+        if let (Some(series_id), Some(tag)) = (
+            movie.series_id.as_deref(),
+            movie.series_poster_tag.as_deref(),
+        ) {
+            cache.record(series_id, "Primary", tag);
+        }
+    }
+
+    pub(super) fn parse_movie(&self, v: &Value) -> Result<Movie, String> {
+        let movie = Movie::parse(v, &self.id)?;
+        self.record_movie_tags(&movie);
+        Ok(movie)
+    }
+
+    pub(super) fn parse_episode(
+        &self,
+        v: &Value,
+        fallback_series_id: Option<&str>,
+    ) -> Result<Movie, String> {
+        let movie = Movie::parse_episode(v, &self.id, fallback_series_id)?;
+        self.record_movie_tags(&movie);
+        Ok(movie)
     }
 }
 
@@ -642,7 +789,7 @@ impl Server {
             .iter()
             .filter(|item| matches!(field(item, "Type"), "Movie" | "Episode"))
             .filter_map(|item| {
-                let mut movie = Movie::parse(item, &self.id).ok()?;
+                let mut movie = self.parse_movie(item).ok()?;
                 if movie.is_episode() {
                     movie.title = tv::episode_display_name(item, &movie);
                 }
@@ -770,13 +917,18 @@ impl Server {
         let items: Vec<Movie> = raw_items
             .iter()
             .filter(|v| accept(field(v, "Type")))
-            .map(|v| Movie::parse(v, &self.id))
+            .map(|v| self.parse_movie(v))
             .collect::<Result<_, _>>()?;
         Ok((items, raw_len))
     }
 
+    #[cfg(test)]
     pub fn poster(&self, item_id: &str) -> Result<Vec<u8>, String> {
         self.art(item_id, "Primary", 420)
+    }
+
+    pub fn poster_with_tag(&self, item_id: &str, tag: Option<&str>) -> Result<Vec<u8>, String> {
+        self.art_with_tag(item_id, "Primary", 420, tag)
     }
 
     fn probe_bitrate_once(
@@ -1329,6 +1481,25 @@ impl Movie {
             .flatten()
             .filter_map(Source::parse)
             .collect();
+        let primary_tag_raw = field(&v["ImageTags"], "Primary");
+        let thumb_tag_raw = field(&v["ImageTags"], "Thumb");
+        let parent_backdrop_has_tags =
+            v["ParentBackdropImageTags"].as_array().is_some_and(|tags| {
+                tags.iter()
+                    .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
+            });
+        let parent_backdrop_id = parent_backdrop_has_tags
+            .then(|| field(v, "ParentBackdropItemId"))
+            .filter(|id| valid_id(id))
+            .map(str::to_owned);
+        let parent_backdrop_tag = parent_backdrop_id
+            .as_ref()
+            .and_then(|_| first_valid_tag(&v["ParentBackdropImageTags"]));
+        let series_poster_tag = if episode {
+            valid_tag(field(v, "SeriesPrimaryImageTag"))
+        } else {
+            None
+        };
         Ok(Self {
             id: id.into(),
             series,
@@ -1370,33 +1541,30 @@ impl Movie {
             last_played: field(&v["UserData"], "LastPlayedDate").into(),
             duration: seconds,
             chapters: chapter_marks(&v["Chapters"], seconds),
-            has_poster: !field(&v["ImageTags"], "Primary").is_empty(),
+            has_poster: !primary_tag_raw.is_empty(),
+            poster_tag: valid_tag(primary_tag_raw),
             has_backdrop: v["BackdropImageTags"].as_array().is_some_and(|tags| {
                 tags.iter()
                     .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
             }),
-            parent_backdrop_id: v["ParentBackdropImageTags"]
-                .as_array()
-                .is_some_and(|tags| {
-                    tags.iter()
-                        .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
-                })
-                .then(|| field(v, "ParentBackdropItemId"))
-                .filter(|id| valid_id(id))
-                .map(str::to_owned),
-            has_thumb: !field(&v["ImageTags"], "Thumb").is_empty(),
+            backdrop_tag: first_valid_tag(&v["BackdropImageTags"]),
+            parent_backdrop_id,
+            parent_backdrop_tag,
+            has_thumb: !thumb_tag_raw.is_empty(),
+            thumb_tag: valid_tag(thumb_tag_raw),
+            series_poster_tag,
             episode,
             account: account.into(),
         })
     }
 
-    pub fn landscape_art(&self) -> Option<(&str, &'static str)> {
+    pub fn landscape_art_with_tag(&self) -> Option<(&str, &'static str, Option<&str>)> {
         if self.has_backdrop {
-            Some((&self.id, "Backdrop"))
+            Some((&self.id, "Backdrop", self.backdrop_tag.as_deref()))
         } else if let Some(parent) = self.parent_backdrop_id.as_deref() {
-            Some((parent, "Backdrop"))
+            Some((parent, "Backdrop", self.parent_backdrop_tag.as_deref()))
         } else if self.has_thumb {
-            Some((&self.id, "Thumb"))
+            Some((&self.id, "Thumb", self.thumb_tag.as_deref()))
         } else {
             None
         }
@@ -1701,6 +1869,8 @@ mod tests {
         assert_eq!(info.cast[0].name, "Alex");
         assert_eq!(info.cast[0].role, "Pilot");
         assert!(info.cast[0].has_image && info.has_backdrop);
+        assert_eq!(info.cast[0].image_tag.as_deref(), Some("portrait"));
+        assert_eq!(info.landscape_tag.as_deref(), Some("wide"));
         assert_eq!(info.directors, ["Robin"]);
         assert_eq!(info.certification, "G");
         assert_eq!(info.genres, ["Drama"]);
@@ -1715,6 +1885,7 @@ mod tests {
         assert_eq!(actor.birthplace, "Sydney");
         assert_eq!(actor.biography, "From Sydney");
         assert!(actor.has_image);
+        assert_eq!(actor.image_tag.as_deref(), Some("tag"));
         assert!(server.person("alex").is_err());
         assert!(server.movie_details(&local).is_err());
         assert!(server.art("film", "Backdrop", 1600).is_err());
@@ -1731,7 +1902,7 @@ mod tests {
                 .0
                 .contains("/base/Items/film/Images/Backdrop?MaxWidth=1600")
         );
-        assert!(requests[7].0.contains("Format=Jpg"));
+        assert!(requests[7].0.contains("Format=Jpg&Tag=wide "));
     }
 
     #[test]
@@ -2283,5 +2454,276 @@ mod tests {
 
         // Listener has now stopped, so a subsequent probe reports Offline.
         assert_eq!(server.measure_throughput().err(), Some(ProbeError::Offline));
+    }
+
+    #[test]
+    fn image_tags_parse_valid_tags_and_ignore_unsafe_ones() {
+        let movie = Movie::parse(
+            &json!({
+                "Id": "m1",
+                "Type": "Movie",
+                "Name": "Film",
+                "ImageTags": { "Primary": "pri-123", "Thumb": "thm-456" },
+                "BackdropImageTags": ["bg-789", "bg-second"]
+            }),
+            "srv:user",
+        )
+        .unwrap();
+        assert!(movie.has_poster && movie.has_backdrop && movie.has_thumb);
+        assert_eq!(movie.poster_tag.as_deref(), Some("pri-123"));
+        assert_eq!(movie.backdrop_tag.as_deref(), Some("bg-789"));
+        assert_eq!(movie.thumb_tag.as_deref(), Some("thm-456"));
+        assert_eq!(
+            movie.landscape_art_with_tag(),
+            Some(("m1", "Backdrop", Some("bg-789")))
+        );
+
+        let ep = Movie::parse(
+            &json!({
+                "Id": "ep1",
+                "Type": "Episode",
+                "Name": "Pilot",
+                "SeriesId": "show1",
+                "SeriesPrimaryImageTag": "series-tag-1",
+                "ParentBackdropItemId": "show1",
+                "ParentBackdropImageTags": ["../evil", "parent-bg-1"],
+                "ImageTags": { "Primary": "../bad-tag" }
+            }),
+            "srv:user",
+        )
+        .unwrap();
+        assert!(ep.has_poster);
+        assert_eq!(ep.poster_tag, None);
+        assert_eq!(ep.series_poster_tag.as_deref(), Some("series-tag-1"));
+        assert_eq!(
+            ep.landscape_art_with_tag(),
+            Some(("show1", "Backdrop", Some("parent-bg-1")))
+        );
+    }
+
+    #[test]
+    fn art_sends_tag_query_param_and_disk_cache_serves_warm_revisits_without_http() {
+        use crate::artwork::cache::{ArtworkDiskCache, CacheConfig};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sample_v1 = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x11, 0x11];
+        let sample_v2 = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x22, 0x22];
+        let sample_untagged = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x33, 0x33];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/base");
+        let stop = Arc::new(AtomicBool::new(false));
+        let image_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let image_hits = Arc::new(AtomicUsize::new(0));
+
+        let stop_bg = Arc::clone(&stop);
+        let reqs_bg = Arc::clone(&image_requests);
+        let hits_bg = Arc::clone(&image_hits);
+        let v1_bg = sample_v1.clone();
+        let v2_bg = sample_v2.clone();
+        let untagged_bg = sample_untagged.clone();
+
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut reader = BufReader::new(&mut conn);
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                if length > 0 {
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let req_line = head.lines().next().unwrap_or("").to_owned();
+                if req_line.contains("/Images/") {
+                    hits_bg.fetch_add(1, Ordering::AcqRel);
+                    reqs_bg.lock().unwrap().push(req_line.clone());
+                    let body = if req_line.contains("Tag=tag-v2") {
+                        &v2_bg
+                    } else if req_line.contains("Tag=tag-v1") {
+                        &v1_bg
+                    } else {
+                        &untagged_bg
+                    };
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = conn.write_all(body);
+                } else {
+                    let text = if req_line.contains("AuthenticateByName") {
+                        credentials().to_string()
+                    } else if req_line.contains("System/Info/Public") {
+                        json!({"ServerName": "Home"}).to_string()
+                    } else if req_line.contains("/Items?") {
+                        json!({
+                            "Items": [{
+                                "Id": "film1",
+                                "Type": "Movie",
+                                "Name": "Cached Film",
+                                "ImageTags": { "Primary": "tag-v1" },
+                                "BackdropImageTags": ["bg-v1"]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        json!({}).to_string()
+                    };
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                }
+            }
+        });
+
+        struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                let _ = std::net::TcpStream::connect(self.1);
+            }
+        }
+        let _guard = StopGuard(Arc::clone(&stop), addr);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(ArtworkDiskCache::with_config(
+            dir.path().to_path_buf(),
+            CacheConfig {
+                prune_interval: 0,
+                ..CacheConfig::default()
+            },
+        ));
+
+        let server = Server::login(&base_url, "me", "secret")
+            .unwrap()
+            .with_art_cache(Arc::clone(&cache));
+
+        // Invalid tag rejected before any HTTP request.
+        assert!(
+            server
+                .art_with_tag("film1", "Primary", 420, Some("../evil"))
+                .is_err()
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 0);
+
+        // Parsing library items records image tags on both Movie and Server.
+        let (items, _) = server.library_titles_page(0, "", "movies").unwrap();
+        assert_eq!(items[0].poster_tag.as_deref(), Some("tag-v1"));
+        assert_eq!(items[0].backdrop_tag.as_deref(), Some("bg-v1"));
+
+        // First fetch hits server once and appends &Tag=tag-v1 automatically.
+        assert_eq!(server.poster("film1").unwrap(), sample_v1);
+        assert_eq!(image_hits.load(Ordering::Acquire), 1);
+
+        // Warm revisit on the same Server makes 0 extra HTTP requests.
+        assert_eq!(
+            server.poster_with_tag("film1", Some("tag-v1")).unwrap(),
+            sample_v1
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 1);
+
+        // Simulated restart (fresh Server + fresh ArtworkDiskCache over the same dir):
+        // still 0 extra HTTP requests!
+        let restarted_cache = Arc::new(ArtworkDiskCache::at(dir.path().to_path_buf()));
+        let restarted_server = Server::login(&base_url, "me", "secret")
+            .unwrap()
+            .with_art_cache(restarted_cache);
+        assert_eq!(
+            restarted_server
+                .poster_with_tag("film1", Some("tag-v1"))
+                .unwrap(),
+            sample_v1
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 1);
+
+        // Changing tag invalidates the cache and fetches fresh artwork with &Tag=tag-v2.
+        assert_eq!(
+            restarted_server
+                .poster_with_tag("film1", Some("tag-v2"))
+                .unwrap(),
+            sample_v2
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 2);
+        assert_eq!(
+            restarted_server
+                .poster_with_tag("film1", Some("tag-v2"))
+                .unwrap(),
+            sample_v2
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 2);
+
+        // Untagged item omits Tag= and caches for the short untagged TTL.
+        assert_eq!(
+            restarted_server.art("untagged1", "Primary", 420).unwrap(),
+            sample_untagged
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 3);
+        assert_eq!(
+            restarted_server.art("untagged1", "Primary", 420).unwrap(),
+            sample_untagged
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 3);
+
+        // Once the untagged entry ages past UNTAGGED_JELLYFIN_TTL, Server::art refetches it.
+        let untagged_key = crate::artwork::cache::jellyfin_key(
+            &restarted_server.id,
+            "untagged1",
+            "Primary",
+            420,
+            None,
+        );
+        let untagged_path = dir.path().join(untagged_key.file_name());
+        let expired = std::time::SystemTime::now()
+            - crate::artwork::cache::UNTAGGED_JELLYFIN_TTL
+            - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&untagged_path)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+        assert_eq!(
+            restarted_server.art("untagged1", "Primary", 420).unwrap(),
+            sample_untagged
+        );
+        assert_eq!(image_hits.load(Ordering::Acquire), 4);
+
+        // Verify query strings on the wire.
+        let reqs = image_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].starts_with(
+            "GET /base/Items/film1/Images/Primary?MaxWidth=420&MaxHeight=3840&Quality=88&Format=Jpg&Tag=tag-v1 "
+        ));
+        assert!(reqs[1].starts_with(
+            "GET /base/Items/film1/Images/Primary?MaxWidth=420&MaxHeight=3840&Quality=88&Format=Jpg&Tag=tag-v2 "
+        ));
+        assert!(reqs[2].starts_with(
+            "GET /base/Items/untagged1/Images/Primary?MaxWidth=420&MaxHeight=3840&Quality=88&Format=Jpg "
+        ));
+        assert!(reqs[3].starts_with(
+            "GET /base/Items/untagged1/Images/Primary?MaxWidth=420&MaxHeight=3840&Quality=88&Format=Jpg "
+        ));
+
+        drop(_guard);
+        let _ = worker.join();
     }
 }

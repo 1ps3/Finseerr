@@ -48,6 +48,7 @@ struct SeriesScene {
     directors: Vec<String>,
     has_backdrop: bool,
     backdrop_source: Option<(String, &'static str)>,
+    backdrop_tag: Option<String>,
     origin: PageId,
     library_offset: Option<Point<Pixels>>,
     scroll_offset: Rc<Cell<Point<Pixels>>>,
@@ -84,9 +85,10 @@ impl SeriesScene {
         width: f32,
     ) -> Self {
         let genres = series.genres.clone();
-        let backdrop_source = series
-            .landscape_art()
-            .map(|(id, kind)| (id.to_owned(), kind));
+        let (backdrop_source, backdrop_tag) = match series.landscape_art_with_tag() {
+            Some((id, kind, tag)) => (Some((id.to_owned(), kind)), tag.map(str::to_owned)),
+            None => (None, None),
+        };
         let has_backdrop = backdrop_source.is_some();
         Self {
             server_account,
@@ -98,6 +100,7 @@ impl SeriesScene {
             directors: Vec::new(),
             has_backdrop,
             backdrop_source,
+            backdrop_tag,
             origin,
             library_offset,
             scroll_offset: Rc::default(),
@@ -629,6 +632,7 @@ impl Session {
                     scene.directors = info.directors;
                     scene.has_backdrop = info.has_backdrop;
                     scene.backdrop_source = info.landscape;
+                    scene.backdrop_tag = info.landscape_tag;
                     v.load_series_art(cx);
                     cx.notify();
                 });
@@ -1156,7 +1160,7 @@ impl Session {
             let mut desired = HashSet::new();
             let mut desired_thumbs = HashSet::new();
             let mut jobs = Vec::new();
-            let mut enqueue = |key: ArtKey| {
+            let mut enqueue = |key: ArtKey, tag: Option<String>| {
                 if let ArtKey::EpisodeThumb(id) = &key {
                     desired_thumbs.insert(id.clone());
                 }
@@ -1164,23 +1168,32 @@ impl Session {
                     && !scene.images.contains_key(&key)
                     && !scene.failed_art.contains(&key)
                 {
-                    jobs.push(key);
+                    jobs.push((key, tag));
                 }
             };
             if scene.series.has_poster {
-                enqueue(ArtKey::SeriesPoster(scene.series_id.clone()));
+                enqueue(
+                    ArtKey::SeriesPoster(scene.series_id.clone()),
+                    scene.series.poster_tag.clone(),
+                );
             }
             if let Some((id, kind)) = &scene.backdrop_source {
-                enqueue(ArtKey::SeriesBackdrop(id.clone(), kind));
+                enqueue(
+                    ArtKey::SeriesBackdrop(id.clone(), kind),
+                    scene.backdrop_tag.clone(),
+                );
             } else if scene.has_backdrop {
-                enqueue(ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"));
+                enqueue(
+                    ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"),
+                    scene.series.backdrop_tag.clone(),
+                );
             }
             if let Some(season_id) = scene.selected_season.as_deref()
                 && let Some(eps) = scene.episodes.get(season_id)
             {
                 for ep in eps {
                     if ep.has_poster {
-                        enqueue(ArtKey::EpisodeThumb(ep.id.clone()));
+                        enqueue(ArtKey::EpisodeThumb(ep.id.clone()), ep.poster_tag.clone());
                     }
                 }
             }
@@ -1220,13 +1233,14 @@ impl Session {
         let art_gen = self.tv.artwork_generation;
         let lanes = jobs.len().min(MAX_ART_LANES);
         for lane in 0..lanes {
-            let queue: Vec<ArtKey> = jobs.iter().skip(lane).step_by(lanes).cloned().collect();
+            let queue: Vec<(ArtKey, Option<String>)> =
+                jobs.iter().skip(lane).step_by(lanes).cloned().collect();
             let client = server.clone();
             let account = server_account.clone();
             let executor = cx.background_executor().clone();
             let renderer = cx.svg_renderer();
             cx.spawn(async move |this, cx| {
-                for key in queue {
+                for (key, tag) in queue {
                     let active = this
                         .read_with(cx, |v, _| {
                             v.tv.generation == generation
@@ -1242,19 +1256,32 @@ impl Session {
                     }
                     let worker_client = client.clone();
                     let worker_key = key.clone();
+                    let worker_tag = tag;
                     let worker_renderer = renderer.clone();
                     let decoded = executor
                         .spawn(async move {
                             let (bytes, is_backdrop, make_blur) = match &worker_key {
-                                ArtKey::SeriesPoster(id) => {
-                                    (worker_client.art(id, "Primary", 500).ok()?, false, false)
-                                }
-                                ArtKey::SeriesBackdrop(id, kind) => {
-                                    (worker_client.art(id, kind, 1920).ok()?, true, false)
-                                }
-                                ArtKey::EpisodeThumb(id) => {
-                                    (worker_client.art(id, "Primary", 640).ok()?, false, true)
-                                }
+                                ArtKey::SeriesPoster(id) => (
+                                    worker_client
+                                        .art_with_tag(id, "Primary", 500, worker_tag.as_deref())
+                                        .ok()?,
+                                    false,
+                                    false,
+                                ),
+                                ArtKey::SeriesBackdrop(id, kind) => (
+                                    worker_client
+                                        .art_with_tag(id, kind, 1920, worker_tag.as_deref())
+                                        .ok()?,
+                                    true,
+                                    false,
+                                ),
+                                ArtKey::EpisodeThumb(id) => (
+                                    worker_client
+                                        .art_with_tag(id, "Primary", 640, worker_tag.as_deref())
+                                        .ok()?,
+                                    false,
+                                    true,
+                                ),
                             };
                             let art = if is_backdrop {
                                 artwork::Artwork::decode_backdrop(bytes, worker_renderer)?
