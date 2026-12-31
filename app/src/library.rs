@@ -231,26 +231,41 @@ struct UnmatchedWatchlistKey {
     meta_revision: u64,
 }
 
+#[derive(Clone, Copy)]
+struct UnmatchedWatchlistProbe<'a> {
+    watchlist_version: (u64, u64),
+    titles_generation: u64,
+    titles_batch_seq: u64,
+    titles_len: usize,
+    query: &'a str,
+    year_from: u32,
+    year_until: u32,
+    meta_revision: u64,
+}
+
 impl UnmatchedWatchlistKey {
-    fn matches(
-        &self,
-        watchlist_version: (u64, u64),
-        titles_generation: u64,
-        titles_batch_seq: u64,
-        titles_len: usize,
-        query: &str,
-        year_from: u32,
-        year_until: u32,
-        meta_revision: u64,
-    ) -> bool {
-        self.watchlist_version == watchlist_version
-            && self.titles_generation == titles_generation
-            && self.titles_batch_seq == titles_batch_seq
-            && self.titles_len == titles_len
-            && self.year_from == year_from
-            && self.year_until == year_until
-            && self.meta_revision == meta_revision
-            && self.query == query
+    fn matches(&self, probe: UnmatchedWatchlistProbe<'_>) -> bool {
+        self.watchlist_version == probe.watchlist_version
+            && self.titles_generation == probe.titles_generation
+            && self.titles_batch_seq == probe.titles_batch_seq
+            && self.titles_len == probe.titles_len
+            && self.year_from == probe.year_from
+            && self.year_until == probe.year_until
+            && self.meta_revision == probe.meta_revision
+            && self.query == probe.query
+    }
+
+    fn from_probe(probe: UnmatchedWatchlistProbe<'_>) -> Self {
+        Self {
+            watchlist_version: probe.watchlist_version,
+            titles_generation: probe.titles_generation,
+            titles_batch_seq: probe.titles_batch_seq,
+            titles_len: probe.titles_len,
+            query: probe.query.to_owned(),
+            year_from: probe.year_from,
+            year_until: probe.year_until,
+            meta_revision: probe.meta_revision,
+        }
     }
 }
 
@@ -1665,9 +1680,6 @@ impl Session {
                     view.sync_watchlist_from_servers(cx);
                 }
                 view.sync_after_data_change(w, cx);
-                if kind == LibraryKind::Watchlist {
-                    view.fetch_watchlist_posters(cx);
-                }
                 // Edits may have arrived while a new account or filter was loading.
                 let text = view.library.search.read(cx).text().to_owned();
                 if text.trim() != view.library.query {
@@ -1686,6 +1698,7 @@ impl Session {
         if displayed != PageId::Library {
             return;
         }
+        let mut reloaded = false;
         if self.library.kind == LibraryKind::Watchlist
             && !self.library.initial_pending
             && !self.busy
@@ -1694,9 +1707,17 @@ impl Session {
         {
             self.library.feed.watchlist = self.watchlist.clone();
             self.load_filtered(w, cx);
+            reloaded = true;
         }
-        if self.library.selected_kind(cx) == LibraryKind::Watchlist {
-            self.sync_unmatched_watchlist_cache();
+        if self.library.selected_kind(cx) == LibraryKind::Watchlist
+            && self.sync_unmatched_watchlist_cache()
+            && !reloaded
+            && !self.library.initial_pending
+        {
+            self.sync_watchlist_window_from_library();
+            if self.library.kind == LibraryKind::Watchlist {
+                self.fetch_watchlist_posters(cx);
+            }
         }
     }
 
@@ -1750,17 +1771,14 @@ impl Session {
             }
             return;
         }
-        if self.library.kind == LibraryKind::Watchlist {
-            if self.library.feed.watchlist.version() != self.watchlist.version() {
-                self.library.feed.watchlist = self.watchlist.clone();
-                if !self.busy && !self.library.is_empty() {
-                    self.load_filtered(w, cx);
-                    return;
-                }
+        if self.library.kind == LibraryKind::Watchlist
+            && self.library.feed.watchlist.version() != self.watchlist.version()
+        {
+            self.library.feed.watchlist = self.watchlist.clone();
+            if !self.busy && !self.library.is_empty() {
+                self.load_filtered(w, cx);
+                return;
             }
-            self.sync_unmatched_watchlist_cache();
-            self.sync_watchlist_window_from_library();
-            self.fetch_watchlist_posters(cx);
         }
         if self.library.lookup.interrupted(self.epoch) {
             let text = self.library.search.read(cx).text().to_owned();
@@ -1865,6 +1883,9 @@ impl Session {
         {
             self.sync_unmatched_watchlist_cache();
             self.sync_watchlist_window_from_library();
+            if self.library.kind == LibraryKind::Watchlist && !self.library.initial_pending {
+                self.fetch_watchlist_posters(cx);
+            }
         }
         self.ensure_window_focus(w, cx);
         self.ensure_continue_focus(cx);
@@ -3249,38 +3270,35 @@ impl Session {
         )
     }
 
-    fn sync_unmatched_watchlist_cache(&mut self) {
-        let watchlist_version = self.watchlist.version();
-        let titles_generation = self.library.generation;
-        let titles_batch_seq = self.library.batch_seq;
-        let titles_len = self.library.titles.len();
-        let query = self.library.query.trim();
+    fn sync_unmatched_watchlist_cache(&mut self) -> bool {
         let year_from = self.discovery.local_filters.from;
         let year_until = self.discovery.local_filters.until;
-        let meta_revision = self.library.watchlist_meta_revision;
+        let probe = UnmatchedWatchlistProbe {
+            watchlist_version: self.watchlist.version(),
+            titles_generation: self.library.generation,
+            titles_batch_seq: self.library.batch_seq,
+            titles_len: self.library.titles.len(),
+            query: self.library.query.trim(),
+            year_from,
+            year_until,
+            meta_revision: if year_from > 0 || year_until > 0 {
+                self.library.watchlist_meta_revision
+            } else {
+                0
+            },
+        };
 
         if self
             .library
             .unmatched_watchlist
             .key
             .as_ref()
-            .is_some_and(|k| {
-                k.matches(
-                    watchlist_version,
-                    titles_generation,
-                    titles_batch_seq,
-                    titles_len,
-                    query,
-                    year_from,
-                    year_until,
-                    meta_revision,
-                )
-            })
+            .is_some_and(|k| k.matches(probe))
         {
-            return;
+            return false;
         }
 
-        let query_lower = query.to_ascii_lowercase();
+        let query_lower = probe.query.to_ascii_lowercase();
         let match_index = LibraryMatchIndex::from_titles(&self.library.titles);
         let mut indices = Vec::new();
         for (idx, entry) in self.watchlist.entries().iter().enumerate() {
@@ -3308,34 +3326,30 @@ impl Session {
         }
 
         self.library.unmatched_watchlist.indices = indices;
-        self.library.unmatched_watchlist.key = Some(UnmatchedWatchlistKey {
-            watchlist_version,
-            titles_generation,
-            titles_batch_seq,
-            titles_len,
-            query: query.to_owned(),
-            year_from,
-            year_until,
-            meta_revision,
-        });
+        self.library.unmatched_watchlist.key = Some(UnmatchedWatchlistKey::from_probe(probe));
         #[cfg(test)]
         {
             self.library.unmatched_watchlist.rebuilds += 1;
         }
+        true
     }
 
     fn sync_watchlist_window_from_library(&mut self) {
-        let mut metrics = self.library.latest_metrics;
-        if !self.library.feed.grid.is_empty() {
-            // Estimate the unmatched section's offset below movie_grid + section gap + eyebrow
-            // until saved_watchlist_viewport_probe commits exact layout bounds on paint.
-            let section_offset = self.library.window.total_height() + 44.0;
-            metrics.vis_top = (metrics.vis_top - section_offset).max(0.0);
-            metrics.vis_bottom = (metrics.vis_bottom - section_offset).max(0.0);
+        if self.library.last_watchlist_probe.get().is_none() {
+            let mut metrics = self.library.latest_metrics;
+            if !self.library.feed.grid.is_empty() {
+                // Estimate the unmatched section's offset below movie_grid + section gap + eyebrow
+                // until saved_watchlist_viewport_probe commits exact layout bounds on paint.
+                let section_offset = self.library.window.total_height() + 44.0;
+                metrics.vis_top = (metrics.vis_top - section_offset).max(0.0);
+                metrics.vis_bottom = (metrics.vis_bottom - section_offset).max(0.0);
+            }
+            self.library.watchlist_metrics = metrics;
         }
-        self.library.watchlist_metrics = metrics;
-        self.library.watchlist_window =
-            compute_window(self.library.unmatched_watchlist.indices.len(), metrics);
+        self.library.watchlist_window = compute_window(
+            self.library.unmatched_watchlist.indices.len(),
+            self.library.watchlist_metrics,
+        );
     }
 
     fn watchlist_poster_plan(&self) -> (Vec<(usize, String)>, HashSet<String>, HashSet<String>) {
@@ -3489,16 +3503,28 @@ impl Session {
         }
         self.library.watchlist_in_flight.remove(&id);
         let mut changed = false;
+        let mut refilter_changed = false;
         if year.is_some() || poster_path.is_some() {
+            let prev = self.library.watchlist_meta.get(&id).cloned();
             let next = (year, poster_path);
-            if self.library.watchlist_meta.get(&id) != Some(&next) {
+            if prev.as_ref() != Some(&next) {
+                let year_changed = prev.and_then(|(y, _)| y) != next.0;
                 self.library.watchlist_meta.insert(id.clone(), next);
-                self.library.watchlist_meta_revision =
-                    self.library.watchlist_meta_revision.wrapping_add(1);
                 changed = true;
-                if self.discovery.local_filters.from > 0 || self.discovery.local_filters.until > 0 {
-                    self.sync_unmatched_watchlist_cache();
-                    self.sync_watchlist_window_from_library();
+                if year_changed {
+                    self.library.watchlist_meta_revision =
+                        self.library.watchlist_meta_revision.wrapping_add(1);
+                    if self.discovery.local_filters.from > 0
+                        || self.discovery.local_filters.until > 0
+                    {
+                        let prev_indices = self.library.unmatched_watchlist.indices.clone();
+                        if self.sync_unmatched_watchlist_cache()
+                            && self.library.unmatched_watchlist.indices != prev_indices
+                        {
+                            self.sync_watchlist_window_from_library();
+                            refilter_changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -3518,6 +3544,9 @@ impl Session {
             }
         } else {
             self.library.watchlist_posters.mark_failed(id);
+        }
+        if refilter_changed {
+            self.fetch_watchlist_posters(cx);
         }
         if changed {
             self.schedule_watchlist_notify(cx);
@@ -3683,6 +3712,9 @@ impl Session {
         } else {
             metrics
         };
+        if self.library.feed.grid.is_empty() {
+            self.library.latest_metrics = metrics;
+        }
         self.library.watchlist_metrics = metrics;
         let next_window = compute_window(item_count, metrics);
         if next_window != self.library.watchlist_window {
@@ -3918,12 +3950,17 @@ impl Session {
         let choices = self.preferences.snapshot();
         let entries = self.watchlist.entries();
 
-        let mut grid = div()
-            .relative()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(self.saved_watchlist_viewport_probe(total_items, window.clone(), cx));
+        let mut grid =
+            div()
+                .relative()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.saved_watchlist_viewport_probe(
+                    total_items,
+                    library.watchlist_window.clone(),
+                    cx,
+                ));
 
         if top_spacer > 0.0 {
             grid = grid.child(div().w_full().h(px(top_spacer)).flex_none());

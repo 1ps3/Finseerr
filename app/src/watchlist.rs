@@ -304,19 +304,41 @@ impl WatchlistWriter {
     }
 
     fn enqueue(&self, bytes: Vec<u8>) -> Result<(), String> {
+        // Lock ordering: always acquire `thread` before `pending` so `flush()`
+        // can never observe a bumped revision before a worker exists and is signaled.
+        let mut slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let next_rev = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "Could not save your watchlist to disk.".to_owned())?;
+
+        if slot.is_none() {
+            let (requests, rx) = mpsc::channel::<WriteRequest>();
+            let path = self.path.clone();
+            let pending = self.pending.clone();
+            let handle = std::thread::Builder::new()
+                .name("watchlist-writer".into())
+                .spawn(move || watchlist_write_loop(path, pending, rx))
+                .map_err(|_| "Could not save your watchlist to disk.".to_owned())?;
+            *slot = Some(WriterThread {
+                requests,
+                handle: Some(handle),
+            });
+        }
+
         let need_signal = {
             let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| "Could not save your watchlist to disk.".to_owned())?;
+            state.revision = next_rev;
             state.bytes = bytes.into();
             let was_queued = state.queued;
             state.queued = true;
             !was_queued
         };
+
         if need_signal {
-            let mut slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
             let sent = slot
                 .as_ref()
                 .is_some_and(|w| w.requests.send(WriteRequest::Write).is_ok());
@@ -329,10 +351,10 @@ impl WatchlistWriter {
                 let (requests, rx) = mpsc::channel::<WriteRequest>();
                 let path = self.path.clone();
                 let pending = self.pending.clone();
-                let spawn_res = std::thread::Builder::new()
+                let handle = match std::thread::Builder::new()
                     .name("watchlist-writer".into())
-                    .spawn(move || watchlist_write_loop(path, pending, rx));
-                let handle = match spawn_res {
+                    .spawn(move || watchlist_write_loop(path, pending, rx))
+                {
                     Ok(handle) => handle,
                     Err(_) => {
                         self.pending
@@ -360,18 +382,21 @@ impl WatchlistWriter {
     }
 
     fn flush(&self) -> io::Result<()> {
-        let target = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .revision;
-        if target == 0 {
-            return Ok(());
-        }
         let rx = {
             let slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(worker) = slot.as_ref() else {
+            let target = self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .revision;
+            if target == 0 {
                 return Ok(());
+            }
+            let Some(worker) = slot.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "watchlist writer stopped",
+                ));
             };
             let (reply, rx) = mpsc::channel();
             worker
@@ -611,18 +636,27 @@ impl Watchlist {
              by_movie_key: &mut [HashMap<String, usize>; 2],
              by_jf_item: &mut [HashMap<String, Vec<(String, usize)>>; 2]| {
                 let bucket = usize::from(entry.tv);
-                by_id[bucket].entry(entry.id.clone()).or_insert(idx);
+                by_id[bucket]
+                    .entry(entry.id.clone())
+                    .and_modify(|cur| *cur = (*cur).min(idx))
+                    .or_insert(idx);
                 if let Some(tmdb) = entry.tmdb {
-                    by_tmdb[bucket].entry(tmdb).or_insert(idx);
+                    by_tmdb[bucket]
+                        .entry(tmdb)
+                        .and_modify(|cur| *cur = (*cur).min(idx))
+                        .or_insert(idx);
                 }
                 if !entry.movie_key.is_empty() {
                     by_movie_key[bucket]
                         .entry(entry.movie_key.clone())
+                        .and_modify(|cur| *cur = (*cur).min(idx))
                         .or_insert(idx);
                 }
                 for (server, item) in &entry.jellyfin_ids {
                     let list = by_jf_item[bucket].entry(item.clone()).or_default();
-                    if !list.iter().any(|(s, _)| s == server) {
+                    if let Some((_, cur)) = list.iter_mut().find(|(s, _)| s == server) {
+                        *cur = (*cur).min(idx);
+                    } else {
                         list.push((server.clone(), idx));
                     }
                 }
@@ -1569,5 +1603,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn merge_jellyfin_favorites_keeps_first_match_index_after_absorb() {
+        // Entry 0 starts without TMDB (matched only by srv-a/jf-0); Entry 1 already carries TMDB 603.
+        let mut wl = Watchlist::default();
+        let imdb_only = parsed(
+            "srv-a",
+            serde_json::json!({
+                "Id": "jf-0", "Type": "Movie", "Name": "The Matrix",
+                "ProviderIds": {"Imdb": "tt0133093"}
+            }),
+        );
+        wl.toggle(WatchlistEntry::from_movie(&imdb_only)).unwrap();
+        wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+            .unwrap();
+        assert_eq!(wl.entries().len(), 2);
+
+        // Favorite 1 matches Entry 0 by (srv-a, jf-0) and enriches Entry 0 with TMDB 603.
+        // Favorite 2 carries TMDB 603 on srv-b and must match Entry 0 (earliest index), not Entry 1.
+        let enriched_a = parsed(
+            "srv-a",
+            serde_json::json!({
+                "Id": "jf-0", "Type": "Movie", "Name": "The Matrix",
+                "ProviderIds": {"Tmdb": "603"}
+            }),
+        );
+        let copy_b = parsed(
+            "srv-b",
+            serde_json::json!({
+                "Id": "jf-b", "Type": "Movie", "Name": "The Matrix (4K)",
+                "ProviderIds": {"Tmdb": "603"}
+            }),
+        );
+
+        assert!(wl.merge_jellyfin_favorites(&[enriched_a, copy_b]));
+        assert_eq!(wl.entries()[0].tmdb, Some(603));
+        assert!(
+            wl.entries()[0]
+                .jellyfin_ids
+                .contains(&("srv-b".to_owned(), "jf-b".to_owned())),
+            "expected earliest entry 0 to absorb srv-b copy, got {:?}",
+            wl.entries()
+        );
+        assert!(wl.entries()[1].jellyfin_ids.is_empty());
     }
 }

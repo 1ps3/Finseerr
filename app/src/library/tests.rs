@@ -2773,10 +2773,23 @@ fn saved_watchlist_grid_virtualizes_rows_and_caps_poster_workers(cx: &mut TestAp
                 if cond(vcx) {
                     return;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for watchlist poster workers"
-                );
+                if Instant::now() >= deadline {
+                    let diag = view.read_with(vcx, |v, _| {
+                        format!(
+                            "workers={} in_flight={} queue={} posters={} win={:?} metrics={:?} scroll={:?} max={:?} total_art={}",
+                            v.library.watchlist_poster_workers,
+                            v.library.watchlist_in_flight.len(),
+                            v.library.watchlist_poster_queue.len(),
+                            v.library.watchlist_posters.len(),
+                            v.library.watchlist_window,
+                            v.library.watchlist_metrics,
+                            v.library.scroll.offset(),
+                            v.library.scroll.max_offset(),
+                            total_art.load(Ordering::Acquire),
+                        )
+                    });
+                    panic!("timed out waiting for watchlist poster workers: {diag}");
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -2843,7 +2856,7 @@ fn saved_watchlist_grid_virtualizes_rows_and_caps_poster_workers(cx: &mut TestAp
     assert!(vcx.debug_bounds("watchlist-saved-0").is_some());
     assert!(vcx.debug_bounds("watchlist-saved-59").is_none());
     // Worker concurrency is capped at MAX_POSTER_WORKERS (6) and only visible+overscan posters fetch.
-    assert!(peak_workers >= 1 && peak_workers <= MAX_POSTER_WORKERS);
+    assert!((1..=MAX_POSTER_WORKERS).contains(&peak_workers));
     assert!(peak_art.load(Ordering::Acquire) <= MAX_POSTER_WORKERS);
     assert!(
         fetched_initial < 60,
@@ -2877,6 +2890,304 @@ fn saved_watchlist_grid_virtualizes_rows_and_caps_poster_workers(cx: &mut TestAp
     assert!(vcx.debug_bounds("watchlist-saved-59").is_some());
     assert!(vcx.debug_bounds("watchlist-saved-0").is_none());
     assert!(peak_art.load(Ordering::Acquire) <= MAX_POSTER_WORKERS);
+
+    drop(_guard);
+    let _ = seerr_thread.join();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn watchlist_search_refresh_and_year_filter_fetch_newly_visible_posters(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    const TINY_JPG: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00,
+        0x60, 0x00, 0x60, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02,
+        0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04,
+        0x05, 0x0a, 0x07, 0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d,
+        0x0e, 0x12, 0x10, 0x0d, 0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14,
+        0x15, 0x15, 0x15, 0x0c, 0x0f, 0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xff,
+        0xdb, 0x00, 0x43, 0x01, 0x03, 0x04, 0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14,
+        0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02,
+        0x00, 0x02, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+        0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05,
+        0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
+        0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+        0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
+        0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
+        0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
+        0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01, 0x02,
+        0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02,
+        0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22,
+        0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+        0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+        0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
+        0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
+        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+        0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+        0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
+        0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf9, 0xb2, 0x8a, 0x28, 0xaf, 0xd2, 0x0f,
+        0x82, 0x3f, 0xff, 0xd9,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let seerr_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            if path.contains("/imageproxy/tmdb/") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    TINY_JPG.len()
+                );
+                let _ = stream.write_all(TINY_JPG);
+            } else if path.contains("api/v1/settings/public") {
+                let text = json!({"initialized": true, "cacheImages": true}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            } else if path.contains("api/v1/auth/local") {
+                let text = json!({"id": 7, "displayName": "Tester"}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: connect.sid=test-sid; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            } else if path.contains("api/v1/auth/me") {
+                let text = json!({"id": 7, "permissions": 2}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            } else if path.contains("api/v1/movie/8000") {
+                // Returns a pre-2020 release date so arriving metadata filters entry 8000 out under `from = 2020`.
+                let text = json!({
+                    "id": 8000,
+                    "title": "Old Film",
+                    "releaseDate": "1990-05-01",
+                    "posterPath": "/old8000.jpg"
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            } else {
+                let text = json!({}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        }
+    });
+
+    struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let _guard = StopGuard(stop.clone(), addr);
+
+    let seerr =
+        seerr::Seerr::login(&format!("http://{addr}"), "test@example.com", "pw", true).unwrap();
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.simulate_resize(gpui::size(px(360.), px(320.)));
+
+    let pump_until =
+        |vcx: &mut gpui::VisualTestContext,
+         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for watchlist poster fetch"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    // 1. Search change via sync_after_data_change triggers poster fetch without waiting for probe.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.page = PageId::Library;
+            v.library.kind = LibraryKind::Watchlist;
+            v.library
+                .kind_filter
+                .update(cx, |k, cx| k.set_selected("watchlist", cx));
+            v.library.initial_pending = false;
+            v.library.query = "no-match".into();
+            v.catalog.connections.push(catalog::Connection::new(
+                seerr,
+                "Tester".into(),
+                String::new(),
+            ));
+            v.watchlist
+                .toggle(
+                    crate::watchlist::WatchlistEntry::from_tmdb(7001, false, "Alpha Film".into())
+                        .with_meta(Some(2024), Some("/alpha.jpg".into())),
+                )
+                .unwrap();
+            v.library.feed.watchlist = v.watchlist.clone();
+            v.sync_after_data_change(w, cx);
+            assert!(v.library.unmatched_watchlist.indices.is_empty());
+
+            // Clearing search updates query + calls sync_after_data_change directly.
+            v.library.query.clear();
+            v.sync_after_data_change(w, cx);
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.watchlist_poster_workers == 0
+                && v.library.watchlist_posters.contains("m:tmdb:7001")
+        })
+    });
+
+    // 2. Seerr-only watchlist toggle (no Jellyfin servers -> refresh_watchlist_view_if_stale
+    //    rebuilds unmatched cache without load_filtered) also fetches the new entry's poster.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.watchlist
+                .toggle(
+                    crate::watchlist::WatchlistEntry::from_tmdb(7002, false, "Beta Film".into())
+                        .with_meta(Some(2024), Some("/beta.jpg".into())),
+                )
+                .unwrap();
+            v.refresh_watchlist_view_if_stale(PageId::Library, w, cx);
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.watchlist_poster_workers == 0
+                && v.library.watchlist_posters.contains("m:tmdb:7002")
+        })
+    });
+
+    // 3. Arriving year metadata filtering out an entry under `from = 2020` drops its poster
+    //    and slides/fetches the newly uncovered trailing entry into view.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.discovery.local_filters.from = 2020;
+            v.library.last_watchlist_probe.set(None);
+            v.library.latest_metrics = GridMetrics {
+                grid_width: 180.0,
+                viewport_height: 260.0,
+                vis_top: 0.0,
+                vis_bottom: 260.0,
+                scroll_y: 0.0,
+                max_scroll_y: 2000.0,
+            };
+            // Single column (`180px`) with 1 visible + 2 overscan = 3 materialized entries (indices 0..3).
+            // Replace watchlist with: 8000 (unknown year -> 1990 from Seerr, filtered out on commit),
+            // 8001, 8002 (in initial materialized 0..3), and 8003 (initially outside materialized at idx 3,
+            // slides into idx 2 when 8000 is filtered out!).
+            v.watchlist = crate::watchlist::Watchlist::default();
+            v.watchlist
+                .toggle(crate::watchlist::WatchlistEntry::from_tmdb(
+                    8000,
+                    false,
+                    "Old Film".into(),
+                ))
+                .unwrap();
+            for id in 8001..=8003u64 {
+                v.watchlist
+                    .toggle(
+                        crate::watchlist::WatchlistEntry::from_tmdb(
+                            id,
+                            false,
+                            format!("New Film {id}"),
+                        )
+                        .with_meta(Some(2024), Some(format!("/f{id}.jpg"))),
+                    )
+                    .unwrap();
+            }
+            v.library.feed.watchlist = v.watchlist.clone();
+            v.sync_unmatched_watchlist_cache();
+            v.sync_watchlist_window_from_library();
+            assert_eq!(v.library.watchlist_window.layout.cols, 1);
+            assert_eq!(v.library.watchlist_window.materialized, 0..3);
+            v.fetch_watchlist_posters(cx);
+            let _ = w;
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.watchlist_poster_workers == 0
+                && v.library.watchlist_in_flight.is_empty()
+                && v.library.watchlist_posters.contains("m:tmdb:8003")
+        })
+    });
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.library.unmatched_watchlist.indices, vec![1, 2, 3]);
+        assert!(!v.library.watchlist_posters.contains("m:tmdb:8000"));
+        assert!(v.library.watchlist_posters.contains("m:tmdb:8001"));
+        assert!(v.library.watchlist_posters.contains("m:tmdb:8002"));
+        assert!(v.library.watchlist_posters.contains("m:tmdb:8003"));
+    });
 
     drop(_guard);
     let _ = seerr_thread.join();
