@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod chapters;
 mod details;
 mod discovery;
+mod dto;
 mod quality;
 mod recovery;
 pub(crate) mod socket;
@@ -39,7 +40,62 @@ const EXPIRED: &str = "This Quick Connect code has expired. Request a new code."
 const TICKS: f64 = 10_000_000.0;
 const MOVIE_FIELDS: &str =
     "Overview,DateCreated,ProviderIds,MediaSources,MediaStreams,Chapters,Genres";
-pub const PAGE_SIZE: usize = 24;
+const LIST_FIELDS: &str = "Overview,DateCreated,ProviderIds,Genres";
+const FAVORITE_SYNC_FIELDS: &str = "ProviderIds";
+pub const PAGE_SIZE: usize = 120;
+
+/// Conservative Jellyfin `GET /Items` filters forwarded from Library filters.
+/// Always a superset of local `Filters::matches_movie`; client-side refinement
+/// still enforces multi-Must, Exclude, runtime bounds, and strict `>` rating.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryFilter {
+    /// Jellyfin genre names joined with `|` (`Genres=A|B`, server OR semantics).
+    pub genres: Vec<String>,
+    /// Inclusive production years joined with `,` (`Years=1990,1991,...`).
+    pub years: Vec<u32>,
+    /// Inclusive minimum community rating in hundredths (`750` => `MinCommunityRating=7.5`).
+    pub min_rating_hundredths: Option<u32>,
+}
+
+impl LibraryFilter {
+    pub(crate) fn query_params(&self) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        let genres: Vec<&str> = self
+            .genres
+            .iter()
+            .map(|g| g.trim())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if !genres.is_empty() {
+            params.push(("Genres", genres.join("|")));
+        }
+        if !self.years.is_empty() {
+            let years = self
+                .years
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            params.push(("Years", years));
+        }
+        if let Some(min_rating) = self.min_rating_hundredths {
+            params.push(("MinCommunityRating", format_rating_hundredths(min_rating)));
+        }
+        params
+    }
+}
+
+fn format_rating_hundredths(hundredths: u32) -> String {
+    let whole = hundredths / 100;
+    let frac = hundredths % 100;
+    if frac == 0 {
+        whole.to_string()
+    } else if frac.is_multiple_of(10) {
+        format!("{whole}.{}", frac / 10)
+    } else {
+        format!("{whole}.{frac:02}")
+    }
+}
 
 #[derive(Clone)]
 struct Api {
@@ -117,6 +173,9 @@ pub struct Movie {
     score: Option<f64>,
     credit: Option<Box<details::Credit>>,
     account: String,
+    /// False when parsed from a slim list page that omitted `MediaSources`/`Chapters`
+    /// and therefore needs on-demand `Items/{id}` hydration before playback.
+    pub(crate) playback_hydrated: bool,
 }
 
 #[derive(Clone)]
@@ -289,9 +348,13 @@ fn bytes(response: Response, max: u64) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn data(request: RequestBuilder) -> Result<Value, String> {
+fn json_response<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T, String> {
     let r = response(request)?;
     serde_json::from_slice(&bytes(r, 16 << 20)?).map_err(|_| INVALID.into())
+}
+
+fn data(request: RequestBuilder) -> Result<Value, String> {
+    json_response(request)
 }
 
 fn field<'a>(v: &'a Value, name: &str) -> &'a str {
@@ -580,7 +643,13 @@ impl Server {
 impl Server {
     #[cfg(test)]
     pub fn movies(&self, offset: usize, search: &str) -> Result<Vec<Movie>, String> {
-        self.library_titles(offset, search, "movies")
+        let request = self.api.request(Method::GET, "Items");
+        let request = if search.is_empty() {
+            request
+        } else {
+            request.query(&[("SearchTerm", search)])
+        };
+        self.movie_page(request, offset)
     }
 
     #[cfg(test)]
@@ -590,7 +659,7 @@ impl Server {
         search: &str,
         kind: &str,
     ) -> Result<Vec<Movie>, String> {
-        self.library_titles_page(offset, search, kind)
+        self.library_titles_page(offset, search, kind, &LibraryFilter::default())
             .map(|(items, _)| items)
     }
 
@@ -599,6 +668,7 @@ impl Server {
         offset: usize,
         search: &str,
         kind: &str,
+        filter: &LibraryFilter,
     ) -> Result<(Vec<Movie>, usize), String> {
         let (item_types, allow_movie, allow_series) =
             match kind.trim().to_ascii_lowercase().as_str() {
@@ -607,17 +677,63 @@ impl Server {
                 "tv" => ("Series", false, true),
                 _ => return Err(INVALID.into()),
             };
-        let request = self.api.request(Method::GET, "Items");
-        let request = if search.is_empty() {
-            request
+        let mut request = self.api.request(Method::GET, "Items");
+        if !search.is_empty() {
+            request = request.query(&[("SearchTerm", search)]);
+        }
+        let filter_params = filter.query_params();
+        if !filter_params.is_empty() {
+            request = request.query(&filter_params);
+        }
+        self.items_page_with_count(
+            request,
+            offset,
+            item_types,
+            LIST_FIELDS,
+            false,
+            |item_type| match item_type {
+                "" | "Movie" => allow_movie,
+                "Series" => allow_series,
+                _ => false,
+            },
+        )
+    }
+
+    /// Fetch full playback metadata (`MediaSources`, `MediaStreams`, `Chapters`, `UserData`)
+    /// for a single slim Library movie or episode on demand via `Items/{id}`.
+    pub fn playback_item(&self, movie: &Movie) -> Result<Movie, String> {
+        if self.id != movie.account || movie.is_series() || !valid_id(&movie.id) {
+            return Err("Select a copy from the current library.".into());
+        }
+        let expected_type = if movie.is_episode() {
+            "Episode"
         } else {
-            request.query(&[("SearchTerm", search)])
+            "Movie"
         };
-        self.items_page_with_count(request, offset, item_types, |item_type| match item_type {
-            "" | "Movie" => allow_movie,
-            "Series" => allow_series,
-            _ => false,
-        })
+        let item = data(
+            self.api
+                .request(Method::GET, &format!("Items/{}", movie.id))
+                .query(&[
+                    ("UserId", self.user.as_str()),
+                    ("Fields", MOVIE_FIELDS),
+                    ("EnableUserData", "true"),
+                ]),
+        )?;
+        let actual = field(&item, "Id");
+        if !(actual.eq_ignore_ascii_case(&movie.id)
+            || matches!(
+                (Uuid::parse_str(actual), Uuid::parse_str(&movie.id)),
+                (Ok(a), Ok(b)) if a == b
+            ))
+            || field(&item, "Type") != expected_type
+        {
+            return Err(INVALID.into());
+        }
+        let mut parsed = Movie::parse(&item, &self.id)?;
+        if movie.is_episode() {
+            parsed.title = tv::episode_display_name(&item, &parsed);
+        }
+        Ok(parsed)
     }
 
     pub fn resume_movies(&self) -> Result<Vec<Movie>, String> {
@@ -736,7 +852,7 @@ impl Server {
     }
 
     fn movie_page(&self, request: RequestBuilder, offset: usize) -> Result<Vec<Movie>, String> {
-        self.items_page_with_count(request, offset, "Movie", |item_type| {
+        self.items_page_with_count(request, offset, "Movie", MOVIE_FIELDS, true, |item_type| {
             matches!(item_type, "" | "Movie")
         })
         .map(|(items, _)| items)
@@ -747,14 +863,16 @@ impl Server {
         request: RequestBuilder,
         offset: usize,
         item_types: &str,
+        fields: &str,
+        full_fields: bool,
         accept: impl Fn(&str) -> bool,
     ) -> Result<(Vec<Movie>, usize), String> {
-        let reply = data(request.query(&[
+        let reply: dto::ItemsPageDto<dto::ItemDto> = json_response(request.query(&[
             ("UserId", self.user.as_str()),
             ("IncludeItemTypes", item_types),
             ("Recursive", "true"),
             ("CollapseBoxSetItems", "false"),
-            ("Fields", MOVIE_FIELDS),
+            ("Fields", fields),
             ("EnableUserData", "true"),
             ("EnableTotalRecordCount", "false"),
             ("EnableImages", "true"),
@@ -765,12 +883,12 @@ impl Server {
             ("StartIndex", &offset.to_string()),
             ("Limit", &PAGE_SIZE.to_string()),
         ]))?;
-        let raw_items = reply["Items"].as_array().ok_or(INVALID)?;
-        let raw_len = raw_items.len();
-        let items: Vec<Movie> = raw_items
-            .iter()
-            .filter(|v| accept(field(v, "Type")))
-            .map(|v| Movie::parse(v, &self.id))
+        let raw_len = reply.items.len();
+        let items: Vec<Movie> = reply
+            .items
+            .into_iter()
+            .filter(|item| accept(item.item_type()))
+            .map(|item| item.into_movie(&self.id, full_fields))
             .collect::<Result<_, _>>()?;
         Ok((items, raw_len))
     }
@@ -1177,19 +1295,7 @@ fn valid_imdb(id: &str) -> bool {
     })
 }
 
-fn chapter_marks(value: &Value, duration: f64) -> Vec<(f64, String)> {
-    let mut chapters: Vec<_> = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|chapter| {
-            let seconds = chapter["StartPositionTicks"].as_u64()? as f64 / TICKS;
-            if duration > 0. && seconds >= duration {
-                return None;
-            }
-            Some((seconds, field(chapter, "Name").to_owned()))
-        })
-        .collect();
+fn normalize_chapters(mut chapters: Vec<(f64, String)>) -> Vec<(f64, String)> {
     chapters.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
             .then_with(|| a.1.is_empty().cmp(&b.1.is_empty()))
@@ -1203,11 +1309,82 @@ fn chapter_marks(value: &Value, duration: f64) -> Vec<(f64, String)> {
     chapters
 }
 
+fn chapter_marks(value: &Value, duration: f64) -> Vec<(f64, String)> {
+    let chapters: Vec<_> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|chapter| {
+            let seconds = chapter["StartPositionTicks"].as_u64()? as f64 / TICKS;
+            if duration > 0. && seconds >= duration {
+                return None;
+            }
+            Some((seconds, field(chapter, "Name").to_owned()))
+        })
+        .collect();
+    normalize_chapters(chapters)
+}
+
+fn parse_tmdb_str(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|n| *n != 0)
+}
+
+fn build_item_key(
+    series: bool,
+    episode: bool,
+    tmdb: Option<u64>,
+    imdb: &str,
+    account: &str,
+    id: &str,
+) -> String {
+    let kind = if series {
+        "series"
+    } else if episode {
+        "episode"
+    } else {
+        "movie"
+    };
+    match tmdb {
+        Some(n) => format!("{kind}:tmdb:{n}"),
+        None if valid_imdb(imdb) => format!("{kind}:imdb:{imdb}"),
+        _ => format!("item:{account}:{id}"),
+    }
+}
+
+fn format_ratings(score: Option<f64>, critic_score: Option<f64>, classification: &str) -> String {
+    let mut ratings = Vec::new();
+    if let Some(score) = score {
+        ratings.push(format!("{score:.1}/10"));
+    }
+    if let Some(score) = critic_score {
+        ratings.push(format!("{score:.0}% critics"));
+    }
+    if !classification.is_empty() {
+        ratings.push(classification.into());
+    }
+    ratings.join("  ·  ")
+}
+
+fn format_runtime(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).round() as u64;
+    match minutes {
+        0 => String::new(),
+        1..60 => format!("{minutes} min"),
+        _ => format!("{}h {}m", minutes / 60, minutes % 60),
+    }
+}
+
+fn format_source_quality(name: &str, detail: &[String]) -> String {
+    match (name.is_empty(), detail.is_empty()) {
+        (true, true) => "Original file".into(),
+        (true, false) => detail.join(" · "),
+        (false, true) => name.into(),
+        (false, false) => format!("{name}  ·  {}", detail.join(" · ")),
+    }
+}
+
 fn provider_tmdb(v: &Value) -> Option<u64> {
-    field(&v["ProviderIds"], "Tmdb")
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n != 0)
+    parse_tmdb_str(field(&v["ProviderIds"], "Tmdb"))
 }
 
 impl Movie {
@@ -1270,18 +1447,7 @@ impl Movie {
         let item_type = field(v, "Type");
         let series = !force_episode && item_type == "Series";
         let episode = force_episode || item_type == "Episode";
-        let kind = if series {
-            "series"
-        } else if episode {
-            "episode"
-        } else {
-            "movie"
-        };
-        let key = match tmdb {
-            Some(n) => format!("{kind}:tmdb:{n}"),
-            None if valid_imdb(imdb) => format!("{kind}:imdb:{imdb}"),
-            _ => format!("item:{account}:{id}"),
-        };
+        let key = build_item_key(series, episode, tmdb, imdb, account, id);
         let series_id = if episode {
             let sid = field(v, "SeriesId");
             valid_id(sid).then(|| sid.to_owned())
@@ -1303,25 +1469,14 @@ impl Movie {
             None
         };
         let played = v["UserData"]["Played"].as_bool().unwrap_or(false);
-        let mut ratings = Vec::new();
         let score = v["CommunityRating"]
             .as_f64()
             .filter(|s| (0.0..=10.0).contains(s));
-        if let Some(score) = score {
-            ratings.push(format!("{score:.1}/10"));
-        }
         let critic_score = v["CriticRating"]
             .as_f64()
             .filter(|s| (0.0..=100.0).contains(s));
-        if let Some(score) = critic_score {
-            ratings.push(format!("{score:.0}% critics"));
-        }
-        let classification = field(v, "OfficialRating");
-        if !classification.is_empty() {
-            ratings.push(classification.into());
-        }
+        let rating = format_ratings(score, critic_score, field(v, "OfficialRating"));
         let seconds = v["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / TICKS;
-        let minutes = (seconds / 60.0).round() as u64;
         let resume = v["UserData"]["PlaybackPositionTicks"].as_u64().unwrap_or(0) as f64 / TICKS;
         let sources = v["MediaSources"]
             .as_array()
@@ -1353,15 +1508,11 @@ impl Movie {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect(),
-            rating: ratings.join("  ·  "),
+            rating,
             critic_score,
             score,
             credit: None,
-            runtime: match minutes {
-                0 => String::new(),
-                1..60 => format!("{minutes} min"),
-                _ => format!("{}h {}m", minutes / 60, minutes % 60),
-            },
+            runtime: format_runtime(seconds),
             added: field(v, "DateCreated").into(),
             key,
             sources,
@@ -1387,6 +1538,7 @@ impl Movie {
             has_thumb: !field(&v["ImageTags"], "Thumb").is_empty(),
             episode,
             account: account.into(),
+            playback_hydrated: true,
         })
     }
 
@@ -1427,12 +1579,7 @@ impl Source {
         }
         detail.retain(|s| !s.is_empty());
         let name = field(v, "Name");
-        let quality = match (name.is_empty(), detail.is_empty()) {
-            (true, true) => "Original file".into(),
-            (true, false) => detail.join(" · "),
-            (false, true) => name.into(),
-            (false, false) => format!("{name}  ·  {}", detail.join(" · ")),
-        };
+        let quality = format_source_quality(name, &detail);
         let bitrate_bps = v["Bitrate"].as_u64().filter(|b| *b > 0);
         let bitrate = bitrate_bps
             .map(format_mbps_from_bps)
@@ -2283,5 +2430,169 @@ mod tests {
 
         // Listener has now stopped, so a subsequent probe reports Offline.
         assert_eq!(server.measure_throughput().err(), Some(ProbeError::Offline));
+    }
+
+    #[test]
+    fn library_titles_page_forwards_server_filters_with_slim_fields_and_larger_page_size() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName": "Home"})),
+            (
+                200,
+                json!({
+                    "Items": [{
+                        "Id": "m-sci",
+                        "Type": "Movie",
+                        "Name": "Arrival",
+                        "ProductionYear": 2016,
+                        "CommunityRating": 7.9,
+                        "RunTimeTicks": 69_600_000_000_u64,
+                        "Genres": ["Science Fiction", "Drama"],
+                        "ProviderIds": {"Tmdb": "329865"}
+                    }]
+                }),
+            ),
+            (200, json!({"Items": []})),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let filter = LibraryFilter {
+            genres: vec!["Science Fiction".into(), "Sci-Fi".into()],
+            years: vec![2015, 2016, 2017],
+            min_rating_hundredths: Some(750),
+        };
+        let (items, raw_len) = server
+            .library_titles_page(0, "Arr", "movies", &filter)
+            .unwrap();
+        assert_eq!(raw_len, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "m-sci");
+        assert_eq!(items[0].runtime, "1h 56m");
+        assert!(!items[0].playback_hydrated);
+        assert!(items[0].sources.is_empty());
+
+        let (empty_items, empty_raw) = server
+            .library_titles_page(PAGE_SIZE, "", "all", &LibraryFilter::default())
+            .unwrap();
+        assert!(empty_items.is_empty());
+        assert_eq!(empty_raw, 0);
+
+        let requests = worker.join().unwrap();
+        let url_filtered = Url::parse(&format!(
+            "http://localhost{}",
+            requests[2]
+                .0
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+        ))
+        .unwrap();
+        let params: Vec<(String, String)> = url_filtered.query_pairs().into_owned().collect();
+        let get = |k: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("SearchTerm"), Some("Arr"));
+        assert_eq!(get("Genres"), Some("Science Fiction|Sci-Fi"));
+        assert_eq!(get("Years"), Some("2015,2016,2017"));
+        assert_eq!(get("MinCommunityRating"), Some("7.5"));
+        assert_eq!(get("Fields"), Some(LIST_FIELDS));
+        assert_eq!(get("Limit"), Some("120"));
+        assert_eq!(PAGE_SIZE, 120);
+
+        let url_plain = Url::parse(&format!(
+            "http://localhost{}",
+            requests[3]
+                .0
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+        ))
+        .unwrap();
+        let plain_params: Vec<(String, String)> = url_plain.query_pairs().into_owned().collect();
+        assert!(!plain_params.iter().any(|(k, _)| k == "Genres"));
+        assert!(!plain_params.iter().any(|(k, _)| k == "Years"));
+        assert!(!plain_params.iter().any(|(k, _)| k == "MinCommunityRating"));
+        assert!(
+            plain_params
+                .iter()
+                .any(|(k, v)| k == "StartIndex" && v == "120")
+        );
+    }
+
+    #[test]
+    fn playback_item_hydrates_single_slim_movie_and_enforces_identity() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName": "Home"})),
+            (
+                200,
+                json!({
+                    "Id": "m-slim",
+                    "Type": "Movie",
+                    "Name": "Arrival",
+                    "RunTimeTicks": 69_600_000_000_u64,
+                    "ProviderIds": {"Tmdb": "329865"},
+                    "MediaSources": [{
+                        "Id": "src-4k",
+                        "Name": "Remux",
+                        "Bitrate": 64_000_000,
+                        "MediaStreams": [
+                            {"Type": "Video", "Height": 2160, "VideoRange": "HDR", "Codec": "hevc"},
+                            {"Type": "Audio", "Codec": "truehd", "IsDefault": true}
+                        ]
+                    }],
+                    "Chapters": [
+                        {"StartPositionTicks": 0, "Name": "Prologue"},
+                        {"StartPositionTicks": 6_000_000_000_u64, "Name": "First Contact"}
+                    ]
+                }),
+            ),
+            // Mismatched item ID must be rejected.
+            (200, json!({"Id": "wrong-id", "Type": "Movie"})),
+            // Mismatched type must be rejected.
+            (200, json!({"Id": "m-slim", "Type": "Episode"})),
+        ]);
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let mut slim =
+            Movie::parse(&json!({"Id": "m-slim", "Name": "Arrival"}), &server.id).unwrap();
+        slim.playback_hydrated = false;
+        slim.sources.clear();
+        slim.chapters.clear();
+
+        let hydrated = server.playback_item(&slim).unwrap();
+        assert!(hydrated.playback_hydrated);
+        assert_eq!(hydrated.sources.len(), 1);
+        assert_eq!(hydrated.sources[0].id, "src-4k");
+        assert!(hydrated.sources[0].quality.contains("2160p"));
+        assert_eq!(
+            hydrated.chapters,
+            vec![(0.0, "Prologue".into()), (600.0, "First Contact".into())]
+        );
+
+        // Wrong ID and wrong Type fail safely.
+        assert_eq!(server.playback_item(&slim).err().as_deref(), Some(INVALID));
+        assert_eq!(server.playback_item(&slim).err().as_deref(), Some(INVALID));
+
+        // Foreign account and Series are rejected without making HTTP requests.
+        let foreign = Movie::parse(&json!({"Id": "m-slim"}), "other:user").unwrap();
+        assert!(server.playback_item(&foreign).is_err());
+        let series = Movie::parse(&json!({"Id": "s-1", "Type": "Series"}), &server.id).unwrap();
+        assert!(server.playback_item(&series).is_err());
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[2].0.contains("/base/Items/m-slim?"));
+        assert!(requests[2].0.contains("UserId=me"));
+        assert!(requests[2].0.contains("MediaSources"));
+        assert!(requests[2].0.contains("Chapters"));
+        assert!(requests[2].0.contains("EnableUserData=true"));
     }
 }

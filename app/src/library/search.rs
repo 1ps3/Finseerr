@@ -45,6 +45,7 @@ pub(super) fn fetch_batch(
     requests: Vec<(usize, usize)>,
     query: &str,
     kind: &str,
+    filter: &jellyfin::LibraryFilter,
 ) -> Vec<PageOutcome> {
     if requests.len() <= 1 {
         return requests
@@ -52,7 +53,7 @@ pub(super) fn fetch_batch(
             .filter_map(|(i, offset)| {
                 let server = servers.get(i)?;
                 let result = server
-                    .library_titles_page(offset, query, kind)
+                    .library_titles_page(offset, query, kind, filter)
                     .map_err(|err| format!("{} · {err}", server.name));
                 Some(PageOutcome { server: i, result })
             })
@@ -65,7 +66,7 @@ pub(super) fn fetch_batch(
                 let server = servers.get(i)?;
                 Some(scope.spawn(move || {
                     let result = server
-                        .library_titles_page(offset, query, kind)
+                        .library_titles_page(offset, query, kind, filter)
                         .map_err(|err| format!("{} · {err}", server.name));
                     PageOutcome { server: i, result }
                 }))
@@ -198,6 +199,7 @@ impl Session {
         page.feed.filters = library.feed.filters.clone();
         page.feed.kind = kind;
         page.feed.watchlist = self.watchlist.clone();
+        let server_filter = page.feed.filters.jellyfin_filter();
         let epoch = self.epoch;
         let executor = cx.background_executor().clone();
         let task = cx.spawn_in(w, async move |this, cx| {
@@ -218,8 +220,11 @@ impl Session {
                 let accounts = servers.clone();
                 let term = query.clone();
                 let kind_str = kind.as_str();
+                let filter = server_filter.clone();
                 let outcomes = executor
-                    .spawn(async move { fetch_batch(&accounts, requests, &term, kind_str) })
+                    .spawn(
+                        async move { fetch_batch(&accounts, requests, &term, kind_str, &filter) },
+                    )
                     .await;
                 errors.extend(page.append(outcomes));
             }

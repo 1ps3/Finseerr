@@ -341,7 +341,7 @@ impl Server {
 mod tests {
     use super::*;
     use crate::jellyfin::{
-        PAGE_SIZE, QualityMode, StreamOffer, StreamRequest,
+        LIST_FIELDS, PAGE_SIZE, QualityMode, StreamOffer, StreamRequest,
         tests::{credentials, mock},
     };
     use reqwest::Url;
@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(path, "/base/Items");
         assert_eq!(param(&params, "UserId"), "me");
         assert_eq!(param(&params, "IncludeItemTypes"), "Movie,Series");
-        assert_eq!(param(&params, "Fields"), MOVIE_FIELDS);
+        assert_eq!(param(&params, "Fields"), LIST_FIELDS);
         assert_eq!(param(&params, "StartIndex"), "0");
         assert_eq!(param(&params, "Limit"), PAGE_SIZE.to_string().as_str());
         assert_eq!(param(&params, "SearchTerm"), "");
@@ -482,14 +482,16 @@ mod tests {
         assert_eq!(param(&tv_params, "IncludeItemTypes"), "Series");
         assert_eq!(param(&tv_params, "SearchTerm"), "Severance");
         assert_eq!(param(&tv_params, "StartIndex"), "24");
-        assert_eq!(param(&tv_params, "Fields"), MOVIE_FIELDS);
+        assert_eq!(param(&tv_params, "Fields"), LIST_FIELDS);
 
         let (_, movie_params) = request_parts(&requests[4].0);
         assert_eq!(param(&movie_params, "IncludeItemTypes"), "Movie");
+        assert_eq!(param(&movie_params, "Fields"), LIST_FIELDS);
 
         let (_, compat_params) = request_parts(&requests[5].0);
         assert_eq!(param(&compat_params, "IncludeItemTypes"), "Movie");
         assert_eq!(param(&compat_params, "SearchTerm"), "Film");
+        assert_eq!(param(&compat_params, "Fields"), MOVIE_FIELDS);
     }
 
     #[test]

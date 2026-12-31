@@ -308,6 +308,8 @@ pub struct Library {
     pub(crate) throughput: jellyfin::ThroughputTracker,
     speed_generation: u64,
     checking: usize,
+    /// `(account_idx, item_id)` copies currently fetching full playback metadata via `Items/{id}`.
+    hydrating: HashSet<(usize, String)>,
     source_origin: PageId,
     source_previous_selected: Option<usize>,
     pub(crate) choice: Option<(usize, usize)>,
@@ -418,6 +420,7 @@ impl Library {
             throughput: jellyfin::ThroughputTracker::default(),
             speed_generation: 0,
             checking: 0,
+            hydrating: HashSet::new(),
             source_origin: PageId::Library,
             source_previous_selected: None,
             choice: None,
@@ -688,6 +691,7 @@ impl Library {
         self.load_seq += 1;
         self.batch_seq += 1;
         self.speed_generation += 1;
+        self.hydrating.clear();
         self.loading_more_epoch = None;
         self.more_interrupted = false;
         self.poster_workers = 0;
@@ -1202,6 +1206,7 @@ impl Session {
         let requests = staged_feed.next_requests();
         let request_query = query.clone();
         let kind_str = kind.as_str();
+        let server_filter = staged_feed.filters.jellyfin_filter();
 
         self.run(
             w,
@@ -1214,6 +1219,7 @@ impl Session {
                             let server = servers.get(i)?;
                             let query = request_query.as_str();
                             let wl_entries = watchlist_entries.as_slice();
+                            let filter = &server_filter;
                             Some(scope.spawn(move || {
                                 let (titles_res, server_favorites) = if kind
                                     == LibraryKind::Watchlist
@@ -1289,7 +1295,12 @@ impl Session {
                                     }
                                 } else {
                                     (
-                                        server.library_titles_page(start_offset, query, kind_str),
+                                        server.library_titles_page(
+                                            start_offset,
+                                            query,
+                                            kind_str,
+                                            filter,
+                                        ),
                                         Vec::new(),
                                     )
                                 };
@@ -1610,14 +1621,15 @@ impl Session {
         let servers = self.library.servers();
         let query = self.library.query.clone();
         let kind_str = self.library.kind.as_str();
+        let server_filter = self.library.feed.filters.jellyfin_filter();
         let generation = self.library.generation;
         let epoch = self.epoch;
         self.library.loading_more_epoch = Some(epoch);
         self.library.more_interrupted = false;
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { search::fetch_batch(&servers, requests, &query, kind_str) });
+        let task = cx.background_executor().spawn(async move {
+            search::fetch_batch(&servers, requests, &query, kind_str, &server_filter)
+        });
 
         cx.spawn_in(w, async move |this, cx| {
             let outcomes = task.await;
@@ -2112,6 +2124,7 @@ impl Session {
         self.library.allow_conversion_once = false;
         self.library.restart_from_beginning = false;
         self.library.speed_generation += 1;
+        self.library.hydrating.clear();
         self.library.throughput.cancel_measuring();
         self.restore_episode_selection();
         self.page = self.library.source_origin;
@@ -2307,6 +2320,7 @@ impl Session {
         const REUSE_WINDOW: Duration = Duration::from_secs(120);
         self.library.speed_generation += 1;
         let speed_gen = self.library.speed_generation;
+        self.library.hydrating.clear();
         self.library.throughput.cancel_measuring();
         let Some(title) = self.library.active() else {
             return;
@@ -2318,6 +2332,17 @@ impl Session {
         let original_is_episode = movie.is_episode();
         let original_is_series = movie.is_series();
         let original_key = title_key(&movie);
+        let hydrate_jobs: Vec<(usize, Server, Movie)> = title
+            .copies
+            .iter()
+            .filter_map(|(account, copy)| {
+                if copy.playback_hydrated || copy.is_series() {
+                    return None;
+                }
+                let server = self.library.accounts.get(*account)?.clone();
+                Some((*account, server, copy.clone()))
+            })
+            .collect();
         let now = Instant::now();
         let mut servers: Vec<_> = self
             .library
@@ -2329,6 +2354,9 @@ impl Session {
             .collect();
         servers.sort_by_key(|(_, _, present)| !*present);
         self.library.checking = servers.iter().filter(|(_, _, known)| !*known).count();
+        for (account, _, copy) in &hydrate_jobs {
+            self.library.hydrating.insert((*account, copy.id.clone()));
+        }
         for (_, server, known) in &servers {
             if *known
                 && (force
@@ -2343,6 +2371,71 @@ impl Session {
         let epoch = self.epoch;
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            // Hydrate slim library copies on demand via `Items/{id}` before throughput
+            // probes so Play buttons appear immediately and metadata doesn't skew probes.
+            let hydrate_tasks: Vec<_> = hydrate_jobs
+                .into_iter()
+                .map(|(account, server, copy)| {
+                    let item_id = copy.id.clone();
+                    let server_name = server.name.clone();
+                    let task = executor.spawn(async move { server.playback_item(&copy) });
+                    (account, item_id, server_name, task)
+                })
+                .collect();
+            for (account, item_id, server_name, task) in hydrate_tasks {
+                let result = task.await;
+                let active = this
+                    .update(cx, |view, cx| {
+                        if view.epoch != epoch || view.library.speed_generation != speed_gen {
+                            return false;
+                        }
+                        view.library.hydrating.remove(&(account, item_id.clone()));
+                        match result {
+                            Ok(fresh) => {
+                                if let Some(title) =
+                                    view.library.titles.get_mut(view.library.selected)
+                                    && title
+                                        .copies
+                                        .first()
+                                        .is_some_and(|(_, m)| title_key(m) == original_key)
+                                    && let Some((_, existing)) = title
+                                        .copies
+                                        .iter_mut()
+                                        .find(|(s, m)| *s == account && m.id == item_id)
+                                {
+                                    existing.sources = fresh.sources;
+                                    existing.chapters = fresh.chapters;
+                                    if fresh.duration > 0. {
+                                        existing.duration = fresh.duration;
+                                    }
+                                    if !fresh.runtime.is_empty() {
+                                        existing.runtime = fresh.runtime;
+                                    }
+                                    if existing.local_playback.is_none() {
+                                        existing.resume = fresh.resume;
+                                        existing.played = fresh.played;
+                                        if !fresh.last_played.is_empty() {
+                                            existing.last_played = fresh.last_played;
+                                        }
+                                    }
+                                    existing.playback_hydrated = true;
+                                }
+                            }
+                            Err(_) => {
+                                view.fail(
+                                    format!("Could not load versions from {server_name}."),
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    return;
+                }
+            }
             // Probe servers sequentially so speed tests never compete on one connection.
             for (idx, server, known) in servers {
                 let active = this
@@ -3735,7 +3828,8 @@ impl Session {
             } else {
                 let now = Instant::now();
                 let mode = self.active_quality_mode();
-                let measuring = self.library.throughput.any_measuring();
+                let measuring =
+                    self.library.throughput.any_measuring() || !self.library.hydrating.is_empty();
                 if handles.len() == count {
                     handles.push(cx.focus_handle().tab_stop(true));
                 }
@@ -3805,7 +3899,18 @@ impl Session {
                     let mut card = HikCard::new(format!("source-{ci}"))
                         .title(server.name.clone())
                         .trailing(badge);
-                    if movie.sources.is_empty() {
+                    let hydrating = self
+                        .library
+                        .hydrating
+                        .iter()
+                        .any(|(a, id)| *a == *account && id == &movie.id);
+                    if hydrating {
+                        card = card.child(browse::loading_bar_compact(
+                            format!("loading-versions-{ci}"),
+                            "Loading versions…",
+                            t,
+                        ));
+                    } else if movie.sources.is_empty() {
                         card = card.description("No playable versions found on this server.");
                     }
                     for (si, source) in movie.sources.iter().enumerate() {
