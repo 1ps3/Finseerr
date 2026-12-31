@@ -68,6 +68,188 @@ enum Command {
     AddSubtitle(tracks::PreparedSubtitle),
     Stop,
 }
+/// Upper render cap (4K UHD) and lower viewport floor (64 px) in physical pixels.
+const MAX_RENDER_WIDTH: u32 = 3840;
+const MAX_RENDER_HEIGHT: u32 = 2160;
+const MIN_RENDER_EDGE: u32 = 64;
+
+/// Ignore sub-threshold resize jitter (physical pixels) and coalesce smooth drag
+/// resizes while snapping immediately on mode transitions (Compact <-> Normal/Fullscreen).
+const VIEWPORT_RESIZE_DEADZONE_PX: u32 = 16;
+const VIEWPORT_IMMEDIATE_STEP_PX: u32 = 128;
+const VIEWPORT_RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// Maximum number of recycled frame pixel buffers kept per player.
+const MAX_POOLED_FRAME_BUFFERS: usize = 2;
+
+fn pack_viewport(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+fn unpack_viewport(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    let width = (packed >> 32) as u32;
+    let height = (packed & 0xffff_ffff) as u32;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn compute_render_dimensions(
+    src_w: f64,
+    src_h: f64,
+    viewport: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if !src_w.is_finite() || !src_h.is_finite() || src_w <= 0. || src_h <= 0. {
+        return None;
+    }
+    let (max_w, max_h) = match viewport {
+        Some((vp_w, vp_h)) if vp_w > 0 && vp_h > 0 => (
+            f64::from(vp_w.clamp(MIN_RENDER_EDGE, MAX_RENDER_WIDTH)),
+            f64::from(vp_h.clamp(MIN_RENDER_EDGE, MAX_RENDER_HEIGHT)),
+        ),
+        _ => (f64::from(MAX_RENDER_WIDTH), f64::from(MAX_RENDER_HEIGHT)),
+    };
+    let scale = (max_w / src_w).min(max_h / src_h).min(1.);
+    let w = (src_w * scale).round().max(1.) as u32;
+    let h = (src_h * scale).round().max(1.) as u32;
+    Some((w.min(MAX_RENDER_WIDTH), h.min(MAX_RENDER_HEIGHT)))
+}
+
+#[derive(Debug, Default)]
+struct ViewportTracker {
+    source: Option<(f64, f64)>,
+    applied: Option<(u32, u32)>,
+    last_viewport: Option<(u32, u32)>,
+    pending: Option<((u32, u32), Instant)>,
+}
+
+impl ViewportTracker {
+    fn evaluate(
+        &mut self,
+        source_reconfig: Option<(f64, f64)>,
+        viewport: Option<(u32, u32)>,
+        now: Instant,
+    ) -> Option<(u32, u32)> {
+        if let Some((sw, sh)) = source_reconfig {
+            self.source = Some((sw, sh));
+            self.last_viewport = viewport;
+            self.pending = None;
+            let desired = compute_render_dimensions(sw, sh, viewport)?;
+            if self.applied != Some(desired) {
+                self.applied = Some(desired);
+                return Some(desired);
+            }
+            return None;
+        }
+        let (sw, sh) = self.source?;
+        if viewport != self.last_viewport {
+            self.last_viewport = viewport;
+            let desired = compute_render_dimensions(sw, sh, viewport)?;
+            match self.applied {
+                None => {
+                    self.applied = Some(desired);
+                    self.pending = None;
+                    return Some(desired);
+                }
+                Some((aw, ah)) => {
+                    let dw = desired.0.abs_diff(aw);
+                    let dh = desired.1.abs_diff(ah);
+                    if dw <= VIEWPORT_RESIZE_DEADZONE_PX && dh <= VIEWPORT_RESIZE_DEADZONE_PX {
+                        self.pending = None;
+                        return None;
+                    }
+                    let immediate = dw >= VIEWPORT_IMMEDIATE_STEP_PX
+                        || dh >= VIEWPORT_IMMEDIATE_STEP_PX
+                        || dw.saturating_mul(5) >= aw
+                        || dh.saturating_mul(5) >= ah;
+                    if immediate {
+                        self.applied = Some(desired);
+                        self.pending = None;
+                        return Some(desired);
+                    }
+                    self.pending = Some((desired, now + VIEWPORT_RESIZE_DEBOUNCE));
+                    return None;
+                }
+            }
+        }
+        if let Some((desired, due)) = self.pending
+            && now >= due
+        {
+            self.pending = None;
+            if self.applied != Some(desired) {
+                self.applied = Some(desired);
+                return Some(desired);
+            }
+        }
+        None
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, due)| due)
+    }
+}
+
+#[derive(Default)]
+struct FramePool {
+    buffers: Vec<Vec<u8>>,
+}
+
+impl FramePool {
+    fn take(&mut self, byte_len: usize) -> Vec<u8> {
+        if let Some(index) = self.buffers.iter().position(|buf| buf.len() == byte_len) {
+            return self.buffers.swap_remove(index);
+        }
+        let max_cap = byte_len.saturating_mul(2).max(256 * 1024);
+        if let Some(index) = self
+            .buffers
+            .iter()
+            .position(|buf| buf.capacity() >= byte_len && buf.capacity() <= max_cap)
+        {
+            let mut buf = self.buffers.swap_remove(index);
+            buf.resize(byte_len, 0);
+            return buf;
+        }
+        vec![0u8; byte_len]
+    }
+
+    fn recycle(&mut self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if self.buffers.len() >= MAX_POOLED_FRAME_BUFFERS {
+            self.buffers.remove(0);
+        }
+        self.buffers.push(buf);
+    }
+}
+
+fn fill_opaque_alpha(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+}
+
+/// Lightweight handle allowing UI paint callbacks to publish viewport physical
+/// pixel sizes without locking or holding `&Player`.
+#[derive(Clone)]
+pub struct ViewportHandle {
+    surface: Arc<Surface>,
+    worker: thread::Thread,
+}
+
+impl ViewportHandle {
+    pub fn set(&self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let packed = pack_viewport(width, height);
+        if self.surface.viewport.swap(packed, Ordering::AcqRel) != packed {
+            self.worker.unpark();
+        }
+    }
+}
+
 pub struct Player {
     surface: Arc<Surface>,
     commands: mpsc::Sender<Command>,
@@ -185,6 +367,24 @@ impl Player {
     }
     pub fn detect_bars(&self, enabled: bool) {
         self.surface.detect_bars.store(enabled, Ordering::Relaxed);
+    }
+    pub fn set_viewport(&self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let packed = pack_viewport(width, height);
+        if self.surface.viewport.swap(packed, Ordering::AcqRel) != packed {
+            self.worker.unpark();
+        }
+    }
+    pub fn viewport_handle(&self) -> ViewportHandle {
+        ViewportHandle {
+            surface: Arc::clone(&self.surface),
+            worker: self.worker.clone(),
+        }
+    }
+    pub fn recycle_frame(&self, frame: Frame) {
+        self.surface.pool.lock().unwrap().recycle(frame.pixels);
     }
     pub fn set_stats_enabled(&self, enabled: bool) {
         if self.surface.stats_enabled.swap(enabled, Ordering::AcqRel) == enabled {
@@ -666,6 +866,7 @@ pub(crate) fn play_intro(cue: &CStr, stopped: &AtomicBool) -> Result<()> {
 struct Renderer<'a> {
     api: &'a Api,
     renderer: Ptr,
+    prefer_bgra: bool,
 }
 // SAFETY: libmpv permits moving the software renderer between threads,
 // provided that only one thread at a time makes render calls. It is never
@@ -682,67 +883,108 @@ impl Drop for Renderer<'_> {
 struct Surface {
     detect_bars: AtomicBool,
     stats_enabled: AtomicBool,
+    viewport: AtomicU64,
     dimensions: Mutex<Option<(u32, u32)>>,
+    pool: Mutex<FramePool>,
     rendered: AtomicBool,
     stop: AtomicBool,
 }
 impl Renderer<'_> {
-    fn run(self, surface: &Surface, state: &Mutex<Snapshot>) -> Result<()> {
+    fn run(mut self, surface: &Surface, state: &Mutex<Snapshot>) -> Result<()> {
         let worker = thread::current();
         // Drop the context before the wake callback's thread pointer expires.
-        let renderer = self;
         unsafe {
-            (renderer.api.render_context_set_update_callback)(
-                renderer.renderer,
+            (self.api.render_context_set_update_callback)(
+                self.renderer,
                 wake,
                 ptr::from_ref(&worker).cast_mut().cast(),
             );
         }
         let mut detector = matte::Detector::default();
+        let mut last_rendered_size: Option<(u32, u32)> = None;
         while !surface.stop.load(Ordering::Acquire) {
-            // Wait for the controller to publish the native display dimensions.
+            // Wait for the controller to publish the viewport-clamped render dimensions.
             let dimensions = *surface.dimensions.lock().unwrap();
-            if let Some((w, h)) = dimensions
-                && unsafe { (renderer.api.render_context_update)(renderer.renderer) } & 1 != 0
-            {
-                let mut frame = renderer.draw(w, h)?;
-                if surface.detect_bars.load(Ordering::Relaxed) {
-                    frame.active_aspect = detector.active_aspect(w, h, &frame.pixels);
-                } else {
-                    detector = Default::default();
+            if let Some((w, h)) = dimensions {
+                let update = unsafe { (self.api.render_context_update)(self.renderer) };
+                let resized =
+                    surface.rendered.load(Ordering::Acquire) && last_rendered_size != Some((w, h));
+                if (update & 1) != 0 || resized {
+                    let mut frame = self.draw(w, h, &surface.pool)?;
+                    if surface.detect_bars.load(Ordering::Relaxed) {
+                        frame.active_aspect =
+                            detector.active_aspect_at(w, h, &frame.pixels, Instant::now());
+                    } else {
+                        detector = Default::default();
+                    }
+                    let replaced = {
+                        let mut s = state.lock().unwrap();
+                        s.aspect = frame.width as f64 / frame.height as f64;
+                        s.frame.replace(frame)
+                    };
+                    if let Some(dropped) = replaced {
+                        surface.pool.lock().unwrap().recycle(dropped.pixels);
+                    }
+                    last_rendered_size = Some((w, h));
+                    surface.rendered.store(true, Ordering::Release);
                 }
-                let mut s = state.lock().unwrap();
-                s.aspect = frame.width as f64 / frame.height as f64;
-                s.frame = Some(frame);
-                surface.rendered.store(true, Ordering::Release);
             }
             thread::park();
         }
         Ok(())
     }
-    fn draw(&self, width: u32, height: u32) -> Result<Frame> {
+    fn render_sw(
+        &self,
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: &CStr,
+        pixels: &mut [u8],
+    ) -> bool {
         let mut size = [width as i32, height as i32];
-        let mut stride = 4 * width as usize;
-        let mut pixels = vec![0u8; stride * height as usize];
-        if pixels.as_ptr().align_offset(4) != 0 {
-            return Err("Video surface alignment failed.");
-        }
+        let mut stride = stride;
         // SW_SIZE, SW_FORMAT, SW_STRIDE and SW_POINTER. The pointers remain
         // valid through the synchronous render call, including the last row.
         let mut params = [
             Param(17, size.as_mut_ptr().cast()),
-            Param(18, c"bgr0".as_ptr().cast_mut().cast()),
+            Param(18, format.as_ptr().cast_mut().cast()),
             Param(19, ptr::from_mut(&mut stride).cast()),
             Param(20, pixels.as_mut_ptr().cast()),
             Param(0, null_mut()),
         ];
-        if unsafe { (self.api.render_context_render)(self.renderer, params.as_mut_ptr()) } < 0 {
+        unsafe { (self.api.render_context_render)(self.renderer, params.as_mut_ptr()) >= 0 }
+    }
+    fn draw(&mut self, width: u32, height: u32, pool: &Mutex<FramePool>) -> Result<Frame> {
+        let Some(stride) = (width as usize).checked_mul(4) else {
+            return Err("Video dimensions out of range.");
+        };
+        let Some(byte_len) = stride.checked_mul(height as usize) else {
+            return Err("Video dimensions out of range.");
+        };
+        let mut pixels = pool.lock().unwrap().take(byte_len);
+        if pixels.as_ptr().align_offset(4) != 0 {
+            return Err("Video surface alignment failed.");
+        }
+        // Prefer `bgra` so libswscale writes opaque alpha=255 in its SIMD
+        // conversion pass and skips a separate full-frame alpha rewrite.
+        // Fall back transparently to `bgr0` + alpha fill if unsupported.
+        if self.prefer_bgra {
+            if self.render_sw(width, height, stride, c"bgra", &mut pixels) {
+                return Ok(Frame {
+                    active_aspect: width as f32 / height as f32,
+                    width,
+                    height,
+                    pixels,
+                });
+            }
+            self.prefer_bgra = false;
+        }
+        if !self.render_sw(width, height, stride, c"bgr0", &mut pixels) {
+            pool.lock().unwrap().recycle(pixels);
             return Err("Cannot render this video.");
         }
         // bgr0's last byte is unspecified. GPUI wants opaque BGRA.
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
+        fill_opaque_alpha(&mut pixels);
         Ok(Frame {
             active_aspect: width as f32 / height as f32,
             width,
@@ -816,7 +1058,15 @@ fn play(
         // `protocol_whitelist` excludes `file` for HTTPS trailer streams.
         (c"tls-verify", c"yes"),
         (c"vo", c"libmpv"),
-        (c"hwdec", c"auto-safe"),
+        // Under `vo=libmpv` software rendering (`"sw"`), `auto-safe` disables
+        // `*-copy` hardware decoders and forces pure CPU decoding. `auto-copy-safe`
+        // keeps mpv's safe decoder allowlist while enabling D3D11VA/VideoToolbox
+        // hardware decode copy-back.
+        (c"hwdec", c"auto-copy-safe"),
+        // Render target dimensions are already clamped to `dwidth`/`dheight`;
+        // disabling mpv's internal aspect padding avoids 1 px transparent letterbox
+        // borders on sub-pixel aspect rounding when rendering directly to `bgra`.
+        (c"keepaspect", c"no"),
         (c"cache", c"yes"),
         (c"alang", c"eng,en"),
         (c"sid", c"no"),
@@ -945,6 +1195,7 @@ fn play(
     let renderer = Renderer {
         api,
         renderer: context,
+        prefer_bgra: true,
     };
     thread::scope(|scope| {
         let thread = scope.spawn(|| renderer.run(surface, state));
@@ -1214,6 +1465,7 @@ fn control(
         return Err(FAILED);
     }
     let mut configure = true;
+    let mut viewport_tracker = ViewportTracker::default();
     let mut sampler = stats::Sampler::default();
     let mut seek_tracker = SeekTracker::default();
     loop {
@@ -1299,17 +1551,20 @@ fn control(
         )? {
             return Ok(());
         }
-        if configure
+        let now = Instant::now();
+        let source_reconfig = if configure
             && let (Some(w), Some(h)) = (core.number(c"dwidth"), core.number(c"dheight"))
             && w > 0.
             && h > 0.
         {
-            let scale = (3840. / w).min(2160. / h).min(1.);
-            *surface.dimensions.lock().unwrap() = Some((
-                (w * scale).round().max(1.) as u32,
-                (h * scale).round().max(1.) as u32,
-            ));
             configure = false;
+            Some((w, h))
+        } else {
+            None
+        };
+        let requested_viewport = unpack_viewport(surface.viewport.load(Ordering::Acquire));
+        if let Some(dims) = viewport_tracker.evaluate(source_reconfig, requested_viewport, now) {
+            *surface.dimensions.lock().unwrap() = Some(dims);
             renderer.thread().unpark();
         }
         // Read `seeking` before `time-pos` so a `false` seeking flag guarantees
@@ -1318,7 +1573,6 @@ fn control(
         let position = core.number(c"time-pos");
         let duration = core.number(c"duration");
         let paused = core.flag(c"pause");
-        let now = Instant::now();
         seek_tracker.settle_active(mpv_seeking, position.is_some(), now);
         // Only issue the next coalesced seek once no native seek is active in libmpv.
         if let Some((s, seq)) = seek_tracker.next_native_seek() {
@@ -1386,7 +1640,15 @@ fn control(
         }
         // Render and event callbacks wake us immediately. A delayed first
         // frame is never treated as a failure, even with a zero-length cache.
-        if paused && !buffering && !seeking && !seek_tracker.has_pending() {
+        if let Some(due) = viewport_tracker.next_deadline() {
+            let remaining = due.saturating_duration_since(Instant::now());
+            let cap = if seek_tracker.has_pending() {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(150)
+            };
+            thread::park_timeout(remaining.min(cap));
+        } else if paused && !buffering && !seeking && !seek_tracker.has_pending() {
             thread::park();
         } else if seek_tracker.has_pending() {
             thread::park_timeout(Duration::from_millis(20));
@@ -1949,6 +2211,225 @@ mod tests {
     }
 
     #[test]
+    fn viewport_clamping_preserves_aspect_floor_and_source_cap() {
+        // 4K source rendered into Compact 480x270 (64x fewer pixels) and 720p (9x fewer).
+        assert_eq!(
+            compute_render_dimensions(3840., 2160., Some((480, 270))),
+            Some((480, 270))
+        );
+        assert_eq!(
+            compute_render_dimensions(3840., 2160., Some((960, 540))),
+            Some((960, 540))
+        );
+        assert_eq!(
+            compute_render_dimensions(3840., 2160., Some((1280, 720))),
+            Some((1280, 720))
+        );
+        // Never upscale past source resolution even on a 4K viewport.
+        assert_eq!(
+            compute_render_dimensions(1920., 1080., Some((3840, 2160))),
+            Some((1920, 1080))
+        );
+        // Without a viewport, clamp only to the 4K ceiling (backwards-compatible headless path).
+        assert_eq!(
+            compute_render_dimensions(7680., 4320., None),
+            Some((3840, 2160))
+        );
+        assert_eq!(compute_render_dimensions(160., 90., None), Some((160, 90)));
+        // Preserve aspect ratio for 2.39:1 scope, 4:3 academy, and 9:16 portrait frames.
+        assert_eq!(
+            compute_render_dimensions(3840., 1606., Some((1280, 720))),
+            Some((1280, 535))
+        );
+        assert_eq!(
+            compute_render_dimensions(1440., 1080., Some((1280, 720))),
+            Some((960, 720))
+        );
+        assert_eq!(
+            compute_render_dimensions(1080., 1920., Some((1280, 720))),
+            Some((405, 720))
+        );
+        // Enforce 64 px floor for tiny/glitched viewports while preserving aspect ratio,
+        // and never upscale tiny sources above native resolution.
+        assert_eq!(
+            compute_render_dimensions(1920., 1080., Some((20, 20))),
+            Some((64, 36))
+        );
+        assert_eq!(
+            compute_render_dimensions(32., 18., Some((20, 20))),
+            Some((32, 18))
+        );
+        // Invalid source dimensions return None; zero viewport falls back to source cap.
+        assert_eq!(
+            compute_render_dimensions(0., 1080., Some((1280, 720))),
+            None
+        );
+        assert_eq!(
+            compute_render_dimensions(f64::NAN, 1080., Some((1280, 720))),
+            None
+        );
+        assert_eq!(
+            compute_render_dimensions(1920., 1080., Some((0, 0))),
+            Some((1920, 1080))
+        );
+    }
+
+    #[test]
+    fn viewport_tracker_debounces_drags_ignores_jitter_and_snaps_mode_switches() {
+        let mut tracker = ViewportTracker::default();
+        let t0 = Instant::now();
+
+        // Viewport updates before source video dimensions arrive are held cleanly.
+        assert_eq!(tracker.evaluate(None, Some((1280, 720)), t0), None);
+        assert!(tracker.next_deadline().is_none());
+
+        // Initial source config applies the viewport immediately (no 4K first frame).
+        assert_eq!(
+            tracker.evaluate(Some((3840., 2160.)), Some((1280, 720)), t0),
+            Some((1280, 720))
+        );
+        assert!(tracker.next_deadline().is_none());
+
+        // Small jitter within deadzone (<= 16 px) is ignored completely.
+        assert_eq!(
+            tracker.evaluate(None, Some((1292, 727)), t0 + Duration::from_millis(10)),
+            None
+        );
+        assert!(tracker.next_deadline().is_none());
+
+        // Moderate drag resize (> 16 px, < 128 px / < 20%) is debounced and coalesced.
+        let t_drag1 = t0 + Duration::from_millis(20);
+        assert_eq!(tracker.evaluate(None, Some((1320, 742)), t_drag1), None);
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t_drag1 + VIEWPORT_RESIZE_DEBOUNCE)
+        );
+
+        let t_drag2 = t0 + Duration::from_millis(60);
+        assert_eq!(tracker.evaluate(None, Some((1360, 765)), t_drag2), None);
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t_drag2 + VIEWPORT_RESIZE_DEBOUNCE)
+        );
+
+        // Before the debounce deadline elapses, nothing changes.
+        assert_eq!(
+            tracker.evaluate(
+                None,
+                Some((1360, 765)),
+                t_drag2 + VIEWPORT_RESIZE_DEBOUNCE - Duration::from_millis(1)
+            ),
+            None
+        );
+        // Once the drag settles, the final coalesced size applies once.
+        assert_eq!(
+            tracker.evaluate(None, Some((1360, 765)), t_drag2 + VIEWPORT_RESIZE_DEBOUNCE),
+            Some((1360, 765))
+        );
+        assert!(tracker.next_deadline().is_none());
+
+        // Large mode-switch jump (Normal -> Compact 480x270) applies immediately.
+        let t_compact = t_drag2 + Duration::from_millis(200);
+        assert_eq!(
+            tracker.evaluate(None, Some((480, 270)), t_compact),
+            Some((480, 270))
+        );
+        // Expanding back to Fullscreen applies immediately too.
+        assert_eq!(
+            tracker.evaluate(
+                None,
+                Some((1920, 1080)),
+                t_compact + Duration::from_millis(20)
+            ),
+            Some((1920, 1080))
+        );
+        // Source reconfig (e.g., adaptive stream resolution switch) applies immediately.
+        assert_eq!(
+            tracker.evaluate(
+                Some((1280., 720.)),
+                Some((1920, 1080)),
+                t_compact + Duration::from_millis(40)
+            ),
+            Some((1280, 720))
+        );
+    }
+
+    #[test]
+    fn frame_pool_reuses_buffers_caps_oversized_slack_and_alpha_fallback_preserves_bgr() {
+        let mut pool = FramePool::default();
+        let buf = pool.take(1024);
+        assert_eq!(buf.len(), 1024);
+        let ptr = buf.as_ptr();
+        pool.recycle(buf);
+
+        // Exact-size reuse returns the identical allocation without reallocating.
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused.len(), 1024);
+
+        // Slightly smaller request within 2x slack reuses and truncates cleanly.
+        pool.recycle(reused);
+        let shrunk = pool.take(768);
+        assert_eq!(shrunk.as_ptr(), ptr);
+        assert_eq!(shrunk.len(), 768);
+
+        // Oversized 4K buffer is NOT pinned for a tiny Compact frame.
+        let huge = vec![0u8; 4 * 1024 * 1024];
+        let huge_ptr = huge.as_ptr();
+        pool.recycle(huge);
+        let compact = pool.take(518_400);
+        assert_ne!(compact.as_ptr(), huge_ptr);
+        assert_eq!(compact.len(), 518_400);
+
+        // Pool capacity stays strictly bounded.
+        for _ in 0..8 {
+            pool.recycle(vec![0u8; 64]);
+        }
+        assert_eq!(pool.buffers.len(), MAX_POOLED_FRAME_BUFFERS);
+
+        // Viewport packing round-trips and ignores zero dimensions.
+        assert_eq!(unpack_viewport(0), None);
+        assert_eq!(
+            unpack_viewport(pack_viewport(1920, 1080)),
+            Some((1920, 1080))
+        );
+        let (commands, _rx) = mpsc::channel();
+        let player = Player {
+            surface: Arc::new(Surface::default()),
+            commands,
+            worker: thread::current(),
+            latest: Arc::new(Mutex::new(Snapshot::default())),
+            seek_seq: AtomicU64::new(0),
+        };
+        let handle = player.viewport_handle();
+        player.set_viewport(0, 720);
+        assert_eq!(
+            unpack_viewport(player.surface.viewport.load(Ordering::Acquire)),
+            None
+        );
+        handle.set(1280, 720);
+        assert_eq!(
+            unpack_viewport(player.surface.viewport.load(Ordering::Acquire)),
+            Some((1280, 720))
+        );
+        player.recycle_frame(Frame {
+            active_aspect: 16. / 9.,
+            width: 2,
+            height: 2,
+            pixels: vec![1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0],
+        });
+        assert_eq!(player.surface.pool.lock().unwrap().buffers.len(), 1);
+
+        // Fallback bgr0 alpha fill sets byte 3 to 255 while keeping B, G, R intact.
+        let mut bgr0 = vec![10, 20, 30, 0, 40, 50, 60, 123, 70, 80, 90, 255];
+        fill_opaque_alpha(&mut bgr0);
+        assert_eq!(
+            bgr0,
+            vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]
+        );
+    }
+
+    #[test]
     #[ignore = "requires the app-local libmpv runtime beside the test binary"]
     fn native_https_and_list_options_accepted_by_libmpv() {
         let api = Api::load().unwrap();
@@ -1957,6 +2438,7 @@ mod tests {
         let _core = Core { api, handle };
         let set_str =
             |k: &CStr, v: &CStr| unsafe { (api.set_option_string)(handle, k.as_ptr(), v.as_ptr()) };
+        assert!(set_str(c"hwdec", c"auto-copy-safe") >= 0 && set_str(c"keepaspect", c"no") >= 0);
         assert!(
             set_str(
                 c"stream-lavf-o",
@@ -2305,5 +2787,53 @@ mod tests {
         thread::sleep(Duration::from_millis(600));
         player.resume();
         wait(&player, |s| !s.paused && s.tracks.text == "After break");
+    }
+
+    #[test]
+    #[ignore = "requires the app-local libmpv runtime beside the test binary"]
+    fn native_viewport_downscales_and_resizes_while_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("scaled.y4m");
+        let mut movie = b"YUV4MPEG2 W640 H360 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..72u8 {
+            movie.extend(b"FRAME\n");
+            movie.extend([frame.wrapping_add(40); 640 * 360]);
+            movie.extend([128; 640 * 360 / 2]);
+        }
+        std::fs::write(&video, movie).unwrap();
+        let player = Player::trailer(crate::trailers::Trailer::new(
+            "Scaled".into(),
+            crate::trailers::Media::Files { video, audio: None },
+        ));
+        player.set_viewport(160, 90);
+        let initial = wait(&player, |s| s.frame.is_some());
+        let first_frame = initial.frame.unwrap();
+        assert_eq!((first_frame.width, first_frame.height), (160, 90));
+        assert!(
+            first_frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
+        player.pause();
+        wait(&player, |s| s.paused);
+        // Large viewport jump while paused re-renders the paused frame immediately.
+        player.set_viewport(640, 360);
+        let expanded = wait(&player, |s| {
+            s.frame
+                .as_ref()
+                .is_some_and(|f| (f.width, f.height) == (640, 360))
+        });
+        let expanded_frame = expanded.frame.unwrap();
+        assert!(
+            expanded_frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
     }
 }
