@@ -148,7 +148,7 @@ mod tests {
     use super::*;
     fn profile() -> Scene {
         let mut scene = Scene::new(Target::Star(1));
-        scene.view = Some(View {
+        scene.set_view(Some(View {
             title: "Elena Park".into(),
             subtitle: String::new(),
             rating: String::new(),
@@ -171,7 +171,7 @@ mod tests {
                 .collect(),
             note: None,
             reported: None,
-        });
+        }));
         scene
     }
 
@@ -179,6 +179,7 @@ mod tests {
     fn search_narrows_filtered_credits_without_clearing_them_on_miss() {
         let mut scene = profile();
         scene.filters[1] = "film".into();
+        scene.rebuild_ordered();
         assert!(scene.apply_search(" CREDIT 10 "));
         assert_eq!(scene.ordered(), [100, 102]);
         assert!(!scene.apply_search("Credit 102"));
@@ -187,6 +188,65 @@ mod tests {
         assert!(scene.apply_search(""));
         assert!(!scene.missed);
         assert_eq!(scene.ordered().len(), 52);
+    }
+
+    #[test]
+    fn ordered_cache_borrows_slice_and_sorts_case_insensitively_by_title() {
+        let mut scene = Scene::new(Target::Star(2));
+        scene.set_view(Some(View {
+            title: "Actor".into(),
+            subtitle: String::new(),
+            rating: String::new(),
+            description: String::new(),
+            byline: String::new(),
+            photo: None,
+            background: None,
+            action: Action::Profile,
+            cast: vec![],
+            tiles: vec![
+                Tile {
+                    to: Target::Title(1, false),
+                    name: "zeta".into(),
+                    image: None,
+                    date: "2020-01-01".into(),
+                    score: Some(6.0),
+                    acting: Some("Lead".into()),
+                    crew: None,
+                },
+                Tile {
+                    to: Target::Title(2, false),
+                    name: "Alpha".into(),
+                    image: None,
+                    date: "2024-01-01".into(),
+                    score: Some(8.0),
+                    acting: Some("Lead".into()),
+                    crew: None,
+                },
+                Tile {
+                    to: Target::Title(3, false),
+                    name: "beta".into(),
+                    image: None,
+                    date: "2022-01-01".into(),
+                    score: Some(7.0),
+                    acting: Some("Lead".into()),
+                    crew: None,
+                },
+            ],
+            note: None,
+            reported: None,
+        }));
+        assert_eq!(scene.ordered(), &[1, 2, 0]);
+        let ptr_before = scene.ordered().as_ptr();
+        // Repeated calls borrow the cached slice without reallocating.
+        assert_eq!(scene.ordered().as_ptr(), ptr_before);
+        scene.filters[3] = "title".into();
+        scene.rebuild_ordered();
+        assert_eq!(scene.ordered(), &[1, 2, 0]);
+        scene.filters[3] = "old".into();
+        scene.rebuild_ordered();
+        assert_eq!(scene.ordered(), &[0, 2, 1]);
+        assert!(scene.apply_search("BETA"));
+        assert_eq!(scene.ordered(), &[2]);
     }
 
     #[cfg(debug_assertions)]
@@ -253,7 +313,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn movie() -> Scene {
         let mut scene = Scene::new(Target::Title(42, false));
-        scene.view = Some(View {
+        scene.set_view(Some(View {
             title: "The Last Tram".into(),
             subtitle: "2024   ·   118 min   ·   Drama".into(),
             rating: String::new(),
@@ -282,7 +342,7 @@ mod tests {
             }],
             note: Some("One or more library checks failed.".into()),
             reported: None,
-        });
+        }));
         scene
     }
 

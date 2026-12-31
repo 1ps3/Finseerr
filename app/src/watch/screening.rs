@@ -622,6 +622,7 @@ impl Screening {
         self.break_resume.is_some()
     }
     pub(super) fn drop_images(&mut self, w: &mut Window, cx: &mut App) {
+        curtains::clear_cache(w, cx);
         let end_poster = self.end_card.as_mut().and_then(|c| c.poster.take());
         for image in [
             self.art.take(),
@@ -3171,7 +3172,8 @@ mod tests {
                         image::Frame::new(image::RgbaImage::new(16, 9))
                     ])));
                     v.watch.screening.phase = Phase::Opening;
-                    v.watch.screening.golden_curtains = style == crate::tickets::TicketRipStyle::HingeTear;
+                    v.watch.screening.golden_curtains =
+                        style == crate::tickets::TicketRipStyle::HingeTear;
                     v.watch.screening.seat_stub = flavour::SeatStub::from_roll(0, true);
                     v.watch.screening.ticket_rip_style = style;
                     v.watch.screening.ticket_rip_started =

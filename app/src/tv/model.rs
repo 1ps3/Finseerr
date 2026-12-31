@@ -10,6 +10,8 @@ pub(super) struct SeasonEntry {
     pub id: String,
     pub name: String,
     pub number: u32,
+    pub played: bool,
+    pub unplayed_count: Option<u32>,
 }
 
 impl From<Season> for SeasonEntry {
@@ -18,6 +20,8 @@ impl From<Season> for SeasonEntry {
             id: season.id,
             name: season.name,
             number: season.number,
+            played: season.played,
+            unplayed_count: season.unplayed_count,
         }
     }
 }
@@ -138,6 +142,18 @@ pub(super) fn episode_progress_percent(ep: &Movie) -> Option<f64> {
 pub(super) fn season_watch_counts(episodes: &[Movie]) -> (usize, usize) {
     let watched = episodes.iter().filter(|ep| ep.played).count();
     (watched, episodes.len())
+}
+
+/// True when Jellyfin's season-level `UserData` already proves a regular season
+/// has no unwatched episodes, allowing initial load to skip fetching its episodes
+/// during auto-advance.
+pub(super) fn season_known_watched(season: &SeasonEntry) -> bool {
+    season.number > 0
+        && match season.unplayed_count {
+            Some(0) => true,
+            Some(_) => false,
+            None => season.played,
+        }
 }
 
 /// True when a regular season is completely finished with no active rewatch resume,

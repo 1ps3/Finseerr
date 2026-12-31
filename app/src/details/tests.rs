@@ -42,7 +42,7 @@ fn sorting_keeps_missing_years_and_scores_last() {
     tiles[2].date.clear();
     tiles[2].score = None;
     for (sort, expected) in [("new", "Film 2"), ("old", "Film 1"), ("score", "Film 1")] {
-        tiles.sort_by(|a, b| compare(a, b, sort));
+        tiles.sort_by(|a, b| compare(a, b, &a.name.to_lowercase(), &b.name.to_lowercase(), sort));
         assert_eq!(tiles[0].name, expected);
         assert_eq!(tiles[2].name, "Film 3");
     }

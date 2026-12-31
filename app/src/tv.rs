@@ -147,6 +147,110 @@ impl SeriesScene {
     }
 }
 
+fn load_initial_series(
+    server: &Server,
+    series_id: &str,
+    keep_season_id: Option<&str>,
+    target_season_number: Option<u32>,
+) -> Result<InitialSeriesLoad, String> {
+    let raw_seasons = server.seasons(series_id)?;
+    let seasons = model::sort_seasons(raw_seasons);
+    let mut episodes: HashMap<String, Vec<Movie>> = HashMap::new();
+    let mut initial_season: Option<String> = None;
+    let mut season_error: Option<String> = None;
+
+    let fetch_season = |season_id: &str| -> Result<Vec<Movie>, String> {
+        let raw = server.episodes(series_id, season_id)?;
+        let scoped: Vec<Movie> = raw
+            .into_iter()
+            .filter(|ep| ep.account() == server.id)
+            .collect();
+        Ok(model::sort_episodes(scoped))
+    };
+
+    // Choose explicit target season when refreshing or opening from an episode.
+    let explicit = keep_season_id
+        .and_then(|id| seasons.iter().find(|s| s.id == id))
+        .or_else(|| target_season_number.and_then(|n| seasons.iter().find(|s| s.number == n)));
+
+    if let Some(target) = explicit {
+        initial_season = Some(target.id.clone());
+        match fetch_season(&target.id) {
+            Ok(sorted) => {
+                episodes.insert(target.id.clone(), sorted);
+            }
+            Err(err) => season_error = Some(err),
+        }
+    } else if !seasons.is_empty() {
+        let mut scanned = 0usize;
+        let mut all_regular_watched = true;
+        let mut saw_regular = false;
+        for season in &seasons {
+            if season.number == 0 && saw_regular {
+                break;
+            }
+            if season.number > 0 {
+                saw_regular = true;
+            }
+            // Skip already-watched regular seasons directly using season-level
+            // UserData instead of issuing serial `episodes()` HTTP calls.
+            if model::season_known_watched(season) {
+                continue;
+            }
+            scanned += 1;
+            initial_season = Some(season.id.clone());
+            match fetch_season(&season.id) {
+                Ok(sorted) => {
+                    let advance = season.number > 0
+                        && (sorted.is_empty() || model::should_auto_advance_season(&sorted));
+                    episodes.insert(season.id.clone(), sorted);
+                    if !advance {
+                        all_regular_watched = false;
+                        break;
+                    }
+                    if scanned >= MAX_AUTO_ADVANCE_SEASONS {
+                        all_regular_watched = false;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    all_regular_watched = false;
+                    season_error = Some(err);
+                    break;
+                }
+            }
+        }
+        // If every regular season is completely watched with no active resume,
+        // start calmly on the first regular season (fetching it once if skipped).
+        if saw_regular && all_regular_watched {
+            let fallback_id = seasons
+                .iter()
+                .find(|s| episodes.get(&s.id).is_some_and(|eps| !eps.is_empty()))
+                .or_else(|| seasons.iter().find(|s| s.number > 0))
+                .or(seasons.first())
+                .map(|s| s.id.clone());
+            if let Some(id) = fallback_id {
+                if !episodes.contains_key(&id) {
+                    match fetch_season(&id) {
+                        Ok(sorted) => {
+                            episodes.insert(id.clone(), sorted);
+                        }
+                        Err(err) => season_error = Some(err),
+                    }
+                }
+                initial_season = Some(id);
+            }
+        }
+    }
+
+    Ok(InitialSeriesLoad {
+        seasons,
+        initial_season,
+        episodes,
+        season_error,
+    })
+}
+
 struct InitialSeriesLoad {
     seasons: Vec<SeasonEntry>,
     initial_season: Option<String>,
@@ -637,89 +741,12 @@ impl Session {
         }
         self.load_series_art(cx);
         let task = cx.background_executor().spawn(async move {
-            let raw_seasons = server.seasons(&series_id)?;
-            let seasons = model::sort_seasons(raw_seasons);
-            let mut episodes: HashMap<String, Vec<Movie>> = HashMap::new();
-            let mut initial_season: Option<String> = None;
-            let mut season_error: Option<String> = None;
-
-            // Choose explicit target season when refreshing or opening from an episode.
-            let explicit = keep_season_id
-                .as_deref()
-                .and_then(|id| seasons.iter().find(|s| s.id == id))
-                .or_else(|| {
-                    target_season_number.and_then(|n| seasons.iter().find(|s| s.number == n))
-                });
-
-            if let Some(target) = explicit {
-                initial_season = Some(target.id.clone());
-                match server.episodes(&series_id, &target.id) {
-                    Ok(raw) => {
-                        let scoped: Vec<Movie> = raw
-                            .into_iter()
-                            .filter(|ep| ep.account() == server.id)
-                            .collect();
-                        episodes.insert(target.id.clone(), model::sort_episodes(scoped));
-                    }
-                    Err(err) => season_error = Some(err),
-                }
-            } else if !seasons.is_empty() {
-                let mut scanned = 0usize;
-                let mut all_regular_watched = true;
-                let mut saw_regular = false;
-                for season in &seasons {
-                    if season.number == 0 && saw_regular {
-                        break;
-                    }
-                    if season.number > 0 {
-                        saw_regular = true;
-                    }
-                    scanned += 1;
-                    initial_season = Some(season.id.clone());
-                    match server.episodes(&series_id, &season.id) {
-                        Ok(raw) => {
-                            let scoped: Vec<Movie> = raw
-                                .into_iter()
-                                .filter(|ep| ep.account() == server.id)
-                                .collect();
-                            let sorted = model::sort_episodes(scoped);
-                            let advance = season.number > 0
-                                && (sorted.is_empty()
-                                    || model::should_auto_advance_season(&sorted));
-                            episodes.insert(season.id.clone(), sorted);
-                            if !advance {
-                                all_regular_watched = false;
-                                break;
-                            }
-                            if scanned >= MAX_AUTO_ADVANCE_SEASONS {
-                                all_regular_watched = false;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            all_regular_watched = false;
-                            season_error = Some(err);
-                            break;
-                        }
-                    }
-                }
-                // If every regular season is completely watched with no active resume,
-                // start calmly on the first regular season while keeping all fetched seasons cached.
-                if saw_regular && all_regular_watched {
-                    initial_season = seasons
-                        .iter()
-                        .find(|s| episodes.get(&s.id).is_some_and(|eps| !eps.is_empty()))
-                        .or(seasons.first())
-                        .map(|s| s.id.clone());
-                }
-            }
-
-            Ok::<InitialSeriesLoad, String>(InitialSeriesLoad {
-                seasons,
-                initial_season,
-                episodes,
-                season_error,
-            })
+            load_initial_series(
+                &server,
+                &series_id,
+                keep_season_id.as_deref(),
+                target_season_number,
+            )
         });
 
         cx.spawn_in(w, async move |this, cx| {

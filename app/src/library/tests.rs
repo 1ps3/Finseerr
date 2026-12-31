@@ -2098,3 +2098,65 @@ fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_
     drop(_guard);
     let _ = server_thread.join();
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn series_index_and_series_names_resolve_episode_metadata_in_constant_time(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = crate::tests::setup(cx);
+    let mut series = Movie::parse(
+        &json!({
+            "Id": "show-42",
+            "Name": "Severance",
+            "Type": "Series",
+            "Overview": "Lumon Industries mystery.",
+            "BackdropImageTags": ["bg-tag"],
+            "ImageTags": {"Primary": "p-tag"}
+        }),
+        "srv:u",
+    )
+    .unwrap();
+    series.has_poster = true;
+    let episode = Movie::parse(
+        &json!({
+            "Id": "ep-42-1",
+            "Name": "Severance · S01E01 · Good News About Hell",
+            "Type": "Episode",
+            "SeriesId": "show-42",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "RunTimeTicks": 30_000_000_000u64,
+            "UserData": {"PlaybackPositionTicks": 5_000_000_000u64}
+        }),
+        "srv:u",
+    )
+    .unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.library.titles = vec![
+                Title {
+                    copies: vec![(0, series.clone())],
+                },
+                Title {
+                    copies: vec![(0, episode.clone())],
+                },
+            ];
+            v.library.remember_series_names();
+            assert_eq!(v.library.series_index.get(&(0, "show-42".into())), Some(&0));
+            assert_eq!(v.library.series_title_for(0, &episode), Some("Severance"));
+            assert_eq!(
+                v.library.series_overview_for(0, &episode),
+                Some("Lumon Industries mystery.")
+            );
+            assert_eq!(
+                v.library.rail_backdrop_target(1),
+                Some((0, "show-42".into(), "Backdrop"))
+            );
+            // series_names HashMap takes precedence before any title scan, even if titles are cleared.
+            v.library.titles.clear();
+            v.library.series_index.clear();
+            assert_eq!(v.library.series_title_for(0, &episode), Some("Severance"));
+        });
+    });
+}

@@ -796,13 +796,13 @@ impl Session {
         card_w: f32,
         card_h: f32,
         dt: f32,
+        choices: &preferences::Choices,
+        ui: &hik_gpui::HikUiSnapshot,
         t: &HikTheme,
         w: &Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let generation = self.tv.generation;
-        let ui = HikUiState::snapshot(cx);
-        let choices = self.preferences.snapshot();
         let hide_spoilers = !choices.disable_episode_spoilers;
         let hidden = hide_spoilers && model::is_spoiler_hidden(ep, &scene.revealed);
         let badge = model::short_episode_badge(season, ep);
@@ -814,7 +814,9 @@ impl Session {
         } else {
             &ep.premiere
         });
-        let score = self.rating_badge(None, Some(ep), None).unwrap_or_default();
+        let score = self
+            .rating_badge_with(choices.rotten_tomatoes, None, Some(ep), None)
+            .unwrap_or_default();
         let rating_len = score.len();
         let meta = join_meta(&[&ep.runtime, &air_date, &score]);
 
@@ -1528,6 +1530,8 @@ impl Session {
                 })
                 .clamp(0.001, 0.05)
         };
+        let choices = self.preferences.snapshot();
+        let ui = HikUiState::snapshot(cx);
         let mut grid = div().w_full().flex().flex_col().gap(px(14.));
         for (row_idx, chunk) in episodes.chunks(cols).enumerate() {
             let mut row = div().w_full().flex().items_start().gap(px(14.));
@@ -1543,6 +1547,8 @@ impl Session {
                     card_w,
                     card_h,
                     dt,
+                    &choices,
+                    &ui,
                     t,
                     w,
                     cx,

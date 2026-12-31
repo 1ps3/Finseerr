@@ -2,13 +2,376 @@
 //! curtain during intermission never schedules a frame or an audio worker.
 use gpui::{
     App, Background, Bounds, Div, FontWeight, Hsla, ObjectFit, PathBuilder, Pixels, Point,
-    TextAlign, TextRun, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
-    px, relative, rgb,
+    RenderImage, TextAlign, TextRun, Window, canvas, div, linear_color_stop, linear_gradient,
+    point, prelude::*, px, relative, rgb,
 };
 use hik_gpui::motion::Curve;
+use image::{Frame, RgbaImage};
+use smallvec::smallvec;
+use std::sync::Arc;
 
 mod sound;
 pub(crate) use sound::Sound;
+
+const MAX_CURTAIN_CACHE_ENTRIES: usize = 2;
+const CLOSED_CURTAIN_MAX_DIM: f32 = 1280.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosedCurtainKey {
+    width: u32,
+    height: u32,
+    light_q: u8,
+    golden: bool,
+}
+
+#[derive(Default)]
+struct ClosedCurtainCache {
+    entries: Vec<(ClosedCurtainKey, Arc<RenderImage>)>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+impl gpui::Global for ClosedCurtainCache {}
+
+/// Drop any cached static closed-curtain textures from the GPU atlas.
+pub(crate) fn clear_cache(w: &mut Window, cx: &mut App) {
+    if !cx.has_global::<ClosedCurtainCache>() {
+        return;
+    }
+    let drained: Vec<_> = cx
+        .global_mut::<ClosedCurtainCache>()
+        .entries
+        .drain(..)
+        .map(|(_, img)| img)
+        .collect();
+    for image in drained {
+        cx.drop_image(image, Some(w));
+    }
+}
+
+fn closed_curtain_size(bounds: Bounds<Pixels>, scale_factor: f32) -> (u32, u32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0. {
+        scale_factor
+    } else {
+        1.
+    };
+    let raw_w = (bounds.size.width.as_f32() * scale).max(2.);
+    let raw_h = (bounds.size.height.as_f32() * scale).max(2.);
+    let shrink = (CLOSED_CURTAIN_MAX_DIM / raw_w.max(raw_h)).min(1.);
+    // Quantize to 16 px steps (even) so smooth window resizes avoid per-pixel
+    // churn and the left/right curtain seam always aligns to an exact column.
+    let quant = |v: f32| (((v * shrink / 16.).round().max(1.) as u32) * 16).min(1280);
+    (quant(raw_w).max(2), quant(raw_h).max(2))
+}
+
+fn cached_closed_curtain(
+    key: ClosedCurtainKey,
+    palette: Palette,
+    light: f32,
+    w: &mut Window,
+    cx: &mut App,
+) -> Arc<RenderImage> {
+    {
+        let cache = cx.default_global::<ClosedCurtainCache>();
+        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            let entry = cache.entries.remove(pos);
+            let image = entry.1.clone();
+            cache.entries.push(entry);
+            return image;
+        }
+    }
+    let image = rasterize_closed_curtain(key.width, key.height, light, palette);
+    let evicted = {
+        let cache = cx.default_global::<ClosedCurtainCache>();
+        #[cfg(test)]
+        {
+            cache.builds += 1;
+        }
+        cache.entries.push((key, image.clone()));
+        if cache.entries.len() > MAX_CURTAIN_CACHE_ENTRIES {
+            Some(cache.entries.remove(0).1)
+        } else {
+            None
+        }
+    };
+    if let Some(old) = evicted {
+        cx.drop_image(old, Some(w));
+    }
+    image
+}
+
+#[inline]
+fn rgb_f32(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xff) as f32,
+        ((hex >> 8) & 0xff) as f32,
+        (hex & 0xff) as f32,
+    ]
+}
+
+/// Solve the closed curtain's vertical cubic Bézier `y(s) = target` for `s ∈ [0, 1]`.
+/// Control points are `0.0, 0.34, 0.66, 1.0`, which is strictly monotonic.
+#[inline]
+fn solve_closed_y(target: f32) -> f32 {
+    let mut s = target.clamp(0., 1.);
+    for _ in 0..4 {
+        let inv = 1. - s;
+        let y = 3. * inv * inv * s * 0.34 + 3. * inv * s * s * 0.66 + s * s * s;
+        let dy = 3. * inv * inv * 0.34 + 6. * inv * s * (0.66 - 0.34) + 3. * s * s * (1. - 0.66);
+        s = (s - (y - target) / dy.max(1e-5)).clamp(0., 1.);
+    }
+    s
+}
+
+#[inline]
+fn bayer_dither(x: u32, y: u32) -> f32 {
+    let cx = x & 3;
+    let cy = y & 3;
+    let z = cx ^ cy;
+    let threshold = ((z & 1) << 3) | ((cy & 1) << 2) | (z & 2) | ((cy & 2) >> 1);
+    (threshold as f32 + 0.5) * (1. / 8.) - 1.
+}
+
+/// Rasterize the 110 static cubic Bézier drapery bands for a closed curtain (`open == 0`)
+/// into a single opaque BGRA `RenderImage` matching `Drape::paint` sub-pixel for sub-pixel.
+fn rasterize_closed_curtain(
+    width: u32,
+    height: u32,
+    light: f32,
+    palette: Palette,
+) -> Arc<RenderImage> {
+    let w = width as usize;
+    let h = height as usize;
+    let wf = width as f32;
+    let hf = height as f32;
+    let half_w = wf * 0.5;
+    let night = rgb_f32(palette.night);
+    let pile = rgb_f32(palette.pile);
+    let highlight = rgb_f32(palette.highlight);
+    let glint_left = rgb_f32(palette.glint_left);
+    let glint_right = rgb_f32(palette.glint_right);
+
+    // Precompute vertical sway factor per scanline:
+    // x_local(u, s) = u + sway(u) * (b1 - b2 + 0.55 * b3).
+    let mut sway_f = Vec::with_capacity(h);
+    let mut sway_min = f32::INFINITY;
+    let mut sway_max = f32::NEG_INFINITY;
+    for y in 0..h {
+        let s = solve_closed_y((y as f32 + 0.5) / hf);
+        let inv = 1. - s;
+        let sf = 3. * inv * inv * s - 3. * inv * s * s + 0.55 * s * s * s;
+        sway_min = sway_min.min(sf);
+        sway_max = sway_max.max(sf);
+        sway_f.push(sf);
+    }
+
+    let sway_u = |u: f32, side: f32| (u * 26. + side).sin() * 0.035 * u * (1. - u);
+
+    #[derive(Clone, Copy)]
+    struct BandSpec {
+        a: f32,
+        sa: f32,
+        b: f32,
+        sb: f32,
+        bb_left: f32,
+        bb_inv_w: f32,
+        c0: [f32; 3],
+        a0: f32,
+        c1: [f32; 3],
+        a1: f32,
+    }
+
+    let make_band = |right: bool,
+                     side: f32,
+                     a: f32,
+                     b: f32,
+                     c0: [f32; 3],
+                     a0: f32,
+                     c1: [f32; 3],
+                     a1: f32|
+     -> BandSpec {
+        let sa = sway_u(a, side);
+        let sb = sway_u(b, side);
+        let lo_a = (a + sa * sway_min).min(a + sa * sway_max);
+        let hi_a = (a + sa * sway_min).max(a + sa * sway_max);
+        let lo_b = (b + sb * sway_min).min(b + sb * sway_max);
+        let hi_b = (b + sb * sway_min).max(b + sb * sway_max);
+        let u_min = lo_a.min(lo_b);
+        let u_max = hi_a.max(hi_b);
+        let (bb_left, bb_right) = if right {
+            (wf - half_w * u_max, wf - half_w * u_min)
+        } else {
+            (half_w * u_min, half_w * u_max)
+        };
+        let span = (bb_right - bb_left).max(1e-5);
+        BandSpec {
+            a,
+            sa,
+            b,
+            sb,
+            bb_left,
+            bb_inv_w: 1. / span,
+            c0,
+            a0,
+            c1,
+            a1,
+        }
+    };
+
+    let build_half_bands = |right: bool| -> Vec<BandSpec> {
+        let side = if right { -1. } else { 1. };
+        let glint = if right { glint_right } else { glint_left };
+        let mut bands = Vec::with_capacity(51);
+        let folds = 10;
+        for i in 0..folds {
+            let along = i as f32 / folds as f32;
+            let edge = |part: f32| along + part / folds as f32;
+            let phase = i as f32 * 2.37 + if right { 0.8 } else { 0. };
+            let peak = 0.47 + 0.12 * phase.sin();
+            let intensity = (0.72 + 0.18 * phase.cos()) * (0.54 + 0.46 * light);
+            bands.push(make_band(
+                right,
+                side,
+                edge(0.),
+                edge(peak),
+                night,
+                1.,
+                pile,
+                intensity,
+            ));
+            bands.push(make_band(
+                right,
+                side,
+                edge(peak * 0.42),
+                edge(peak),
+                highlight,
+                0.,
+                highlight,
+                intensity,
+            ));
+            bands.push(make_band(
+                right,
+                side,
+                edge(peak),
+                edge(1.),
+                highlight,
+                intensity,
+                night,
+                1.,
+            ));
+            if light > 0. {
+                let glow = light * (0.06 + 0.33 * along) * intensity;
+                bands.push(make_band(
+                    right,
+                    side,
+                    edge(peak - 0.08),
+                    edge(peak),
+                    glint,
+                    0.,
+                    glint,
+                    glow,
+                ));
+                bands.push(make_band(
+                    right,
+                    side,
+                    edge(peak),
+                    edge(peak + 0.21),
+                    glint,
+                    glow,
+                    glint,
+                    0.,
+                ));
+            }
+        }
+        // Center seam shadow (`u = 0.993..1.0`).
+        bands.push(make_band(right, side, 0.993, 1., night, 0., night, 1.));
+        bands
+    };
+
+    let left_bands = build_half_bands(false);
+    let right_bands = build_half_bands(true);
+
+    let mut row_rgb = vec![[0f32; 3]; w];
+    let mut pixels = vec![0u8; w * h * 4];
+
+    for y in 0..h {
+        let sf = sway_f[y];
+        row_rgb.fill(night);
+
+        // Paint left and right fold bands + center seam.
+        for (right, bands) in [(false, &left_bands), (true, &right_bands)] {
+            for band in bands {
+                let ua = band.a + band.sa * sf;
+                let ub = band.b + band.sb * sf;
+                let (xa, xb) = if right {
+                    (wf - half_w * ub, wf - half_w * ua)
+                } else {
+                    (half_w * ua, half_w * ub)
+                };
+                let (x_lo, x_hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+                let x_start = (x_lo.floor() as isize).clamp(0, w as isize) as usize;
+                let x_end = (x_hi.ceil() as isize).clamp(0, w as isize) as usize;
+                for (offset, dst) in row_rgb[x_start..x_end].iter_mut().enumerate() {
+                    let xf = (x_start + offset) as f32;
+                    let cov = ((xf + 1.).min(x_hi) - xf.max(x_lo)).clamp(0., 1.);
+                    if cov <= 0. {
+                        continue;
+                    }
+                    let px_center = xf + 0.5;
+                    let raw_t = ((px_center - band.bb_left) * band.bb_inv_w).clamp(0., 1.);
+                    let t = if right { 1. - raw_t } else { raw_t };
+                    let a = (band.a0 + (band.a1 - band.a0) * t) * cov;
+                    if a <= 0. {
+                        continue;
+                    }
+                    let inv_a = 1. - a;
+                    let sr = band.c0[0] + (band.c1[0] - band.c0[0]) * t;
+                    let sg = band.c0[1] + (band.c1[1] - band.c0[1]) * t;
+                    let sb = band.c0[2] + (band.c1[2] - band.c0[2]) * t;
+                    dst[0] = dst[0] * inv_a + sr * a;
+                    dst[1] = dst[1] * inv_a + sg * a;
+                    dst[2] = dst[2] * inv_a + sb * a;
+                }
+            }
+        }
+
+        // Combined top falloff (180° to 0.42), bottom falloff (0° to 0.46), and outer side vignette.
+        let y_frac = (y as f32 + 0.5) / hf;
+        let top_a = 0.88 * (1. - (y_frac / 0.42).clamp(0., 1.));
+        let bot_a = 0.95 * (1. - ((1. - y_frac) / 0.46).clamp(0., 1.));
+        let vert_keep = (1. - top_a) * (1. - bot_a);
+        let row_out = &mut pixels[y * w * 4..(y + 1) * w * 4];
+        let y_u32 = y as u32;
+        for (x, (rgb_val, px_out)) in row_rgb
+            .iter()
+            .zip(row_out.as_chunks_mut::<4>().0.iter_mut())
+            .enumerate()
+        {
+            let px_center = x as f32 + 0.5;
+            let u_edge = if px_center < half_w {
+                px_center / half_w
+            } else {
+                (wf - px_center) / half_w
+            }
+            .clamp(0., 1.);
+            let side_keep = 1. - 0.7 * (1. - u_edge);
+            let keep = vert_keep * side_keep;
+            let night_add = 1. - keep;
+            let dither = bayer_dither(x as u32, y_u32);
+            let r = rgb_val[0] * keep + night[0] * night_add + dither;
+            let g = rgb_val[1] * keep + night[1] * night_add + dither;
+            let b = rgb_val[2] * keep + night[2] * night_add + dither;
+            // GPUI RenderImage uses BGRA byte order.
+            px_out[0] = b.round().clamp(0., 255.) as u8;
+            px_out[1] = g.round().clamp(0., 255.) as u8;
+            px_out[2] = r.round().clamp(0., 255.) as u8;
+            px_out[3] = 255;
+        }
+    }
+
+    let img = RgbaImage::from_raw(width, height, pixels).expect("closed curtain RGBA buffer");
+    Arc::new(RenderImage::new(smallvec![Frame::new(img)]))
+}
 
 struct Cue {
     light: f32,
@@ -147,19 +510,47 @@ fn render_stage(cue: Cue, palette: Palette, shimmer: f32) -> Div {
                     if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
                         return;
                     }
-                    // One completely opaque backing under the seam while closed.
-                    if cue.open == 0. {
-                        w.paint_quad(gpui::fill(bounds, rgb(palette.night)));
-                    }
-                    for right in [false, true] {
-                        Drape {
-                            bounds,
-                            right,
-                            cue: &cue,
-                            palette,
-                            shimmer,
+                    // Static closed curtains (e.g. Ice Cream Break and the 4s ident hold)
+                    // reuse a single cached RenderImage instead of re-tessellating 110
+                    // cubic Bézier paths every animation frame.
+                    if cue.open <= 0.0001 && (cue.light <= 0.0001 || cue.light >= 0.9999) {
+                        let (width, height) = closed_curtain_size(bounds, w.scale_factor());
+                        let light = if cue.light >= 0.5 { 1. } else { 0. };
+                        let key = ClosedCurtainKey {
+                            width,
+                            height,
+                            light_q: if light >= 0.5 { 255 } else { 0 },
+                            golden: palette.sparkle,
+                        };
+                        let image = cached_closed_curtain(key, palette, light, w, cx);
+                        let _ = w.paint_image(bounds, bounds, Default::default(), image, 0, false);
+                        if palette.sparkle {
+                            for right in [false, true] {
+                                Drape {
+                                    bounds,
+                                    right,
+                                    cue: &cue,
+                                    palette,
+                                    shimmer,
+                                }
+                                .paint_sparkles(w);
+                            }
                         }
-                        .paint(w);
+                    } else {
+                        // One completely opaque backing under the seam while closed.
+                        if cue.open == 0. {
+                            w.paint_quad(gpui::fill(bounds, rgb(palette.night)));
+                        }
+                        for right in [false, true] {
+                            Drape {
+                                bounds,
+                                right,
+                                cue: &cue,
+                                palette,
+                                shimmer,
+                            }
+                            .paint(w);
+                        }
                     }
                     if cue.caption > 0. {
                         caption(bounds, cue.caption, palette, w, cx);
@@ -465,6 +856,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn closed_curtain_cache_reuses_texture_and_evicts_on_resize(cx: &mut gpui::TestAppContext) {
+        struct BreakStage {
+            golden: bool,
+            shimmer: f32,
+        }
+        impl gpui::Render for BreakStage {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(stage(0., false, self.golden, self.shimmer))
+            }
+        }
+        let (view, cx) = cx.add_window_view(|_, _| BreakStage {
+            golden: false,
+            shimmer: 0.,
+        });
+        cx.simulate_resize(gpui::size(px(1240.), px(760.)));
+        cx.update(|w, app| {
+            w.draw(app).clear(app);
+        });
+        let builds_after_first = cx.update(|_, app| app.global::<ClosedCurtainCache>().builds);
+        // Repeated frames at the same size hit the cache without re-rasterizing.
+        for step in 0..8 {
+            cx.update(|w, app| {
+                view.update(app, |v, cx| {
+                    v.shimmer = step as f32 * 0.1;
+                    cx.notify();
+                });
+                w.draw(app).clear(app);
+            });
+        }
+        cx.update(|_, app| {
+            let cache = app.global::<ClosedCurtainCache>();
+            assert_eq!(cache.builds, builds_after_first);
+            assert!(cache.entries.len() <= MAX_CURTAIN_CACHE_ENTRIES);
+        });
+        // Switching sizes and palettes stays bounded by MAX_CURTAIN_CACHE_ENTRIES.
+        for (size, golden) in [
+            (gpui::size(px(1240.), px(760.)), true),
+            (gpui::size(px(640.), px(360.)), false),
+            (gpui::size(px(1920.), px(1080.)), true),
+        ] {
+            cx.simulate_resize(size);
+            cx.update(|w, app| {
+                view.update(app, |v, cx| {
+                    v.golden = golden;
+                    cx.notify();
+                });
+                w.draw(app).clear(app);
+            });
+        }
+        cx.update(|w, app| {
+            let cache = app.global::<ClosedCurtainCache>();
+            assert_eq!(cache.builds, builds_after_first + 3);
+            assert!(cache.entries.len() <= MAX_CURTAIN_CACHE_ENTRIES);
+            clear_cache(w, app);
+            assert!(app.global::<ClosedCurtainCache>().entries.is_empty());
+        });
+    }
+
+    #[test]
+    fn rasterized_closed_curtain_is_opaque_and_distinguishes_palette_and_lighting() {
+        let velvet_dim = rasterize_closed_curtain(160, 96, 0., Palette::VELVET);
+        let velvet_lit = rasterize_closed_curtain(160, 96, 1., Palette::VELVET);
+        let golden_dim = rasterize_closed_curtain(160, 96, 0., Palette::GOLD);
+        assert_eq!(velvet_dim.size(0).width.0, 160);
+        assert_eq!(velvet_dim.size(0).height.0, 96);
+        let px_v0 = velvet_dim.as_bytes(0).unwrap();
+        let px_v1 = velvet_lit.as_bytes(0).unwrap();
+        let px_g0 = golden_dim.as_bytes(0).unwrap();
+        assert!(px_v0.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        assert_ne!(px_v0, px_v1);
+        assert_ne!(px_v0, px_g0);
     }
 
     #[test]

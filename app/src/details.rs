@@ -18,6 +18,8 @@ type Offset = gpui::Point<gpui::Pixels>;
 struct Scene {
     target: Target,
     view: Option<View>,
+    tile_names_lower: Vec<String>,
+    ordered: Vec<usize>,
     images: HashMap<Art, artwork::Artwork>,
     offset: Offset,
     focus: Option<FocusHandle>,
@@ -49,6 +51,8 @@ impl Scene {
         Self {
             target,
             view: None,
+            tile_names_lower: Vec::new(),
+            ordered: Vec::new(),
             images: HashMap::new(),
             offset: Default::default(),
             focus: None,
@@ -63,6 +67,14 @@ impl Scene {
             more_cast: false,
             more_bio: false,
         }
+    }
+    fn set_view(&mut self, view: Option<View>) {
+        self.tile_names_lower = view
+            .as_ref()
+            .map(|v| v.tiles.iter().map(|t| t.name.to_lowercase()).collect())
+            .unwrap_or_default();
+        self.view = view;
+        self.rebuild_ordered();
     }
     fn cast_limit(&self) -> usize {
         if self.more_cast {
@@ -82,12 +94,13 @@ impl Scene {
         if self.applied == query {
             return false;
         }
-        let previous = std::mem::replace(&mut self.applied, query);
-        if !self.applied.is_empty() && self.ordered().is_empty() {
-            self.applied = previous;
+        let next = self.compute_ordered(&query);
+        if !query.is_empty() && next.is_empty() {
             self.missed = true;
             return false;
         }
+        self.applied = query;
+        self.ordered = next;
         self.reset_credits();
         true
     }
@@ -102,7 +115,7 @@ impl Scene {
             0..count
         }
     }
-    fn ordered(&self) -> Vec<usize> {
+    fn compute_ordered(&self, applied: &str) -> Vec<usize> {
         let Some(view) = &self.view else {
             return vec![];
         };
@@ -120,19 +133,34 @@ impl Scene {
                     "other" => t.acting.is_none() && t.crew.is_none(),
                     _ => t.acting.is_some(),
                 };
+                let name_lower = self.tile_names_lower[i].as_str();
                 (has_role
-                    && (self.applied.is_empty() || t.name.to_lowercase().contains(&self.applied))
+                    && (applied.is_empty() || name_lower.contains(applied))
                     && (kind == "all" || (kind == "tv") == t.tv())
                     && (availability != "owned" || t.owned()))
                 .then_some(i)
             })
             .collect();
-        visible.sort_by(|a, b| compare(&view.tiles[*a], &view.tiles[*b], sort));
+        visible.sort_by(|a, b| {
+            compare(
+                &view.tiles[*a],
+                &view.tiles[*b],
+                &self.tile_names_lower[*a],
+                &self.tile_names_lower[*b],
+                sort,
+            )
+        });
         visible
+    }
+    fn rebuild_ordered(&mut self) {
+        self.ordered = self.compute_ordered(&self.applied);
+    }
+    fn ordered(&self) -> &[usize] {
+        &self.ordered
     }
 }
 
-fn compare(a: &Tile, b: &Tile, sort: &str) -> Ordering {
+fn compare(a: &Tile, b: &Tile, a_lower: &str, b_lower: &str, sort: &str) -> Ordering {
     let title = || a.name.cmp(&b.name);
     let newest = || {
         a.date
@@ -151,7 +179,7 @@ fn compare(a: &Tile, b: &Tile, sort: &str) -> Ordering {
             .is_empty()
             .cmp(&b.date.is_empty())
             .then_with(|| a.date.cmp(&b.date)),
-        "title" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        "title" => a_lower.cmp(b_lower),
         _ => newest(),
     }
     .then_with(title)
@@ -295,7 +323,7 @@ impl Details {
         for stack in [&mut self.pages, &mut self.forward_pages] {
             stack.retain_mut(|scene| {
                 scene.release_images(cx);
-                scene.view = None;
+                scene.set_view(None);
                 scene.target.remap_server(removed)
             });
         }
@@ -390,7 +418,7 @@ impl Session {
             return;
         };
         let target = scene.target.clone();
-        scene.view = None;
+        scene.set_view(None);
         scene.release_images(cx);
         scene.cards.clear();
         scene.reset_credits();
@@ -427,9 +455,12 @@ impl Session {
                     }
                     .into();
                 }
-                scene.view = Some(view);
                 scene.applied.clear();
-                scene.apply_search(&scene.query.clone());
+                scene.set_view(Some(view));
+                let query = scene.query.clone();
+                if !query.trim().is_empty() {
+                    scene.apply_search(&query);
+                }
                 v.restore_filters(cx);
                 v.load_art(cx);
             },
@@ -560,7 +591,14 @@ impl Session {
             });
             scene.reset_credits();
             scene.applied.clear();
-            scene.apply_search(&scene.query.clone());
+            let query = scene.query.clone();
+            if query.trim().is_empty() {
+                scene.query = query;
+                scene.missed = false;
+                scene.rebuild_ordered();
+            } else if !scene.apply_search(&query) {
+                scene.rebuild_ordered();
+            }
             self.load_art(cx);
             cx.notify();
         }
@@ -596,8 +634,8 @@ impl Session {
             );
             add(&cast.image);
         }
-        let order = scene.ordered();
-        for &i in &order[scene.batch(order.len())] {
+        let batch = scene.batch(scene.ordered.len());
+        for &i in &scene.ordered[batch] {
             cards.insert(
                 (false, i),
                 scene

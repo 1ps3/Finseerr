@@ -169,6 +169,7 @@ impl Session {
             .flex_none()
             .h(px((total as f32 * stride - 14.).max(0.)))
             .child(measure);
+        let choices = self.preferences.snapshot();
         for (line, chunk) in row.entries[visible.clone()].chunks(cols).enumerate() {
             let r = start + line;
             grid = grid.child(
@@ -179,7 +180,7 @@ impl Session {
                     .flex()
                     .gap(px(14.))
                     .children(chunk.iter().enumerate().map(|(col, e)| {
-                        self.discovery_card((row_index, r * cols + col), e, width, t, cx)
+                        self.discovery_card((row_index, r * cols + col), e, width, &choices, t, cx)
                     })),
             );
         }

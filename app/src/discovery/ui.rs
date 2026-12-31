@@ -27,7 +27,7 @@ pub(super) fn icon(
         .icon(data)
         .tooltip(HikTooltip::new(label))
 }
-pub(super) fn meta(view: &Session, e: &Entry) -> (String, usize) {
+pub(super) fn meta_with(view: &Session, rotten_tomatoes: bool, e: &Entry) -> (String, usize) {
     let c = &e.item.credit;
     let mut parts = vec![if c.tv {
         "TV".to_string()
@@ -37,7 +37,8 @@ pub(super) fn meta(view: &Session, e: &Entry) -> (String, usize) {
     if let Some(year) = c.date.get(..4) {
         parts.push(year.into())
     }
-    let score = view.rating_badge(
+    let score = view.rating_badge_with(
+        rotten_tomatoes,
         (!c.tv).then_some(c.tmdb),
         e.owned.as_ref().map(|(_, m)| m.as_ref()),
         c.score,
@@ -45,6 +46,9 @@ pub(super) fn meta(view: &Session, e: &Entry) -> (String, usize) {
     let len = score.as_ref().map_or(0, String::len);
     parts.extend(score);
     (parts.join("  ·  "), len)
+}
+pub(super) fn meta(view: &Session, e: &Entry) -> (String, usize) {
+    meta_with(view, view.preferences.snapshot().rotten_tomatoes, e)
 }
 fn badge(e: &Entry) -> Option<String> {
     if e.item
@@ -448,22 +452,22 @@ impl Session {
         pos: Position,
         e: &Entry,
         width: f32,
+        choices: &preferences::Choices,
         t: &HikTheme,
         cx: &Context<Self>,
     ) -> Div {
         let d = &self.discovery;
         let c = &e.item.credit;
-        let choices = self.preferences.snapshot();
         let poster_h = (width * 1.5).round();
         let media_layout =
             CardMediaLayout::new(width / poster_h).footer_space(px(CARD_FOOTER_HEIGHT));
         let id = format!("discover-{}-{}", pos.0, pos.1);
         let poster = d.artwork(e.poster());
         let caption =
-            artwork::caption_colors(&choices, (!e.item.person).then_some(poster).flatten(), t);
+            artwork::caption_colors(choices, (!e.item.person).then_some(poster).flatten(), t);
         let media = match poster {
             Some(p) if e.item.person => p.cast_media(),
-            Some(p) => p.media(&choices),
+            Some(p) => p.media(choices),
             None => CardMedia::element(
                 div()
                     .size_full()
@@ -476,7 +480,7 @@ impl Session {
             )
             .blend_strength(0.),
         };
-        let (metadata, _) = meta(self, e);
+        let (metadata, _) = meta_with(self, choices.rotten_tomatoes, e);
         let subtitle_left = if e.item.person {
             c.role.clone()
         } else {
@@ -484,7 +488,8 @@ impl Session {
         };
         let score = (!e.item.person)
             .then(|| {
-                self.rating_badge(
+                self.rating_badge_with(
+                    choices.rotten_tomatoes,
                     (!c.tv).then_some(c.tmdb),
                     e.owned.as_ref().map(|(_, m)| m.as_ref()),
                     c.score,
@@ -545,7 +550,7 @@ impl Session {
             artwork::finish_actor_card(card, label, t)
         } else {
             artwork::finish_card(
-                &choices,
+                choices,
                 card,
                 poster,
                 &id,
@@ -692,18 +697,16 @@ impl Session {
             .clamp(lo as isize, count as isize - 1) as usize;
         let slice_left = origin_x + lo as f32 * stride;
 
+        let choices = self.preferences.snapshot();
         let cards = div()
             .absolute()
             .top_0()
             .left(px(slice_left))
             .flex()
             .gap(px(deck::CARD_GAP))
-            .children(
-                row.entries[lo..=hi]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, e)| self.discovery_card((index, lo + offset), e, width, t, cx)),
-            );
+            .children(row.entries[lo..=hi].iter().enumerate().map(|(offset, e)| {
+                self.discovery_card((index, lo + offset), e, width, &choices, t, cx)
+            }));
 
         let mut track = div().relative().w_full().h(px(card_h)).child(cards);
         if show_edge_fades && count > columns {
