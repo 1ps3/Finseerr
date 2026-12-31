@@ -19,36 +19,70 @@ const INFO: &[u8] = include_bytes!("../../../artwork/phosphor/info.svg");
 const PLAY_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg");
 
 const BLUR_TEXT_PAD: f32 = 8.;
+/// Render blurred spoiler text silhouettes at 0.5x logical resolution with a
+/// proportional Gaussian sigma (`1.4` = `2.8` logical px, matching the prior
+/// `2.0x` / `σ=5.6` blur under GPUI bilinear `ObjectFit::Fill` with ~63x fewer
+/// float ops and 16x less texture memory, well under GPUI's dedicated-texture
+/// threshold).
+const BLUR_TEXT_SCALE: f32 = 0.5;
+const BLUR_TEXT_SIGMA: f32 = 1.4;
 
 /// Paint a Gaussian-blurred silhouette shaped with GPUI's real font metrics so
 /// spoiler-hidden title and metadata match the exact pixel position, width,
 /// line height and gold rating placement of the unblurred text.
-fn blurred_footer_image(
+pub(super) fn blurred_footer_image(
     w: &Window,
     title: &str,
     meta: &str,
     rating_len: usize,
-    avail_w: f32,
+    bucket_w: f32,
     dark_surface: bool,
 ) -> Arc<gpui::RenderImage> {
-    const SCALE: f32 = 2.0;
     let has_meta = !meta.is_empty();
     let logical_h = if has_meta { 35.0 } else { 18.0 };
-    let img_w = ((avail_w + BLUR_TEXT_PAD * 2.0) * SCALE).round().max(16.0) as u32;
-    let img_h = ((logical_h + BLUR_TEXT_PAD * 2.0) * SCALE)
+    let img_w = ((bucket_w + BLUR_TEXT_PAD * 2.0) * BLUR_TEXT_SCALE)
         .round()
         .max(16.0) as u32;
-    let mut canvas = image::RgbaImage::from_pixel(img_w, img_h, image::Rgba([0, 0, 0, 0]));
+    let img_h = ((logical_h + BLUR_TEXT_PAD * 2.0) * BLUR_TEXT_SCALE)
+        .round()
+        .max(16.0) as u32;
+    // Area-averaged fractional box coverage at 0.5x matches box-downsampling a
+    // high-resolution render so thin glyphs and punctuation keep exact weight.
+    let mut accum = vec![([0.0_f32; 4], 0.0_f32); (img_w * img_h) as usize];
 
     let fill_rect =
-        |img: &mut image::RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, px: [u8; 4]| {
-            let px0 = ((x0 + BLUR_TEXT_PAD) * SCALE).floor().max(0.0) as u32;
-            let py0 = ((y0 + BLUR_TEXT_PAD) * SCALE).floor().max(0.0) as u32;
-            let px1 = ((x1 + BLUR_TEXT_PAD) * SCALE).ceil().min(img_w as f32) as u32;
-            let py1 = ((y1 + BLUR_TEXT_PAD) * SCALE).ceil().min(img_h as f32) as u32;
+        |buf: &mut [([f32; 4], f32)], x0: f32, y0: f32, x1: f32, y1: f32, px_color: [u8; 4]| {
+            let sx0 = ((x0 + BLUR_TEXT_PAD) * BLUR_TEXT_SCALE).max(0.0);
+            let sy0 = ((y0 + BLUR_TEXT_PAD) * BLUR_TEXT_SCALE).max(0.0);
+            let sx1 = ((x1 + BLUR_TEXT_PAD) * BLUR_TEXT_SCALE).min(img_w as f32);
+            let sy1 = ((y1 + BLUR_TEXT_PAD) * BLUR_TEXT_SCALE).min(img_h as f32);
+            if sx1 <= sx0 || sy1 <= sy0 {
+                return;
+            }
+            let px0 = sx0.floor() as u32;
+            let py0 = sy0.floor() as u32;
+            let px1 = (sx1.ceil() as u32).min(img_w);
+            let py1 = (sy1.ceil() as u32).min(img_h);
             for y in py0..py1 {
+                let oy = ((y + 1) as f32).min(sy1) - (y as f32).max(sy0);
+                if oy <= 0.0 {
+                    continue;
+                }
+                let row_offset = (y * img_w) as usize;
                 for x in px0..px1 {
-                    img.put_pixel(x, y, image::Rgba(px));
+                    let ox = ((x + 1) as f32).min(sx1) - (x as f32).max(sx0);
+                    let cov = (ox * oy).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let (dst, used) = &mut buf[row_offset + x as usize];
+                    let weight = cov.min((1.0 - *used).max(0.0));
+                    if weight > 0.0 {
+                        *used += weight;
+                        for c in 0..4 {
+                            dst[c] += f32::from(px_color[c]) * weight;
+                        }
+                    }
                 }
             }
         };
@@ -104,13 +138,13 @@ fn blurred_footer_image(
                 continue;
             }
             let x0 = shaped.x_for_index(byte_idx).as_f32();
-            if x0 >= avail_w {
+            if x0 >= bucket_w {
                 break;
             }
             let x1 = shaped
                 .x_for_index(byte_idx + ch.len_utf8())
                 .as_f32()
-                .min(avail_w);
+                .min(bucket_w);
             let inset = ((x1 - x0) * 0.08).min(0.45);
             let gx0 = x0 + inset;
             let gx1 = (x1 - inset).max(gx0 + 1.0);
@@ -137,7 +171,7 @@ fn blurred_footer_image(
             } else {
                 default_ink
             };
-            fill_rect(&mut canvas, gx0, top, gx1, bot, ink);
+            fill_rect(&mut accum, gx0, top, gx1, bot, ink);
         }
     };
 
@@ -156,32 +190,30 @@ fn blurred_footer_image(
         );
     }
 
-    let blurred = image::imageops::blur(&canvas, 5.6);
+    let mut canvas = image::RgbaImage::new(img_w, img_h);
+    for (idx, (rgba_f, _)) in accum.into_iter().enumerate() {
+        let x = (idx as u32) % img_w;
+        let y = (idx as u32) / img_w;
+        canvas.put_pixel(
+            x,
+            y,
+            image::Rgba([
+                rgba_f[0].round().clamp(0.0, 255.0) as u8,
+                rgba_f[1].round().clamp(0.0, 255.0) as u8,
+                rgba_f[2].round().clamp(0.0, 255.0) as u8,
+                rgba_f[3].round().clamp(0.0, 255.0) as u8,
+            ]),
+        );
+    }
+
+    let blurred = image::imageops::blur(&canvas, BLUR_TEXT_SIGMA);
     Arc::new(gpui::RenderImage::new(smallvec::smallvec![
         image::Frame::new(blurred)
     ]))
 }
 
-const EPISODE_GAP: f32 = 14.;
-const EPISODE_TARGET_WIDTH: f32 = 202.;
-const EPISODE_MAX_WIDTH: f32 = 310.;
-const EPISODE_MIN_WIDTH: f32 = 180.;
-
-pub(super) fn episode_grid_layout(width: f32, compact: bool) -> (usize, f32, f32) {
-    let (cols, card_w) = if compact {
-        (1, width.floor().clamp(EPISODE_MIN_WIDTH, EPISODE_MAX_WIDTH))
-    } else {
-        crate::browse::dynamic_grid(
-            width,
-            EPISODE_TARGET_WIDTH,
-            EPISODE_MIN_WIDTH,
-            EPISODE_MAX_WIDTH,
-            EPISODE_GAP,
-        )
-    };
-    let card_h = (card_w * 10. / 16.).round();
-    (cols, card_w, card_h)
-}
+#[cfg(test)]
+pub(super) use super::viewport::episode_grid_layout;
 
 fn icon_button(id: impl Into<SharedString>, label: &'static str, data: &'static [u8]) -> HikButton {
     HikButton::new(id, label)
@@ -333,6 +365,12 @@ impl Session {
                         }
                         if let Some(scene) = &mut v.tv.active {
                             scene.width = width;
+                            if scene.episode_window_season.is_some()
+                                && viewport::EpisodeLayout::for_width(width, scene.compact)
+                                    == scene.episode_window.layout
+                            {
+                                scene.latest_metrics.grid_width = width;
+                            }
                         }
                         cx.notify();
                     });
@@ -372,9 +410,90 @@ impl Session {
         )
     }
 
+    /// Measure the episode grid's live viewport intersection inside the shell
+    /// scroll canvas and sync the virtualized row window + lazy artwork plan
+    /// only when visible/overscan rows or grid layout actually change.
+    fn episode_grid_probe(
+        &self,
+        scene: &SeriesScene,
+        season_id: &str,
+        item_count: usize,
+        current_window: &viewport::EpisodeRowWindow,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        let generation = self.tv.generation;
+        let season_generation = self.tv.season_generation;
+        let season_id = season_id.to_owned();
+        let compact = self.shell.is_compact();
+        let scroll = self.shell.canvas_scroll().clone();
+        let last_probe = scene.last_probe.clone();
+        let current_window = current_window.clone();
+        let window_matches_season = scene.episode_window_season.as_deref() == Some(&season_id);
+
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, w, cx| {
+                let viewport_bounds = scroll.bounds();
+                let grid_width = f32::from(bounds.size.width).floor();
+                let viewport_height = f32::from(viewport_bounds.size.height);
+                if !grid_width.is_finite()
+                    || grid_width < 1.0
+                    || !viewport_height.is_finite()
+                    || viewport_height <= 0.0
+                {
+                    return;
+                }
+                let vis_top = (f32::from(viewport_bounds.top()) - f32::from(bounds.top())).max(0.0);
+                let vis_bottom =
+                    (f32::from(viewport_bounds.bottom()) - f32::from(bounds.top())).max(0.0);
+                let scroll_y = (-f32::from(scroll.offset().y)).max(0.0);
+                let max_scroll_y = f32::from(scroll.max_offset().y).max(0.0);
+                let metrics = viewport::EpisodeGridMetrics {
+                    grid_width,
+                    viewport_height,
+                    vis_top,
+                    vis_bottom,
+                    scroll_y,
+                    max_scroll_y,
+                };
+                let observed = ObservedEpisodeViewport {
+                    generation,
+                    season_generation,
+                    item_count,
+                    compact,
+                    grid_width: grid_width.round() as i32,
+                    viewport_height: viewport_height.round() as i32,
+                    vis_top: vis_top.round() as i32,
+                    vis_bottom: vis_bottom.round() as i32,
+                    scroll_y: scroll_y.round() as i32,
+                    max_scroll_y: max_scroll_y.round() as i32,
+                };
+                if last_probe.get() == Some(observed) && window_matches_season {
+                    return;
+                }
+                let next_window = viewport::compute_episode_window(item_count, compact, metrics);
+                if window_matches_season && next_window == current_window {
+                    return;
+                }
+                last_probe.set(Some(observed));
+                let owner = owner.clone();
+                let season_id = season_id.clone();
+                w.defer(cx, move |w, cx| {
+                    let _ = owner.update(cx, |v, cx| {
+                        v.sync_episode_viewport(generation, season_id, compact, metrics, w, cx);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     fn series_hero(
         &self,
         scene: &SeriesScene,
+        choices: &crate::preferences::Choices,
         t: &HikTheme,
         w: &Window,
         cx: &Context<Self>,
@@ -398,7 +517,7 @@ impl Session {
             .as_ref()
             .map(|(id, kind)| ArtKey::SeriesBackdrop(id.clone(), kind))
             .unwrap_or_else(|| ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"));
-        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let hide_spoilers = !choices.disable_episode_spoilers;
         let backdrop_art = scene
             .images
             .get(&backdrop_key)
@@ -565,7 +684,7 @@ impl Session {
             scene.selected_season.as_deref(),
         ) {
             let code = model::episode_code(Some(cta.season), cta.episode);
-            let mask_cta = !self.preferences.snapshot().disable_episode_spoilers
+            let mask_cta = !choices.disable_episode_spoilers
                 && !cta.episode.played
                 && cta.episode.resume <= 0.0
                 && !scene.revealed.contains(&cta.episode.id);
@@ -681,9 +800,15 @@ impl Session {
             )
     }
 
-    fn season_header(&self, scene: &SeriesScene, t: &HikTheme, cx: &Context<Self>) -> Div {
+    fn season_header(
+        &self,
+        scene: &SeriesScene,
+        choices: &crate::preferences::Choices,
+        t: &HikTheme,
+        cx: &Context<Self>,
+    ) -> Div {
         let compact = self.shell.is_compact();
-        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let hide_spoilers = !choices.disable_episode_spoilers;
         let episodes = scene.selected_episodes();
         let counts = episodes
             .map(model::season_watch_counts)
@@ -795,14 +920,15 @@ impl Session {
         is_up_next: bool,
         card_w: f32,
         card_h: f32,
+        mounted_count: usize,
         dt: f32,
+        choices: &crate::preferences::Choices,
+        reduced_motion: bool,
         t: &HikTheme,
-        w: &Window,
+        w: &mut Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let generation = self.tv.generation;
-        let ui = HikUiState::snapshot(cx);
-        let choices = self.preferences.snapshot();
         let hide_spoilers = !choices.disable_episode_spoilers;
         let hidden = hide_spoilers && model::is_spoiler_hidden(ep, &scene.revealed);
         let badge = model::short_episode_badge(season, ep);
@@ -995,21 +1121,26 @@ impl Session {
             let dark_surface = has_image || !t.id.is_light();
             let avail_w = (card_w - 22.).round().max(120.);
             let logical_h = if meta.is_empty() { 18. } else { 35. };
-            let cache_key = format!(
-                "{}:{}:{}:{dark_surface}",
-                ep.id,
-                avail_w as u32,
-                rating_len > 0
+            let sig =
+                viewport::BlurLabelSignature::new(avail_w, dark_surface, title, &meta, rating_len);
+            let (blurred_text, evicted) = scene.blurred_labels.borrow_mut().get_or_insert_with(
+                &ep.id,
+                sig,
+                mounted_count,
+                || {
+                    blurred_footer_image(
+                        w,
+                        title,
+                        &meta,
+                        rating_len,
+                        sig.width_bucket as f32,
+                        dark_surface,
+                    )
+                },
             );
-            let blurred_text = {
-                let mut cache = scene.blurred_labels.borrow_mut();
-                cache
-                    .entry(cache_key)
-                    .or_insert_with(|| {
-                        blurred_footer_image(w, title, &meta, rating_len, avail_w, dark_surface)
-                    })
-                    .clone()
-            };
+            for old in evicted {
+                let _ = w.drop_image(old);
+            }
             div()
                 .debug_selector(move || format!("episode-blurred-text-{index}"))
                 .relative()
@@ -1062,10 +1193,15 @@ impl Session {
             let mut hover_state = scene.hover_play.borrow_mut();
             let is_hovered = hover_state.hovered.as_deref() == Some(ep.id.as_str());
             let target = if is_hovered { 1.0_f32 } else { 0.0_f32 };
-            let scale = hover_state.scales.entry(ep.id.clone()).or_insert(0.);
-            if ui.reduced_motion {
-                *scale = target;
-            } else {
+            if reduced_motion {
+                if is_hovered {
+                    hover_state.scales.insert(ep.id.clone(), 1.0);
+                } else {
+                    hover_state.scales.remove(&ep.id);
+                }
+                target
+            } else if is_hovered || hover_state.scales.contains_key(&ep.id) {
+                let scale = hover_state.scales.entry(ep.id.clone()).or_insert(0.);
                 let factor = 1. - (-dt * 18.).exp();
                 *scale += (target - *scale) * factor;
                 if (target - *scale).abs() < 0.006 {
@@ -1073,8 +1209,14 @@ impl Session {
                 } else if w.is_visible() {
                     w.request_animation_frame();
                 }
+                let val = *scale;
+                if !is_hovered && val <= 0.0 {
+                    hover_state.scales.remove(&ep.id);
+                }
+                val
+            } else {
+                0.0
             }
-            *scale
         };
 
         let mut card =
@@ -1093,6 +1235,9 @@ impl Session {
                 .top_right_badge(top_right)
                 .footer(footer)
                 .on_click(cx.listener(move |v, _, w, cx| v.open_episode(&sid_play, index, w, cx)));
+        if let Some(handle) = scene.episode_focus.get(&ep.id) {
+            card = card.track_focus(handle);
+        }
 
         if play_t > 0.01 {
             let ease = 1. - (1. - play_t).powi(3);
@@ -1417,8 +1562,10 @@ impl Session {
     fn episodes_section(
         &self,
         scene: &SeriesScene,
+        choices: &crate::preferences::Choices,
+        reduced_motion: bool,
         t: &HikTheme,
-        w: &Window,
+        w: &mut Window,
         cx: &Context<Self>,
     ) -> Div {
         let mut section = div()
@@ -1463,7 +1610,7 @@ impl Session {
             );
         }
 
-        section = section.child(self.season_header(scene, t, cx));
+        section = section.child(self.season_header(scene, choices, t, cx));
 
         let Some(season_id) = scene.selected_season.as_deref() else {
             return section;
@@ -1516,7 +1663,18 @@ impl Session {
         }
 
         let preferred_idx = model::pick_preferred_episode(episodes);
-        let (cols, card_w, card_h) = episode_grid_layout(scene.width, self.shell.is_compact());
+        let compact = self.shell.is_compact();
+        let viewport_h = w.viewport_size().height.as_f32();
+        let window = scene.resolved_episode_window(season_id, episodes.len(), compact, viewport_h);
+        let layout = window.layout;
+        let cols = layout.cols.max(1);
+        let card_w = layout.card_w;
+        let card_h = layout.card_h;
+        let total_rows = window.total_rows;
+        let top_spacer = window.top_spacer();
+        let bottom_spacer = window.bottom_spacer();
+        let mounted_range = window.item_range(window.materialized.clone(), episodes.len());
+        let mounted_count = mounted_range.len();
         let dt = {
             let mut hover_state = scene.hover_play.borrow_mut();
             let now = std::time::Instant::now();
@@ -1528,11 +1686,39 @@ impl Session {
                 })
                 .clamp(0.001, 0.05)
         };
-        let mut grid = div().w_full().flex().flex_col().gap(px(14.));
-        for (row_idx, chunk) in episodes.chunks(cols).enumerate() {
-            let mut row = div().w_full().flex().items_start().gap(px(14.));
-            for (offset, ep) in chunk.iter().enumerate() {
-                let idx = row_idx * cols + offset;
+        let mut grid = div()
+            .debug_selector(|| "series-episode-grid".into())
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.episode_grid_probe(scene, season_id, episodes.len(), &window, cx));
+
+        if top_spacer > 0.0 {
+            grid = grid.child(
+                div()
+                    .debug_selector(|| "series-episodes-top-spacer".into())
+                    .w_full()
+                    .h(px(top_spacer))
+                    .flex_none(),
+            );
+        }
+
+        for row_idx in window.materialized.clone() {
+            let start = row_idx * cols;
+            let end = (start + cols).min(episodes.len());
+            let mut row = div()
+                .w_full()
+                .h(px(card_h))
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap(px(viewport::EPISODE_GAP))
+                .when(row_idx + 1 < total_rows, |el| {
+                    el.mb(px(viewport::EPISODE_GAP))
+                });
+            for (offset, ep) in episodes[start..end].iter().enumerate() {
+                let idx = start + offset;
                 row = row.child(self.episode_card(
                     scene,
                     season,
@@ -1542,7 +1728,10 @@ impl Session {
                     Some(idx) == preferred_idx,
                     card_w,
                     card_h,
+                    mounted_count,
                     dt,
+                    choices,
+                    reduced_motion,
                     t,
                     w,
                     cx,
@@ -1550,12 +1739,24 @@ impl Session {
             }
             grid = grid.child(row);
         }
+
+        if bottom_spacer > 0.0 {
+            grid = grid.child(
+                div()
+                    .debug_selector(|| "series-episodes-bottom-spacer".into())
+                    .w_full()
+                    .h(px(bottom_spacer))
+                    .flex_none(),
+            );
+        }
+
         section.child(grid)
     }
 
     /// Render the native TV Series season and episode browser for `PageId::Series`.
-    pub fn series_screen(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
-        let t = HikUiState::snapshot(cx).theme;
+    pub fn series_screen(&self, w: &mut Window, cx: &Context<Self>) -> AnyElement {
+        let ui = HikUiState::snapshot(cx);
+        let t = ui.theme;
         let Some(scene) = &self.tv.active else {
             return div()
                 .id("series-empty")
@@ -1578,6 +1779,7 @@ impl Session {
                 )
                 .into_any_element();
         };
+        let choices = self.preferences.snapshot();
 
         let body = div()
             .id("series")
@@ -1592,9 +1794,9 @@ impl Session {
             .gap(px(10.))
             .text_color(t.text_primary)
             .child(self.series_probe(scene, cx))
-            .child(self.series_hero(scene, &t, w, cx))
+            .child(self.series_hero(scene, &choices, &t, w, cx))
             .children(self.warning(cx))
-            .child(self.episodes_section(scene, &t, w, cx));
+            .child(self.episodes_section(scene, &choices, ui.reduced_motion, &t, w, cx));
 
         self.align_series_canvas(body, &t).into_any_element()
     }

@@ -923,3 +923,753 @@ fn long_season_picker_and_featured_resume_keep_original_episode_indices(
     assert!(cx.debug_bounds("episode-blurred-text-0").is_some());
     assert!(cx.debug_bounds("episode-blurred-text-1").is_some());
 }
+
+#[test]
+fn blur_width_bucket_and_label_cache_handle_resize_surface_flip_and_lru_eviction() {
+    use viewport::{BlurLabelSignature, BlurredLabelCache, blur_width_bucket};
+
+    // Adjacent resize pixels within a 32px band map to the exact same width bucket.
+    assert_eq!(blur_width_bucket(176.0), 192);
+    assert_eq!(blur_width_bucket(190.0), 192);
+    assert_eq!(blur_width_bucket(207.0), 192);
+    assert_eq!(blur_width_bucket(208.0), 224);
+    assert_eq!(blur_width_bucket(120.0), 128);
+    assert_eq!(blur_width_bucket(310.0), 320);
+
+    let mut cache: BlurredLabelCache<u32> = BlurredLabelCache::new(3);
+    let mut next_id = 0u32;
+    let mut build = || {
+        next_id += 1;
+        next_id
+    };
+
+    // Initial insert for ep-1 at avail_w=185 (bucket 192), dark_surface=false.
+    let sig_a = BlurLabelSignature::new(185.0, false, "Pilot", "42m · ★ 8.4", 5);
+    let (v1, evicted) = cache.get_or_insert_with("ep-1", sig_a, 0, &mut build);
+    assert_eq!(v1, 1);
+    assert!(evicted.is_empty());
+    assert_eq!(cache.misses(), 1);
+    assert_eq!(cache.hits(), 0);
+
+    // Resizing within the same 32px bucket (185 -> 204) is a 100% cache hit.
+    let sig_same_bucket = BlurLabelSignature::new(204.0, false, "Pilot", "42m · ★ 8.4", 5);
+    let (v1_hit, evicted) = cache.get_or_insert_with("ep-1", sig_same_bucket, 0, &mut build);
+    assert_eq!(v1_hit, 1);
+    assert!(evicted.is_empty());
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(cache.misses(), 1);
+
+    // Flipping dark_surface (e.g. light-theme thumb arrival) replaces and returns old image for drop_image.
+    let sig_dark = BlurLabelSignature::new(204.0, true, "Pilot", "42m · ★ 8.4", 5);
+    let (v2, evicted) = cache.get_or_insert_with("ep-1", sig_dark, 0, &mut build);
+    assert_eq!(v2, 2);
+    assert_eq!(evicted, vec![1]);
+    assert_eq!(cache.len(), 1);
+
+    // Crossing a width bucket boundary also replaces and returns the superseded image.
+    let sig_wider = BlurLabelSignature::new(225.0, true, "Pilot", "42m · ★ 8.4", 5);
+    let (v3, evicted) = cache.get_or_insert_with("ep-1", sig_wider, 0, &mut build);
+    assert_eq!(v3, 3);
+    assert_eq!(evicted, vec![2]);
+    assert_eq!(cache.len(), 1);
+
+    // Insert ep-2, ep-3 (reaches capacity=3), touch ep-1, then insert ep-4 -> evicts LRU ep-2.
+    let (v4, ev) = cache.get_or_insert_with("ep-2", sig_wider, 0, &mut build);
+    assert!(ev.is_empty() && v4 == 4);
+    let (v5, ev) = cache.get_or_insert_with("ep-3", sig_wider, 0, &mut build);
+    assert!(ev.is_empty() && v5 == 5);
+    let _ = cache.get_or_insert_with("ep-1", sig_wider, 0, &mut build); // touch ep-1
+    let (v6, evicted) = cache.get_or_insert_with("ep-4", sig_wider, 0, &mut build);
+    assert_eq!(v6, 6);
+    assert_eq!(evicted, vec![4]);
+    assert_eq!(cache.len(), 3);
+
+    // Clear returns every remaining handle for cleanup.
+    let drained = cache.clear();
+    assert_eq!(drained.len(), 3);
+    assert_eq!(cache.len(), 0);
+}
+
+#[test]
+fn episode_viewport_window_preserves_exact_height_and_reanchors_on_resize() {
+    use viewport::{
+        EPISODE_GAP, EpisodeGridMetrics, compute_episode_window, reanchor_episode_metrics_on_resize,
+    };
+
+    for (width, compact, total_items) in [
+        (360.0, true, 45),
+        (600.0, false, 73),
+        (960.0, false, 121),
+        (1600.0, false, 250),
+    ] {
+        let initial = EpisodeGridMetrics::initial(width, 720.0);
+        let top_win = compute_episode_window(total_items, compact, initial);
+        let layout = top_win.layout;
+        let expected_rows = total_items.div_ceil(layout.cols);
+        let expected_height =
+            expected_rows as f32 * layout.card_h + (expected_rows - 1) as f32 * EPISODE_GAP;
+        assert_eq!(top_win.total_rows, expected_rows);
+        assert!((top_win.total_height() - expected_height).abs() < 0.01);
+
+        // Check top, middle, and bottom scroll positions: top_spacer + mounted + bottom_spacer == total_height.
+        for vis_top in [
+            0.0,
+            expected_height * 0.45,
+            (expected_height - 720.0).max(0.0),
+        ] {
+            let m = EpisodeGridMetrics {
+                grid_width: width,
+                viewport_height: 720.0,
+                vis_top,
+                vis_bottom: vis_top + 720.0,
+                scroll_y: vis_top + 300.0,
+                max_scroll_y: (expected_height + 300.0 - 720.0).max(0.0),
+            };
+            let win = compute_episode_window(total_items, compact, m);
+            let mat_rows = win.materialized.len();
+            let mounted_h = if win.materialized.end < win.total_rows {
+                mat_rows as f32 * layout.row_stride
+            } else {
+                mat_rows as f32 * layout.card_h + mat_rows.saturating_sub(1) as f32 * EPISODE_GAP
+            };
+            let sum = win.top_spacer() + mounted_h + win.bottom_spacer();
+            assert!(
+                (sum - expected_height).abs() < 0.01,
+                "spacer invariant failed at width={width}, vis_top={vis_top}: {sum} != {expected_height}"
+            );
+            assert!(win.materialized.start <= win.visible.start);
+            assert!(win.materialized.end >= win.visible.end);
+            assert!(win.art_keep.start <= win.materialized.start);
+            assert!(win.art_keep.end >= win.materialized.end);
+        }
+    }
+
+    // Resize re-anchoring preserves the top visible episode across column count changes.
+    let wide_metrics = EpisodeGridMetrics {
+        grid_width: 1280.0,
+        viewport_height: 720.0,
+        vis_top: 1500.0,
+        vis_bottom: 2220.0,
+        scroll_y: 1850.0,
+        max_scroll_y: 5000.0,
+    };
+    let prev = compute_episode_window(120, false, wide_metrics);
+    let anchor_ep = prev.visible.start * prev.layout.cols;
+    let narrower = EpisodeGridMetrics {
+        grid_width: 680.0,
+        ..wide_metrics
+    };
+    let (adjusted, scroll_update) = reanchor_episode_metrics_on_resize(120, false, &prev, narrower);
+    assert!(scroll_update.is_some());
+    let next = compute_episode_window(120, false, adjusted);
+    assert_eq!(next.visible.start, anchor_ep / next.layout.cols);
+}
+
+#[test]
+fn episode_art_plan_prioritizes_visible_and_skips_unnecessary_blurs() {
+    use viewport::{EpisodeGridMetrics, compute_episode_window, plan_episode_art};
+
+    let episodes: Vec<Movie> = (1..=100)
+        .map(|n| {
+            let mut ep = make_episode(
+                "srv:me",
+                "show-1",
+                &format!("e{n}"),
+                &format!("Episode {n}"),
+                Some(1),
+                Some(n),
+                2400.,
+                0.,
+                n % 2 == 0, // even episodes watched, odd episodes unwatched
+                "",
+            );
+            ep.has_poster = true;
+            ep
+        })
+        .collect();
+
+    // Scrolled midway down the 100-episode season.
+    let metrics = EpisodeGridMetrics {
+        grid_width: 960.0,
+        viewport_height: 600.0,
+        vis_top: 1200.0,
+        vis_bottom: 1800.0,
+        scroll_y: 1500.0,
+        max_scroll_y: 3500.0,
+    };
+    let window = compute_episode_window(episodes.len(), false, metrics);
+    let vis_range = window.item_range(window.visible.clone(), episodes.len());
+    let mat_range = window.item_range(window.materialized.clone(), episodes.len());
+    let mut revealed = HashSet::new();
+    revealed.insert(episodes[vis_range.start].id.clone());
+
+    let plan = plan_episode_art(&episodes, &window, true, &revealed, None);
+    // Only materialized (visible + overscan) episodes are queued, never all 100.
+    assert_eq!(plan.priority_fetch.len(), mat_range.len());
+    assert!(plan.priority_fetch.len() < 45);
+    assert!(!plan.retain.contains("e1"));
+    assert!(!plan.retain.contains("e100"));
+
+    // Visible episodes strictly precede overscan episodes.
+    for target in &plan.priority_fetch[..vis_range.len()] {
+        assert!(target.pinned);
+    }
+    for target in &plan.priority_fetch[vis_range.len()..] {
+        assert!(!target.pinned);
+    }
+
+    // Watched and revealed episodes never request blur; unwatched unrevealed do.
+    for target in &plan.priority_fetch {
+        let ep = episodes.iter().find(|e| e.id == target.ep_id).unwrap();
+        let expected_blur = !ep.played && !revealed.contains(&ep.id);
+        assert_eq!(target.make_blur, expected_blur);
+    }
+
+    // With spoilers disabled (`hide_spoilers = false`), zero episodes request blur.
+    let no_spoiler_plan = plan_episode_art(&episodes, &window, false, &revealed, None);
+    assert!(no_spoiler_plan.priority_fetch.iter().all(|t| !t.make_blur));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn large_season_virtualizes_rows_caches_downscaled_blurs_and_preserves_scroll(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = crate::tests::setup(cx);
+    cx.simulate_resize(gpui::size(px(1200.), px(760.)));
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.go(PageId::Series, cx);
+            let mut scene = SeriesScene::new(
+                "srv:me".into(),
+                "Home".into(),
+                "show-big".into(),
+                make_series("srv:me", "show-big", "Long Runner"),
+                PageId::Library,
+                None,
+                960.,
+            );
+            scene.loading_series = false;
+            scene.seasons = vec![
+                SeasonEntry {
+                    id: "s1".into(),
+                    number: 1,
+                    name: "Season 1".into(),
+                },
+                SeasonEntry {
+                    id: "s2".into(),
+                    number: 2,
+                    name: "Season 2".into(),
+                },
+            ];
+            scene.selected_season = Some("s1".into());
+            scene.episodes.insert(
+                "s1".into(),
+                (1..=120)
+                    .map(|n| {
+                        make_episode(
+                            "srv:me",
+                            "show-big",
+                            &format!("ep-{n}"),
+                            &format!("Chapter {n}: The Mystery Continues"),
+                            Some(1),
+                            Some(n),
+                            2400.,
+                            0.,
+                            false,
+                            "",
+                        )
+                    })
+                    .collect(),
+            );
+            scene.episodes.insert(
+                "s2".into(),
+                (1..=4)
+                    .map(|n| {
+                        make_episode(
+                            "srv:me",
+                            "show-big",
+                            &format!("s2-ep-{n}"),
+                            &format!("Short {n}"),
+                            Some(2),
+                            Some(n),
+                            2400.,
+                            0.,
+                            false,
+                            "",
+                        )
+                    })
+                    .collect(),
+            );
+            v.tv.active = Some(scene);
+            v.ensure_season_select(w, cx);
+            v.sync_season_select(w, cx);
+            v.ensure_episode_focus(w, cx);
+            cx.notify();
+        });
+    });
+
+    draw(cx);
+    draw(cx);
+
+    // Only visible + overscan episodes are mounted at the top (never all 120).
+    assert!(cx.debug_bounds("episode-card-0").is_some());
+    assert!(cx.debug_bounds("episode-blurred-text-0").is_some());
+    assert!(cx.debug_bounds("episode-card-119").is_none());
+    assert!(cx.debug_bounds("series-episodes-bottom-spacer").is_some());
+    assert!(cx.debug_bounds("series-episodes-top-spacer").is_none());
+
+    let (mounted_initial, misses_initial, expected_grid_h) = view.read_with(cx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        let cache = scene.blurred_labels.borrow();
+        let mounted = scene.episode_window.item_range(
+            scene.episode_window.materialized.clone(),
+            scene.episodes["s1"].len(),
+        );
+        (
+            mounted.len(),
+            cache.misses(),
+            scene.episode_window.total_height(),
+        )
+    });
+    assert!(
+        mounted_initial < 45,
+        "expected virtualized mount, got {mounted_initial}"
+    );
+    let grid_bounds = cx.debug_bounds("series-episode-grid").unwrap();
+    assert!(
+        (f32::from(grid_bounds.size.height) - expected_grid_h).abs() <= 2.0,
+        "virtualized grid height {} should match exact total height {expected_grid_h}",
+        f32::from(grid_bounds.size.height)
+    );
+
+    // Resizing horizontally by a few pixels inside the same 32px blur bucket produces 0 new blur rebuilds.
+    cx.simulate_resize(gpui::size(px(1208.), px(760.)));
+    draw(cx);
+    draw(cx);
+    let (misses_after_small_resize, hits_after_small_resize) = view.read_with(cx, |v, _| {
+        let cache = v.tv.active.as_ref().unwrap().blurred_labels.borrow();
+        (cache.misses(), cache.hits())
+    });
+    assert_eq!(misses_after_small_resize, misses_initial);
+    assert!(hits_after_small_resize > 0);
+
+    // Scroll all the way to the bottom: ep-119 mounts, ep-0 unmounts, and cache stays bounded.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let max_y = v.shell.canvas_scroll().max_offset().y;
+            assert!(max_y > px(1500.));
+            v.shell
+                .canvas_scroll()
+                .set_offset(gpui::point(px(0.), -max_y));
+            cx.notify();
+        });
+    });
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("episode-card-119").is_some());
+    assert!(cx.debug_bounds("episode-blurred-text-119").is_some());
+    assert!(cx.debug_bounds("episode-card-0").is_none());
+    assert!(cx.debug_bounds("series-episodes-top-spacer").is_some());
+    assert!(cx.debug_bounds("series-episodes-bottom-spacer").is_none());
+
+    view.read_with(cx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        assert!(scene.blurred_labels.borrow().len() <= viewport::MAX_BLURRED_LABELS);
+    });
+
+    // Verify 0.5x downscaled blurred label dimensions stay well below 512px dedicated-texture threshold.
+    cx.update(|w, _| {
+        let img = ui::blurred_footer_image(
+            w,
+            "A Long Spoiler Episode Title",
+            "45m · ★ 8.9",
+            5,
+            224.0,
+            true,
+        );
+        let sz = img.size(0);
+        assert!(
+            sz.width.0 <= 160 && sz.height.0 <= 32,
+            "unexpected 0.5x blur size: {sz:?}"
+        );
+    });
+
+    // Light-theme thumbnail arrival flips dark_surface false -> true and replaces the cached label
+    // in place without leaking stale variants.
+    cx.update(|_, app| {
+        HikUiState::set_theme(app, hik_gpui::tokens::ThemeId::Daylight);
+    });
+    draw(cx);
+    let (count_light_no_thumb, misses_light_no_thumb) = view.read_with(cx, |v, _| {
+        let cache = v.tv.active.as_ref().unwrap().blurred_labels.borrow();
+        (cache.len(), cache.misses())
+    });
+    assert!(count_light_no_thumb <= viewport::MAX_BLURRED_LABELS);
+    // Attach a sharp/blurred thumb for ep-120 so dark_surface flips false -> true on Daylight.
+    cx.update(|_, app| {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(32, 20, image::Rgba([20, 40, 60, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let art = artwork::Artwork::decode(png, app.svg_renderer()).unwrap();
+        let blurred = art.blurred().unwrap();
+        view.update(app, |v, cx| {
+            let scene = v.tv.active.as_mut().unwrap();
+            scene
+                .images
+                .insert(ArtKey::EpisodeThumb("ep-120".into()), art);
+            scene.blurred_thumbs.insert("ep-120".into(), blurred);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    let (count_light_with_thumb, misses_light_with_thumb) = view.read_with(cx, |v, _| {
+        let cache = v.tv.active.as_ref().unwrap().blurred_labels.borrow();
+        (cache.len(), cache.misses())
+    });
+    assert_eq!(count_light_with_thumb, count_light_no_thumb);
+    assert_eq!(misses_light_with_thumb, misses_light_no_thumb + 1);
+
+    // Mounted episode cards own stable focus handles preserved across return from Player.
+    let ep120_focus = view.read_with(cx, |v, _| {
+        v.tv.active
+            .as_ref()
+            .unwrap()
+            .episode_focus
+            .get("ep-120")
+            .cloned()
+            .expect("mounted ep-120 should have a focus handle")
+    });
+    cx.update(|w, app| {
+        w.focus(&ep120_focus, app);
+        view.update(app, |v, cx| {
+            v.remember_series_request(w, cx);
+            v.on_series_return(false, w, cx);
+        });
+    });
+    draw(cx);
+    assert!(cx.update(|w, _| ep120_focus.is_focused(w)));
+
+    // Switching from scrolled 120-episode Season 1 to 4-episode Season 2 resets window & clears stale labels.
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.shell
+                .canvas_scroll()
+                .set_offset(gpui::point(px(0.), px(0.)));
+            v.select_season("s2", w, cx);
+        });
+    });
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("episode-card-0").is_some());
+    assert!(cx.debug_bounds("episode-card-3").is_some());
+    assert!(cx.debug_bounds("episode-card-4").is_none());
+    assert!(cx.debug_bounds("series-episodes-top-spacer").is_none());
+    assert!(cx.debug_bounds("series-episodes-bottom-spacer").is_none());
+    view.read_with(cx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        assert_eq!(scene.blurred_labels.borrow().len(), 4);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn lazy_episode_art_fetches_only_viewport_skips_watched_blur_and_coalesces_notifies(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut jpg_bytes = Vec::new();
+    image::RgbImage::from_pixel(64, 40, image::Rgb([48, 92, 136]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpg_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let jpg_bytes = Arc::new(jpg_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let image_hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let stop_bg = stop.clone();
+    let hits_bg = image_hits.clone();
+    let jpg_bg = jpg_bytes.clone();
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = incoming else { continue };
+            let mut req = [0u8; 2048];
+            let Ok(n) = stream.read(&mut req) else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&req[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path.contains("/Images/") {
+                let clean = path.split('?').next().unwrap_or(path).to_owned();
+                *hits_bg.lock().unwrap().entry(clean).or_default() += 1;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    jpg_bg.len()
+                );
+                let _ = stream.write_all(&jpg_bg);
+                continue;
+            }
+            let payload = if path.contains("AuthenticateByName") {
+                json!({
+                    "User": { "Id": "u1" },
+                    "ServerId": "srv-tv-lazy",
+                    "AccessToken": "tok-tv"
+                })
+            } else if path.contains("System/Info/Public") {
+                json!({ "ServerName": "Home" })
+            } else {
+                json!({})
+            };
+            let text = payload.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let _guard = StopGuard(stop.clone(), addr);
+
+    let server = Server::login(&format!("http://{addr}"), "viewer", "pass").unwrap();
+    let account_id = server.id.clone();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.simulate_resize(gpui::size(px(1200.), px(760.)));
+    let draw = |vcx: &mut gpui::VisualTestContext| vcx.update(|w, app| w.draw(app).clear(app));
+    let pump_until =
+        |vcx: &mut gpui::VisualTestContext,
+         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for lazy tv art"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.library.push_account_for_test(server);
+            v.go(PageId::Series, cx);
+            let mut series = make_series(&account_id, "show-lazy", "Lazy Show");
+            series.has_poster = true;
+            let mut scene = SeriesScene::new(
+                account_id.clone(),
+                "Home".into(),
+                "show-lazy".into(),
+                series,
+                PageId::Library,
+                None,
+                960.,
+            );
+            scene.loading_series = false;
+            scene.seasons = vec![SeasonEntry {
+                id: "s1".into(),
+                number: 1,
+                name: "Season 1".into(),
+            }];
+            scene.selected_season = Some("s1".into());
+            scene.episodes.insert(
+                "s1".into(),
+                (1..=80)
+                    .map(|n| {
+                        let mut ep = make_episode(
+                            &account_id,
+                            "show-lazy",
+                            &format!("ep-{n}"),
+                            &format!("Episode {n}"),
+                            Some(1),
+                            Some(n),
+                            2400.,
+                            0.,
+                            n % 2 == 1, // odd watched, even unwatched
+                            "",
+                        );
+                        ep.has_poster = true;
+                        ep
+                    })
+                    .collect(),
+            );
+            v.tv.active = Some(scene);
+            v.ensure_episode_focus(w, cx);
+            v.load_series_art(cx);
+            cx.notify();
+        });
+    });
+
+    draw(vcx);
+    draw(vcx);
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            let scene = v.tv.active.as_ref().unwrap();
+            scene.art_queue.is_empty()
+                && scene.art_in_flight.is_empty()
+                && scene.art_workers == 0
+                && scene
+                    .images
+                    .contains_key(&ArtKey::EpisodeThumb("ep-1".into()))
+        })
+    });
+
+    let hits_top = image_hits.lock().unwrap().clone();
+    let thumb_hits_top: usize = hits_top
+        .iter()
+        .filter(|(k, _)| k.starts_with("/Items/ep-"))
+        .map(|(_, &v)| v)
+        .sum();
+    assert!(
+        thumb_hits_top > 0 && thumb_hits_top < 45,
+        "expected viewport-only lazy fetch (<< 80), got {thumb_hits_top}"
+    );
+    assert!(
+        !hits_top.contains_key("/Items/ep-80/Images/Primary"),
+        "offscreen ep-80 must not be fetched eagerly"
+    );
+
+    view.read_with(vcx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        // Watched ep-1 has sharp art, zero blurred thumb; unwatched ep-2 has both.
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-1".into()))
+        );
+        assert!(!scene.blurred_thumbs.contains_key("ep-1"));
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-2".into()))
+        );
+        assert!(scene.blurred_thumbs.contains_key("ep-2"));
+        // Batched notifies must be strictly fewer than the number of fetched images.
+        assert!(
+            scene.art_notify_count > 0 && scene.art_notify_count < scene.images.len(),
+            "expected coalesced notifies (< {}), got {}",
+            scene.images.len(),
+            scene.art_notify_count
+        );
+    });
+
+    // Disabling spoilers clears blurred thumbs/labels; re-enabling regenerates blur from cached sharp art with 0 HTTP fetches.
+    let hits_before_toggle = image_hits.lock().unwrap().values().sum::<usize>();
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_preferences(|p| p.disable_episode_spoilers = true, cx);
+            v.refresh_series_art(cx);
+        });
+    });
+    view.read_with(vcx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        assert!(scene.blurred_thumbs.is_empty());
+        assert_eq!(scene.blurred_labels.borrow().len(), 0);
+    });
+
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.edit_preferences(|p| p.disable_episode_spoilers = false, cx);
+            v.refresh_series_art(cx);
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            let scene = v.tv.active.as_ref().unwrap();
+            scene.art_queue.is_empty()
+                && scene.art_in_flight.is_empty()
+                && scene.blurred_thumbs.contains_key("ep-2")
+        })
+    });
+    let hits_after_toggle = image_hits.lock().unwrap().values().sum::<usize>();
+    assert_eq!(
+        hits_after_toggle, hits_before_toggle,
+        "re-enabling spoilers should blur cached sharp art without re-fetching HTTP"
+    );
+
+    // Scrolling to the bottom lazily fetches ep-80 and prunes far-offscreen ep-1.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let max_y = v.shell.canvas_scroll().max_offset().y;
+            v.shell
+                .canvas_scroll()
+                .set_offset(gpui::point(px(0.), -max_y));
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    draw(vcx);
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            let scene = v.tv.active.as_ref().unwrap();
+            scene.art_queue.is_empty()
+                && scene.art_in_flight.is_empty()
+                && scene
+                    .images
+                    .contains_key(&ArtKey::EpisodeThumb("ep-80".into()))
+        })
+    });
+    view.read_with(vcx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-80".into()))
+        );
+        assert!(scene.blurred_thumbs.contains_key("ep-80"));
+        // ep-1 remains pinned as the hero backdrop fallback because the series has no backdrop,
+        // while other far-offscreen top episodes (ep-2, ep-3) are pruned from GPU caches.
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-1".into()))
+        );
+        assert!(
+            !scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-2".into()))
+        );
+        assert!(!scene.blurred_thumbs.contains_key("ep-2"));
+        assert!(
+            !scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-3".into()))
+        );
+        assert!(!scene.blurred_thumbs.contains_key("ep-1"));
+    });
+}

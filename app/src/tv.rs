@@ -4,18 +4,21 @@
 use super::*;
 use gpui::{Pixels, Point};
 use model::{ArtKey, SeasonEntry};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 mod model;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod viewport;
 
 /// Maximum consecutive 100%-watched regular seasons to inspect automatically on
 /// initial series open while locating the viewer's resume / up-next season.
 const MAX_AUTO_ADVANCE_SEASONS: usize = 6;
 /// Maximum concurrent episode/hero artwork workers per series view.
-const MAX_ART_LANES: usize = 3;
+const MAX_ART_LANES: usize = 4;
+/// Coalesce rapid artwork arrival notifications into batched UI renders (~2 frames at 60Hz).
+const ART_NOTIFY_COALESCE: std::time::Duration = std::time::Duration::from_millis(32);
 
 /// Session-owned TV browser state. Implements `Default` so `Session` can embed
 /// `tv: tv::Tv` without extra construction wiring.
@@ -37,6 +40,40 @@ struct HoverPlay {
     last_anim: Option<std::time::Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObservedEpisodeViewport {
+    generation: u64,
+    season_generation: u64,
+    item_count: usize,
+    compact: bool,
+    grid_width: i32,
+    viewport_height: i32,
+    vis_top: i32,
+    vis_bottom: i32,
+    scroll_y: i32,
+    max_scroll_y: i32,
+}
+
+enum ArtJob {
+    Fetch {
+        key: ArtKey,
+        make_blur: bool,
+    },
+    BlurCached {
+        ep_id: String,
+        art: artwork::Artwork,
+    },
+}
+
+impl ArtJob {
+    fn key(&self) -> ArtKey {
+        match self {
+            Self::Fetch { key, .. } => key.clone(),
+            Self::BlurCached { ep_id, .. } => ArtKey::EpisodeThumb(ep_id.clone()),
+        }
+    }
+}
+
 struct SeriesScene {
     /// Stable Jellyfin account identifier (`Server.id`, i.e. `"{server_id}:{user_id}"`).
     server_account: String,
@@ -55,6 +92,12 @@ struct SeriesScene {
     refresh_on_return: bool,
     played_season: Option<String>,
     width: f32,
+    compact: bool,
+    latest_metrics: viewport::EpisodeGridMetrics,
+    episode_window: viewport::EpisodeRowWindow,
+    episode_window_season: Option<String>,
+    last_probe: Rc<Cell<Option<ObservedEpisodeViewport>>>,
+    episode_focus: HashMap<String, FocusHandle>,
     more_overview: bool,
     loading_series: bool,
     series_error: Option<String>,
@@ -68,9 +111,21 @@ struct SeriesScene {
     revealed: HashSet<String>,
     images: HashMap<ArtKey, artwork::Artwork>,
     blurred_thumbs: HashMap<String, Arc<gpui::RenderImage>>,
-    blurred_labels: Rc<std::cell::RefCell<HashMap<String, Arc<gpui::RenderImage>>>>,
+    blurred_labels: Rc<std::cell::RefCell<viewport::BlurredLabelCache<Arc<gpui::RenderImage>>>>,
     hover_play: Rc<std::cell::RefCell<HoverPlay>>,
     failed_art: HashSet<ArtKey>,
+    art_queue: VecDeque<ArtJob>,
+    art_in_flight: HashSet<ArtKey>,
+    art_retain: HashSet<ArtKey>,
+    art_pinned: HashSet<String>,
+    thumb_lru: HashMap<String, u64>,
+    thumb_clock: u64,
+    art_workers: usize,
+    art_notify_pending: usize,
+    art_notify_scheduled: bool,
+    art_notify_seq: u64,
+    #[cfg(test)]
+    art_notify_count: usize,
 }
 
 impl SeriesScene {
@@ -88,6 +143,7 @@ impl SeriesScene {
             .landscape_art()
             .map(|(id, kind)| (id.to_owned(), kind));
         let has_backdrop = backdrop_source.is_some();
+        let clamped_width = width.max(320.);
         Self {
             server_account,
             server_name,
@@ -104,7 +160,13 @@ impl SeriesScene {
             saved_focus: None,
             refresh_on_return: false,
             played_season: None,
-            width: width.max(320.),
+            width: clamped_width,
+            compact: false,
+            latest_metrics: viewport::EpisodeGridMetrics::initial(clamped_width, 720.0),
+            episode_window: viewport::EpisodeRowWindow::default(),
+            episode_window_season: None,
+            last_probe: Rc::default(),
+            episode_focus: HashMap::new(),
             more_overview: false,
             loading_series: true,
             series_error: None,
@@ -121,6 +183,18 @@ impl SeriesScene {
             blurred_labels: Rc::default(),
             hover_play: Rc::default(),
             failed_art: HashSet::new(),
+            art_queue: VecDeque::new(),
+            art_in_flight: HashSet::new(),
+            art_retain: HashSet::new(),
+            art_pinned: HashSet::new(),
+            thumb_lru: HashMap::new(),
+            thumb_clock: 0,
+            art_workers: 0,
+            art_notify_pending: 0,
+            art_notify_scheduled: false,
+            art_notify_seq: 0,
+            #[cfg(test)]
+            art_notify_count: 0,
         }
     }
 
@@ -131,8 +205,117 @@ impl SeriesScene {
         for (_, image) in self.blurred_thumbs.drain() {
             cx.drop_image(image, None);
         }
-        for (_, image) in self.blurred_labels.borrow_mut().drain() {
+        for image in self.blurred_labels.borrow_mut().clear() {
             cx.drop_image(image, None);
+        }
+        self.thumb_lru.clear();
+        self.art_queue.clear();
+        self.art_in_flight.clear();
+        self.art_retain.clear();
+        self.art_pinned.clear();
+        self.art_workers = 0;
+        self.art_notify_pending = 0;
+        self.art_notify_scheduled = false;
+        self.episode_focus.clear();
+    }
+
+    fn resolved_episode_window(
+        &self,
+        season_id: &str,
+        total_items: usize,
+        compact: bool,
+        viewport_height: f32,
+    ) -> viewport::EpisodeRowWindow {
+        let same_season = self.episode_window_season.as_deref() == Some(season_id);
+        if same_season
+            && self.episode_window.total_items == total_items
+            && self.episode_window.compact == compact
+            && (self.latest_metrics.grid_width - self.width).abs() < 1.0
+            && (total_items == 0 || !self.episode_window.materialized.is_empty())
+        {
+            return self.episode_window.clone();
+        }
+        let mut metrics = if same_season {
+            self.latest_metrics
+        } else {
+            viewport::EpisodeGridMetrics::initial(self.width, viewport_height)
+        };
+        metrics.grid_width = self.width;
+        if !metrics.viewport_height.is_finite() || metrics.viewport_height <= 0.0 {
+            metrics.viewport_height = if viewport_height.is_finite() && viewport_height > 0.0 {
+                viewport_height
+            } else {
+                720.0
+            };
+            metrics.vis_bottom = metrics.vis_top + metrics.viewport_height;
+        }
+        viewport::compute_episode_window(total_items, compact, metrics)
+    }
+
+    fn reset_episode_viewport(&mut self, viewport_height: f32) {
+        self.episode_window_season = None;
+        self.last_probe.set(None);
+        self.latest_metrics = viewport::EpisodeGridMetrics::initial(self.width, viewport_height);
+        self.episode_window = viewport::EpisodeRowWindow::default();
+    }
+
+    fn touch_thumb(&mut self, ep_id: &str) {
+        self.thumb_clock = self.thumb_clock.saturating_add(1);
+        self.thumb_lru.insert(ep_id.to_owned(), self.thumb_clock);
+    }
+
+    fn episode_needs_blur(&self, ep_id: &str, hide_spoilers: bool) -> bool {
+        if !hide_spoilers {
+            return false;
+        }
+        self.selected_episodes().is_some_and(|eps| {
+            eps.iter()
+                .find(|ep| ep.id == ep_id)
+                .is_some_and(|ep| model::is_spoiler_hidden(ep, &self.revealed))
+        })
+    }
+
+    fn prune_episode_thumb_cap(&mut self, cx: &mut App) {
+        let mut thumb_count = self
+            .images
+            .keys()
+            .filter(|k| matches!(k, ArtKey::EpisodeThumb(_)))
+            .count();
+        while thumb_count > viewport::MAX_CACHED_EPISODE_THUMBS {
+            let mut unpinned: Option<(u64, String)> = None;
+            let mut fallback: Option<(u64, String)> = None;
+            for key in self.images.keys() {
+                let ArtKey::EpisodeThumb(id) = key else {
+                    continue;
+                };
+                let touched = self.thumb_lru.get(id).copied().unwrap_or(0);
+                if !self.art_pinned.contains(id)
+                    && unpinned
+                        .as_ref()
+                        .is_none_or(|(t, best_id)| (touched, id.as_str()) < (*t, best_id.as_str()))
+                {
+                    unpinned = Some((touched, id.clone()));
+                }
+                if fallback
+                    .as_ref()
+                    .is_none_or(|(t, best_id)| (touched, id.as_str()) < (*t, best_id.as_str()))
+                {
+                    fallback = Some((touched, id.clone()));
+                }
+            }
+            let Some((_, evict_id)) = unpinned.or(fallback) else {
+                break;
+            };
+            if let Some(image) = self.images.remove(&ArtKey::EpisodeThumb(evict_id.clone())) {
+                image.release(cx);
+                thumb_count = thumb_count.saturating_sub(1);
+            } else {
+                break;
+            }
+            if let Some(blur) = self.blurred_thumbs.remove(&evict_id) {
+                cx.drop_image(blur, None);
+            }
+            self.thumb_lru.remove(&evict_id);
         }
     }
 
@@ -366,7 +549,7 @@ impl Session {
         } else {
             self.discovery.width.max(320.)
         };
-        let scene = SeriesScene::new(
+        let mut scene = SeriesScene::new(
             server.id.clone(),
             server.name.clone(),
             series_id,
@@ -375,6 +558,9 @@ impl Session {
             library_offset,
             initial_width,
         );
+        scene.compact = self.shell.is_compact();
+        scene.latest_metrics =
+            viewport::EpisodeGridMetrics::initial(initial_width, w.viewport_size().height.as_f32());
         self.tv.active = Some(scene);
         self.sync_season_select(w, cx);
         self.go(PageId::Series, cx);
@@ -530,6 +716,7 @@ impl Session {
             )
         };
         self.shell.canvas_scroll().set_offset(offset);
+        self.ensure_episode_focus(w, cx);
         if let Some(handle) = focus.as_ref().or(self.tv.back_focus.as_ref()) {
             w.focus(handle, cx);
         }
@@ -568,6 +755,7 @@ impl Session {
         self.tv.generation = self.tv.generation.wrapping_add(1);
         self.tv.season_generation = self.tv.season_generation.wrapping_add(1);
         self.tv.artwork_generation = self.tv.artwork_generation.wrapping_add(1);
+        let viewport_h = w.viewport_size().height.as_f32();
         if let Some(scene) = &mut self.tv.active {
             scene.loading_series = true;
             scene.series_error = None;
@@ -576,6 +764,15 @@ impl Session {
             scene.refreshing_season = false;
             scene.prefetched_seasons.clear();
             scene.failed_art.clear();
+            scene.art_queue.clear();
+            scene.art_in_flight.clear();
+            scene.art_workers = 0;
+            scene.art_notify_pending = 0;
+            scene.art_notify_scheduled = false;
+            scene.reset_episode_viewport(viewport_h);
+            for img in scene.blurred_labels.borrow_mut().clear() {
+                cx.drop_image(img, Some(w));
+            }
         }
         self.fetch_series_initial(server, None, fetch_details, preferred_season, w, cx);
         cx.notify();
@@ -746,7 +943,9 @@ impl Session {
                             scene.episodes = loaded.episodes;
                             scene.season_error = loaded.season_error;
                             scene.series_error = None;
+                            scene.reset_episode_viewport(w.viewport_size().height.as_f32());
                             v.sync_season_select(w, cx);
+                            v.ensure_episode_focus(w, cx);
                             v.load_series_art(cx);
                         }
                         Err(err) => {
@@ -761,7 +960,9 @@ impl Session {
     }
 
     fn select_season(&mut self, season_id: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let should_fetch = {
+        let viewport_h = w.viewport_size().height.as_f32();
+        let mut stale_labels = Vec::new();
+        let (should_fetch, changed) = {
             let Some(scene) = &mut self.tv.active else {
                 return;
             };
@@ -772,13 +973,31 @@ impl Session {
             scene.selected_season = Some(season_id.to_owned());
             scene.season_error = None;
             let cached = scene.episodes.contains_key(season_id);
+            if changed {
+                self.tv.artwork_generation = self.tv.artwork_generation.wrapping_add(1);
+                scene.art_queue.clear();
+                scene.art_in_flight.clear();
+                scene.art_workers = 0;
+                scene.art_notify_pending = 0;
+                scene.art_notify_scheduled = false;
+                scene.reset_episode_viewport(viewport_h);
+                scene.hover_play.borrow_mut().scales.clear();
+                scene.hover_play.borrow_mut().hovered = None;
+                stale_labels = scene.blurred_labels.borrow_mut().clear();
+            }
             if changed || cached {
                 self.tv.season_generation = self.tv.season_generation.wrapping_add(1);
                 scene.loading_season = None;
                 scene.refreshing_season = false;
             }
-            !cached
+            (!cached, changed)
         };
+        for img in stale_labels {
+            cx.drop_image(img, Some(w));
+        }
+        if changed {
+            self.ensure_episode_focus(w, cx);
+        }
         if should_fetch {
             self.fetch_season_episodes(season_id.to_owned(), false, w, cx);
         } else {
@@ -840,7 +1059,7 @@ impl Session {
 
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
-            let _ = cx.update(|_, cx| {
+            let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |v, cx| {
                     if v.tv.generation != generation || v.tv.season_generation != season_gen {
                         return;
@@ -873,6 +1092,7 @@ impl Session {
                             scene.episodes.insert(season_id.clone(), incoming);
                             if scene.selected_season.as_deref() == Some(season_id.as_str()) {
                                 scene.season_error = None;
+                                v.ensure_episode_focus(w, cx);
                                 v.load_series_art(cx);
                             }
                         }
@@ -1149,63 +1369,258 @@ impl Session {
         }
     }
 
-    /// Bounded artwork loader for the series hero and all episode thumbnails in
-    /// the selected season (decoding both sharp and spoiler-blurred GPU textures).
-    fn load_series_art(&mut self, cx: &mut Context<Self>) {
-        let Some((server_account, jobs)) = self.tv.active.as_mut().map(|scene| {
-            let mut desired = HashSet::new();
-            let mut desired_thumbs = HashSet::new();
-            let mut jobs = Vec::new();
-            let mut enqueue = |key: ArtKey| {
-                if let ArtKey::EpisodeThumb(id) = &key {
-                    desired_thumbs.insert(id.clone());
-                }
-                if desired.insert(key.clone())
-                    && !scene.images.contains_key(&key)
-                    && !scene.failed_art.contains(&key)
-                {
-                    jobs.push(key);
-                }
+    fn sync_episode_viewport(
+        &mut self,
+        generation: u64,
+        season_id: String,
+        compact: bool,
+        metrics: viewport::EpisodeGridMetrics,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.displayed_page() != PageId::Series || self.tv.generation != generation {
+            return;
+        }
+        let (scroll_update, art_changed, changed) = {
+            let Some(scene) = &mut self.tv.active else {
+                return;
             };
+            if scene.selected_season.as_deref() != Some(season_id.as_str()) {
+                return;
+            }
+            let item_count = scene.episodes.get(&season_id).map_or(0, Vec::len);
+            let same_season = scene.episode_window_season.as_deref() == Some(season_id.as_str());
+            let (metrics, scroll_update) = if same_season {
+                viewport::reanchor_episode_metrics_on_resize(
+                    item_count,
+                    compact,
+                    &scene.episode_window,
+                    metrics,
+                )
+            } else {
+                (metrics, None)
+            };
+            let next_window = viewport::compute_episode_window(item_count, compact, metrics);
+            let changed = !same_season
+                || next_window != scene.episode_window
+                || (scene.width - metrics.grid_width).abs() >= 1.0
+                || scene.compact != compact;
+            let art_changed = !same_season
+                || next_window.layout.cols != scene.episode_window.layout.cols
+                || next_window.visible != scene.episode_window.visible
+                || next_window.materialized != scene.episode_window.materialized
+                || next_window.art_keep != scene.episode_window.art_keep;
+            scene.width = metrics.grid_width.max(320.0);
+            scene.compact = compact;
+            scene.latest_metrics = metrics;
+            scene.episode_window = next_window;
+            scene.episode_window_season = Some(season_id);
+            (scroll_update, art_changed, changed)
+        };
+        if let Some(scroll_y) = scroll_update {
+            let offset = gpui::point(px(0.), px(-scroll_y));
+            self.shell.canvas_scroll().set_offset(offset);
+            if let Some(scene) = &self.tv.active {
+                scene.scroll_offset.set(offset);
+                if let Some(mut observed) = scene.last_probe.get() {
+                    observed.scroll_y = scroll_y.round() as i32;
+                    scene.last_probe.set(Some(observed));
+                }
+            }
+        }
+        if changed {
+            self.ensure_episode_focus(w, cx);
+            if art_changed {
+                self.load_series_art(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn ensure_episode_focus(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let compact = self.shell.is_compact();
+        let viewport_h = w.viewport_size().height.as_f32();
+        let Some(scene) = &mut self.tv.active else {
+            return;
+        };
+        let mut keep = HashSet::new();
+        if let Some(season_id) = scene.selected_season.as_deref()
+            && let Some(eps) = scene.episodes.get(season_id)
+        {
+            let window = scene.resolved_episode_window(season_id, eps.len(), compact, viewport_h);
+            let range = window.item_range(window.materialized.clone(), eps.len());
+            for ep in &eps[range] {
+                keep.insert(ep.id.clone());
+            }
+        }
+        let saved = scene.saved_focus.clone();
+        scene.episode_focus.retain(|id, handle| {
+            keep.contains(id) || handle.is_focused(w) || saved.as_ref().is_some_and(|s| s == handle)
+        });
+        for id in keep {
+            scene
+                .episode_focus
+                .entry(id)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+    }
+
+    /// Viewport-aware, bounded artwork loader for the series hero and visible +
+    /// overscan episode thumbnails. Skips blurring already-watched episodes or
+    /// when spoilers are disabled, prunes offscreen textures, and coalesces
+    /// `cx.notify()` redraws across arriving batches.
+    fn load_series_art(&mut self, cx: &mut Context<Self>) {
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let compact = self.shell.is_compact();
+        let Some((server_account, to_spawn)) = self.tv.active.as_mut().map(|scene| {
+            let mut desired_retain = HashSet::new();
+            let mut desired_thumbs = HashSet::new();
+            let mut pinned_thumbs = HashSet::new();
+            let mut blur_needed_thumbs = HashSet::new();
+            let mut jobs = VecDeque::new();
+
             if scene.series.has_poster {
-                enqueue(ArtKey::SeriesPoster(scene.series_id.clone()));
+                let key = ArtKey::SeriesPoster(scene.series_id.clone());
+                desired_retain.insert(key.clone());
+                if !scene.images.contains_key(&key)
+                    && !scene.failed_art.contains(&key)
+                    && !scene.art_in_flight.contains(&key)
+                {
+                    jobs.push_back(ArtJob::Fetch {
+                        key,
+                        make_blur: false,
+                    });
+                }
             }
-            if let Some((id, kind)) = &scene.backdrop_source {
-                enqueue(ArtKey::SeriesBackdrop(id.clone(), kind));
+            let backdrop_key = if let Some((id, kind)) = &scene.backdrop_source {
+                Some(ArtKey::SeriesBackdrop(id.clone(), kind))
             } else if scene.has_backdrop {
-                enqueue(ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"));
+                Some(ArtKey::SeriesBackdrop(scene.series_id.clone(), "Backdrop"))
+            } else {
+                None
+            };
+            if let Some(key) = &backdrop_key {
+                desired_retain.insert(key.clone());
+                if !scene.images.contains_key(key)
+                    && !scene.failed_art.contains(key)
+                    && !scene.art_in_flight.contains(key)
+                {
+                    jobs.push_back(ArtJob::Fetch {
+                        key: key.clone(),
+                        make_blur: false,
+                    });
+                }
             }
+
+            let need_backdrop_fallback = backdrop_key
+                .as_ref()
+                .is_none_or(|k| scene.failed_art.contains(k));
+
             if let Some(season_id) = scene.selected_season.as_deref()
                 && let Some(eps) = scene.episodes.get(season_id)
             {
-                for ep in eps {
-                    if ep.has_poster {
-                        enqueue(ArtKey::EpisodeThumb(ep.id.clone()));
+                let window = scene.resolved_episode_window(
+                    season_id,
+                    eps.len(),
+                    compact,
+                    scene.latest_metrics.viewport_height,
+                );
+                let fallback_backdrop_ep = need_backdrop_fallback
+                    .then(|| {
+                        eps.iter()
+                            .find(|ep| {
+                                ep.has_poster
+                                    && (!hide_spoilers
+                                        || ep.played
+                                        || scene.revealed.contains(&ep.id))
+                            })
+                            .map(|ep| ep.id.as_str())
+                    })
+                    .flatten();
+                let plan = viewport::plan_episode_art(
+                    eps,
+                    &window,
+                    hide_spoilers,
+                    &scene.revealed,
+                    fallback_backdrop_ep,
+                );
+                for id in &plan.retain {
+                    desired_retain.insert(ArtKey::EpisodeThumb(id.clone()));
+                }
+                if hide_spoilers {
+                    for ep in eps {
+                        if plan.retain.contains(&ep.id)
+                            && model::is_spoiler_hidden(ep, &scene.revealed)
+                        {
+                            blur_needed_thumbs.insert(ep.id.clone());
+                        }
+                    }
+                }
+                desired_thumbs = plan.retain;
+                pinned_thumbs = plan.pinned;
+                for target in plan.priority_fetch {
+                    let key = ArtKey::EpisodeThumb(target.ep_id.clone());
+                    if scene.art_in_flight.contains(&key) {
+                        continue;
+                    }
+                    if let Some(existing) = scene.images.get(&key) {
+                        if target.make_blur && !scene.blurred_thumbs.contains_key(&target.ep_id) {
+                            jobs.push_back(ArtJob::BlurCached {
+                                ep_id: target.ep_id,
+                                art: existing.clone(),
+                            });
+                        }
+                    } else if !scene.failed_art.contains(&key) {
+                        jobs.push_back(ArtJob::Fetch {
+                            key,
+                            make_blur: target.make_blur,
+                        });
                     }
                 }
             }
-            drop(enqueue);
-            // Drop thumbnails from previously viewed seasons so GPU memory stays bounded.
+
+            // Drop artwork outside the active keep-window and unused spoiler blurs.
             scene.images.retain(|key, image| {
-                let keep = desired.contains(key);
+                let keep = desired_retain.contains(key);
                 if !keep {
                     image.release(cx);
+                    if let ArtKey::EpisodeThumb(id) = key {
+                        scene.thumb_lru.remove(id);
+                    }
                 }
                 keep
             });
             scene.blurred_thumbs.retain(|id, image| {
-                let keep = desired_thumbs.contains(id);
+                let keep = desired_thumbs.contains(id) && blur_needed_thumbs.contains(id);
                 if !keep {
                     cx.drop_image(image.clone(), None);
                 }
                 keep
             });
-            (scene.server_account.clone(), jobs)
+            if !hide_spoilers {
+                for img in scene.blurred_labels.borrow_mut().clear() {
+                    cx.drop_image(img, None);
+                }
+            }
+            for id in &pinned_thumbs {
+                if scene.images.contains_key(&ArtKey::EpisodeThumb(id.clone())) {
+                    scene.touch_thumb(id);
+                }
+            }
+            scene.art_retain = desired_retain;
+            scene.art_pinned = pinned_thumbs;
+            scene.prune_episode_thumb_cap(cx);
+            scene.art_queue = jobs;
+
+            let to_spawn = MAX_ART_LANES
+                .saturating_sub(scene.art_workers)
+                .min(scene.art_queue.len());
+            (scene.server_account.clone(), to_spawn)
         }) else {
             return;
         };
-        self.tv.artwork_generation = self.tv.artwork_generation.wrapping_add(1);
-        if jobs.is_empty() {
+
+        if to_spawn == 0 {
             return;
         }
         let Some(server) = self
@@ -1216,95 +1631,278 @@ impl Session {
         else {
             return;
         };
+
         let generation = self.tv.generation;
         let art_gen = self.tv.artwork_generation;
-        let lanes = jobs.len().min(MAX_ART_LANES);
-        for lane in 0..lanes {
-            let queue: Vec<ArtKey> = jobs.iter().skip(lane).step_by(lanes).cloned().collect();
+        if let Some(scene) = &mut self.tv.active {
+            scene.art_workers += to_spawn;
+        }
+
+        for _ in 0..to_spawn {
             let client = server.clone();
             let account = server_account.clone();
             let executor = cx.background_executor().clone();
             let renderer = cx.svg_renderer();
             cx.spawn(async move |this, cx| {
-                for key in queue {
-                    let active = this
-                        .read_with(cx, |v, _| {
-                            v.tv.generation == generation
-                                && v.tv.artwork_generation == art_gen
-                                && v.tv
-                                    .active
-                                    .as_ref()
-                                    .is_some_and(|s| s.server_account == account)
-                        })
-                        .unwrap_or(false);
-                    if !active {
-                        return;
-                    }
+                loop {
+                    let next = this.update(cx, |v, _| {
+                        v.pop_series_art_job(generation, art_gen, &account)
+                    });
+                    let Ok(Some(job)) = next else {
+                        let _ = this.update(cx, |v, _| {
+                            v.finish_series_art_worker(generation, art_gen, &account);
+                        });
+                        break;
+                    };
+                    let key = job.key();
                     let worker_client = client.clone();
-                    let worker_key = key.clone();
                     let worker_renderer = renderer.clone();
                     let decoded = executor
                         .spawn(async move {
-                            let (bytes, is_backdrop, make_blur) = match &worker_key {
-                                ArtKey::SeriesPoster(id) => {
-                                    (worker_client.art(id, "Primary", 500).ok()?, false, false)
+                            match job {
+                                ArtJob::Fetch { key, make_blur } => {
+                                    let (bytes, is_backdrop) = match &key {
+                                        ArtKey::SeriesPoster(id) => {
+                                            (worker_client.art(id, "Primary", 500).ok()?, false)
+                                        }
+                                        ArtKey::SeriesBackdrop(id, kind) => {
+                                            (worker_client.art(id, kind, 1920).ok()?, true)
+                                        }
+                                        ArtKey::EpisodeThumb(id) => {
+                                            (worker_client.art(id, "Primary", 640).ok()?, false)
+                                        }
+                                    };
+                                    let art = if is_backdrop {
+                                        artwork::Artwork::decode_backdrop(bytes, worker_renderer)?
+                                    } else {
+                                        artwork::Artwork::decode(bytes, worker_renderer)?
+                                    };
+                                    let blurred = if make_blur { art.blurred() } else { None };
+                                    Some((Some(art), blurred))
                                 }
-                                ArtKey::SeriesBackdrop(id, kind) => {
-                                    (worker_client.art(id, kind, 1920).ok()?, true, false)
+                                ArtJob::BlurCached { art, .. } => {
+                                    let blurred = art.blurred()?;
+                                    Some((None, Some(blurred)))
                                 }
-                                ArtKey::EpisodeThumb(id) => {
-                                    (worker_client.art(id, "Primary", 640).ok()?, false, true)
-                                }
-                            };
-                            let art = if is_backdrop {
-                                artwork::Artwork::decode_backdrop(bytes, worker_renderer)?
-                            } else {
-                                artwork::Artwork::decode(bytes, worker_renderer)?
-                            };
-                            let blurred = if make_blur { art.blurred() } else { None };
-                            Some((art, blurred))
+                            }
                         })
                         .await;
-                    let _ = this.update(cx, |v, cx| {
-                        let valid = v.tv.generation == generation
-                            && v.tv.artwork_generation == art_gen
-                            && v.tv
-                                .active
-                                .as_ref()
-                                .is_some_and(|s| s.server_account == account);
-                        if !valid {
-                            if let Some((image, blurred)) = decoded {
-                                image.release(cx);
-                                if let Some(b) = blurred {
-                                    cx.drop_image(b, None);
-                                }
-                            }
-                            return;
-                        }
-                        if let Some(scene) = &mut v.tv.active {
-                            match decoded {
-                                Some((image, blurred)) => {
-                                    if let ArtKey::EpisodeThumb(id) = &key
-                                        && let Some(blur_img) = blurred
-                                        && let Some(old) =
-                                            scene.blurred_thumbs.insert(id.clone(), blur_img)
-                                    {
-                                        cx.drop_image(old, None);
-                                    }
-                                    if let Some(old) = scene.images.insert(key, image) {
-                                        old.release(cx);
-                                    }
-                                    cx.notify();
-                                }
-                                None => {
-                                    scene.failed_art.insert(key);
-                                }
-                            }
-                        }
+                    let committed = this.update(cx, |v, cx| {
+                        v.commit_series_art(generation, art_gen, &account, key, decoded, cx);
                     });
+                    if committed.is_err() {
+                        break;
+                    }
                 }
             })
             .detach();
         }
+    }
+
+    fn pop_series_art_job(
+        &mut self,
+        generation: u64,
+        art_gen: u64,
+        account: &str,
+    ) -> Option<ArtJob> {
+        if self.tv.generation != generation || self.tv.artwork_generation != art_gen {
+            return None;
+        }
+        let scene = self.tv.active.as_mut()?;
+        if scene.server_account != account {
+            return None;
+        }
+        while let Some(job) = scene.art_queue.pop_front() {
+            let key = job.key();
+            if !scene.art_retain.contains(&key) || scene.art_in_flight.contains(&key) {
+                continue;
+            }
+            if matches!(job, ArtJob::Fetch { .. })
+                && (scene.images.contains_key(&key) || scene.failed_art.contains(&key))
+            {
+                continue;
+            }
+            if let ArtJob::BlurCached { ep_id, .. } = &job
+                && scene.blurred_thumbs.contains_key(ep_id)
+            {
+                continue;
+            }
+            scene.art_in_flight.insert(key);
+            return Some(job);
+        }
+        None
+    }
+
+    fn finish_series_art_worker(&mut self, generation: u64, art_gen: u64, account: &str) {
+        if self.tv.generation != generation || self.tv.artwork_generation != art_gen {
+            return;
+        }
+        if let Some(scene) = &mut self.tv.active
+            && scene.server_account == account
+        {
+            scene.art_workers = scene.art_workers.saturating_sub(1);
+        }
+    }
+
+    fn commit_series_art(
+        &mut self,
+        generation: u64,
+        art_gen: u64,
+        account: &str,
+        key: ArtKey,
+        decoded: Option<(Option<artwork::Artwork>, Option<Arc<gpui::RenderImage>>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let valid = self.tv.generation == generation
+            && self.tv.artwork_generation == art_gen
+            && self
+                .tv
+                .active
+                .as_ref()
+                .is_some_and(|s| s.server_account == account);
+        if !valid {
+            if let Some((image, blurred)) = decoded {
+                if let Some(image) = image {
+                    image.release(cx);
+                }
+                if let Some(b) = blurred {
+                    cx.drop_image(b, None);
+                }
+            }
+            return;
+        }
+
+        let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
+        let mut updated = false;
+        let mut flush_pending = false;
+
+        if let Some(scene) = &mut self.tv.active {
+            scene.art_in_flight.remove(&key);
+            match decoded {
+                Some((image, blurred)) => {
+                    if !scene.art_retain.contains(&key) {
+                        if let Some(image) = image {
+                            image.release(cx);
+                        }
+                        if let Some(b) = blurred {
+                            cx.drop_image(b, None);
+                        }
+                        flush_pending = scene.art_notify_pending > 0
+                            && scene.art_queue.is_empty()
+                            && scene.art_in_flight.is_empty();
+                    } else {
+                        match &key {
+                            ArtKey::EpisodeThumb(ep_id) => {
+                                let needs_blur = scene.episode_needs_blur(ep_id, hide_spoilers);
+                                if let Some(blur_img) = blurred {
+                                    if needs_blur {
+                                        if let Some(old) =
+                                            scene.blurred_thumbs.insert(ep_id.clone(), blur_img)
+                                        {
+                                            cx.drop_image(old, None);
+                                        }
+                                        updated = true;
+                                    } else {
+                                        cx.drop_image(blur_img, None);
+                                    }
+                                }
+                                if let Some(art) = image {
+                                    let needs_followup_blur =
+                                        needs_blur && !scene.blurred_thumbs.contains_key(ep_id);
+                                    let followup =
+                                        needs_followup_blur.then(|| ArtJob::BlurCached {
+                                            ep_id: ep_id.clone(),
+                                            art: art.clone(),
+                                        });
+                                    scene.touch_thumb(ep_id);
+                                    if let Some(old) = scene.images.insert(key, art) {
+                                        old.release(cx);
+                                    }
+                                    scene.prune_episode_thumb_cap(cx);
+                                    if let Some(job) = followup {
+                                        scene.art_queue.push_front(job);
+                                    }
+                                    updated = true;
+                                }
+                            }
+                            ArtKey::SeriesPoster(_) | ArtKey::SeriesBackdrop(_, _) => {
+                                if let Some(art) = image {
+                                    if let Some(old) = scene.images.insert(key, art) {
+                                        old.release(cx);
+                                    }
+                                    updated = true;
+                                }
+                                if let Some(b) = blurred {
+                                    cx.drop_image(b, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if !scene.images.contains_key(&key) {
+                        scene.failed_art.insert(key);
+                    }
+                    flush_pending = scene.art_notify_pending > 0
+                        && scene.art_queue.is_empty()
+                        && scene.art_in_flight.is_empty();
+                }
+            }
+        }
+
+        if updated {
+            self.schedule_art_notify(generation, art_gen, cx);
+        } else if flush_pending {
+            self.flush_art_notify(cx);
+        }
+    }
+
+    fn flush_art_notify(&mut self, cx: &mut Context<Self>) {
+        if let Some(scene) = &mut self.tv.active {
+            scene.art_notify_pending = 0;
+            scene.art_notify_scheduled = false;
+            #[cfg(test)]
+            {
+                scene.art_notify_count += 1;
+            }
+            cx.notify();
+        }
+    }
+
+    fn schedule_art_notify(&mut self, generation: u64, art_gen: u64, cx: &mut Context<Self>) {
+        let Some(scene) = &mut self.tv.active else {
+            return;
+        };
+        scene.art_notify_pending = scene.art_notify_pending.saturating_add(1);
+        if scene.art_queue.is_empty() && scene.art_in_flight.is_empty() {
+            self.flush_art_notify(cx);
+            return;
+        }
+        if scene.art_notify_scheduled {
+            return;
+        }
+        scene.art_notify_scheduled = true;
+        scene.art_notify_seq = scene.art_notify_seq.wrapping_add(1);
+        let seq = scene.art_notify_seq;
+        let delay = cx.background_executor().timer(ART_NOTIFY_COALESCE);
+        cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.tv.generation != generation || v.tv.artwork_generation != art_gen {
+                    return;
+                }
+                let should_flush = v.tv.active.as_mut().is_some_and(|scene| {
+                    if scene.art_notify_seq != seq {
+                        return false;
+                    }
+                    scene.art_notify_scheduled = false;
+                    scene.art_notify_pending > 0
+                });
+                if should_flush {
+                    v.flush_art_notify(cx);
+                }
+            });
+        })
+        .detach();
     }
 }
