@@ -1775,6 +1775,7 @@ impl Session {
         let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers;
         let mut updated = false;
         let mut flush_pending = false;
+        let mut retry_backdrop_fallback = false;
 
         if let Some(scene) = &mut self.tv.active {
             scene.art_in_flight.remove(&key);
@@ -1840,8 +1841,12 @@ impl Session {
                     }
                 }
                 None => {
+                    let is_backdrop = matches!(key, ArtKey::SeriesBackdrop(_, _));
                     if !scene.images.contains_key(&key) {
                         scene.failed_art.insert(key);
+                        if is_backdrop {
+                            retry_backdrop_fallback = true;
+                        }
                     }
                     flush_pending = scene.art_notify_pending > 0
                         && scene.art_queue.is_empty()
@@ -1850,6 +1855,9 @@ impl Session {
             }
         }
 
+        if retry_backdrop_fallback {
+            self.load_series_art(cx);
+        }
         if updated {
             self.schedule_art_notify(generation, art_gen, cx);
         } else if flush_pending {

@@ -418,7 +418,6 @@ impl Session {
         scene: &SeriesScene,
         season_id: &str,
         item_count: usize,
-        current_window: &viewport::EpisodeRowWindow,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
@@ -428,7 +427,7 @@ impl Session {
         let compact = self.shell.is_compact();
         let scroll = self.shell.canvas_scroll().clone();
         let last_probe = scene.last_probe.clone();
-        let current_window = current_window.clone();
+        let current_window = scene.episode_window.clone();
         let window_matches_season = scene.episode_window_season.as_deref() == Some(&season_id);
 
         gpui::canvas(
@@ -1692,7 +1691,7 @@ impl Session {
             .w_full()
             .flex()
             .flex_col()
-            .child(self.episode_grid_probe(scene, season_id, episodes.len(), &window, cx));
+            .child(self.episode_grid_probe(scene, season_id, episodes.len(), cx));
 
         if top_spacer > 0.0 {
             grid = grid.child(

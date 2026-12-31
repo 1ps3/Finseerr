@@ -1256,6 +1256,51 @@ fn large_season_virtualizes_rows_caches_downscaled_blurs_and_preserves_scroll(
     assert_eq!(misses_after_small_resize, misses_initial);
     assert!(hits_after_small_resize > 0);
 
+    // Scroll midway down and perform a column-changing horizontal resize: episode_grid_probe must
+    // sync scene.episode_window (not bypass via temporary fallback) and re-anchor scroll near the
+    // top visible episode.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let mid_y = v.shell.canvas_scroll().max_offset().y * 0.45;
+            v.shell
+                .canvas_scroll()
+                .set_offset(gpui::point(px(0.), -mid_y));
+            cx.notify();
+        });
+    });
+    draw(cx);
+    draw(cx);
+    let (wide_cols, anchor_ep) = view.read_with(cx, |v, _| {
+        let win = &v.tv.active.as_ref().unwrap().episode_window;
+        (win.layout.cols, win.visible.start * win.layout.cols)
+    });
+    assert!(wide_cols >= 3 && anchor_ep > 0);
+    cx.simulate_resize(gpui::size(px(740.), px(760.)));
+    draw(cx);
+    draw(cx);
+    let (narrow_cols, narrow_first_vis_ep, narrow_grid_w, scene_w) = view.read_with(cx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        let win = &scene.episode_window;
+        (
+            win.layout.cols,
+            win.visible.start * win.layout.cols,
+            scene.latest_metrics.grid_width,
+            scene.width,
+        )
+    });
+    assert!(
+        narrow_cols < wide_cols,
+        "expected column-changing resize to update stored episode_window.layout.cols ({narrow_cols} < {wide_cols})"
+    );
+    assert!((narrow_grid_w - scene_w).abs() < 1.0);
+    assert!(
+        anchor_ep.abs_diff(narrow_first_vis_ep) <= wide_cols * 2,
+        "expected scroll re-anchoring near episode {anchor_ep}, landed on {narrow_first_vis_ep}"
+    );
+    cx.simulate_resize(gpui::size(px(1200.), px(760.)));
+    draw(cx);
+    draw(cx);
+
     // Scroll all the way to the bottom: ep-119 mounts, ep-0 unmounts, and cache stays bounded.
     cx.update(|_, app| {
         view.update(app, |v, cx| {
@@ -1671,5 +1716,217 @@ fn lazy_episode_art_fetches_only_viewport_skips_watched_blur_and_coalesces_notif
                 .contains_key(&ArtKey::EpisodeThumb("ep-3".into()))
         );
         assert!(!scene.blurred_thumbs.contains_key("ep-1"));
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn series_backdrop_http_failure_triggers_offscreen_fallback_episode_fetch(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut jpg_bytes = Vec::new();
+    image::RgbImage::from_pixel(64, 40, image::Rgb([32, 64, 96]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpg_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let jpg_bytes = Arc::new(jpg_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let jpg_bg = jpg_bytes.clone();
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = incoming else { continue };
+            let mut req = [0u8; 2048];
+            let Ok(n) = stream.read(&mut req) else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&req[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path.contains("/Images/Backdrop") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                continue;
+            }
+            if path.contains("/Images/") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    jpg_bg.len()
+                );
+                let _ = stream.write_all(&jpg_bg);
+                continue;
+            }
+            let payload = if path.contains("AuthenticateByName") {
+                json!({
+                    "User": { "Id": "u1" },
+                    "ServerId": "srv-tv-fallback",
+                    "AccessToken": "tok-tv"
+                })
+            } else if path.contains("System/Info/Public") {
+                json!({ "ServerName": "Home" })
+            } else {
+                json!({})
+            };
+            let text = payload.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let _guard = StopGuard(stop.clone(), addr);
+
+    let server = Server::login(&format!("http://{addr}"), "viewer", "pass").unwrap();
+    let account_id = server.id.clone();
+
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.simulate_resize(gpui::size(px(1200.), px(760.)));
+    let draw = |vcx: &mut gpui::VisualTestContext| vcx.update(|w, app| w.draw(app).clear(app));
+    let pump_until =
+        |vcx: &mut gpui::VisualTestContext,
+         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for backdrop fallback fetch"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.library.push_account_for_test(server);
+            v.go(PageId::Series, cx);
+            let series = make_series(&account_id, "show-fb", "Fallback Show");
+            let mut scene = SeriesScene::new(
+                account_id.clone(),
+                "Home".into(),
+                "show-fb".into(),
+                series,
+                PageId::Library,
+                None,
+                960.,
+            );
+            scene.loading_series = false;
+            scene.has_backdrop = true;
+            scene.seasons = vec![SeasonEntry {
+                id: "s1".into(),
+                number: 1,
+                name: "Season 1".into(),
+            }];
+            scene.selected_season = Some("s1".into());
+            scene.episodes.insert(
+                "s1".into(),
+                (1..=80)
+                    .map(|n| {
+                        let mut ep = make_episode(
+                            &account_id,
+                            "show-fb",
+                            &format!("ep-{n}"),
+                            &format!("Episode {n}"),
+                            Some(1),
+                            Some(n),
+                            2400.,
+                            0.,
+                            n == 1, // ep-1 is watched (spoiler-safe fallback), rest unwatched
+                            "",
+                        );
+                        ep.has_poster = true;
+                        ep
+                    })
+                    .collect(),
+            );
+            v.tv.active = Some(scene);
+            v.ensure_episode_focus(w, cx);
+            cx.notify();
+        });
+    });
+
+    // Scroll to the bottom BEFORE loading series art so ep-1 is far offscreen when Backdrop 404s.
+    draw(vcx);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let max_y = v.shell.canvas_scroll().max_offset().y;
+            v.shell
+                .canvas_scroll()
+                .set_offset(gpui::point(px(0.), -max_y));
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    draw(vcx);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| v.load_series_art(cx));
+    });
+
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            let scene = v.tv.active.as_ref().unwrap();
+            scene.art_queue.is_empty()
+                && scene.art_in_flight.is_empty()
+                && scene.art_workers == 0
+                && scene
+                    .failed_art
+                    .contains(&ArtKey::SeriesBackdrop("show-fb".into(), "Backdrop"))
+                && scene
+                    .images
+                    .contains_key(&ArtKey::EpisodeThumb("ep-1".into()))
+        })
+    });
+    view.read_with(vcx, |v, _| {
+        let scene = v.tv.active.as_ref().unwrap();
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-1".into()))
+        );
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-80".into()))
+        );
+        assert!(
+            !scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("ep-2".into()))
+        );
     });
 }
