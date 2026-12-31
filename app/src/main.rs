@@ -689,6 +689,7 @@ impl Session {
             };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
+            let watchlist = view.watchlist.clone();
             let mutation = view.auth.active_mutation();
             let logouts = view.auth.logout_tracker();
             stops.extend(view.watch.take_session());
@@ -704,6 +705,7 @@ impl Session {
                 if let Some(writer) = tickets {
                     let _ = writer.join();
                 }
+                let _ = watchlist.flush();
                 for finish in stops {
                     finish.finish();
                 }
@@ -1032,6 +1034,7 @@ impl Session {
             self.fail("Could not save your preferences before quitting.", cx);
             return false;
         }
+        let _ = self.watchlist.flush();
         self.cursor.set_hidden(None, false);
         self.reel.clear(cx);
         self.watch_together.leave_for_quit();

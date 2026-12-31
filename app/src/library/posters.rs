@@ -1,5 +1,7 @@
 use super::viewport::RowWindow;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 pub(super) const MAX_POSTER_WORKERS: usize = 6;
 pub(super) const MAX_CACHED_POSTERS: usize = 120;
@@ -12,6 +14,39 @@ pub(super) struct PosterPlan {
     pub(super) retain: HashSet<usize>,
     /// Actively visible and sidebar-pinned indices evicted only as a last resort.
     pub(super) pinned: HashSet<usize>,
+}
+
+/// Plans visible-first poster targets for a virtualized row window (used by `saved_watchlist_grid`).
+pub(super) fn plan_window_poster_targets(total_items: usize, window: &RowWindow) -> PosterPlan {
+    let mut plan = PosterPlan::default();
+    let mut queued = HashSet::new();
+    let mut enqueue = |index: usize, pin: bool| {
+        plan.retain.insert(index);
+        if pin {
+            plan.pinned.insert(index);
+        }
+        if queued.insert(index) {
+            plan.priority_fetch.push(index);
+        }
+    };
+
+    let visible_range = window.item_range(window.visible.clone(), total_items);
+    for index in visible_range {
+        enqueue(index, true);
+    }
+
+    let materialized_range = window.item_range(window.materialized.clone(), total_items);
+    for index in materialized_range {
+        enqueue(index, false);
+    }
+    drop(enqueue);
+
+    let keep_range = window.item_range(window.poster_keep.clone(), total_items);
+    for index in keep_range {
+        plan.retain.insert(index);
+    }
+
+    plan
 }
 
 pub(super) fn plan_poster_targets(
@@ -242,6 +277,137 @@ impl<V> PosterCache<V> {
                 break;
             };
             if let Some((value, _)) = self.entries.remove(&index) {
+                evicted.push(value);
+            }
+        }
+
+        evicted
+    }
+}
+
+/// Bounded LRU poster cache keyed by stable entry ID (used for unmatched watchlist cards).
+pub(super) struct KeyedPosterCache<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    failed: HashSet<K>,
+    clock: u64,
+    capacity: usize,
+}
+
+impl<K: Eq + Hash + Clone + Ord, V> KeyedPosterCache<K, V> {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            failed: HashSet::new(),
+            clock: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.get(key).map(|(value, _)| value)
+    }
+
+    pub(super) fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    pub(super) fn is_failed<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.failed.contains(key)
+    }
+
+    pub(super) fn mark_failed(&mut self, key: K) {
+        self.failed.insert(key);
+    }
+
+    pub(super) fn clear_failed(&mut self) {
+        self.failed.clear();
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: K,
+        value: V,
+        retain: &HashSet<K>,
+        pinned: &HashSet<K>,
+    ) -> Vec<V> {
+        self.failed.remove(&key);
+        let tick = self.next_tick();
+        let mut evicted = Vec::new();
+        if let Some((previous, _)) = self.entries.insert(key, (value, tick)) {
+            evicted.push(previous);
+        }
+        evicted.extend(self.enforce_bounds(retain, pinned));
+        evicted
+    }
+
+    pub(super) fn prune(&mut self, retain: &HashSet<K>, pinned: &HashSet<K>) -> Vec<V> {
+        let tick = self.next_tick();
+        for key in pinned {
+            if let Some((_, touched)) = self.entries.get_mut(key) {
+                *touched = tick;
+            }
+        }
+        self.enforce_bounds(retain, pinned)
+    }
+
+    pub(super) fn clear(&mut self) -> Vec<V> {
+        self.failed.clear();
+        self.entries.drain().map(|(_, (value, _))| value).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn enforce_bounds(&mut self, retain: &HashSet<K>, pinned: &HashSet<K>) -> Vec<V> {
+        let mut evicted = Vec::new();
+        let drop_outside: Vec<K> = self
+            .entries
+            .keys()
+            .filter(|key| !retain.contains(*key) && !pinned.contains(*key))
+            .cloned()
+            .collect();
+        for key in drop_outside {
+            if let Some((value, _)) = self.entries.remove(&key) {
+                evicted.push(value);
+            }
+        }
+
+        while self.entries.len() > self.capacity {
+            let mut unpinned: Option<(u64, &K)> = None;
+            let mut fallback: Option<(u64, &K)> = None;
+            for (key, (_, touched)) in &self.entries {
+                let candidate = (*touched, key);
+                if !pinned.contains(key) && unpinned.is_none_or(|best| candidate < best) {
+                    unpinned = Some(candidate);
+                }
+                if fallback.is_none_or(|best| candidate < best) {
+                    fallback = Some(candidate);
+                }
+            }
+            let Some((_, key)) = unpinned.or(fallback) else {
+                break;
+            };
+            let key = key.clone();
+            if let Some((value, _)) = self.entries.remove(&key) {
                 evicted.push(value);
             }
         }
