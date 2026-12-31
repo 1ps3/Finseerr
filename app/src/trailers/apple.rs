@@ -2,7 +2,63 @@
 //! Never follow a catalogue-provided origin or open a full movie asset.
 use super::*;
 use reqwest::{Url, blocking::Client, redirect::Policy};
-use std::io::Read;
+use std::{io::Read, sync::OnceLock};
+
+fn catalog_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Some(client);
+    }
+    let built = Client::builder()
+        .user_agent(concat!(
+            "FinSeerr/",
+            env!("CARGO_PKG_VERSION"),
+            " (",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
+        .referer(false)
+        .redirect(Policy::custom(|attempt| {
+            if let [from] = attempt.previous()
+                && canonical_redirect(from, attempt.url())
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .build()
+        .ok()?;
+    Some(CLIENT.get_or_init(|| built))
+}
+
+fn hls_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Some(client);
+    }
+    let built = Client::builder()
+        .user_agent(concat!(
+            "FinSeerr/",
+            env!("CARGO_PKG_VERSION"),
+            " (",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
+        .referer(false)
+        .redirect(Policy::none())
+        .no_gzip()
+        .no_deflate()
+        .timeout(Duration::from_secs(6))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .build()
+        .ok()?;
+    Some(CLIENT.get_or_init(|| built))
+}
 
 fn fetch(client: &Client, url: Url, diagnostics: &Diagnostics) -> Option<String> {
     let response = client
@@ -244,49 +300,29 @@ pub(super) fn resolve(
         "ca" => "ca",
         _ => "us",
     };
-    let client = Client::builder()
-        .user_agent(concat!(
-            "FinSeerr/",
-            env!("CARGO_PKG_VERSION"),
-            " (",
-            env!("CARGO_PKG_REPOSITORY"),
-            ")"
-        ))
-        .referer(false)
-        .redirect(Policy::custom(|attempt| {
-            if let [from] = attempt.previous()
-                && canonical_redirect(from, attempt.url())
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
+    let client = catalog_client()?;
     let mut url = Url::parse(&format!("https://tv.apple.com/{region}/search")).ok()?;
     url.query_pairs_mut().append_pair("term", &film.title);
-    let search = page(&client, url, diagnostics).and_then(|data| movie(&data, film, region));
+    let search = page(client, url, diagnostics).and_then(|data| movie(&data, film, region));
     let mut mapped_cache: Option<Option<String>> = None;
     let mut get_mapped = || -> Option<String> {
         mapped_cache
             .get_or_insert_with(|| {
                 (film.tmdb > 0 && !screen.stopped())
-                    .then(|| movie_by_id_raw(&client, film.tmdb, diagnostics))
+                    .then(|| movie_by_id_raw(client, film.tmdb, diagnostics))
                     .flatten()
             })
             .clone()
     };
     let hls = if let Some(movie_url) = search {
         (!screen.stopped())
-            .then(|| page(&client, movie_url, diagnostics))
+            .then(|| page(client, movie_url, diagnostics))
             .flatten()
             .and_then(|p| trailer(&p, film, false))
     } else if !screen.stopped() {
         get_mapped()
             .and_then(|id| Url::parse(&format!("https://tv.apple.com/{region}/movie/{id}")).ok())
-            .and_then(|movie_url| page(&client, movie_url, diagnostics))
+            .and_then(|movie_url| page(client, movie_url, diagnostics))
             .and_then(|p| trailer(&p, film, true))
     } else {
         None
@@ -295,7 +331,7 @@ pub(super) fn resolve(
         Some(url) => url,
         None if region != "us" && !screen.stopped() => {
             let mapped = get_mapped();
-            resolve_storefront(&client, screen, film, "us", mapped.as_deref(), diagnostics)?
+            resolve_storefront(client, screen, film, "us", mapped.as_deref(), diagnostics)?
         }
         None => return None,
     };
@@ -441,21 +477,7 @@ fn resolve_non_dv_hls(master_url: &str, screen: &Screening<'_>) -> (String, Opti
     if valid_hls_url(base.as_str()).is_none() {
         return (master_url.to_owned(), None);
     }
-    let Ok(client) = Client::builder()
-        .user_agent(concat!(
-            "FinSeerr/",
-            env!("CARGO_PKG_VERSION"),
-            " (",
-            env!("CARGO_PKG_REPOSITORY"),
-            ")"
-        ))
-        .referer(false)
-        .redirect(Policy::none())
-        .no_gzip()
-        .no_deflate()
-        .timeout(Duration::from_secs(6))
-        .build()
-    else {
+    let Some(client) = hls_client() else {
         return (master_url.to_owned(), None);
     };
     let Ok(response) = client.get(base.clone()).send() else {
@@ -687,4 +709,15 @@ hdr10.m3u8
 https://evil.invalid/video.m3u8
 ";
     assert_eq!(select_non_dv_variant(off_origin, &base), None);
+}
+
+#[test]
+fn apple_clients_are_shared_across_lookups_and_keep_distinct_policies() {
+    let cat_a = catalog_client().unwrap();
+    let cat_b = catalog_client().unwrap();
+    let hls_a = hls_client().unwrap();
+    let hls_b = hls_client().unwrap();
+    assert!(std::ptr::eq(cat_a, cat_b));
+    assert!(std::ptr::eq(hls_a, hls_b));
+    assert!(!std::ptr::eq(cat_a, hls_a));
 }

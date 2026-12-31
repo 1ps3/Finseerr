@@ -2,7 +2,7 @@
 //! services receive only public film metadata, never a private client.
 use super::*;
 use reqwest::{Url, blocking::Client, header, redirect::Policy};
-use std::io::Read;
+use std::{io::Read, sync::OnceLock};
 
 type Ranked = ((u8, u64), Trailer);
 
@@ -54,7 +54,7 @@ impl Retry {
     }
 }
 
-/// Resolve a clip for a programme and warm the start of it when it streams.
+/// Resolve a clip for a programme and run a lightweight probe when it streams.
 /// Files from yt-dlp are already complete on disk.
 pub(super) fn prefetch(
     sources: &Sources,
@@ -62,6 +62,10 @@ pub(super) fn prefetch(
     film: &Film,
     reel: bool,
 ) -> Option<Ranked> {
+    if screen.stopped() {
+        return None;
+    }
+    sources.warm_pending_indexes(screen.cancel);
     let clip = resolve(sources, screen, film, reel)?;
     warm(&clip.1.media, screen);
     Some(clip)
@@ -77,7 +81,9 @@ pub(super) fn resolve(
         .servers
         .iter()
         .take_while(|_| !screen.stopped())
-        .find_map(|server| server.local_trailer(film.tmdb, &film.title));
+        .find_map(|(server, index)| {
+            server.local_trailer_indexed(index.as_deref(), film.tmdb, &film.title)
+        });
     let (rank, mut video) = if let Some(stream) = local {
         ((3, 0), film.trailer(Media::Jellyfin(stream)))
     } else {
@@ -103,7 +109,6 @@ fn public(
     fresh: bool,
     skip_apple: bool,
 ) -> Option<Ranked> {
-    let helper = std::cell::LazyCell::new(helper::installed);
     let attempt = |cut: &Cut| {
         if screen.stopped() {
             return None;
@@ -125,7 +130,7 @@ fn public(
         if cut.site == Site::Youtube && screen.verification_required.load(Ordering::Acquire) {
             return None;
         }
-        let result = helper::download(helper.as_ref()?, cut, film, screen, diagnostics)?;
+        let result = helper::download(cut, film, screen, diagnostics)?;
         if reel && result.0.0 < 2 {
             return None;
         }
@@ -172,19 +177,37 @@ fn public(
     if screen.stopped() || screen.verification_required.load(Ordering::Acquire) {
         return None;
     }
-    let found = helper::search(helper.as_ref()?, film, screen, diagnostics)?;
+    let found = helper::search(film, screen, diagnostics)?;
     search_cuts(&found, film).first().and_then(attempt)
 }
 
-const WARM_TIME: Duration = Duration::from_secs(5);
-const WARM_BYTES: usize = 4 << 20;
-const WARM_AUDIO_BYTES: usize = 1 << 20;
+const WARM_TIME: Duration = Duration::from_secs(2);
+const WARM_BYTES: usize = 32 << 10;
+const WARM_AUDIO_BYTES: usize = 8 << 10;
 const PLAYLIST_BYTES: usize = 512 << 10;
-const WARM_SECONDS: f64 = 10.;
 
-/// Best effort. Reads and discards the start of a stream so that DNS, the CDN
-/// edge or the Jellyfin disk cache is ready when mpv opens it. A failure or
-/// timeout never rejects the clip. Nothing is stored, logged or recorded.
+fn warm_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Some(client);
+    }
+    let built = Client::builder()
+        .redirect(Policy::none())
+        .referer(false)
+        .no_gzip()
+        .no_deflate()
+        .timeout(Duration::from_secs(2))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .build()
+        .ok()?;
+    Some(CLIENT.get_or_init(|| built))
+}
+
+/// Best effort. Sends a lightweight bounded range probe (at most `WARM_BYTES`)
+/// so DNS, the CDN edge, or the Jellyfin origin/disk cache is ready without
+/// downloading megabytes of media segments. A failure or timeout never rejects
+/// the clip. Nothing is stored, logged or recorded.
 fn warm(media: &Media, screen: &Screening<'_>) {
     if matches!(media, Media::Files { .. }) {
         return;
@@ -217,7 +240,7 @@ fn warm(media: &Media, screen: &Screening<'_>) {
 type Range = Option<(u64, u64)>;
 
 struct Head {
-    client: Client,
+    client: &'static Client,
     headers: header::HeaderMap,
     left: usize,
     until: Instant,
@@ -252,14 +275,7 @@ impl Head {
             header::HeaderValue::from_static("identity"),
         );
         Some(Self {
-            client: Client::builder()
-                .redirect(Policy::none())
-                .referer(false)
-                .no_gzip()
-                .no_deflate()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .ok()?,
+            client: warm_client()?,
             headers,
             left: WARM_BYTES,
             until,
@@ -315,7 +331,7 @@ impl Head {
 
     fn playlist(&mut self, url: &Url) -> Option<String> {
         let mut body = Vec::new();
-        self.read(url, None, PLAYLIST_BYTES, |bytes| {
+        self.read_bytes(url, None, PLAYLIST_BYTES, false, |bytes| {
             body.extend_from_slice(bytes);
         });
         String::from_utf8(body)
@@ -328,12 +344,23 @@ impl Head {
         let (from, len) = range.unwrap_or((0, limit as u64));
         let len = len.min(limit as u64);
         if len > 0 {
-            self.read(url, Some((from, len)), len as usize, |_| {});
+            self.read_bytes(url, Some((from, len)), len as usize, true, |_| {});
         }
     }
 
-    fn read(&mut self, url: &Url, range: Range, limit: usize, mut sink: impl FnMut(&[u8])) {
-        let mut limit = limit.min(self.left);
+    fn read_bytes(
+        &mut self,
+        url: &Url,
+        range: Range,
+        limit: usize,
+        count_media: bool,
+        mut sink: impl FnMut(&[u8]),
+    ) {
+        let mut limit = if count_media {
+            limit.min(self.left)
+        } else {
+            limit
+        };
         if limit == 0 || self.stopped() {
             return;
         }
@@ -356,7 +383,9 @@ impl Head {
                 Ok(n) if n > 0 => {
                     sink(&buffer[..n]);
                     limit -= n;
-                    self.left -= n;
+                    if count_media {
+                        self.left -= n;
+                    }
                 }
                 _ => break,
             }
@@ -454,40 +483,29 @@ fn renditions(text: &str, base: &Url) -> Vec<(Url, usize)> {
     audio.into_iter().chain(video).collect()
 }
 
-/// The initialisation section and about ten seconds of media.
+/// The initialisation section and the first media segment only, so warming
+/// primes DNS/CDN edge/origin without downloading megabytes of segments.
 fn first_segments(text: &str, base: &Url) -> Vec<(Url, Range)> {
-    let bytes = |value: &str, next: u64| {
+    let bytes = |value: &str| {
         let (len, from) = value.split_once('@').unwrap_or((value, ""));
         let len = len.trim().parse::<u64>().ok().filter(|n| *n > 0)?;
-        Some((from.trim().parse().unwrap_or(next), len))
+        Some((from.trim().parse().unwrap_or(0), len))
     };
     let mut found = Vec::new();
-    let (mut seconds, mut length, mut range, mut next) = (0., 0., None, 0);
+    let mut range = None;
     for line in text.lines().map(str::trim) {
-        if let Some(value) = line.strip_prefix("#EXTINF:") {
-            length = value
-                .split(',')
-                .next()
-                .and_then(|n| n.trim().parse::<f64>().ok())
-                .filter(|n| n.is_finite() && *n > 0.)
-                .unwrap_or(WARM_SECONDS);
-        } else if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            range = bytes(value, next);
+        if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            range = bytes(value);
         } else if line.starts_with("#EXT-X-MAP:") {
             if let Some(url) = attribute(line, "URI").and_then(|uri| entry(base, uri)) {
-                let part = attribute(line, "BYTERANGE").and_then(|value| bytes(value, 0));
+                let part = attribute(line, "BYTERANGE").and_then(bytes);
                 found.push((url, part));
             }
         } else if !line.is_empty() && !line.starts_with('#') {
-            let Some(url) = entry(base, line) else {
-                break;
-            };
-            next = range.map_or(0, |(from, len): (u64, u64)| from.saturating_add(len));
-            found.push((url, range.take()));
-            seconds += length;
-            if seconds >= WARM_SECONDS || found.len() >= 16 {
-                break;
+            if let Some(url) = entry(base, line) {
+                found.push((url, range.take()));
             }
+            break;
         }
     }
     found
@@ -646,9 +664,14 @@ mod warm_tests {
 
     #[test]
     fn jellyfin_warm_up_is_capped_and_never_follows_a_redirect_with_the_token() {
+        const {
+            assert!(WARM_BYTES <= 64 << 10);
+            assert!(WARM_AUDIO_BYTES <= 16 << 10);
+        }
         let (address, server) = serve(vec![(200, "", vec![0; WARM_BYTES + (1 << 20)])]);
         let media = private(format!("{address}/Videos/clip/stream?Static=true"));
         let mut job = head(&media);
+        assert!(std::ptr::eq(job.client, warm_client().unwrap()));
         job.run(&media);
         assert_eq!(job.left, 0);
         let heads = server.join().unwrap();
@@ -670,7 +693,7 @@ mod warm_tests {
     }
 
     #[test]
-    fn hls_warm_up_reads_the_best_variant_with_its_soundtrack() {
+    fn hls_warm_up_probes_only_first_segment_of_best_variant_and_soundtrack() {
         let master = "#EXTM3U\n\
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",LANGUAGE=\"fr\",DEFAULT=YES,URI=\"fr.m3u8\"\n\
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",NAME=\"A, B\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n\
@@ -685,9 +708,7 @@ mod warm_tests {
             ok(master.into()),
             ok(list("a")),
             ok(vec![0; 10]),
-            ok(vec![0; 10]),
             ok(list("v")),
-            ok(vec![0; 10]),
             ok(vec![0; 10]),
         ]);
         let media = Media::Public {
@@ -695,7 +716,10 @@ mod warm_tests {
             audio: None,
             headers: vec![("user-agent".into(), "Player".into())],
         };
-        head(&media).run(&media);
+        let mut job = head(&media);
+        job.run(&media);
+        // Playlist bytes do not consume the media probe budget; only the two 10-byte segment probes count.
+        assert_eq!(job.left, WARM_BYTES - 20);
         let heads = server.join().unwrap();
         let paths: Vec<_> = heads
             .iter()
@@ -707,10 +731,8 @@ mod warm_tests {
                 "/clip/master.m3u8",
                 "/clip/en.m3u8",
                 "/clip/a1",
-                "/clip/a2",
                 "/clip/high.m3u8",
                 "/clip/v1",
-                "/clip/v2"
             ]
         );
         assert!(heads.iter().all(|head| head.contains("user-agent: player")
@@ -719,7 +741,7 @@ mod warm_tests {
     }
 
     #[test]
-    fn hls_entries_stay_with_the_provider_and_byte_ranges_are_contiguous() {
+    fn hls_entries_stay_with_the_provider_and_probe_stops_after_first_segment() {
         let base = Url::parse("https://play-edge.itunes.apple.com/a/list.m3u8").unwrap();
         assert!(entry(&base, "seg.m4s").is_some());
         assert!(entry(&base, "https://cdn.apple.com/seg.m4s").is_some());
@@ -742,7 +764,7 @@ mod warm_tests {
             .into_iter()
             .map(|(_, range)| range.unwrap())
             .collect();
-        assert_eq!(ranges, [(0, 700), (700, 1000), (1700, 2000)]);
+        assert_eq!(ranges, [(0, 700), (700, 1000)]);
         assert!(first_segments("#EXTM3U\n#EXTINF:4,\nhttps://bad.invalid/a\n", &base).is_empty());
         let single = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nonly.m3u8\n";
         assert_eq!(renditions(single, &base)[0].1, WARM_BYTES);

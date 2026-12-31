@@ -47,6 +47,27 @@ impl Session {
             .collect()
     }
 
+    pub(crate) fn trailer_sources(
+        &mut self,
+        diagnostics: crate::trailers::Diagnostics,
+    ) -> crate::trailers::Sources {
+        let servers = self
+            .library
+            .servers()
+            .into_iter()
+            .map(|server| {
+                let index = self
+                    .discovery
+                    .indexes
+                    .entry(server.id.clone())
+                    .or_default()
+                    .clone();
+                (server, Some(index))
+            })
+            .collect();
+        crate::trailers::Sources::new(servers, diagnostics)
+    }
+
     // Keep the last complete page alive while typing. Only a matching response
     // from this exact account, tab and input may replace it.
     pub(crate) fn search_discovery(

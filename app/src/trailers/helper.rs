@@ -4,17 +4,37 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread,
 };
 
-#[cfg(all(windows, portable))]
-pub(super) fn installed() -> Option<PathBuf> {
-    crate::portable::trailers().ok()
+#[cfg(not(all(windows, portable)))]
+static INSTALLED_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(any(test, not(all(windows, portable))))]
+fn cached_helper_valid(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(any(test, not(all(windows, portable))))]
+fn resolve_installed_cached(
+    cache: &Mutex<Option<PathBuf>>,
+    locate: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = guard.as_ref() {
+        if cached_helper_valid(path) {
+            return Some(path.clone());
+        }
+        *guard = None;
+    }
+    let path = locate()?;
+    *guard = Some(path.clone());
+    Some(path)
 }
 
 #[cfg(not(all(windows, portable)))]
-pub(super) fn installed() -> Option<PathBuf> {
+fn locate_installed() -> Option<PathBuf> {
     use std::env;
     let mut roots = Vec::new();
     if let Ok(exe) = env::current_exe()
@@ -46,6 +66,26 @@ pub(super) fn installed() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(all(windows, portable))]
+pub(super) fn installed() -> Option<PathBuf> {
+    crate::portable::trailers().ok()
+}
+
+#[cfg(not(all(windows, portable)))]
+pub(super) fn installed() -> Option<PathBuf> {
+    resolve_installed_cached(&INSTALLED_CACHE, locate_installed)
+}
+
+pub(super) fn invalidate_installed() {
+    #[cfg(all(windows, portable))]
+    crate::portable::invalidate_trailers();
+    #[cfg(not(all(windows, portable)))]
+    {
+        let mut guard = INSTALLED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
 }
 
 const FORMAT_SELECTOR: &str = "bv[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv[height<=1080]+ba/b[height<=1080]";
@@ -304,18 +344,27 @@ fn publish(dir: &Path, stage: &Path, cut: &Cut, data: &Value) -> Option<Media> {
 }
 
 pub(super) fn download(
-    path: &Path,
     cut: &Cut,
     film: &super::Film,
     screening: &Screening<'_>,
     diagnostics: &Diagnostics,
 ) -> Option<((u8, u64), super::Trailer)> {
+    // Fast cached check before creating a staging directory.
+    installed()?;
     let cache = cache_dir();
     let stage = cache
         .as_ref()
         .and_then(|dir| tempfile::tempdir_in(dir).ok());
-    let cmd = command(path, cut, stage.as_ref().map(|d| d.path()))?;
-    let (data, success) = run(cmd, cut.site, screening, diagnostics, 36)?;
+    let stage_path = stage.as_ref().map(|d| d.path());
+    let (data, success) = run_with_helper(
+        |path| command(path, cut, stage_path),
+        cut.site,
+        screening,
+        diagnostics,
+        36,
+        installed,
+        invalidate_installed,
+    )?;
     // Keep unvalidated media in temporary storage. A rejected title,
     // language, duration or upload must not replace a validated cache hit.
     selection::resolve(&data, film, cut, screening.opening, || {
@@ -328,7 +377,6 @@ pub(super) fn download(
 }
 
 pub(super) fn search(
-    path: &Path,
     film: &super::Film,
     screening: &Screening<'_>,
     diagnostics: &Diagnostics,
@@ -342,14 +390,27 @@ pub(super) fn search(
     if title.trim().is_empty() {
         return None;
     }
+    installed()?;
     let workdir = cache_dir();
-    let mut cmd = base(path, workdir.as_deref());
-    cmd.args(["--flat-playlist", "-J", "--"]).arg(format!(
+    let query = format!(
         "ytsearch3:{} {} official trailer",
         title.trim(),
         film.release.year
-    ));
-    run(cmd, Site::Youtube, screening, diagnostics, 12).map(|(data, _)| data)
+    );
+    run_with_helper(
+        |path| {
+            let mut cmd = base(path, workdir.as_deref());
+            cmd.args(["--flat-playlist", "-J", "--"]).arg(&query);
+            Some(cmd)
+        },
+        Site::Youtube,
+        screening,
+        diagnostics,
+        12,
+        installed,
+        invalidate_installed,
+    )
+    .map(|(data, _)| data)
 }
 
 fn category(bytes: &[u8]) -> Failure {
@@ -580,52 +641,124 @@ mod containment {
     }
 }
 
+enum RunOutcome {
+    Done(Option<(Value, bool)>),
+    SpawnFailed,
+}
+
+fn run_with_helper(
+    mut build: impl FnMut(&Path) -> Option<Command>,
+    site: Site,
+    screening: &Screening<'_>,
+    diagnostics: &Diagnostics,
+    seconds: u64,
+    mut get_helper: impl FnMut() -> Option<PathBuf>,
+    mut invalidate_helper: impl FnMut(),
+) -> Option<(Value, bool)> {
+    let path = get_helper()?;
+    let cmd = build(&path)?;
+    match run_once(cmd, site, screening, diagnostics, seconds) {
+        RunOutcome::Done(result) => result,
+        RunOutcome::SpawnFailed => {
+            invalidate_helper();
+            let Some(fresh) = get_helper() else {
+                diagnostics.record(Failure::Helper);
+                return None;
+            };
+            let Some(cmd) = build(&fresh) else {
+                diagnostics.record(Failure::Helper);
+                return None;
+            };
+            match run_once(cmd, site, screening, diagnostics, seconds) {
+                RunOutcome::Done(result) => result,
+                RunOutcome::SpawnFailed => {
+                    diagnostics.record(Failure::Helper);
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 fn run(
-    mut cmd: Command,
+    cmd: Command,
     site: Site,
     screening: &Screening<'_>,
     diagnostics: &Diagnostics,
     seconds: u64,
 ) -> Option<(Value, bool)> {
-    use std::sync::{Mutex, atomic::Ordering};
+    match run_once(cmd, site, screening, diagnostics, seconds) {
+        RunOutcome::Done(result) => result,
+        RunOutcome::SpawnFailed => {
+            diagnostics.record(Failure::Helper);
+            None
+        }
+    }
+}
+
+fn run_once(
+    mut cmd: Command,
+    site: Site,
+    screening: &Screening<'_>,
+    diagnostics: &Diagnostics,
+    seconds: u64,
+) -> RunOutcome {
+    use std::sync::atomic::Ordering;
     // Retries and overlapping screens share the process slot, but the
     // sign-in breaker belongs only to the current screening.
     static YOUTUBE: Mutex<Option<Instant>> = Mutex::new(None);
     let mut slot = None;
+    let mut prev_youtube = None;
     if site == Site::Youtube {
         while !screening.stopped() && !screening.verification_required.load(Ordering::Acquire) {
             if let Ok(mut lock) = YOUTUBE.try_lock()
                 && lock.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
             {
+                prev_youtube = *lock;
                 *lock = Some(Instant::now());
                 slot = Some(lock);
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        slot.as_ref()?;
-        if screening.verification_required.load(Ordering::Acquire) {
-            return None;
+        if slot.is_none() || screening.verification_required.load(Ordering::Acquire) {
+            if let Some(mut lock) = slot {
+                *lock = prev_youtube;
+            }
+            return RunOutcome::Done(None);
         }
     }
     if screening.stopped() {
-        return None;
+        if let Some(mut lock) = slot {
+            *lock = prev_youtube;
+        }
+        return RunOutcome::Done(None);
     }
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let Some(mut guard) = containment::Guard::prepare(&mut cmd) else {
+        if let Some(mut lock) = slot {
+            *lock = prev_youtube;
+        }
         diagnostics.record(Failure::Helper);
-        return None;
+        return RunOutcome::Done(None);
     };
-    let mut child = cmd
-        .spawn()
-        .inspect_err(|_| diagnostics.record(Failure::Helper))
-        .ok()?;
+    let Ok(mut child) = cmd.spawn() else {
+        if let Some(mut lock) = slot {
+            *lock = prev_youtube;
+        }
+        return RunOutcome::SpawnFailed;
+    };
     if !guard.attach(&mut child) {
         diagnostics.record(Failure::Helper);
-        return None;
+        return RunOutcome::Done(None);
     }
-    let pipe = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let Some(pipe) = child.stdout.take() else {
+        return RunOutcome::Done(None);
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return RunOutcome::Done(None);
+    };
     let (signal, errors) = mpsc::sync_channel(1);
     let drain = thread::Builder::new()
         .name("trailer-status".into())
@@ -661,7 +794,7 @@ fn run(
             _ => {
                 guard.terminate(&mut child);
                 if screening.cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return RunOutcome::Done(None);
                 }
                 timed_out = screening.stopped() || Instant::now() >= deadline;
                 break false;
@@ -689,14 +822,18 @@ fn run(
             failure,
             Failure::BotCheck | Failure::Forbidden | Failure::FormatMissing
         ) {
-            return None;
+            return RunOutcome::Done(None);
         }
     }
     // before_dl emits metadata on the same invocation even when a local
     // write fails. Only validated public streams can fall back to mpv.
-    let bytes = rx.recv_timeout(Duration::from_millis(300)).ok()?;
-    let value = serde_json::from_slice(&bytes).ok()?;
-    Some((value, success))
+    let Ok(bytes) = rx.recv_timeout(Duration::from_millis(300)) else {
+        return RunOutcome::Done(None);
+    };
+    let Ok(value) = serde_json::from_slice(&bytes) else {
+        return RunOutcome::Done(None);
+    };
+    RunOutcome::Done(Some((value, success)))
 }
 #[test]
 fn runtime_is_found_next_to_the_packaged_helper() {
@@ -845,4 +982,98 @@ fn challenge_blocks_further_youtube_jobs_but_allows_vimeo() {
     assert!(diagnostics.report().contains("bot-check 1"));
     assert!(run(shell("echo '{}'"), Site::Youtube, &screen, &diagnostics, 2).is_none());
     assert!(run(shell("echo '{}'"), Site::Vimeo, &screen, &diagnostics, 2).is_some());
+}
+
+#[test]
+fn installed_cache_reuses_valid_path_and_revalidates_after_removal_or_invalidation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join(if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    });
+    let deno = dir.path().join("deno.exe");
+    let cache = Mutex::new(None);
+    let calls = AtomicUsize::new(0);
+
+    // Missing helper (`None`) is never cached.
+    assert!(
+        resolve_installed_cached(&cache, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .is_none()
+    );
+    assert!(
+        resolve_installed_cached(&cache, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .is_none()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let locate = || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(&bin, b"helper").unwrap();
+        std::fs::write(&deno, b"deno").unwrap();
+        Some(bin.clone())
+    };
+    assert_eq!(resolve_installed_cached(&cache, locate), Some(bin.clone()));
+    assert_eq!(resolve_installed_cached(&cache, locate), Some(bin.clone()));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Removing the cached binary forces re-verification on next lookup.
+    std::fs::remove_file(&bin).unwrap();
+    assert_eq!(resolve_installed_cached(&cache, locate), Some(bin.clone()));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    // Clearing the cache forces re-verification even when the file still exists.
+    *cache.lock().unwrap() = None;
+    assert_eq!(resolve_installed_cached(&cache, locate), Some(bin.clone()));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn spawn_failure_invalidates_cached_helper_and_retries_once() {
+    use super::Day;
+    let day = Day::parse("2024-01-01").unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let screen = Screening {
+        verification_required: Default::default(),
+        region: "AU",
+        opening: day,
+        until: day.offset(10),
+        deadline: super::Deadline::after(Duration::from_secs(6)),
+        cancel: &cancel,
+    };
+    let diagnostics = Diagnostics::default();
+    diagnostics.enable(true);
+    let missing =
+        std::env::temp_dir().join(format!("finseerr-missing-helper-{}", uuid::Uuid::new_v4()));
+    let mut lookups = 0usize;
+    let mut invalidations = 0usize;
+    let result = run_with_helper(
+        |path| {
+            let mut cmd = Command::new(path);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            Some(cmd)
+        },
+        Site::Vimeo,
+        &screen,
+        &diagnostics,
+        2,
+        || {
+            lookups += 1;
+            Some(missing.clone())
+        },
+        || {
+            invalidations += 1;
+        },
+    );
+    assert!(result.is_none());
+    assert_eq!(invalidations, 1);
+    assert_eq!(lookups, 2);
+    assert!(diagnostics.report().contains("helper-error 1"));
 }

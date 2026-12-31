@@ -653,6 +653,23 @@ impl Server {
             .collect())
     }
 
+    pub(crate) fn local_trailer_indexed(
+        &self,
+        index: Option<&DiscoveryIndex>,
+        tmdb: u64,
+        title: &str,
+    ) -> Option<LocalTrailer> {
+        if tmdb == 0 || title.trim().is_empty() {
+            return None;
+        }
+        if let Some(index) = index
+            && let Some(known) = index.movie_id_if_ready(tmdb)
+        {
+            return known.and_then(|item_id| self.local_trailer_for_item(&item_id));
+        }
+        self.local_trailer(tmdb, title)
+    }
+
     pub(crate) fn local_trailer(&self, tmdb: u64, title: &str) -> Option<LocalTrailer> {
         if tmdb == 0 || title.trim().is_empty() {
             return None;
@@ -679,7 +696,14 @@ impl Server {
         let item = movies["Items"].as_array()?.iter().find(|m| {
             m["Type"] == "Movie" && provider_tmdb(m) == Some(tmdb) && valid_id(field(m, "Id"))
         })?;
-        let item = field(item, "Id");
+        self.local_trailer_for_item(field(item, "Id"))
+    }
+
+    fn local_trailer_for_item(&self, item: &str) -> Option<LocalTrailer> {
+        if !valid_id(item) {
+            return None;
+        }
+        let timeout = Duration::from_secs(3);
         let trailers = data(
             self.api
                 .request(

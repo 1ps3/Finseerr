@@ -407,10 +407,7 @@ impl Session {
         self.reel.cancel = cancel.clone();
         self.reel.phase = Phase::Loading;
         self.sync_reel_mute(cx);
-        let sources = trailers::Sources {
-            servers: self.library.servers(),
-            diagnostics: self.tools.trailers.clone(),
-        };
+        let sources = self.trailer_sources(self.tools.trailers.clone());
         self.reel.queue = trailers::Queue::start(cancel.clone(), move |emit| {
             trailers::movie_trailer(
                 client.as_ref(),
@@ -463,10 +460,7 @@ impl Session {
         self.reel.cancel = cancel.clone();
         self.reel.phase = Phase::Loading;
         self.sync_reel_mute(cx);
-        let sources = trailers::Sources {
-            servers: self.library.servers(),
-            diagnostics: self.tools.trailers.clone(),
-        };
+        let sources = self.trailer_sources(self.tools.trailers.clone());
         self.reel.queue = trailers::Queue::start(cancel.clone(), move |emit| {
             trailers::year_reel(&client, year, &ids, &region, count, &cancel, &sources, emit)
         });

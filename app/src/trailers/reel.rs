@@ -544,10 +544,7 @@ pub(super) mod tests {
                 region,
                 count,
                 cancel,
-                &Sources {
-                    servers: vec![],
-                    diagnostics: Default::default(),
-                },
+                &Sources::empty(),
                 &mut |clip| clips.push(clip),
             )
             .map(|_| clips)
