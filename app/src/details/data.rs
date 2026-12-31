@@ -190,7 +190,7 @@ fn local(
     let background = info
         .landscape
         .map(|(id, kind)| Art::Jellyfin(i, id, kind, 1920))
-        .or_else(|| remote_backdrop.and_then(|path| Art::remote(path, 1600)))
+        .or_else(|| remote_backdrop.and_then(|path| Art::remote(path, 1280)))
         .or_else(|| {
             let client = catalog?;
             let tmdb = m.tmdb()?;
@@ -199,7 +199,7 @@ fn local(
             } else {
                 client.movie(tmdb).ok()?
             };
-            Art::remote(&remote.backdrop, 1600)
+            Art::remote(&remote.backdrop, 1280)
         });
     Ok(View {
         title: m.title.clone(),
@@ -315,7 +315,7 @@ fn online(id: u64, tv: bool, servers: &[Server], client: &Seerr) -> Result<View,
         byline: String::new(),
         rating: m.score.map_or(String::new(), |s| format!("★ {s:.1}")),
         photo: Art::remote(&m.poster, 500),
-        background: Art::remote(&info.backdrop, 1600),
+        background: Art::remote(&info.backdrop, 1280),
         action,
         cast: info
             .cast

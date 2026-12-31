@@ -39,7 +39,7 @@ impl Entry {
     }
     pub fn banner(&self) -> Option<Art> {
         if !self.item.backdrop.is_empty() {
-            Some(Art::Seerr(self.item.backdrop.clone(), 1600))
+            Some(Art::Seerr(self.item.backdrop.clone(), 1280))
         } else {
             self.owned.as_ref().and_then(|(i, m)| {
                 let (id, kind) = m.landscape_art()?;

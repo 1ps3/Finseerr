@@ -722,12 +722,15 @@ fn art_path(path: &str, width: u32) -> Option<String> {
     {
         return None;
     }
+    // TMDB has no backdrop tier between w1280 and full-size "original"
+    // (often 3840x2160 / ~33 MB decoded RGBA), so keep standard desktop
+    // backdrop requests up to 1920px on w1280 instead of pulling 4K originals.
     let size = match width {
         0..=185 => "w185",
         186..=342 => "w342",
         343..=500 => "w500",
         501..=780 => "w780",
-        781..=1599 => "w1280",
+        781..=1920 => "w1280",
         _ => "original",
     };
     Some(format!("t/p/{size}{path}"))
@@ -1067,6 +1070,28 @@ pub(crate) mod tests {
             art_path("/test-A.jpg", 900).as_deref(),
             Some("t/p/w1280/test-A.jpg")
         );
+        for (width, expected) in [
+            (0, "w185"),
+            (185, "w185"),
+            (186, "w342"),
+            (342, "w342"),
+            (343, "w500"),
+            (500, "w500"),
+            (501, "w780"),
+            (780, "w780"),
+            (781, "w1280"),
+            (1280, "w1280"),
+            (1600, "w1280"),
+            (1920, "w1280"),
+            (1921, "original"),
+            (3840, "original"),
+        ] {
+            assert_eq!(
+                art_path("/backdrop-01.jpg", width).as_deref(),
+                Some(format!("t/p/{expected}/backdrop-01.jpg").as_str()),
+                "width={width}"
+            );
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             SET_COOKIE,
