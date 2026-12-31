@@ -16,7 +16,10 @@ use hik_gpui::{
     motion::{MotionFrame, Tween},
     typography::HikTextExt,
 };
-use posters::{MAX_CACHED_POSTERS, MAX_POSTER_WORKERS, PosterCache, plan_poster_targets};
+use posters::{
+    MAX_CACHED_POSTERS, MAX_CACHED_RAIL_BACKDROPS, MAX_POSTER_WORKERS, MAX_RAIL_BACKDROP_WORKERS,
+    PosterCache, plan_poster_targets,
+};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
@@ -78,6 +81,8 @@ impl Session {
     }
 }
 mod viewport;
+
+const HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
 
 fn poster_target_of(title: &Title) -> Option<(usize, String)> {
     title
@@ -268,6 +273,8 @@ pub struct Library {
     continuing: Vec<(usize, usize)>,
     account_filter: Option<usize>,
     selected: usize,
+    hovered: Option<usize>,
+    hover_job: Option<gpui::Task<()>>,
     pub(super) selector: Entity<HikSelect>,
     pub(super) search: Entity<HikSearch>,
     pub(crate) kind_filter: Entity<HikSegmentedControl>,
@@ -379,6 +386,8 @@ impl Library {
             continuing: vec![],
             account_filter: None,
             selected: 0,
+            hovered: None,
+            hover_job: None,
             selector,
             search,
             kind_filter,
@@ -398,7 +407,7 @@ impl Library {
             poster_queue: VecDeque::new(),
             poster_in_flight: HashSet::new(),
             poster_workers: 0,
-            rail_backdrops: PosterCache::new(MAX_CACHED_POSTERS),
+            rail_backdrops: PosterCache::new(MAX_CACHED_RAIL_BACKDROPS),
             rail_backdrop_queue: VecDeque::new(),
             rail_backdrop_in_flight: HashSet::new(),
             rail_backdrop_workers: 0,
@@ -675,6 +684,7 @@ impl Library {
         self.series_names.clear();
         self.account_filter = None;
         self.selected = 0;
+        self.cancel_hover();
         self.choice = None;
         self.quality_prompt = None;
         self.source_previous_selected = None;
@@ -802,20 +812,49 @@ impl Library {
         self.posters.get(series_index)
     }
 
-    fn rail_artwork(&self, index: usize) -> Option<&Poster> {
-        if let Some(backdrop) = self.rail_backdrops.get(index) {
-            return Some(backdrop);
+    pub(crate) fn cancel_hover(&mut self) {
+        self.hovered = None;
+        self.hover_job = None;
+    }
+
+    pub(crate) fn clear_rail_backdrop_queue(&mut self) {
+        self.rail_backdrop_queue.clear();
+    }
+
+    fn episode_series_index(&self, index: usize) -> Option<usize> {
+        let (account, movie) = self.titles.get(index)?.copies.first()?;
+        if !movie.is_episode() {
+            return None;
         }
-        if let Some((account, movie)) = self.titles.get(index).and_then(|t| t.copies.first())
-            && movie.is_episode()
-            && let Some(series_id) = movie.series_id.as_deref().filter(|id| !id.is_empty())
-            && let Some(series_index) = self.titles.iter().position(|title| {
-                title
-                    .copies
-                    .iter()
-                    .any(|(s, m)| *s == *account && m.is_series() && m.id == series_id)
-            })
-            && let Some(backdrop) = self.rail_backdrops.get(series_index)
+        let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
+        self.titles.iter().position(|title| {
+            title
+                .copies
+                .iter()
+                .any(|(s, m)| *s == *account && m.is_series() && m.id == series_id)
+        })
+    }
+
+    fn cached_rail_backdrop_index(&self, index: usize) -> Option<usize> {
+        if self.rail_backdrops.contains(index) {
+            return Some(index);
+        }
+        let series_index = self.episode_series_index(index)?;
+        self.rail_backdrops
+            .contains(series_index)
+            .then_some(series_index)
+    }
+
+    fn needs_rail_backdrop(&self, index: usize) -> bool {
+        self.cached_rail_backdrop_index(index).is_none()
+            && !self.rail_backdrops.is_failed(index)
+            && !self.rail_backdrop_in_flight.contains(&index)
+            && self.rail_backdrop_target(index).is_some()
+    }
+
+    fn rail_artwork(&self, index: usize) -> Option<&Poster> {
+        if let Some(cached) = self.cached_rail_backdrop_index(index)
+            && let Some(backdrop) = self.rail_backdrops.get(cached)
         {
             return Some(backdrop);
         }
@@ -1014,13 +1053,17 @@ impl Library {
     fn pop_rail_backdrop_job(
         &mut self,
         generation: u64,
-        page: PageId,
+        active: bool,
     ) -> Option<(usize, Server, String, &'static str)> {
-        if self.generation != generation || page != PageId::Library {
+        if self.generation != generation {
+            return None;
+        }
+        if !active {
+            self.rail_backdrop_queue.clear();
             return None;
         }
         while let Some(index) = self.rail_backdrop_queue.pop_front() {
-            if self.rail_backdrops.contains(index)
+            if self.cached_rail_backdrop_index(index).is_some()
                 || self.rail_backdrops.is_failed(index)
                 || self.rail_backdrop_in_flight.contains(&index)
             {
@@ -1181,6 +1224,7 @@ impl Session {
                 || self.library.account_filter != selected);
 
         let library = &mut self.library;
+        library.cancel_hover();
         library.lookup = search::Lookup::default();
         library.load_seq += 1;
         let load_seq = library.load_seq;
@@ -1462,6 +1506,7 @@ impl Session {
                 library.titles = new_titles;
                 library.continuing = new_continuing;
                 library.selected = new_selected;
+                library.cancel_hover();
                 library.remember_series_names();
                 library.saved_scroll.set(Point::default());
                 library.scroll.set_offset(Default::default());
@@ -1718,6 +1763,15 @@ impl Session {
                 || next_window.poster_keep != self.library.window.poster_keep;
             self.library.window = next_window;
             if items_changed {
+                if let Some(hovered) = self.library.hovered {
+                    let range = self.library.window.item_range(
+                        self.library.window.materialized.clone(),
+                        self.library.feed.grid.len(),
+                    );
+                    if !self.library.feed.grid[range].contains(&hovered) {
+                        self.library.cancel_hover();
+                    }
+                }
                 self.ensure_window_focus(w, cx);
                 self.sync_posters(w, cx);
             }
@@ -1810,6 +1864,29 @@ impl Session {
             }
         }
 
+        self.spawn_poster_workers(w, cx);
+    }
+
+    fn prioritize_selected_poster(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.library.posters.touch(index) {
+            return;
+        }
+        let has_poster = self
+            .library
+            .titles
+            .get(index)
+            .is_some_and(|t| t.copies.iter().any(|(_, m)| poster_target_id(m).is_some()));
+        if has_poster
+            && !self.library.posters.is_failed(index)
+            && !self.library.poster_in_flight.contains(&index)
+        {
+            self.library.poster_queue.retain(|&queued| queued != index);
+            self.library.poster_queue.push_front(index);
+            self.spawn_poster_workers(w, cx);
+        }
+    }
+
+    fn spawn_poster_workers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.page != PageId::Library || self.library.poster_queue.is_empty() {
             return;
         }
@@ -1892,29 +1969,80 @@ impl Session {
         }
     }
 
-    fn sync_rail_backdrop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        const MAX_RAIL_BACKDROP_WORKERS: usize = 4;
-        let plan = self.library.poster_plan();
-        let evicted = self
-            .library
-            .rail_backdrops
-            .prune(&plan.retain, &plan.pinned);
-        self.library.drop_unused_posters(evicted, Some(w), cx);
-
-        self.library.rail_backdrop_queue.clear();
-        for index in plan.priority_fetch {
-            if self.library.rail_backdrop_target(index).is_some()
-                && !self.library.rail_backdrops.contains(index)
-                && !self.library.rail_backdrops.is_failed(index)
-                && !self.library.rail_backdrop_in_flight.contains(&index)
-            {
-                self.library.rail_backdrop_queue.push_back(index);
-            }
+    pub(crate) fn library_rail_page(&self, cx: &App) -> bool {
+        match self.page {
+            PageId::Library | PageId::Series | PageId::Tickets | PageId::Requests => true,
+            PageId::Details => !self.browsing_discovery(cx),
+            _ => false,
         }
+    }
 
-        if self.page != PageId::Library || self.library.rail_backdrop_queue.is_empty() {
+    fn library_sidebar_visible(&self, w: &Window) -> bool {
+        if self.shell.is_compact() || self.quitting {
+            return false;
+        }
+        let vw = f32::from(w.viewport_size().width);
+        if should_autohide_sidebar(vw) {
+            self.rail_presence.is_rendered(w)
+        } else {
+            !self.preferences.snapshot().sidebar_collapsed
+        }
+    }
+
+    fn rail_preview_index(&self) -> Option<usize> {
+        let index = if self.page == PageId::Sources
+            && self
+                .library
+                .active()
+                .is_some_and(|t| t.copies.first().is_some_and(|(_, m)| m.is_episode()))
+        {
+            self.library
+                .source_previous_selected
+                .filter(|&i| {
+                    self.library
+                        .titles
+                        .get(i)
+                        .and_then(|t| t.copies.first())
+                        .is_some_and(|(_, m)| !m.is_episode())
+                })
+                .unwrap_or(self.library.selected)
+        } else {
+            self.library.selected
+        };
+        (index < self.library.titles.len()).then_some(index)
+    }
+
+    pub(crate) fn sync_rail_backdrop_if_needed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.library_rail_page(cx) {
+            self.library.rail_backdrop_queue.clear();
             return;
         }
+        let needs_work = !self.library.rail_backdrop_queue.is_empty()
+            || self
+                .rail_preview_index()
+                .is_some_and(|index| self.library.needs_rail_backdrop(index));
+        if needs_work {
+            self.sync_rail_backdrop(w, cx);
+        }
+    }
+
+    pub(crate) fn sync_rail_backdrop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.library.rail_backdrop_queue.clear();
+
+        if !self.library_rail_page(cx) || !self.library_sidebar_visible(w) {
+            return;
+        }
+        let Some(index) = self.rail_preview_index() else {
+            return;
+        };
+        if let Some(cached) = self.library.cached_rail_backdrop_index(index) {
+            self.library.rail_backdrops.touch(cached);
+            return;
+        }
+        if !self.library.needs_rail_backdrop(index) {
+            return;
+        }
+        self.library.rail_backdrop_queue.push_back(index);
 
         let generation = self.library.generation;
         let to_spawn = MAX_RAIL_BACKDROP_WORKERS
@@ -1926,9 +2054,11 @@ impl Session {
             let renderer = cx.svg_renderer();
             cx.spawn_in(w, async move |this, cx| {
                 loop {
-                    let next = cx.update(|_, cx| {
-                        this.update(cx, |view, _| {
-                            view.library.pop_rail_backdrop_job(generation, view.page)
+                    let next = cx.update(|w, cx| {
+                        this.update(cx, |view, cx| {
+                            let active =
+                                view.library_rail_page(cx) && view.library_sidebar_visible(w);
+                            view.library.pop_rail_backdrop_job(generation, active)
                         })
                     });
                     let Ok(Ok(Some((index, server, art_id, kind)))) = next else {
@@ -1975,29 +2105,81 @@ impl Session {
             return;
         }
         self.library.rail_backdrop_in_flight.remove(&index);
+        let pinned = self.rail_preview_index();
+        let affects_preview = pinned == Some(index)
+            || pinned.is_some_and(|p| self.library.episode_series_index(p) == Some(index));
         let Some(image) = decoded else {
             self.library.rail_backdrops.mark_failed(index);
-            if self.page == PageId::Library && self.library.selected == index {
+            if self.library_rail_page(cx) && self.library_sidebar_visible(w) && affects_preview {
                 cx.notify();
             }
             return;
         };
-        let plan = self.library.poster_plan();
-        if !plan.retain.contains(&index) && !plan.pinned.contains(&index) {
+        if index >= self.library.titles.len()
+            || !self.library_rail_page(cx)
+            || !self.library_sidebar_visible(w)
+        {
             cx.drop_image(image.image, Some(w));
             return;
         }
+        let pinned_key = pinned.map(|p| self.library.cached_rail_backdrop_index(p).unwrap_or(p));
         let evicted = self
             .library
             .rail_backdrops
-            .insert(index, image, &plan.retain, &plan.pinned);
+            .insert_lru(index, image, pinned_key);
         self.library.drop_unused_posters(evicted, Some(w), cx);
-        if self.page == PageId::Library && self.library.selected == index {
+        if affects_preview {
             cx.notify();
         }
     }
 
+    fn hover_library_card(
+        &mut self,
+        index: usize,
+        hovered: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered {
+            if self.library.hovered == Some(index) {
+                self.library.cancel_hover();
+            }
+            return;
+        }
+        if self.page != PageId::Library || index >= self.library.titles.len() {
+            self.library.cancel_hover();
+            return;
+        }
+        if index == self.library.selected {
+            self.library.cancel_hover();
+            return;
+        }
+        if self.library.hovered == Some(index) && self.library.hover_job.is_some() {
+            return;
+        }
+        self.library.hovered = Some(index);
+        let generation = self.library.generation;
+        let epoch = self.epoch;
+        let executor = cx.background_executor().clone();
+        self.library.hover_job = Some(cx.spawn_in(w, async move |this, cx| {
+            executor.timer(HOVER_DEBOUNCE).await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if v.page == PageId::Library
+                        && v.epoch == epoch
+                        && v.library.generation == generation
+                        && v.library.hovered == Some(index)
+                    {
+                        v.library.hover_job = None;
+                        v.highlight(index, w, cx);
+                    }
+                });
+            });
+        }));
+    }
+
     fn highlight(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.library.cancel_hover();
         if self.page != PageId::Library
             || index == self.library.selected
             || index >= self.library.titles.len()
@@ -2005,7 +2187,8 @@ impl Session {
             return;
         }
         self.library.selected = index;
-        self.sync_posters(w, cx);
+        self.prioritize_selected_poster(index, w, cx);
+        self.sync_rail_backdrop(w, cx);
         cx.notify();
     }
 
@@ -2182,6 +2365,8 @@ impl Session {
             return;
         }
         self.library.selected = index;
+        self.library.cancel_hover();
+        self.library.rail_backdrop_queue.clear();
         // Suspend browsing work without resetting the underlying canvas.
         self.discovery.dismiss_filters();
         self.epoch += 1;
@@ -2201,8 +2386,10 @@ impl Session {
         if self.page == PageId::Library {
             self.library.saved_scroll.set(self.library.scroll.offset());
         }
+        self.library.cancel_hover();
         self.library.selected = index;
         self.open_series(movie, w, cx);
+        self.sync_rail_backdrop(w, cx);
     }
 
     pub(super) fn inspect_movie(
@@ -2218,6 +2405,7 @@ impl Session {
         let Some((account, movie)) = title.copies.get(version).cloned() else {
             return;
         };
+        self.library.cancel_hover();
         self.library.selected = index;
         if movie.is_series() {
             self.open_library_series(index, movie, w, cx);
@@ -2225,6 +2413,7 @@ impl Session {
             self.show_sources(index, w, cx);
         } else {
             self.open_movie(account, movie, w, cx);
+            self.sync_rail_backdrop(w, cx);
         }
     }
 
@@ -2532,39 +2721,50 @@ impl Session {
         Some(item)
     }
 
+    fn rail_backdrop_probe(&self, index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        let generation = self.library.generation;
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                let owner = owner.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = owner.update(cx, |view, cx| {
+                        if view.library.generation == generation
+                            && view.rail_preview_index() == Some(index)
+                        {
+                            view.sync_rail_backdrop(window, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(0.))
+        .h(px(0.))
+    }
+
     pub(super) fn sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> gpui::Div {
         const PLAY_ICON: &[u8] = include_bytes!("../../artwork/phosphor/play-fill.svg");
         const TV_ICON: &[u8] = include_bytes!("../../artwork/phosphor/television.svg");
         let layout = ShellLayout::for_theme(t.id);
         let width = (layout.sidebar - if layout.glass { 24. } else { 19. }).max(140.);
         let mut rail = div()
+            .relative()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(12.))
             .text_color(t.text_primary);
-        let preview_index = if self.page == PageId::Sources
-            && self
-                .library
-                .active()
-                .is_some_and(|t| t.copies.first().is_some_and(|(_, m)| m.is_episode()))
-        {
-            self.library
-                .source_previous_selected
-                .filter(|&i| {
-                    self.library
-                        .titles
-                        .get(i)
-                        .and_then(|t| t.copies.first())
-                        .is_some_and(|(_, m)| !m.is_episode())
-                })
-                .unwrap_or(self.library.selected)
-        } else {
-            self.library.selected
-        };
-        if let Some(title) = self.library.titles.get(preview_index)
+        if let Some(preview_index) = self.rail_preview_index()
+            && let Some(title) = self.library.titles.get(preview_index)
             && let Some((account, movie)) = title.copies.first()
         {
+            if self.library_rail_page(cx) && self.library.needs_rail_backdrop(preview_index) {
+                rail = rail.child(self.rail_backdrop_probe(preview_index, cx));
+            }
             let resume = title.copies.iter().any(|(_, m)| m.resume > 0.);
             if movie.is_series() {
                 rail = rail.child(
@@ -2962,9 +3162,7 @@ impl Session {
             .debug_selector(move || format!("library-card-{index}"))
             .flex_none()
             .on_hover(cx.listener(move |v, hovered: &bool, w, cx| {
-                if *hovered {
-                    v.highlight(index, w, cx);
-                }
+                v.hover_library_card(index, *hovered, w, cx);
             }))
             .child(card)
     }

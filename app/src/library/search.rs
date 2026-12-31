@@ -143,6 +143,7 @@ impl Library {
         self.titles = page.titles;
         self.remember_series_names();
         self.selected = page.selected;
+        self.cancel_hover();
         self.source_previous_selected = None;
         self.generation += 1;
         self.batch_seq = 0;

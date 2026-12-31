@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const MAX_POSTER_WORKERS: usize = 6;
 pub(super) const MAX_CACHED_POSTERS: usize = 120;
+pub(super) const MAX_RAIL_BACKDROP_WORKERS: usize = 2;
+pub(super) const MAX_CACHED_RAIL_BACKDROPS: usize = 20;
 
 #[derive(Debug, Default)]
 pub(super) struct PosterPlan {
@@ -88,6 +90,17 @@ impl<V> PosterCache<V> {
         self.entries.contains_key(&index)
     }
 
+    pub(super) fn touch(&mut self, index: usize) -> bool {
+        if !self.entries.contains_key(&index) {
+            return false;
+        }
+        let tick = self.next_tick();
+        if let Some((_, touched)) = self.entries.get_mut(&index) {
+            *touched = tick;
+        }
+        true
+    }
+
     pub(super) fn is_failed(&self, index: usize) -> bool {
         self.failed.contains(&index)
     }
@@ -110,6 +123,38 @@ impl<V> PosterCache<V> {
             evicted.push(previous);
         }
         evicted.extend(self.enforce_bounds(retain, pinned));
+        evicted
+    }
+
+    /// Insert `value` into a bounded LRU cache without pruning entries outside
+    /// a viewport retain set. Evicts the least recently touched entry once
+    /// `capacity` is exceeded, avoiding `pinned` unless no other entry exists.
+    pub(super) fn insert_lru(&mut self, index: usize, value: V, pinned: Option<usize>) -> Vec<V> {
+        self.failed.remove(&index);
+        let tick = self.next_tick();
+        let mut evicted = Vec::new();
+        if let Some((previous, _)) = self.entries.insert(index, (value, tick)) {
+            evicted.push(previous);
+        }
+        while self.entries.len() > self.capacity {
+            let mut unpinned: Option<(u64, usize)> = None;
+            let mut fallback: Option<(u64, usize)> = None;
+            for (&entry_index, (_, touched)) in &self.entries {
+                let candidate = (*touched, entry_index);
+                if Some(entry_index) != pinned && unpinned.is_none_or(|best| candidate < best) {
+                    unpinned = Some(candidate);
+                }
+                if fallback.is_none_or(|best| candidate < best) {
+                    fallback = Some(candidate);
+                }
+            }
+            let Some((_, victim)) = unpinned.or(fallback) else {
+                break;
+            };
+            if let Some((old, _)) = self.entries.remove(&victim) {
+                evicted.push(old);
+            }
+        }
         evicted
     }
 
