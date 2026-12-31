@@ -105,6 +105,11 @@ enum FetchError {
     Transient,
 }
 
+enum BatchFetchError {
+    Rejected,
+    Transient,
+}
+
 #[derive(Clone, Debug)]
 struct Store {
     dir: Option<PathBuf>,
@@ -588,14 +593,7 @@ impl Server {
                 break;
             }
             let ids: Vec<&str> = chunk.iter().map(|p| p.item.as_str()).collect();
-            let batch = match self.fetch_remote_progress_batch(&ids) {
-                Ok(batch) => batch,
-                Err(FetchError::Transient) => break,
-                Err(FetchError::ItemGone) => {
-                    to_remove.extend(chunk.iter().cloned());
-                    continue;
-                }
-            };
+            let (batch, stopped_on_transient) = self.fetch_remote_progress_batch(&ids, started);
             let now = clock();
             for pending in chunk {
                 match batch.get(&pending.item) {
@@ -605,9 +603,12 @@ impl Server {
                             to_apply.push((pending.clone(), target_ticks));
                         }
                     },
-                    Some(Err(FetchError::ItemGone)) | None => to_remove.push(pending.clone()),
-                    Some(Err(FetchError::Transient)) => {}
+                    Some(Err(FetchError::ItemGone)) => to_remove.push(pending.clone()),
+                    Some(Err(FetchError::Transient)) | None => {}
                 }
+            }
+            if stopped_on_transient {
+                break;
             }
         }
 
@@ -692,10 +693,53 @@ impl Server {
     fn fetch_remote_progress_batch(
         &self,
         item_ids: &[&str],
-    ) -> Result<HashMap<String, Result<RemoteState, FetchError>>, FetchError> {
+        started: Instant,
+    ) -> (HashMap<String, Result<RemoteState, FetchError>>, bool) {
         if item_ids.is_empty() {
-            return Ok(HashMap::new());
+            return (HashMap::new(), false);
         }
+        match self.fetch_remote_progress_batch_once(item_ids) {
+            Ok(results) => (results, false),
+            Err(BatchFetchError::Transient) => (HashMap::new(), true),
+            Err(BatchFetchError::Rejected) if item_ids.len() == 1 => {
+                let mut results = HashMap::with_capacity(1);
+                results.insert(item_ids[0].to_owned(), Err(FetchError::ItemGone));
+                (results, false)
+            }
+            Err(BatchFetchError::Rejected) => {
+                // One non-GUID/rejected ID can make Jellyfin return 400 for the whole
+                // batch. Fall back to probing items individually so the offending ID is
+                // isolated and dropped while valid siblings still recover.
+                let mut results = HashMap::with_capacity(item_ids.len());
+                for &id in item_ids {
+                    if started.elapsed() >= SYNC_BUDGET {
+                        return (results, true);
+                    }
+                    match self.fetch_remote_progress_batch_once(&[id]) {
+                        Ok(mut one) => {
+                            results.insert(
+                                id.to_owned(),
+                                one.remove(id).unwrap_or(Err(FetchError::ItemGone)),
+                            );
+                        }
+                        Err(BatchFetchError::Rejected) => {
+                            results.insert(id.to_owned(), Err(FetchError::ItemGone));
+                        }
+                        Err(BatchFetchError::Transient) => {
+                            results.insert(id.to_owned(), Err(FetchError::Transient));
+                            return (results, true);
+                        }
+                    }
+                }
+                (results, false)
+            }
+        }
+    }
+
+    fn fetch_remote_progress_batch_once(
+        &self,
+        item_ids: &[&str],
+    ) -> Result<HashMap<String, Result<RemoteState, FetchError>>, BatchFetchError> {
         let joined = item_ids.join(",");
         let limit = item_ids.len().to_string();
         let resp = self
@@ -704,27 +748,30 @@ impl Server {
             .query(&[
                 ("UserId", self.user.as_str()),
                 ("Ids", joined.as_str()),
+                ("Recursive", "true"),
+                ("CollapseBoxSetItems", "false"),
                 ("EnableUserData", "true"),
                 ("EnableImages", "false"),
+                ("EnableTotalRecordCount", "false"),
                 ("Limit", limit.as_str()),
             ])
             .timeout(REPORT_TIMEOUT)
             .send()
-            .map_err(|_| FetchError::Transient)?;
+            .map_err(|_| BatchFetchError::Transient)?;
         match resp.status().as_u16() {
             200..=299 => {}
-            400 | 404 | 422 if item_ids.len() == 1 => return Err(FetchError::ItemGone),
-            _ => return Err(FetchError::Transient),
+            400 | 404 | 422 => return Err(BatchFetchError::Rejected),
+            _ => return Err(BatchFetchError::Transient),
         }
         let server_now_ms = resp
             .headers()
             .get(DATE)
             .and_then(|h| h.to_str().ok())
             .and_then(parse_http_date_ms);
-        let raw = bytes(resp, 4 << 20).map_err(|_| FetchError::Transient)?;
-        let reply: Value = serde_json::from_slice(&raw).map_err(|_| FetchError::Transient)?;
+        let raw = bytes(resp, 4 << 20).map_err(|_| BatchFetchError::Transient)?;
+        let reply: Value = serde_json::from_slice(&raw).map_err(|_| BatchFetchError::Transient)?;
         let Some(items) = reply.get("Items").and_then(Value::as_array) else {
-            return Err(FetchError::Transient);
+            return Err(BatchFetchError::Transient);
         };
         let requested: HashSet<&str> = item_ids.iter().copied().collect();
         let mut results: HashMap<String, Result<RemoteState, FetchError>> =
@@ -1628,7 +1675,7 @@ mod tests {
         let requests = worker.join().unwrap();
         assert_eq!(requests.len(), 4);
         assert!(requests[2].0.starts_with(
-            "GET /base/Items?UserId=usr-alice&Ids=film-1&EnableUserData=true&EnableImages=false&Limit=1 "
+            "GET /base/Items?UserId=usr-alice&Ids=film-1&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=1 "
         ));
         assert!(requests[2].0.contains("fresh-token-abc"));
         assert!(
@@ -1998,7 +2045,7 @@ mod tests {
         let requests = worker.join().unwrap();
         assert_eq!(requests.len(), 6);
         assert!(requests[2].0.starts_with(&format!(
-            "GET /base/Items?UserId={usr_id}&Ids=film-9&EnableUserData=true&EnableImages=false&Limit=1 "
+            "GET /base/Items?UserId={usr_id}&Ids=film-9&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=1 "
         )));
         assert!(
             requests[3]
@@ -2126,7 +2173,7 @@ mod tests {
         let requests = worker.join().unwrap();
         assert_eq!(requests.len(), 5);
         assert!(requests[2].0.starts_with(&format!(
-            "GET /base/Items?UserId={usr_id}&Ids=film-9&EnableUserData=true&EnableImages=false&Limit=1 "
+            "GET /base/Items?UserId={usr_id}&Ids=film-9&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=1 "
         )));
         assert!(requests[3].0.starts_with("GET /base/Items?"));
         assert!(requests[4].0.starts_with("GET /base/UserItems/Resume?"));
@@ -2214,7 +2261,7 @@ mod tests {
         // 2 auth + 1 batched GET + 3 POSTs = 6 total (instead of 2 + 6 GETs + 3 POSTs = 11).
         assert_eq!(requests.len(), 6);
         assert!(requests[2].0.starts_with(&format!(
-            "GET /base/Items?UserId={usr_id}&Ids=film-1%2Cfilm-2%2Cfilm-3%2Cfilm-stale%2Cfilm-gone%2Cfilm-bad&EnableUserData=true&EnableImages=false&Limit=6 "
+            "GET /base/Items?UserId={usr_id}&Ids=film-1%2Cfilm-2%2Cfilm-3%2Cfilm-stale%2Cfilm-gone%2Cfilm-bad&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=6 "
         )));
         let posted_ids: HashSet<String> = requests[3..6]
             .iter()
@@ -2275,5 +2322,94 @@ mod tests {
         store.remove_batch_if_unchanged(acct, &[old, untouched]);
         let remaining = store.load(acct).unwrap();
         assert_eq!(remaining.items, vec![newer]);
+    }
+
+    #[test]
+    fn multi_item_batch_400_falls_back_to_isolate_bad_id_and_recover_valid_items() {
+        let temp = TempDir::new();
+        let store = temp.store();
+        let t0 = parse_rfc3339_ms("2026-12-16T10:00:00Z").unwrap();
+        let t_fail = parse_rfc3339_ms("2026-12-16T10:05:00Z").unwrap();
+        let t_reconnect = parse_rfc3339_ms("2026-12-16T10:15:00Z").unwrap();
+        let srv_id = format!("srv{}", Uuid::new_v4().simple());
+        let usr_id = "usr-fallback";
+        let acct = format!("{srv_id}:{usr_id}");
+
+        for (item, src, pos) in [
+            ("poison-id", "src-bad", 1_000_000_000),
+            ("film-ok", "src-ok", 2_000_000_000),
+            ("film-later", "src-later", 3_000_000_000),
+            ("film-unprobed", "src-unprobed", 4_000_000_000),
+        ] {
+            store.upsert(
+                &acct,
+                Pending {
+                    item: item.into(),
+                    source: src.into(),
+                    position_ticks: pos,
+                    started_at_ms: t0,
+                    recorded_at_ms: t_fail,
+                    synced_ticks: None,
+                    synced_at_ms: None,
+                    synced_server_ms: None,
+                },
+            );
+        }
+
+        let (server, worker) = connect_account(
+            &srv_id,
+            usr_id,
+            "tok-fallback",
+            vec![
+                // Batch GET fails with 400 due to poison-id.
+                (400, None, json!({})),
+                // Fallback single probe 1: poison-id -> 400 (ItemGone -> removed).
+                (400, None, json!({})),
+                // Fallback single probe 2: film-ok -> 200 (recovered via POST).
+                (
+                    200,
+                    Some("Wed, 16 Dec 2026 10:15:00 GMT"),
+                    json!({
+                        "Items": [{
+                            "Id": "film-ok",
+                            "RunTimeTicks": 36_000_000_000u64,
+                            "UserData": {}
+                        }]
+                    }),
+                ),
+                // Fallback single probe 3: film-later -> 503 (transient -> stop probing;
+                // both film-later and unprobed film-unprobed must stay persisted!).
+                (503, None, json!({})),
+                // POST Stopped for film-ok -> 204.
+                (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
+            ],
+        );
+
+        let flushes_before = store.flush_count();
+        let applied = server.sync_pending_progress_in(&store, || t_reconnect);
+        assert_eq!(applied, 1);
+        assert_eq!(store.flush_count() - flushes_before, 1);
+
+        let requests = worker.join().unwrap();
+        // 2 auth + 1 batch GET + 3 fallback GETs + 1 POST = 7 requests.
+        assert_eq!(requests.len(), 7);
+        assert!(
+            requests[2]
+                .0
+                .contains("Ids=poison-id%2Cfilm-ok%2Cfilm-later%2Cfilm-unprobed")
+        );
+        assert!(requests[3].0.contains("Ids=poison-id&"));
+        assert!(requests[4].0.contains("Ids=film-ok&"));
+        assert!(requests[5].0.contains("Ids=film-later&"));
+        assert!(
+            requests[6]
+                .0
+                .starts_with("POST /base/Sessions/Playing/Stopped ")
+        );
+        assert_eq!(requests[6].1["ItemId"], "film-ok");
+
+        let remaining = store.load(&acct).unwrap();
+        let remaining_ids: Vec<&str> = remaining.items.iter().map(|p| p.item.as_str()).collect();
+        assert_eq!(remaining_ids, vec!["film-later", "film-unprobed"]);
     }
 }
