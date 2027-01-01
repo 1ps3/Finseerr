@@ -467,8 +467,8 @@ fn ease_out_back(x: f32, s: f32) -> f32 {
 fn tooth_rip_progress(u: f32) -> f32 {
     let t = u.clamp(0., 1.);
     let base = t.powf(0.88);
-    let ripple = (base * 14. * std::f32::consts::TAU).sin()
-        * (0.012 * (base * std::f32::consts::PI).sin());
+    let ripple =
+        (base * 14. * std::f32::consts::TAU).sin() * (0.012 * (base * std::f32::consts::PI).sin());
     (base + ripple).clamp(0., 1.)
 }
 

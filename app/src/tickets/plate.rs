@@ -1411,7 +1411,11 @@ fn engrave_centered_text(
                     if sh_a <= 0.01 && ink_a <= 0.01 {
                         continue;
                     }
-                    let mut rgb = [f32::from(dst.0[0]), f32::from(dst.0[1]), f32::from(dst.0[2])];
+                    let mut rgb = [
+                        f32::from(dst.0[0]),
+                        f32::from(dst.0[1]),
+                        f32::from(dst.0[2]),
+                    ];
                     if sh_a > 0.01 {
                         for c in &mut rgb {
                             *c *= 1. - sh_a;
@@ -1543,13 +1547,7 @@ impl SoftShadow {
         }
         let b1 = box_blur_separable(&mask, w, h, 4);
         let data = box_blur_separable(&b1, w, h, 4);
-        Self {
-            data,
-            w,
-            h,
-            ox,
-            oy,
-        }
+        Self { data, w, h, ox, oy }
     }
 
     fn sample(&self, tx: f32, ty: f32) -> f32 {
