@@ -33,7 +33,7 @@ diff --git a/src/widgets/card/lift.rs b/src/widgets/card/lift.rs
 diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
 --- a/src/widgets/card/media.rs
 +++ b/src/widgets/card/media.rs
-@@ -1080,12 +1080,12 @@ pub(super) fn prepare_media(
+@@ -1009,12 +1009,12 @@ pub(super) fn prepare_media(
      surface: MediaSurface,
      window: &mut Window,
      cx: &mut App,
@@ -48,7 +48,7 @@ diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
      let empty = || fallback(div().absolute().into_any_element());
      let MediaSurface {
          width,
-@@ -1209,6 +1209,16 @@ pub(super) fn prepare_media(
+@@ -1138,6 +1138,16 @@ pub(super) fn prepare_media(
      let fitted_size = prepared.image.size(0);
      let resizing = [fitted_size.width.0 as u32, fitted_size.height.0 as u32] != geometry.dst;
      let resize_anchor = (resizing && matches!(media.fit, ObjectFit::Cover)).then_some(media.anchor);
@@ -65,7 +65,7 @@ diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
      let slot = div()
          .absolute()
          .top(px(inset + y))
-@@ -1224,7 +1234,7 @@ pub(super) fn prepare_media(
+@@ -1153,7 +1163,7 @@ pub(super) fn prepare_media(
              cx,
          ))
          .children(loader);
@@ -74,7 +74,7 @@ diff --git a/src/widgets/card/media.rs b/src/widgets/card/media.rs
  }
  
  #[cfg(test)]
-@@ -1366,7 +1376,7 @@ mod tests {
+@@ -1295,7 +1305,7 @@ mod tests {
                      .size(px(40.))
                      .top(if self.clipped { px(80.) } else { px(0.) });
              for i in 0..self.mounted {
