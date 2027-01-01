@@ -1025,7 +1025,7 @@ impl Session {
     }
 
     fn begin_quit_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
-        // Preflight preference persistence before irreversible playback stop and session logouts.
+        // Check pending saves before stopping playback or logging out.
         #[cfg(test)]
         let flush_failed = self.fail_quit_flush_for_test || self.preferences.flush().is_err();
         #[cfg(not(test))]
@@ -1034,7 +1034,10 @@ impl Session {
             self.fail("Could not save your preferences before quitting.", cx);
             return false;
         }
-        let _ = self.watchlist.flush();
+        if self.watchlist.flush().is_err() {
+            self.fail("Could not save your watchlist before quitting.", cx);
+            return false;
+        }
         self.cursor.set_hidden(None, false);
         self.reel.clear(cx);
         self.watch_together.leave_for_quit();

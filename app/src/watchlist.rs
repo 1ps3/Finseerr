@@ -770,8 +770,8 @@ impl Watchlist {
         true
     }
 
-    /// Toggles an entry and persists immediately. Returns whether it was added,
-    /// or `Err` if persistence failed.
+    /// Toggles an entry and queues a save. Returns whether it was added,
+    /// or `Err` if the save could not be queued.
     #[cfg(test)]
     pub(crate) fn toggle(&mut self, entry: WatchlistEntry) -> Result<bool, String> {
         self.toggle_resolved(entry).map(|(added, _)| added)
@@ -1075,6 +1075,34 @@ mod tests {
         );
         assert!(!wl.contains_movie(&movie));
         assert_eq!(wl.len(), 1);
+    }
+
+    #[gpui::test]
+    fn quit_retries_the_latest_watchlist_after_a_disk_error(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watchlist-v1.json");
+        let (session, vcx) = crate::tests::setup(cx);
+        vcx.update(|_, app| {
+            session.update(app, |view, cx| {
+                view.watchlist = Watchlist::open(Some(dir.path().to_owned()));
+                // Block the atomic rename after opening an initially writable store.
+                fs::create_dir(&path).unwrap();
+                view.watchlist
+                    .toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+                    .unwrap();
+                assert!(!view.prepare_quit(cx));
+                assert!(!view.ready_to_quit && !view.quitting);
+                assert_eq!(
+                    view.error.as_deref(),
+                    Some("Could not save your watchlist before quitting.")
+                );
+
+                fs::remove_dir(&path).unwrap();
+                assert!(view.prepare_quit(cx));
+                let saved = Watchlist::open(Some(dir.path().to_owned()));
+                assert_eq!(saved.entries(), view.watchlist.entries());
+            });
+        });
     }
 
     #[test]
