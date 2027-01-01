@@ -31,6 +31,8 @@ pub struct Seerr {
     cookie: HeaderValue,
     xsrf: Option<HeaderValue>,
     proxy_images: bool,
+    #[cfg(test)]
+    art_cache: Option<std::sync::Arc<crate::artwork::cache::ArtworkDiskCache>>,
 }
 
 #[derive(Clone)]
@@ -301,6 +303,8 @@ impl Seerr {
             cookie: sensitive(&session)?,
             xsrf,
             proxy_images: settings["cacheImages"].as_bool().unwrap_or(true),
+            #[cfg(test)]
+            art_cache: None,
         };
         let me = server.get("auth/me")?;
         if me["id"].as_u64() != Some(id) {
@@ -683,31 +687,63 @@ impl Seerr {
         catalog(&self.get(&format!("tv/{tmdb}"))?, tmdb, true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_art_cache(
+        mut self,
+        cache: std::sync::Arc<crate::artwork::cache::ArtworkDiskCache>,
+    ) -> Self {
+        self.art_cache = Some(cache);
+        self
+    }
+
+    fn artwork_cache(&self) -> Option<&crate::artwork::cache::ArtworkDiskCache> {
+        #[cfg(test)]
+        {
+            self.art_cache.as_deref()
+        }
+        #[cfg(not(test))]
+        {
+            crate::artwork::cache::ArtworkDiskCache::global()
+        }
+    }
+
     pub fn art(&self, path: &str, width: u32) -> Result<Vec<u8>, String> {
         let path = art_path(path, width).ok_or("Invalid TMDB image path.")?;
+        let cache_key = crate::artwork::cache::seerr_key(&path);
+        if let Some(cache) = self.artwork_cache()
+            && let Some(hit) = cache.get(&cache_key, None)
+        {
+            return Ok(hit);
+        }
         // Both image routes are public. No session headers on either request.
-        if self.proxy_images {
-            let url = endpoint(&self.base, &format!("imageproxy/tmdb/{path}"));
+        let image = 'fetch: {
+            if self.proxy_images {
+                let url = endpoint(&self.base, &format!("imageproxy/tmdb/{path}"));
+                let response = self
+                    .client
+                    .get(url)
+                    .send()
+                    .map_err(|_| "Couldn’t load artwork.")?;
+                match response.status().as_u16() {
+                    200 => break 'fetch bytes(response, 12 << 20)?,
+                    404 => {}
+                    _ => return Err("The Seerr image proxy could not load this artwork.".into()),
+                }
+            }
             let response = self
                 .client
-                .get(url)
+                .get(format!("https://image.tmdb.org/{path}"))
                 .send()
-                .map_err(|_| "Couldn’t load artwork.")?;
-            match response.status().as_u16() {
-                200 => return bytes(response, 12 << 20),
-                404 => {}
-                _ => return Err("The Seerr image proxy could not load this artwork.".into()),
+                .map_err(|_| "Couldn’t reach TMDB artwork.")?;
+            if response.status().as_u16() != 200 {
+                return Err("TMDB artwork is unavailable.".into());
             }
+            bytes(response, 12 << 20)?
+        };
+        if let Some(cache) = self.artwork_cache() {
+            cache.put(&cache_key, &image);
         }
-        let response = self
-            .client
-            .get(format!("https://image.tmdb.org/{path}"))
-            .send()
-            .map_err(|_| "Couldn’t reach TMDB artwork.")?;
-        if response.status().as_u16() != 200 {
-            return Err("TMDB artwork is unavailable.".into());
-        }
-        bytes(response, 12 << 20)
+        Ok(image)
     }
 }
 
@@ -1468,5 +1504,145 @@ pub(crate) mod tests {
             requests[1].1,
             json!({"email":"tester@example.test","password":"disposable"})
         );
+    }
+
+    #[test]
+    fn seerr_art_disk_cache_serves_warm_revisits_and_restarts_without_http() {
+        use crate::artwork::cache::{ArtworkDiskCache, CacheConfig};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let sample_w342 = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xaa, 0xbb];
+        let sample_w500 = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x55];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/seerr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let image_hits = Arc::new(AtomicUsize::new(0));
+        let image_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let stop_bg = Arc::clone(&stop);
+        let hits_bg = Arc::clone(&image_hits);
+        let paths_bg = Arc::clone(&image_paths);
+        let w342_bg = sample_w342.clone();
+        let w500_bg = sample_w500.clone();
+
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut reader = BufReader::new(&mut conn);
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                if length > 0 {
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let req_line = head.lines().next().unwrap_or("").to_owned();
+                if req_line.contains("/imageproxy/tmdb/") {
+                    hits_bg.fetch_add(1, Ordering::AcqRel);
+                    paths_bg.lock().unwrap().push(req_line.clone());
+                    let body = if req_line.contains("/w500/") {
+                        &w500_bg
+                    } else {
+                        &w342_bg
+                    };
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = conn.write_all(body);
+                } else {
+                    let (headers, text) = if req_line.contains("settings/public") {
+                        (
+                            "",
+                            json!({"initialized": true, "cacheImages": true}).to_string(),
+                        )
+                    } else if req_line.contains("auth/jellyfin") {
+                        (
+                            "Set-Cookie: connect.sid=s%3Acachetest; HttpOnly; Path=/\r\n",
+                            json!({"id": 5}).to_string(),
+                        )
+                    } else {
+                        ("", json!({"id": 5}).to_string())
+                    };
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                }
+            }
+        });
+
+        struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                let _ = std::net::TcpStream::connect(self.1);
+            }
+        }
+        let _guard = StopGuard(Arc::clone(&stop), addr);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(ArtworkDiskCache::with_config(
+            dir.path().to_path_buf(),
+            CacheConfig {
+                prune_interval: 0,
+                ..CacheConfig::default()
+            },
+        ));
+        let seerr = Seerr::login(&base_url, "tester", "unused", false)
+            .unwrap()
+            .with_art_cache(Arc::clone(&cache));
+
+        // First fetch hits imageproxy once.
+        assert_eq!(seerr.art("/poster.jpg", 342).unwrap(), sample_w342);
+        assert_eq!(image_hits.load(Ordering::Acquire), 1);
+
+        // Warm revisit at same bucket (342 and 300 both normalize to w342) -> 0 extra HTTP requests.
+        assert_eq!(seerr.art("/poster.jpg", 342).unwrap(), sample_w342);
+        assert_eq!(seerr.art("/poster.jpg", 300).unwrap(), sample_w342);
+        assert_eq!(image_hits.load(Ordering::Acquire), 1);
+
+        // Simulated restart with fresh Seerr + fresh ArtworkDiskCache over same directory -> 0 HTTP!
+        let restarted = Seerr::login(&base_url, "tester", "unused", false)
+            .unwrap()
+            .with_art_cache(Arc::new(ArtworkDiskCache::at(dir.path().to_path_buf())));
+        assert_eq!(restarted.art("/poster.jpg", 342).unwrap(), sample_w342);
+        assert_eq!(image_hits.load(Ordering::Acquire), 1);
+
+        // Distinct width bucket fetches once and caches independently.
+        assert_eq!(restarted.art("/poster.png", 500).unwrap(), sample_w500);
+        assert_eq!(image_hits.load(Ordering::Acquire), 2);
+        assert_eq!(restarted.art("/poster.png", 500).unwrap(), sample_w500);
+        assert_eq!(image_hits.load(Ordering::Acquire), 2);
+
+        let paths = image_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].starts_with("GET /seerr/imageproxy/tmdb/t/p/w342/poster.jpg "));
+        assert!(paths[1].starts_with("GET /seerr/imageproxy/tmdb/t/p/w500/poster.png "));
+
+        drop(_guard);
+        let _ = worker.join();
     }
 }

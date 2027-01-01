@@ -1510,6 +1510,13 @@ impl Session {
                                 };
                                 match titles_res {
                                     Ok((list, raw_len)) => {
+                                        // Watchlist results combine favorites and separately
+                                        // resolved items, outside the usual paged list path.
+                                        if kind == LibraryKind::Watchlist {
+                                            for movie in &list {
+                                                server.record_movie_tags(movie);
+                                            }
+                                        }
                                         let in_progress = if fetch_resumes {
                                             server
                                                 .resume_movies()

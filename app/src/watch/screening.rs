@@ -840,13 +840,17 @@ impl Session {
         if art.is_none() && movie.has_poster && !movie.series {
             let server = server.clone();
             let id = movie.id.clone();
+            let poster_tag = movie.poster_tag.clone();
             let renderer = cx.svg_renderer();
             let worker = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
                 let poster = worker
-                    .spawn(
-                        async move { artwork::Artwork::decode(server.poster(&id).ok()?, renderer) },
-                    )
+                    .spawn(async move {
+                        artwork::Artwork::decode(
+                            server.poster_with_tag(&id, poster_tag.as_deref()).ok()?,
+                            renderer,
+                        )
+                    })
                     .await;
                 if let Some(poster) = poster {
                     let _ = this.update(cx, |v, _| {
@@ -886,12 +890,13 @@ impl Session {
             .update(cx, |s, cx| s.set_intermission(at, cx));
         if at.is_some() && options.background == "blur" {
             let id = movie.id.clone();
+            let backdrop_tag = movie.backdrop_tag.clone();
             let worker = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
                 let image = worker
                     .spawn(async move {
                         let pic = server
-                            .art(&id, "Backdrop", 480)
+                            .art_with_tag(&id, "Backdrop", 480, backdrop_tag.as_deref())
                             .ok()
                             .and_then(|b| {
                                 let mut reader = image::ImageReader::new(std::io::Cursor::new(b))

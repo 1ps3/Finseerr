@@ -259,7 +259,7 @@ impl Server {
             {
                 continue;
             }
-            let Ok(episode) = Movie::parse_episode(item, &self.id, Some(series_id)) else {
+            let Ok(episode) = self.parse_episode(item, Some(series_id)) else {
                 continue;
             };
             if !seen.insert(episode.id.clone()) {

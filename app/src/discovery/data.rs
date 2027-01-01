@@ -33,7 +33,7 @@ impl Entry {
         } else {
             self.owned.as_ref().and_then(|(i, m)| {
                 m.has_poster
-                    .then(|| Art::Jellyfin(*i, m.id.clone(), "Primary", 342))
+                    .then(|| Art::Jellyfin(*i, m.id.clone(), "Primary", 342, m.poster_tag.clone()))
             })
         }
     }
@@ -42,8 +42,14 @@ impl Entry {
             Some(Art::Seerr(self.item.backdrop.clone(), 1600))
         } else {
             self.owned.as_ref().and_then(|(i, m)| {
-                let (id, kind) = m.landscape_art()?;
-                Some(Art::Jellyfin(*i, id.to_owned(), kind, 1920))
+                let (id, kind, tag) = m.landscape_art_with_tag()?;
+                Some(Art::Jellyfin(
+                    *i,
+                    id.to_owned(),
+                    kind,
+                    1920,
+                    tag.map(str::to_owned),
+                ))
             })
         }
     }

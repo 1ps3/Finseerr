@@ -254,7 +254,7 @@ impl Server {
             {
                 continue;
             }
-            let Ok(movie) = Movie::parse(item, &self.id) else {
+            let Ok(movie) = self.parse_movie(item) else {
                 continue;
             };
             let newer = latest
@@ -286,7 +286,7 @@ impl Server {
             let Some(tmdb) = provider_tmdb(item) else {
                 continue;
             };
-            let Ok(movie) = Movie::parse(item, &self.id) else {
+            let Ok(movie) = self.parse_movie(item) else {
                 continue;
             };
             if !seen.insert(tmdb) {

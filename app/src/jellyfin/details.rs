@@ -127,31 +127,51 @@ impl Server {
             match field(person, "Type") {
                 "Director" => directors.push(name.to_owned()),
                 "Actor" | "GuestStar" | "VoiceActor" if valid_id(id) => {
+                    let primary_tag = field(person, "PrimaryImageTag");
+                    let image_tag = valid_tag(primary_tag);
+                    if let Some(tag) = image_tag.as_deref() {
+                        self.remember_image_tag(id, "Primary", tag);
+                    }
                     cast.push(CastMember {
                         id: id.into(),
                         name: name.into(),
                         role: field(person, "Role").into(),
-                        has_image: !field(person, "PrimaryImageTag").is_empty()
-                            || person["HasPrimaryImage"] == true,
+                        has_image: !primary_tag.is_empty() || person["HasPrimaryImage"] == true,
+                        image_tag,
                     });
                 }
                 _ => {}
             }
         }
-        let parsed = Movie::parse(&item, &self.id)?;
-        let landscape = if strings(&item["BackdropImageTags"]).next().is_some() {
-            Some((parsed.id.clone(), "Backdrop"))
+        let parsed = self.parse_movie(&item)?;
+        let (landscape, landscape_tag) = if strings(&item["BackdropImageTags"]).next().is_some() {
+            (
+                Some((parsed.id.clone(), "Backdrop")),
+                first_valid_tag(&item["BackdropImageTags"]),
+            )
         } else if strings(&item["ParentBackdropImageTags"]).next().is_some()
             && valid_id(field(&item, "ParentBackdropItemId"))
         {
-            Some((field(&item, "ParentBackdropItemId").to_owned(), "Backdrop"))
+            (
+                Some((field(&item, "ParentBackdropItemId").to_owned(), "Backdrop")),
+                first_valid_tag(&item["ParentBackdropImageTags"]),
+            )
         } else if !field(&item["ImageTags"], "Thumb").is_empty() {
-            Some((parsed.id.clone(), "Thumb"))
+            (
+                Some((parsed.id.clone(), "Thumb")),
+                valid_tag(field(&item["ImageTags"], "Thumb")),
+            )
         } else if strings(&item["ScreenshotImageTags"]).next().is_some() {
-            Some((parsed.id.clone(), "Screenshot"))
+            (
+                Some((parsed.id.clone(), "Screenshot")),
+                first_valid_tag(&item["ScreenshotImageTags"]),
+            )
         } else {
-            None
+            (None, None)
         };
+        if let (Some((art_id, kind)), Some(tag)) = (&landscape, landscape_tag.as_deref()) {
+            self.remember_image_tag(art_id, kind, tag);
+        }
         Ok(MovieInfo {
             movie: parsed,
             cast,
@@ -160,6 +180,7 @@ impl Server {
             certification: field(&item, "OfficialRating").into(),
             has_backdrop: landscape.is_some(),
             landscape,
+            landscape_tag,
         })
     }
 
@@ -183,7 +204,7 @@ impl Server {
             .ok_or(INVALID)?
             .iter()
             .filter(|v| field(v, "Type") == "Movie" && field(v, "Id") != movie.id)
-            .filter_map(|v| Movie::parse(v, &self.id).ok())
+            .filter_map(|v| self.parse_movie(v).ok())
             .filter(|m| seen.insert(m.key.clone()))
             .take(SIMILAR_LIMIT)
             .collect())
@@ -194,6 +215,11 @@ impl Server {
         let name = field(&item, "Name");
         if name.is_empty() {
             return Err(INVALID.into());
+        }
+        let primary_tag = field(&item["ImageTags"], "Primary");
+        let image_tag = valid_tag(primary_tag);
+        if let Some(tag) = image_tag.as_deref() {
+            self.remember_image_tag(id, "Primary", tag);
         }
         Ok(Person {
             id: id.into(),
@@ -206,7 +232,8 @@ impl Server {
             born: date(field(&item, "PremiereDate")),
             died: date(field(&item, "EndDate")),
             tmdb: provider_tmdb(&item),
-            has_image: !field(&item["ImageTags"], "Primary").is_empty(),
+            has_image: !primary_tag.is_empty(),
+            image_tag,
         })
     }
 
@@ -228,7 +255,7 @@ impl Server {
             ],
             |item| {
                 if matches!(field(item, "Type"), "Movie" | "Series")
-                    && let Ok(mut movie) = Movie::parse(item, &self.id)
+                    && let Ok(mut movie) = self.parse_movie(item)
                 {
                     movie.credit = Credit::for_person(item, id);
                     movies.push(movie);
@@ -287,7 +314,7 @@ impl Server {
             |item| {
                 if field(item, "Type") == "Movie"
                     && provider_tmdb(item) == Some(tmdb)
-                    && let Ok(movie) = Movie::parse(item, &self.id)
+                    && let Ok(movie) = self.parse_movie(item)
                 {
                     movies.push(movie);
                 }
@@ -373,27 +400,74 @@ impl Server {
     }
 
     pub fn art(&self, id: &str, kind: &str, width: u32) -> Result<Vec<u8>, String> {
+        self.art_with_tag(id, kind, width, None)
+    }
+
+    pub fn art_with_tag(
+        &self,
+        id: &str,
+        kind: &str,
+        width: u32,
+        tag: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         if !valid_id(id)
             || !matches!(kind, "Primary" | "Backdrop" | "Thumb" | "Screenshot")
             || width == 0
         {
             return Err(INVALID.into());
         }
-        let request = self
+        if let Some(tag) = tag
+            && !valid_id(tag)
+        {
+            return Err(INVALID.into());
+        }
+        let clamped_width = width.min(3840);
+        let resolved_tag = match tag {
+            Some(tag) => {
+                self.remember_image_tag(id, kind, tag);
+                Some(tag.to_owned())
+            }
+            None => self.cached_image_tag(id, kind),
+        };
+        let cache_key = crate::artwork::cache::jellyfin_key(
+            &self.id,
+            id,
+            kind,
+            clamped_width,
+            resolved_tag.as_deref(),
+        );
+        let cache_ttl = if resolved_tag.is_some() {
+            None
+        } else {
+            Some(crate::artwork::cache::UNTAGGED_JELLYFIN_TTL)
+        };
+        if let Some(cache) = self.artwork_cache()
+            && let Some(hit) = cache.get(&cache_key, cache_ttl)
+            && hit.starts_with(&[0xff, 0xd8, 0xff])
+        {
+            return Ok(hit);
+        }
+        let mut request = self
             .api
             .request(Method::GET, &format!("Items/{id}/Images/{kind}"))
             .query(&[
-                ("MaxWidth", width.min(3840).to_string()),
+                ("MaxWidth", clamped_width.to_string()),
                 ("MaxHeight", "3840".to_owned()),
                 ("Quality", "88".to_owned()),
                 ("Format", "Jpg".to_owned()),
             ]);
+        if let Some(tag) = resolved_tag.as_deref() {
+            request = request.query(&[("Tag", tag)]);
+        }
         let image = bytes(
             response(request)?,
             if width > 1024 { 8 << 20 } else { 4 << 20 },
         )?;
         if !image.starts_with(&[0xff, 0xd8, 0xff]) {
             return Err(INVALID.into());
+        }
+        if let Some(cache) = self.artwork_cache() {
+            cache.put(&cache_key, &image);
         }
         Ok(image)
     }
