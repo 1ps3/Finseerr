@@ -332,11 +332,16 @@ pub struct Library {
     pub(crate) quality_override: Option<jellyfin::QualityMode>,
     pub(crate) allow_conversion_once: bool,
     pub(crate) restart_from_beginning: bool,
+    pub(crate) restart_once: bool,
     source_layer: std::rc::Weak<()>,
     sign_in_fade: Option<(Tween<f32>, u64)>,
 }
 
 impl Library {
+    pub(crate) fn starting_from_beginning(&self) -> bool {
+        self.restart_from_beginning || self.restart_once
+    }
+
     pub(super) fn spotlight_titles(&self) -> impl Iterator<Item = (u64, usize, &Movie)> {
         self.feed.grid.iter().filter_map(|&index| {
             Some((
@@ -443,6 +448,7 @@ impl Library {
             quality_override: None,
             allow_conversion_once: false,
             restart_from_beginning: false,
+            restart_once: false,
             source_layer: Default::default(),
             sign_in_fade: None,
         }
@@ -2075,7 +2081,7 @@ impl Session {
         let Some((_, mut movie, _)) = self.library.source(ci, si) else {
             return;
         };
-        if self.library.restart_from_beginning {
+        if self.library.starting_from_beginning() {
             movie.resume = 0.;
         }
         if !self.watch.retry.is_active()
@@ -2086,6 +2092,16 @@ impl Session {
         } else {
             self.start(ci, si, w, cx);
         }
+    }
+    pub(super) fn choose_source_from_start(
+        &mut self,
+        ci: usize,
+        si: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.restart_once = true;
+        self.choose_source(ci, si, w, cx);
     }
     pub(super) fn choose_source(
         &mut self,
@@ -2151,6 +2167,7 @@ impl Session {
         self.library.quality_override = None;
         self.library.allow_conversion_once = false;
         self.library.restart_from_beginning = false;
+        self.library.restart_once = false;
         self.library.speed_generation += 1;
         self.library.throughput.cancel_measuring();
         self.restore_episode_selection();
@@ -2200,6 +2217,7 @@ impl Session {
         self.library.quality_override = None;
         self.library.allow_conversion_once = false;
         self.library.restart_from_beginning = false;
+        self.library.restart_once = false;
         if self.page == PageId::Discovery {
             self.discovery.offset = self.discovery.scroll.offset();
         }
@@ -3485,6 +3503,7 @@ impl Session {
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.library.quality_prompt = None;
+                                    v.library.restart_once = false;
                                     v.error = None;
                                     cx.notify();
                                 })),
@@ -3588,6 +3607,7 @@ impl Session {
                                             .disabled(self.busy)
                                             .on_click(cx.listener(|v, _, _, cx| {
                                                 v.library.quality_prompt = None;
+                                                v.library.restart_once = false;
                                                 v.error = None;
                                                 cx.notify();
                                             })),
@@ -3648,6 +3668,7 @@ impl Session {
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.library.quality_prompt = None;
+                                    v.library.restart_once = false;
                                     v.error = None;
                                     cx.notify();
                                 })),
@@ -3693,7 +3714,7 @@ impl Session {
                                     && let Some((server, mut movie, source)) =
                                         v.library.source(copy, version)
                                 {
-                                    if v.library.restart_from_beginning {
+                                    if v.library.starting_from_beginning() {
                                         movie.resume = 0.;
                                     }
                                     v.begin_playback(
@@ -3755,6 +3776,7 @@ impl Session {
                                         v.library.choice = None;
                                         v.library.quality_override = None;
                                         v.library.allow_conversion_once = false;
+                                        v.library.restart_once = false;
                                         v.error = None;
                                         cx.notify();
                                     })),
@@ -3854,14 +3876,6 @@ impl Session {
                         card = card.description("No playable versions found on this server.");
                     }
                     for (si, source) in movie.sources.iter().enumerate() {
-                        if handles.len() == count {
-                            handles.push(cx.focus_handle().tab_stop(true));
-                        }
-                        let focus = handles[count].clone();
-                        if !self.busy {
-                            order.push(focus.clone());
-                        }
-                        count += 1;
                         let resume = if self.library.restart_from_beginning {
                             0.
                         } else {
@@ -3870,6 +3884,27 @@ impl Session {
                                 .override_resume(server, movie)
                                 .unwrap_or(movie.resume)
                         };
+                        let restart_focus = if resume > 0. {
+                            if handles.len() == count {
+                                handles.push(cx.focus_handle().tab_stop(true));
+                            }
+                            let focus = handles[count].clone();
+                            if !self.busy {
+                                order.push(focus.clone());
+                            }
+                            count += 1;
+                            Some(focus)
+                        } else {
+                            None
+                        };
+                        if handles.len() == count {
+                            handles.push(cx.focus_handle().tab_stop(true));
+                        }
+                        let focus = handles[count].clone();
+                        if !self.busy {
+                            order.push(focus.clone());
+                        }
+                        count += 1;
                         let label = if self.library.restart_from_beginning {
                             "Start from beginning".into()
                         } else if resume > 0. {
@@ -3907,6 +3942,46 @@ impl Session {
                         };
                         let action =
                             format!("{label} · {} · {} · {bitrate}", server.name, source.quality);
+                        let primary = HikButton::new(format!("start-{ci}-{si}"), label)
+                            .aria_label(action)
+                            .tooltip(HikTooltip::new(source.quality.clone()))
+                            .track_focus(&focus)
+                            .disabled(self.busy)
+                            .when(best, |b| b.variant(ButtonVariant::Ok))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.library.restart_once = false;
+                                v.choose_source(ci, si, w, cx);
+                            }));
+                        let actions = if let Some(restart_focus) = restart_focus {
+                            let restart_action = format!(
+                                "Start from beginning · {} · {} · {bitrate}",
+                                server.name, source.quality
+                            );
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    HikButton::new(
+                                        format!("restart-{ci}-{si}"),
+                                        "Start from beginning",
+                                    )
+                                    .aria_label(restart_action)
+                                    .tooltip(HikTooltip::new(source.quality.clone()))
+                                    .track_focus(&restart_focus)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(
+                                        move |v, _, w, cx| {
+                                            v.choose_source_from_start(ci, si, w, cx)
+                                        },
+                                    )),
+                                )
+                                .child(primary)
+                                .into_any_element()
+                        } else {
+                            primary.into_any_element()
+                        };
                         card = card.child(
                             Page::row()
                                 .justify_between()
@@ -3914,7 +3989,7 @@ impl Session {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w_0()
+                                        .min_w(px(150.))
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.))
@@ -3938,17 +4013,7 @@ impl Session {
                                                 }),
                                         ),
                                 )
-                                .child(
-                                    HikButton::new(format!("start-{ci}-{si}"), label)
-                                        .aria_label(action)
-                                        .tooltip(HikTooltip::new(source.quality.clone()))
-                                        .track_focus(&focus)
-                                        .disabled(self.busy)
-                                        .when(best, |b| b.variant(ButtonVariant::Ok))
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.choose_source(ci, si, w, cx)
-                                        })),
-                                ),
+                                .child(actions),
                         );
                     }
                     body = body.child(card);

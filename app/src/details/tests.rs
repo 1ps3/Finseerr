@@ -1,8 +1,699 @@
 use super::*;
-use serde_json::json;
+use crate::seerr::Seerr;
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    thread,
+    time::Duration,
+};
+#[cfg(debug_assertions)]
+use std::{
+    net::{SocketAddr, TcpStream},
+    sync::{
+        Arc as StdArc, Mutex,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
+};
 
 fn seed(id: u64, year: u64, rating: f64) -> Movie {
     Movie::parse(&json!({"Id":id.to_string(),"Name":format!("Film {id}"),"ProductionYear":year,"CommunityRating":rating,"ProviderIds":{"Tmdb":id.to_string()} }),"a").unwrap()
+}
+
+fn mock_jellyfin(replies: Vec<(u16, Value)>) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/base", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (code, reply) in replies {
+            let (mut connection, _) = listener.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut connection);
+            let mut length = 0usize;
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            requests.push((head, serde_json::from_slice(&body).unwrap_or_default()));
+            let text = reply.to_string();
+            write!(
+                connection,
+                "HTTP/1.1 {code} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (address, worker)
+}
+
+fn connect_jellyfin(
+    server_id: &str,
+    server_name: &str,
+    extra_replies: Vec<(u16, Value)>,
+) -> (Server, thread::JoinHandle<Vec<(String, Value)>>) {
+    let mut replies = vec![
+        (
+            200,
+            json!({
+                "User": {"Id": format!("u-{server_id}"), "Name": "Alex"},
+                "ServerId": server_id,
+                "AccessToken": format!("tok-{server_id}"),
+            }),
+        ),
+        (200, json!({"Id": server_id, "ServerName": server_name})),
+    ];
+    replies.extend(extra_replies);
+    let (address, worker) = mock_jellyfin(replies);
+    let server = Server::login(&address, "Alex", "pw").unwrap();
+    (server, worker)
+}
+
+fn connect_offline_jellyfin(server_id: &str, server_name: &str) -> Server {
+    let (server, worker) = connect_jellyfin(server_id, server_name, vec![]);
+    // Join the worker so its listener closes and subsequent checks fail with connection refused.
+    worker.join().unwrap();
+    server
+}
+
+fn connect_seerr(
+    title: &str,
+    extra_replies: Vec<(u16, &'static str, Value)>,
+) -> (Seerr, thread::JoinHandle<Vec<(String, Value)>>) {
+    let mut replies = vec![
+        (
+            200,
+            "",
+            json!({"initialized": true, "applicationTitle": title}),
+        ),
+        (
+            200,
+            "Set-Cookie: connect.sid=test; HttpOnly\r\n",
+            json!({"id": 5}),
+        ),
+        (200, "", json!({"id": 5})),
+    ];
+    replies.extend(extra_replies);
+    let (url, worker) = crate::seerr::tests::mock(replies);
+    let client = Seerr::login(&url, "tester", "test", false).unwrap();
+    (client, worker)
+}
+
+#[cfg(debug_assertions)]
+struct RoutedSeerr {
+    addr: SocketAddr,
+    stop: StdArc<AtomicBool>,
+    requests: StdArc<Mutex<Vec<(String, Value)>>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(debug_assertions)]
+impl RoutedSeerr {
+    fn start(
+        title: &'static str,
+        movie_reply: Value,
+        series_reply: Option<Value>,
+    ) -> (Seerr, Self) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/seerr");
+        let stop = StdArc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let requests = StdArc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let worker = thread::spawn(move || {
+            while let Ok((mut conn, _)) = listener.accept() {
+                if stop_worker.load(AtomicOrdering::SeqCst) {
+                    break;
+                }
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut reader = BufReader::new(&mut conn);
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                if head.is_empty() {
+                    continue;
+                }
+                let mut body = vec![0u8; length];
+                if length > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let first_line = head.lines().next().unwrap_or_default().to_owned();
+                recorded.lock().unwrap().push((first_line.clone(), parsed));
+                let (code, headers, payload) =
+                    if first_line.starts_with("GET /seerr/api/v1/settings/public ") {
+                        (
+                            200,
+                            "",
+                            json!({"initialized": true, "applicationTitle": title}),
+                        )
+                    } else if first_line.starts_with("POST /seerr/api/v1/auth/jellyfin ") {
+                        (
+                            200,
+                            "Set-Cookie: connect.sid=test; HttpOnly\r\n",
+                            json!({"id": 5}),
+                        )
+                    } else if first_line.starts_with("GET /seerr/api/v1/auth/me ") {
+                        (200, "", json!({"id": 5}))
+                    } else if first_line.contains("/ratingscombined ") {
+                        (200, "", json!({}))
+                    } else if first_line.starts_with("GET /seerr/api/v1/movie/") {
+                        (200, "", movie_reply.clone())
+                    } else if first_line.starts_with("GET /seerr/api/v1/tv/") {
+                        (200, "", series_reply.clone().unwrap_or_else(|| json!({})))
+                    } else if first_line.starts_with("POST /seerr/api/v1/request ") {
+                        (201, "", json!({"id": 77}))
+                    } else {
+                        (404, "", json!({"message": "not found"}))
+                    };
+                let text = payload.to_string();
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {code} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        let client = Seerr::login(&url, "tester", "test", false).unwrap();
+        (
+            client,
+            Self {
+                addr,
+                stop,
+                requests,
+                worker: Some(worker),
+            },
+        )
+    }
+
+    fn requests(&self) -> Vec<(String, Value)> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for RoutedSeerr {
+    fn drop(&mut self) {
+        self.stop.store(true, AtomicOrdering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[test]
+fn unchecked_libraries_note_formats_single_multiple_duplicates_and_blank_names() {
+    assert_eq!(data::unchecked_libraries_note(&[]), None);
+    assert_eq!(
+        data::unchecked_libraries_note(&["Reggie"]).as_deref(),
+        Some("Couldn’t check Reggie for this title. Refresh to check again.")
+    );
+    assert_eq!(
+        data::unchecked_libraries_note(&["Home", "Reggie"]).as_deref(),
+        Some("Couldn’t check Home and Reggie for this title. Refresh to check again.")
+    );
+    assert_eq!(
+        data::unchecked_libraries_note(&["Home", "Reggie", "Studio"]).as_deref(),
+        Some("Couldn’t check Home, Reggie and Studio for this title. Refresh to check again.")
+    );
+    assert_eq!(
+        data::unchecked_libraries_note(&["Home", "Home", "  Home\n\t "]).as_deref(),
+        Some("Couldn’t check Home for this title. Refresh to check again.")
+    );
+    assert_eq!(
+        data::unchecked_libraries_note(&["   ", "\t\n"]).as_deref(),
+        Some("Couldn’t check one or more libraries for this title. Refresh to check again.")
+    );
+}
+
+#[test]
+fn offline_jellyfin_library_still_allows_requesting_movie_and_names_unchecked_server() {
+    let (online, online_worker) = connect_jellyfin(
+        "srv-home",
+        "Home",
+        vec![(200, json!({"Items": [], "TotalRecordCount": 0}))],
+    );
+    let offline = connect_offline_jellyfin("srv-reggie", "Reggie");
+    let (seerr, seerr_worker) = connect_seerr(
+        "Home Seerr",
+        vec![(
+            200,
+            "",
+            json!({
+                "id": 550,
+                "title": "Fight Club",
+                "releaseDate": "1999-10-15",
+                "runtime": 139,
+                "overview": "An insomniac office worker forms a club."
+            }),
+        )],
+    );
+
+    let view = Target::Title(550, false)
+        .load(&[online, offline], Some(&seerr))
+        .unwrap();
+    match &view.action {
+        Action::Request(req) => {
+            assert_eq!(req.id, 550);
+            assert!(!req.tv);
+            assert_eq!(req.title, "Fight Club");
+        }
+        _ => panic!("Expected Action::Request when one Jellyfin library is offline"),
+    }
+    assert_eq!(
+        view.note.as_deref(),
+        Some("Couldn’t check Reggie for this title. Refresh to check again.")
+    );
+
+    online_worker.join().unwrap();
+    seerr_worker.join().unwrap();
+}
+
+#[test]
+fn multiple_failing_jellyfin_libraries_still_allow_requesting_and_list_all_names() {
+    let (first, first_worker) = connect_jellyfin("srv-home", "Home", vec![(503, json!({}))]);
+    let (second, second_worker) = connect_jellyfin("srv-reggie", "Reggie", vec![(503, json!({}))]);
+    let (seerr, seerr_worker) = connect_seerr(
+        "Home Seerr",
+        vec![(
+            200,
+            "",
+            json!({
+                "id": 603,
+                "title": "The Matrix",
+                "releaseDate": "1999-03-31",
+                "runtime": 136
+            }),
+        )],
+    );
+
+    let view = Target::Title(603, false)
+        .load(&[first, second], Some(&seerr))
+        .unwrap();
+    assert!(matches!(
+        view.action,
+        Action::Request(ref req) if req.id == 603 && !req.tv
+    ));
+    assert_eq!(
+        view.note.as_deref(),
+        Some("Couldn’t check Home and Reggie for this title. Refresh to check again.")
+    );
+
+    first_worker.join().unwrap();
+    second_worker.join().unwrap();
+    seerr_worker.join().unwrap();
+}
+
+#[test]
+fn offline_jellyfin_library_preserves_seerr_status_and_online_playable_copy() {
+    // Active Seerr blocking status still wins over Request, while noting the unchecked server.
+    let (failing, failing_worker) =
+        connect_jellyfin("srv-reggie", "Reggie", vec![(503, json!({}))]);
+    let (seerr, seerr_worker) = connect_seerr(
+        "Home Seerr",
+        vec![(
+            200,
+            "",
+            json!({
+                "id": 550,
+                "title": "Fight Club",
+                "mediaInfo": {"status": 5}
+            }),
+        )],
+    );
+    let view = Target::Title(550, false)
+        .load(&[failing], Some(&seerr))
+        .unwrap();
+    assert!(matches!(
+        view.action,
+        Action::Status(ref status) if status == "Available on Seerr"
+    ));
+    assert_eq!(
+        view.note.as_deref(),
+        Some("Couldn’t check Reggie for this title. Refresh to check again.")
+    );
+    failing_worker.join().unwrap();
+    seerr_worker.join().unwrap();
+
+    // A playable copy on a subsequent online server still resolves to Play even if an earlier server failed.
+    let (failing, failing_worker) =
+        connect_jellyfin("srv-reggie", "Reggie", vec![(503, json!({}))]);
+    let movie_item = json!({
+        "Id": "m-550",
+        "Type": "Movie",
+        "Name": "Fight Club",
+        "ProductionYear": 1999,
+        "ProviderIds": {"Tmdb": "550"}
+    });
+    let (online, online_worker) = connect_jellyfin(
+        "srv-home",
+        "Home",
+        vec![
+            (
+                200,
+                json!({"Items": [movie_item.clone()], "TotalRecordCount": 1}),
+            ),
+            (200, movie_item),
+            (200, json!({"Items": []})),
+        ],
+    );
+    let (seerr, seerr_worker) = connect_seerr(
+        "Home Seerr",
+        vec![(
+            200,
+            "",
+            json!({
+                "id": 550,
+                "title": "Fight Club"
+            }),
+        )],
+    );
+    let view = Target::Title(550, false)
+        .load(&[failing, online], Some(&seerr))
+        .unwrap();
+    assert!(matches!(view.action, Action::Play(1, ref movie) if movie.id == "m-550"));
+    failing_worker.join().unwrap();
+    online_worker.join().unwrap();
+    seerr_worker.join().unwrap();
+}
+
+#[test]
+fn offline_jellyfin_library_still_allows_tv_season_requests_and_respects_complete_library_series() {
+    // Partially available series with an offline Jellyfin server still allows choosing seasons.
+    let (failing, failing_worker) =
+        connect_jellyfin("srv-reggie", "Reggie", vec![(503, json!({}))]);
+    let (online, online_worker) = connect_jellyfin(
+        "srv-home",
+        "Home",
+        vec![(200, json!({"Items": [], "TotalRecordCount": 0}))],
+    );
+    let (seerr, seerr_worker) = connect_seerr(
+        "Home Seerr",
+        vec![(
+            200,
+            "",
+            json!({
+                "id": 1396,
+                "name": "Breaking Bad",
+                "seasons": [
+                    {"seasonNumber": 1, "episodeCount": 7},
+                    {"seasonNumber": 2, "episodeCount": 13}
+                ],
+                "mediaInfo": {
+                    "status": 4,
+                    "seasons": [{"seasonNumber": 1, "status": 5}]
+                }
+            }),
+        )],
+    );
+    let view = Target::Title(1396, true)
+        .load(&[failing, online], Some(&seerr))
+        .unwrap();
+    assert!(matches!(
+        view.action,
+        Action::Request(ref req) if req.id == 1396 && req.tv
+    ));
+    assert_eq!(
+        view.note.as_deref(),
+        Some("Couldn’t check Reggie for this title. Refresh to check again.")
+    );
+    failing_worker.join().unwrap();
+    online_worker.join().unwrap();
+    seerr_worker.join().unwrap();
+
+    // Complete series present on an online Jellyfin server stays In your Jellyfin library.
+    let (failing, failing_worker) =
+        connect_jellyfin("srv-reggie", "Reggie", vec![(503, json!({}))]);
+    let (online, online_worker) = connect_jellyfin(
+        "srv-home",
+        "Home",
+        vec![(
+            200,
+            json!({
+                "Items": [{"Id": "s-1396", "Type": "Series", "ProviderIds": {"Tmdb": "1396"}}],
+                "TotalRecordCount": 1
+            }),
+        )],
+    );
+    let (seerr, seerr_worker) = connect_seerr(
+        "Home Seerr",
+        vec![(
+            200,
+            "",
+            json!({
+                "id": 1396,
+                "name": "Breaking Bad",
+                "seasons": [{"seasonNumber": 1, "episodeCount": 7}],
+                "mediaInfo": {
+                    "status": 5,
+                    "seasons": [{"seasonNumber": 1, "status": 5}]
+                }
+            }),
+        )],
+    );
+    let view = Target::Title(1396, true)
+        .load(&[failing, online], Some(&seerr))
+        .unwrap();
+    assert!(matches!(
+        view.action,
+        Action::Status(ref status) if status == "In your Jellyfin library"
+    ));
+    assert_eq!(
+        view.note.as_deref(),
+        Some("Couldn’t check Reggie for this title. Refresh to check again.")
+    );
+    failing_worker.join().unwrap();
+    online_worker.join().unwrap();
+    seerr_worker.join().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn offline_library_details_keeps_request_cta_and_submits_to_chosen_seerr(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = crate::tests::setup(cx);
+    let (online_jf, online_jf_worker) = connect_jellyfin(
+        "srv-home",
+        "Home",
+        vec![(200, json!({"Items": [], "TotalRecordCount": 0}))],
+    );
+    let offline_jf = connect_offline_jellyfin("srv-reggie", "Reggie");
+
+    let movie_payload = json!({
+        "id": 550,
+        "title": "Fight Club",
+        "releaseDate": "1999-10-15",
+        "runtime": 139,
+        "overview": "An insomniac office worker forms a club."
+    });
+    let (home_seerr, home_mock) = RoutedSeerr::start("Home Seerr", movie_payload.clone(), None);
+    let (other_seerr, other_mock) = RoutedSeerr::start("Other Seerr", movie_payload, None);
+
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.library.push_account_for_test(online_jf);
+            v.library.push_account_for_test(offline_jf);
+            v.catalog.connections.push(crate::catalog::Connection::new(
+                home_seerr,
+                "alex".into(),
+                "Home Seerr".into(),
+            ));
+            v.catalog.connections.push(crate::catalog::Connection::new(
+                other_seerr,
+                "alex".into(),
+                "Other Seerr".into(),
+            ));
+            v.catalog.active = 0;
+        });
+    });
+
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|w, app| w.draw(app).clear(app));
+    };
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let point = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("Missing {id}"))
+            .center();
+        cx.simulate_click(point, Default::default());
+        draw(cx);
+    };
+
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.open_target(Target::Title(550, false), w, cx);
+        });
+    });
+    draw(cx);
+    draw(cx);
+
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Details
+        && v.details.has_loaded_view()));
+    assert!(cx.debug_bounds("detail-request").is_some());
+    assert!(cx.debug_bounds("detail-status").is_none());
+    assert!(cx.debug_bounds("detail-note").is_some());
+    assert!(cx.debug_bounds("refresh-detail").is_some());
+    cx.update(|w, _| {
+        let tree = w.debug_a11y_tree_json().unwrap();
+        assert!(tree.contains("Couldn’t check Reggie for this title. Refresh to check again."));
+        assert!(tree.contains("Request"));
+        assert!(!tree.contains("Couldn’t check all libraries"));
+    });
+
+    // Open Review Request, pick the second Seerr destination, and submit.
+    click(cx, "detail-request");
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Request));
+    assert!(cx.debug_bounds("review-request").is_some());
+    click(cx, "request-server");
+    click(cx, "select-item-1");
+    click(cx, "request-confirm");
+    draw(cx);
+
+    view.read_with(cx, |v, _| {
+        assert!(v.page == PageId::Details, "{:?}", v.error);
+        assert!(v.error.is_none());
+        let requested = v
+            .catalog
+            .requested(&crate::catalog::Request {
+                title: "Fight Club".into(),
+                id: 550,
+                tv: false,
+            })
+            .expect("Expected request recorded on second Seerr");
+        assert!(requested.contains("Other Seerr"), "{requested}");
+    });
+    // Still offers Request for the remaining destination alongside the requested status pill.
+    assert!(cx.debug_bounds("detail-request").is_some());
+    assert!(cx.debug_bounds("detail-status").is_some());
+
+    online_jf_worker.join().unwrap();
+    let home_posts: Vec<_> = home_mock
+        .requests()
+        .into_iter()
+        .filter(|(head, _)| head.starts_with("POST /seerr/api/v1/request "))
+        .collect();
+    assert!(home_posts.is_empty());
+    let other_posts: Vec<_> = other_mock
+        .requests()
+        .into_iter()
+        .filter(|(head, _)| head.starts_with("POST /seerr/api/v1/request "))
+        .collect();
+    assert_eq!(other_posts.len(), 1);
+    assert_eq!(
+        other_posts[0].1,
+        json!({"mediaType": "movie", "mediaId": 550})
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn offline_library_tv_details_keeps_choose_seasons_and_opens_picker(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = crate::tests::setup(cx);
+    let (failing_jf, failing_jf_worker) = connect_jellyfin(
+        "srv-reggie",
+        "Reggie",
+        vec![
+            (503, json!({})),
+            (200, json!({"Items": [], "TotalRecordCount": 0})),
+        ],
+    );
+
+    let series_payload = json!({
+        "id": 1396,
+        "name": "Breaking Bad",
+        "firstAirDate": "2008-01-20",
+        "seasons": [
+            {"seasonNumber": 1, "episodeCount": 7},
+            {"seasonNumber": 2, "episodeCount": 13}
+        ]
+    });
+    let (home_seerr, _home_mock) =
+        RoutedSeerr::start("Home Seerr", json!({}), Some(series_payload));
+
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.library.push_account_for_test(failing_jf);
+            v.catalog.connections.push(crate::catalog::Connection::new(
+                home_seerr,
+                "alex".into(),
+                "Home Seerr".into(),
+            ));
+            v.catalog.active = 0;
+        });
+    });
+
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|w, app| w.draw(app).clear(app));
+    };
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let point = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("Missing {id}"))
+            .center();
+        cx.simulate_click(point, Default::default());
+        draw(cx);
+    };
+
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.open_target(Target::Title(1396, true), w, cx);
+        });
+    });
+    draw(cx);
+    draw(cx);
+
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Details
+        && v.details.has_loaded_view()));
+    assert!(cx.debug_bounds("detail-request").is_some());
+    assert!(cx.debug_bounds("detail-note").is_some());
+    assert!(cx.debug_bounds("refresh-detail").is_some());
+    cx.update(|w, _| {
+        let tree = w.debug_a11y_tree_json().unwrap();
+        assert!(tree.contains("Choose seasons"));
+        assert!(tree.contains("Couldn’t check Reggie for this title. Refresh to check again."));
+        assert!(!tree.contains("Couldn’t check all libraries"));
+    });
+
+    // Clicking Refresh once the server recovers clears the unchecked-library note.
+    click(cx, "refresh-detail");
+    draw(cx);
+    assert!(cx.debug_bounds("detail-note").is_none());
+    assert!(cx.debug_bounds("detail-request").is_some());
+
+    click(cx, "detail-request");
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Request));
+    assert!(cx.debug_bounds("season-1").is_some());
+    assert!(cx.debug_bounds("season-2").is_some());
+    failing_jf_worker.join().unwrap();
 }
 #[test]
 fn verified_movie_and_series_with_the_same_number_are_distinct() {
