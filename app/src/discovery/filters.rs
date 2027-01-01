@@ -22,6 +22,21 @@ const TV: [u32; 24] = [
     10762, 10763, 10764, 10766, 10767,
 ];
 
+const MAX_JELLYFIN_YEAR_SPAN: u32 = 50;
+
+/// All Jellyfin genre names that `Filters::matches_movie` maps to genre `index`.
+/// Kept in sync with `Filters::matches_movie` so server-side `Genres` never drops matches.
+fn jellyfin_genre_names(index: usize) -> &'static [&'static str] {
+    match index {
+        0 => &["Action", "Action & Adventure"],
+        1 => &["Adventure", "Action & Adventure"],
+        8 => &["Fantasy", "Sci-Fi & Fantasy"],
+        14 => &["Science Fiction", "Sci-Fi", "Sci Fi", "Sci-Fi & Fantasy"],
+        16 => &["War", "War & Politics"],
+        _ => GENRES.get(index).map(std::slice::from_ref).unwrap_or(&[]),
+    }
+}
+
 pub(super) fn tv_label(index: usize) -> &'static str {
     match index {
         0 => "Action & Adventure",
@@ -318,6 +333,57 @@ impl Filters {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn require_genre(&mut self, index: usize) {
+        self.genres[index] = Choice::Must;
+    }
+
+    /// Builds a conservative Jellyfin `GET /Items` filter guaranteed to be a
+    /// superset of `Filters::matches_movie`. Client-side `matches_movie` still
+    /// enforces multi-Must, Exclude, runtime bounds, and strict `>` rating.
+    pub fn jellyfin_filter(&self) -> crate::jellyfin::LibraryFilter {
+        let mut genres = Vec::new();
+        let mut push_genre = |index: usize| {
+            for &name in jellyfin_genre_names(index) {
+                if !genres.iter().any(|g: &String| g == name) {
+                    genres.push(name.to_owned());
+                }
+            }
+        };
+        // Every matching item must satisfy every `Choice::Must` genre. Jellyfin's
+        // `Genres` param uses OR semantics, so forwarding one required genre (with
+        // all aliases recognized by `matches_movie`) narrows server results strictly
+        // more than unioning multiple Must genres; multi-Must, Can, and Exclude
+        // combinations are refined client-side.
+        if let Some(must_idx) = self.genres.iter().position(|&c| c == Choice::Must) {
+            push_genre(must_idx);
+        } else {
+            // Without a Must genre, every match must hit at least one `Choice::Can`
+            // genre. Exclude-only filters omit `Genres` so nothing is dropped.
+            for (i, &choice) in self.genres.iter().enumerate() {
+                if choice == Choice::Can {
+                    push_genre(i);
+                }
+            }
+        }
+
+        let years = if self.from > 0
+            && self.until > 0
+            && self.from <= self.until
+            && self.until - self.from < MAX_JELLYFIN_YEAR_SPAN
+        {
+            (self.from..=self.until).collect()
+        } else {
+            Vec::new()
+        };
+
+        crate::jellyfin::LibraryFilter {
+            genres,
+            years,
+            min_rating_hundredths: self.rating,
+        }
     }
 
     pub fn matches_movie(&self, m: &Movie) -> bool {
@@ -1291,6 +1357,145 @@ mod tests {
             let mut f = Filters::default();
             f.genres[idx] = Choice::Must;
             assert!(f.matches_movie(&show), "expected {genre} to match");
+        }
+    }
+
+    #[test]
+    fn jellyfin_filter_forwards_supported_genres_years_and_rating_conservatively() {
+        // Default / runtime-only filter emits no server-side query params.
+        let runtime_only = Filters {
+            min: 90,
+            max: 120,
+            ..Default::default()
+        };
+        assert!(runtime_only.jellyfin_filter().query_params().is_empty());
+
+        // Single Must genre expands aliases (e.g. Sci-Fi -> Science Fiction | Sci-Fi | Sci Fi | Sci-Fi & Fantasy).
+        let mut sci_fi = Filters::default();
+        sci_fi.genres[14] = Choice::Must;
+        let jf = sci_fi.jellyfin_filter();
+        assert_eq!(
+            jf.genres,
+            vec!["Science Fiction", "Sci-Fi", "Sci Fi", "Sci-Fi & Fantasy"]
+        );
+
+        // Multi-Must forwards ONE required genre (strict superset, smaller than OR-ing both).
+        let mut multi_must = Filters::default();
+        multi_must.genres[3] = Choice::Must; // Comedy
+        multi_must.genres[10] = Choice::Must; // Horror
+        multi_must.genres[6] = Choice::Exclude; // Drama
+        let jf = multi_must.jellyfin_filter();
+        assert_eq!(jf.genres, vec!["Comedy"]);
+
+        // Can-only unions deduplicated aliases across selected Any-of genres.
+        let mut any_genres = Filters::default();
+        any_genres.genres[0] = Choice::Can; // Action
+        any_genres.genres[1] = Choice::Can; // Adventure (shares Action & Adventure)
+        any_genres.genres[10] = Choice::Exclude; // Horror (refined client-side)
+        let jf = any_genres.jellyfin_filter();
+        assert_eq!(jf.genres, vec!["Action", "Action & Adventure", "Adventure"]);
+
+        // Exclude-only omits Genres completely so nothing is dropped server-side.
+        let mut exclude_only = Filters::default();
+        exclude_only.genres[10] = Choice::Exclude;
+        assert!(exclude_only.jellyfin_filter().genres.is_empty());
+
+        // Bounded year/decade ranges forward comma-separated Years; wide or open-ended omit Years.
+        let decade = Filters {
+            from: 1990,
+            until: 1999,
+            ..Default::default()
+        };
+        assert_eq!(
+            decade.jellyfin_filter().years,
+            (1990..=1999).collect::<Vec<_>>()
+        );
+
+        let single_year = Filters {
+            from: 2024,
+            until: 2024,
+            ..Default::default()
+        };
+        assert_eq!(single_year.jellyfin_filter().years, vec![2024]);
+
+        let max_span = Filters {
+            from: 1975,
+            until: 2024, // 50 inclusive years
+            ..Default::default()
+        };
+        assert_eq!(max_span.jellyfin_filter().years.len(), 50);
+
+        let too_wide = Filters {
+            from: 1970,
+            until: 2025, // 56 inclusive years > MAX_JELLYFIN_YEAR_SPAN
+            ..Default::default()
+        };
+        assert!(too_wide.jellyfin_filter().years.is_empty());
+
+        let open_from = Filters {
+            from: 2020,
+            ..Default::default()
+        };
+        assert!(open_from.jellyfin_filter().years.is_empty());
+
+        let open_until = Filters {
+            until: 1999,
+            ..Default::default()
+        };
+        assert!(open_until.jellyfin_filter().years.is_empty());
+
+        // Rating formats cleanly without floating-point noise.
+        for (hundredths, expected) in [(700, "7"), (750, "7.5"), (725, "7.25"), (0, "0")] {
+            let rated = Filters {
+                rating: Some(hundredths),
+                ..Default::default()
+            };
+            let params = rated.jellyfin_filter().query_params();
+            assert_eq!(params, vec![("MinCommunityRating", expected.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn jellyfin_filter_is_always_a_superset_of_matches_movie() {
+        // Every genre string recognized by `Filters::matches_movie`.
+        let mut all_names: Vec<&str> = GENRES.to_vec();
+        all_names.extend([
+            "Science Fiction",
+            "Sci Fi",
+            "Sci-Fi & Fantasy",
+            "Action & Adventure",
+            "War & Politics",
+        ]);
+        for &genre_name in &all_names {
+            let item = Movie::parse(
+                &serde_json::json!({
+                    "Id": "item-1",
+                    "Type": "Movie",
+                    "Name": "Sample",
+                    "ProductionYear": 1995,
+                    "CommunityRating": 8.1,
+                    "RunTimeTicks": 60_000_000_000_u64,
+                    "Genres": [genre_name],
+                }),
+                "srv:me",
+            )
+            .unwrap();
+            for idx in 0..GENRES.len() {
+                for role in [Choice::Must, Choice::Can] {
+                    let mut f = Filters::default();
+                    f.genres[idx] = role;
+                    if f.matches_movie(&item) {
+                        let server_genres = f.jellyfin_filter().genres;
+                        assert!(
+                            server_genres
+                                .iter()
+                                .any(|g| g.eq_ignore_ascii_case(genre_name)),
+                            "server Genres {server_genres:?} would drop {genre_name:?} matched by GENRES[{idx}] ({:?})",
+                            GENRES[idx]
+                        );
+                    }
+                }
+            }
         }
     }
 }

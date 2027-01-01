@@ -63,6 +63,24 @@ impl Movie {
     pub(crate) fn merge_series_details(&mut self, details: Movie) {
         // A sparse item response should not replace useful library metadata.
         self.has_poster |= details.has_poster;
+        self.has_backdrop |= details.has_backdrop;
+        self.has_thumb |= details.has_thumb;
+        if details.poster_tag.is_some() {
+            self.poster_tag = details.poster_tag;
+        }
+        if details.backdrop_tag.is_some() {
+            self.backdrop_tag = details.backdrop_tag;
+        }
+        if details.parent_backdrop_id.is_some() {
+            self.parent_backdrop_id = details.parent_backdrop_id;
+            self.parent_backdrop_tag = details.parent_backdrop_tag;
+        }
+        if details.thumb_tag.is_some() {
+            self.thumb_tag = details.thumb_tag;
+        }
+        if details.series_poster_tag.is_some() {
+            self.series_poster_tag = details.series_poster_tag;
+        }
         self.score = details.score.or(self.score);
         self.critic_score = details.critic_score.or(self.critic_score);
         if !details.year.is_empty() {
@@ -341,7 +359,7 @@ impl Server {
 mod tests {
     use super::*;
     use crate::jellyfin::{
-        PAGE_SIZE, QualityMode, StreamOffer, StreamRequest,
+        LIST_FIELDS, PAGE_SIZE, QualityMode, StreamOffer, StreamRequest,
         tests::{credentials, mock},
     };
     use reqwest::Url;
@@ -473,7 +491,7 @@ mod tests {
         assert_eq!(path, "/base/Items");
         assert_eq!(param(&params, "UserId"), "me");
         assert_eq!(param(&params, "IncludeItemTypes"), "Movie,Series");
-        assert_eq!(param(&params, "Fields"), MOVIE_FIELDS);
+        assert_eq!(param(&params, "Fields"), LIST_FIELDS);
         assert_eq!(param(&params, "StartIndex"), "0");
         assert_eq!(param(&params, "Limit"), PAGE_SIZE.to_string().as_str());
         assert_eq!(param(&params, "SearchTerm"), "");
@@ -482,14 +500,16 @@ mod tests {
         assert_eq!(param(&tv_params, "IncludeItemTypes"), "Series");
         assert_eq!(param(&tv_params, "SearchTerm"), "Severance");
         assert_eq!(param(&tv_params, "StartIndex"), "24");
-        assert_eq!(param(&tv_params, "Fields"), MOVIE_FIELDS);
+        assert_eq!(param(&tv_params, "Fields"), LIST_FIELDS);
 
         let (_, movie_params) = request_parts(&requests[4].0);
         assert_eq!(param(&movie_params, "IncludeItemTypes"), "Movie");
+        assert_eq!(param(&movie_params, "Fields"), LIST_FIELDS);
 
         let (_, compat_params) = request_parts(&requests[5].0);
         assert_eq!(param(&compat_params, "IncludeItemTypes"), "Movie");
         assert_eq!(param(&compat_params, "SearchTerm"), "Film");
+        assert_eq!(param(&compat_params, "Fields"), MOVIE_FIELDS);
     }
 
     #[test]

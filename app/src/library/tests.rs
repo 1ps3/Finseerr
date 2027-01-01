@@ -29,7 +29,11 @@ fn make_movie(id: &str, tmdb: Option<&str>, added: &str, account: &str) -> Movie
 fn page_of(prefix: &str, start: usize, count: usize, account: &str) -> Vec<Movie> {
     (start..start + count)
         .map(|n| {
-            let added = format!("2026-{:02}-{:02}", 12 - (n / 28).min(11), 28 - (n % 28));
+            let month_index = n / 28;
+            let year = 2026 - (month_index / 12);
+            let month = 12 - (month_index % 12);
+            let day = 28 - (n % 28);
+            let added = format!("{year:04}-{month:02}-{day:02}");
             make_movie(
                 &format!("{prefix}-{n}"),
                 Some(&(10_000 + n).to_string()),
@@ -295,7 +299,14 @@ fn older_resume_title_stays_in_titles_and_enters_grid_once_when_batch_arrives() 
     in_batch0.resume = 120.;
     in_batch0.last_played = "2026-12-16".into();
 
-    let mut older = make_movie("s0-25", Some("10025"), "2026-12-03", "srv0");
+    let next_n = PAGE_SIZE;
+    let older_n = PAGE_SIZE + 1;
+    let mut older = make_movie(
+        &format!("s0-{older_n}"),
+        Some(&(10_000 + older_n).to_string()),
+        "2024-01-01",
+        "srv0",
+    );
     older.resume = 450.;
     older.last_played = "2026-12-15".into();
 
@@ -313,7 +324,12 @@ fn older_resume_title_stays_in_titles_and_enters_grid_once_when_batch_arrives() 
 
     // When the scrolled batch reaches `older`, it reuses `older_idx` and enters `grid` once.
     let batch1 = vec![
-        make_movie("s0-24", Some("10024"), "2026-12-04", "srv0"),
+        make_movie(
+            &format!("s0-{next_n}"),
+            Some(&(10_000 + next_n).to_string()),
+            "2024-01-02",
+            "srv0",
+        ),
         older,
     ];
     let summary = feed.apply_batch(
@@ -359,7 +375,7 @@ fn repeated_page_and_failed_server_guards_prevent_runaway_fetches() {
     assert_eq!(feed.next_requests(), vec![(0, PAGE_SIZE)]);
     assert!(feed.has_more());
 
-    // Server 0 ignores StartIndex and returns the exact same 24 items again.
+    // Server 0 ignores StartIndex and returns the exact same page of items again.
     let repeated = feed.apply_batch(
         vec![BatchOutcome {
             server: 0,
@@ -1078,7 +1094,11 @@ fn mixed_library_all_movies_tv_filter_and_stable_multi_server_merge() {
 
     let mut s0_b0 = Vec::with_capacity(PAGE_SIZE);
     for n in 0..PAGE_SIZE {
-        let added = format!("2026-12-{:02}", 28 - n);
+        let month_index = n / 28;
+        let year = 2026 - (month_index / 12);
+        let month = 12 - (month_index % 12);
+        let day = 28 - (n % 28);
+        let added = format!("{year:04}-{month:02}-{day:02}");
         if n % 2 == 0 {
             s0_b0.push(make_series(
                 &format!("s0-tv-{n}"),
@@ -1139,7 +1159,7 @@ fn mixed_library_all_movies_tv_filter_and_stable_multi_server_merge() {
     assert_eq!(feed.next_requests(), vec![(0, PAGE_SIZE)]);
 
     let prefix_before = feed.grid.clone();
-    let s0_b1 = vec![make_movie("s0-last", Some("50999"), "2026-11-01", "srv0")];
+    let s0_b1 = vec![make_movie("s0-last", Some("50999"), "2020-01-01", "srv0")];
     let second = feed.apply_batch(
         vec![BatchOutcome {
             server: 0,
@@ -1617,6 +1637,248 @@ fn poster_cache_remap_preserves_shared_assets_and_drops_only_unreferenced() {
     );
     assert_eq!(evicted, vec![(100, "series-art")]);
     assert_eq!(cache.get(0), Some(&(200, "movie-art")));
+}
+
+#[gpui::test]
+fn direct_play_hydrates_slim_library_movie_and_filters_forward_server_params(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let stop_bg = stop.clone();
+    let paths_bg = paths.clone();
+    let server_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            paths_bg.lock().unwrap().push(path.clone());
+            let payload = if path.contains("AuthenticateByName") {
+                json!({
+                    "User": { "Id": "u1" },
+                    "ServerId": "srv-hydrate",
+                    "AccessToken": "tok-hydrate"
+                })
+            } else if path.contains("System/Info/Public") {
+                json!({ "ServerName": "Home" })
+            } else if path.contains("/UserItems/Resume") {
+                json!({ "Items": [] })
+            } else if path.starts_with("/Items/movie-slim?") {
+                json!({
+                    "Id": "movie-slim",
+                    "Type": "Movie",
+                    "Name": "Arrival",
+                    "ProductionYear": 2016,
+                    "CommunityRating": 7.9,
+                    "RunTimeTicks": 69_600_000_000_u64,
+                    "Genres": ["Science Fiction", "Drama"],
+                    "ProviderIds": { "Tmdb": "329865" },
+                    "MediaSources": [{
+                        "Id": "src-uhd",
+                        "Name": "4K Remux",
+                        "Bitrate": 64_000_000,
+                        "MediaStreams": [
+                            { "Type": "Video", "Height": 2160, "VideoRange": "HDR", "Codec": "hevc" },
+                            { "Type": "Audio", "Codec": "truehd", "IsDefault": true }
+                        ]
+                    }],
+                    "Chapters": [
+                        { "StartPositionTicks": 0, "Name": "Prologue" },
+                        { "StartPositionTicks": 6_000_000_000_u64, "Name": "Arrival" }
+                    ]
+                })
+            } else if path.starts_with("/Items?") {
+                // Some servers still include a source ID but omit its streams and chapters.
+                json!({
+                    "Items": [{
+                        "Id": "movie-slim",
+                        "Type": "Movie",
+                        "Name": "Arrival",
+                        "ProductionYear": 2016,
+                        "CommunityRating": 7.9,
+                        "RunTimeTicks": 69_600_000_000_u64,
+                        "DateCreated": "2026-12-20",
+                        "Genres": ["Science Fiction", "Drama"],
+                        "ProviderIds": { "Tmdb": "329865" },
+                        "MediaSources": [{"Id": "partial-source"}]
+                    }]
+                })
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                continue;
+            };
+            let text = payload.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let _guard = StopGuard(stop.clone(), addr);
+
+    let server = Server::login(&format!("http://{addr}"), "viewer", "pass").unwrap();
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.simulate_resize(gpui::size(px(1380.), px(960.)));
+
+    let pump_until =
+        |vcx: &mut gpui::VisualTestContext,
+         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for hydration/filter state"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    // 1. Initial Library load receives a slim Movie (runtime present, sources/chapters empty).
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.connected(server, w, cx));
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy && !v.library.initial_pending && v.library.feed.grid.len() == 1
+        })
+    });
+    view.read_with(vcx, |v, _| {
+        let movie = &v.library.titles[0].copies[0].1;
+        assert_eq!(movie.id, "movie-slim");
+        assert_eq!(movie.runtime, "1h 56m");
+        assert!(movie.sources.is_empty());
+        assert!(movie.chapters.is_empty());
+        assert!(!movie.playback_hydrated);
+    });
+
+    // 2. Direct-play (`show_sources`) hydrates the slim movie on demand via `GET /Items/movie-slim`.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.show_sources(0, w, cx));
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.sources_open() && v.library.hydrating.is_empty() && v.library.source(0, 0).is_some()
+        })
+    });
+    view.read_with(vcx, |v, _| {
+        let (_, movie, source) = v.library.source(0, 0).unwrap();
+        assert!(movie.playback_hydrated);
+        assert_eq!(source.id, "src-uhd");
+        assert!(source.quality.contains("2160p"));
+        assert_eq!(
+            movie.chapters,
+            vec![(0.0, "Prologue".into()), (600.0, "Arrival".into())]
+        );
+    });
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.close_sources(w, cx));
+    });
+
+    // Reopening Sources on the already-hydrated movie reuses cached sources with zero extra Items/{id} RTT.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.show_sources(0, w, cx));
+    });
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert!(v.library.hydrating.is_empty());
+        assert!(v.library.source(0, 0).is_some());
+    });
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.close_sources(w, cx));
+    });
+
+    // 3. Applying local filters resets pagination and forwards Genres, Years, and MinCommunityRating.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.discovery.local_filters.require_genre(14); // Sci-Fi
+            v.discovery.local_filters.from = 2015;
+            v.discovery.local_filters.until = 2017;
+            v.discovery.local_filters.rating = Some(750);
+            v.load_filtered(w, cx);
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy
+                && !v.library.initial_pending
+                && v.library.feed.filters.rating == Some(750)
+                && v.library.feed.grid.len() == 1
+        })
+    });
+
+    let seen = paths.lock().unwrap().clone();
+    let hydrate_hits = seen
+        .iter()
+        .filter(|p| p.starts_with("/Items/movie-slim?") && p.contains("MediaSources"))
+        .count();
+    assert_eq!(
+        hydrate_hits, 1,
+        "expected exactly 1 on-demand Items/{{id}} hydration request, got {seen:?}"
+    );
+    let filtered_req = seen
+        .iter()
+        .find(|p| p.starts_with("/Items?") && p.contains("MinCommunityRating=7.5"))
+        .expect("expected filtered GET /Items request");
+    assert!(filtered_req.contains("Genres="));
+    assert!(filtered_req.contains("Science+Fiction") || filtered_req.contains("Science%20Fiction"));
+    assert!(filtered_req.contains("Years=2015%2C2016%2C2017"));
+    assert!(filtered_req.contains("StartIndex=0"));
+    assert!(filtered_req.contains("Limit=120"));
+    assert!(!filtered_req.contains("MediaSources"));
+
+    drop(_guard);
+    let _ = server_thread.join();
 }
 
 #[cfg(debug_assertions)]

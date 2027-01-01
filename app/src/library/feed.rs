@@ -405,6 +405,11 @@ impl FeedState {
                 if !movie.last_played.is_empty() {
                     copies[pos].1.last_played = movie.last_played;
                 }
+                if !copies[pos].1.playback_hydrated && movie.playback_hydrated {
+                    copies[pos].1.sources = movie.sources;
+                    copies[pos].1.chapters = movie.chapters;
+                    copies[pos].1.playback_hydrated = true;
+                }
                 pos
             } else {
                 copies.push((server, movie));
@@ -458,6 +463,11 @@ fn merge_copies(target: &mut Vec<MovieCopy>, incoming: Vec<MovieCopy>) {
             }
             if !movie.last_played.is_empty() && existing.last_played.is_empty() {
                 existing.last_played = movie.last_played;
+            }
+            if !existing.playback_hydrated && movie.playback_hydrated {
+                existing.sources = movie.sources;
+                existing.chapters = movie.chapters;
+                existing.playback_hydrated = true;
             }
         } else {
             target.push((server, movie));

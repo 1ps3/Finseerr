@@ -834,8 +834,15 @@ fn review_step(
             assert_eq!(v.library.servers().len(), 2);
         }
         4 => {
-            capture("library");
-            v.show_sources(6, w, cx);
+            if !v.sources_open() {
+                capture("library");
+                v.show_sources(6, w, cx);
+            }
+            // Slim library rows load playback sources asynchronously. Exercise
+            // the same ready state the Play action requires.
+            if v.library.source(0, 0).is_none() {
+                return false;
+            }
             v.start(0, 0, w, cx);
         }
         5 => {
@@ -847,9 +854,13 @@ fn review_step(
             assert!(v.sources_open() && v.displayed_page() == PageId::Library);
             v.close_sources(w, cx);
             v.show_sources(0, w, cx);
-            assert!(v.library.source(1, 0).is_some());
         }
-        6 => {}
+        6 => {
+            assert!(v.sources_open());
+            if v.library.source(0, 0).is_none() || v.library.source(1, 0).is_none() {
+                return false;
+            }
+        }
         7 => {
             capture("sources");
             assert!(v.watch.redacted_stats().is_none());

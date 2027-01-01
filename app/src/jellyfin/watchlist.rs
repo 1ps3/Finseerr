@@ -3,8 +3,9 @@ use super::*;
 use std::collections::HashSet;
 
 impl Server {
-    /// Fetches the signed-in user's Jellyfin Favorites (Movies and Series),
-    /// paginated cleanly and deduplicated by Jellyfin item ID.
+    /// Fetches the signed-in user's Jellyfin Favorites (Movies and Series) with slim
+    /// list fields (`Overview,DateCreated,ProviderIds,Genres`, omitting heavy
+    /// `MediaSources`/`MediaStreams`/`Chapters`) for the Library Watchlist grid.
     pub fn favorite_items(&self) -> Result<Vec<Movie>, String> {
         const FAVORITE_PAGE_LIMIT: usize = 1000;
         const FAVORITE_MAX_PAGES: usize = 8;
@@ -14,49 +15,113 @@ impl Server {
         let mut offset = 0usize;
 
         for _ in 0..FAVORITE_MAX_PAGES {
-            let reply = data(self.api.request(Method::GET, "Items").query(&[
-                ("UserId", self.user.as_str()),
-                ("Filters", "IsFavorite"),
-                ("IncludeItemTypes", "Movie,Series"),
-                ("Recursive", "true"),
-                ("CollapseBoxSetItems", "false"),
-                ("Fields", MOVIE_FIELDS),
-                ("EnableUserData", "true"),
-                ("EnableTotalRecordCount", "true"),
-                ("EnableImages", "true"),
-                ("EnableImageTypes", "Primary,Backdrop,Thumb"),
-                ("ImageTypeLimit", "1"),
-                ("SortBy", "SortName"),
-                ("StartIndex", &offset.to_string()),
-                ("Limit", &FAVORITE_PAGE_LIMIT.to_string()),
-            ]))?;
-            let raw_items = reply["Items"].as_array().ok_or(INVALID)?;
-            if raw_items.is_empty() {
+            let reply: dto::ItemsPageDto<dto::ItemDto> =
+                json_response(self.api.request(Method::GET, "Items").query(&[
+                    ("UserId", self.user.as_str()),
+                    ("Filters", "IsFavorite"),
+                    ("IncludeItemTypes", "Movie,Series"),
+                    ("Recursive", "true"),
+                    ("CollapseBoxSetItems", "false"),
+                    ("Fields", LIST_FIELDS),
+                    ("EnableUserData", "true"),
+                    ("EnableTotalRecordCount", "true"),
+                    ("EnableImages", "true"),
+                    ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+                    ("ImageTypeLimit", "1"),
+                    ("SortBy", "SortName"),
+                    ("StartIndex", &offset.to_string()),
+                    ("Limit", &FAVORITE_PAGE_LIMIT.to_string()),
+                ]))?;
+            let raw_len = reply.items.len();
+            if raw_len == 0 {
                 break;
             }
-            if raw_items.len() > FAVORITE_PAGE_LIMIT {
+            if raw_len > FAVORITE_PAGE_LIMIT {
                 return Err(INVALID.into());
             }
             let before = seen_ids.len();
-            for item in raw_items {
-                let id = field(item, "Id");
+            for item in reply.items {
+                let id = item.id();
                 if !valid_id(id) || !seen_ids.insert(id.to_owned()) {
                     continue;
                 }
-                if !matches!(field(item, "Type"), "" | "Movie" | "Series") {
+                if !matches!(item.item_type(), "" | "Movie" | "Series") {
                     continue;
                 }
-                if let Ok(movie) = Movie::parse(item, &self.id) {
+                if let Ok(movie) = item.into_movie(&self.id, false) {
                     favorites.push(movie);
                 }
             }
             if seen_ids.len() == before {
                 break;
             }
-            offset += raw_items.len();
-            if reply["TotalRecordCount"]
-                .as_u64()
-                .map_or(raw_items.len() < FAVORITE_PAGE_LIMIT, |total| {
+            offset += raw_len;
+            if reply
+                .total_record_count
+                .map_or(raw_len < FAVORITE_PAGE_LIMIT, |total| {
+                    offset as u64 >= total
+                })
+            {
+                break;
+            }
+        }
+        Ok(favorites)
+    }
+
+    /// Minimal Jellyfin Favorites fetch for background Watchlist sync: requests only
+    /// `ProviderIds` with `EnableImages=false` and `EnableUserData=false` so even huge
+    /// favorites lists stay tiny (~100-150 bytes/item) and never trip the 16 MiB cap.
+    pub fn favorite_watchlist_items(&self) -> Result<Vec<Movie>, String> {
+        const FAVORITE_PAGE_LIMIT: usize = 1000;
+        const FAVORITE_MAX_PAGES: usize = 8;
+
+        let mut favorites = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut offset = 0usize;
+
+        for _ in 0..FAVORITE_MAX_PAGES {
+            let reply: dto::ItemsPageDto<dto::FavoriteSyncItemDto> =
+                json_response(self.api.request(Method::GET, "Items").query(&[
+                    ("UserId", self.user.as_str()),
+                    ("Filters", "IsFavorite"),
+                    ("IncludeItemTypes", "Movie,Series"),
+                    ("Recursive", "true"),
+                    ("CollapseBoxSetItems", "false"),
+                    ("Fields", FAVORITE_SYNC_FIELDS),
+                    ("EnableUserData", "false"),
+                    ("EnableTotalRecordCount", "true"),
+                    ("EnableImages", "false"),
+                    ("SortBy", "SortName"),
+                    ("StartIndex", &offset.to_string()),
+                    ("Limit", &FAVORITE_PAGE_LIMIT.to_string()),
+                ]))?;
+            let raw_len = reply.items.len();
+            if raw_len == 0 {
+                break;
+            }
+            if raw_len > FAVORITE_PAGE_LIMIT {
+                return Err(INVALID.into());
+            }
+            let before = seen_ids.len();
+            for item in reply.items {
+                let id = item.id();
+                if !valid_id(id) || !seen_ids.insert(id.to_owned()) {
+                    continue;
+                }
+                if !matches!(item.item_type(), "" | "Movie" | "Series") {
+                    continue;
+                }
+                if let Ok(movie) = item.into_movie(&self.id) {
+                    favorites.push(movie);
+                }
+            }
+            if seen_ids.len() == before {
+                break;
+            }
+            offset += raw_len;
+            if reply
+                .total_record_count
+                .map_or(raw_len < FAVORITE_PAGE_LIMIT, |total| {
                     offset as u64 >= total
                 })
             {
@@ -217,6 +282,14 @@ mod tests {
         assert!(requests[2].0.contains("IncludeItemTypes=Movie%2CSeries"));
         assert!(requests[2].0.contains("Recursive=true"));
         assert!(requests[2].0.contains("CollapseBoxSetItems=false"));
+        assert!(
+            requests[2]
+                .0
+                .contains("Fields=Overview%2CDateCreated%2CProviderIds%2CGenres")
+        );
+        assert!(!requests[2].0.contains("MediaSources"));
+        assert!(!requests[2].0.contains("MediaStreams"));
+        assert!(!requests[2].0.contains("Chapters"));
         assert!(requests[2].0.contains("EnableUserData=true"));
         assert!(requests[2].0.contains("EnableImages=true"));
         assert!(
@@ -229,6 +302,69 @@ mod tests {
         assert!(requests[2].0.contains("StartIndex=0"));
         assert!(requests[2].0.contains("Limit=1000"));
         assert!(requests[3].0.contains("StartIndex=3"));
+    }
+
+    #[test]
+    fn favorite_watchlist_items_requests_minimal_fields_without_images() {
+        let (address, worker) = mock(vec![
+            (200, credentials()),
+            (200, json!({"ServerName": "Home"})),
+            (
+                200,
+                json!({
+                    "TotalRecordCount": 2,
+                    "Items": [
+                        {
+                            "Id": "m1",
+                            "Type": "Movie",
+                            "Name": "Arrival",
+                            "ProductionYear": 2016,
+                            "ProviderIds": {"Tmdb": "329865"},
+                            "MediaSources": [{"Id": "ignored"}]
+                        },
+                        {
+                            "Id": "s1",
+                            "Type": "Series",
+                            "Name": "Severance",
+                            "ProductionYear": 2022,
+                            "ProviderIds": {"Tmdb": "95396"}
+                        },
+                        {
+                            "Id": "ep1",
+                            "Type": "Episode",
+                            "Name": "Ignored Episode"
+                        }
+                    ]
+                }),
+            ),
+        ]);
+
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let items = server.favorite_watchlist_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "m1");
+        assert_eq!(items[0].title, "Arrival");
+        assert_eq!(items[0].year, "2016");
+        assert_eq!(items[0].tmdb(), Some(329865));
+        assert_eq!(items[0].key, "movie:tmdb:329865");
+        assert!(!items[0].is_series());
+        assert!(items[0].sources.is_empty());
+        assert!(!items[0].playback_hydrated);
+
+        assert_eq!(items[1].id, "s1");
+        assert!(items[1].is_series());
+        assert_eq!(items[1].year, "2022");
+        assert_eq!(items[1].tmdb(), Some(95396));
+        assert_eq!(items[1].key, "series:tmdb:95396");
+
+        let requests = worker.join().unwrap();
+        let req = &requests[2].0;
+        assert!(req.contains("Filters=IsFavorite"));
+        assert!(req.contains("Fields=ProviderIds&"));
+        assert!(req.contains("EnableImages=false"));
+        assert!(req.contains("EnableUserData=false"));
+        assert!(!req.contains("MediaSources"));
+        assert!(!req.contains("EnableImageTypes"));
     }
 
     #[test]

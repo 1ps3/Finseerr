@@ -556,7 +556,7 @@ impl Session {
                 .spawn(async move {
                     let mut all = Vec::new();
                     for server in &servers {
-                        if let Ok(items) = server.favorite_items() {
+                        if let Ok(items) = server.favorite_watchlist_items() {
                             all.extend(items);
                         }
                     }
