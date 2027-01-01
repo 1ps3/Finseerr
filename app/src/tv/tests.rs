@@ -858,6 +858,35 @@ fn initial_series_load_skips_watched_seasons_without_serial_episode_requests() {
     assert!(loaded.episodes.contains_key("s1"));
     assert_eq!(reqs.len(), 4);
     assert!(reqs[3].contains("SeasonId=s1"));
+
+    // Mixed metadata: a later season without a count must not displace a skipped
+    // first season when its episode list also turns out to be fully watched.
+    let (server, worker) = mock_server(vec![
+        (
+            200,
+            json!({"Items": [
+                {"Id":"s1","Type":"Season","SeriesId":"show3","IndexNumber":1,"UserData":{"Played":true}},
+                {"Id":"s2","Type":"Season","SeriesId":"show3","IndexNumber":2}
+            ]}),
+        ),
+        (
+            200,
+            json!({"Items": [
+                {"Id":"s2e1","Type":"Episode","SeriesId":"show3","Name":"Finale","ParentIndexNumber":2,"IndexNumber":1,"UserData":{"Played":true}}
+            ]}),
+        ),
+        (
+            200,
+            json!({"Items": [
+                {"Id":"s1e1","Type":"Episode","SeriesId":"show3","Name":"Pilot","ParentIndexNumber":1,"IndexNumber":1,"UserData":{"Played":true}}
+            ]}),
+        ),
+    ]);
+    let loaded = load_initial_series(&server, "show3", None, None).unwrap();
+    assert_eq!(loaded.initial_season.as_deref(), Some("s1"));
+    let reqs = worker.join().unwrap();
+    assert!(reqs[3].contains("SeasonId=s2"));
+    assert!(reqs[4].contains("SeasonId=s1"));
 }
 
 #[test]

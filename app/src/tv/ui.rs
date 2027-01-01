@@ -1064,10 +1064,15 @@ impl Session {
             let mut hover_state = scene.hover_play.borrow_mut();
             let is_hovered = hover_state.hovered.as_deref() == Some(ep.id.as_str());
             let target = if is_hovered { 1.0_f32 } else { 0.0_f32 };
-            let scale = hover_state.scales.entry(ep.id.clone()).or_insert(0.);
             if reduced_motion {
-                *scale = target;
-            } else {
+                if is_hovered {
+                    hover_state.scales.insert(ep.id.clone(), 1.0);
+                } else {
+                    hover_state.scales.remove(&ep.id);
+                }
+                target
+            } else if is_hovered || hover_state.scales.contains_key(&ep.id) {
+                let scale = hover_state.scales.entry(ep.id.clone()).or_insert(0.);
                 let factor = 1. - (-dt * 18.).exp();
                 *scale += (target - *scale) * factor;
                 if (target - *scale).abs() < 0.006 {
@@ -1075,8 +1080,14 @@ impl Session {
                 } else if w.is_visible() {
                     w.request_animation_frame();
                 }
+                let val = *scale;
+                if !is_hovered && val <= 0.0 {
+                    hover_state.scales.remove(&ep.id);
+                }
+                val
+            } else {
+                0.0
             }
-            *scale
         };
 
         let mut card =
@@ -1422,7 +1433,7 @@ impl Session {
         choices: &crate::preferences::Choices,
         reduced_motion: bool,
         t: &HikTheme,
-        w: &Window,
+        w: &mut Window,
         cx: &Context<Self>,
     ) -> Div {
         let mut section = div()
@@ -1560,7 +1571,7 @@ impl Session {
     }
 
     /// Render the native TV Series season and episode browser for `PageId::Series`.
-    pub fn series_screen(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+    pub fn series_screen(&self, w: &mut Window, cx: &Context<Self>) -> AnyElement {
         let ui = HikUiState::snapshot(cx);
         let t = ui.theme;
         let Some(scene) = &self.tv.active else {

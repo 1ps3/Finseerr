@@ -225,7 +225,7 @@ fn load_initial_series(
         if saw_regular && all_regular_watched {
             let fallback_id = seasons
                 .iter()
-                .find(|s| episodes.get(&s.id).is_some_and(|eps| !eps.is_empty()))
+                .find(|s| s.number > 0 && episodes.get(&s.id).is_none_or(|eps| !eps.is_empty()))
                 .or_else(|| seasons.iter().find(|s| s.number > 0))
                 .or(seasons.first())
                 .map(|s| s.id.clone());
