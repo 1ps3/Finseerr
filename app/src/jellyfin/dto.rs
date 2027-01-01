@@ -220,12 +220,17 @@ impl ItemDto {
         let rating = format_ratings(score, critic_score, self.official_rating.trim());
         let seconds = self.run_time_ticks.unwrap_or(0) as f64 / TICKS;
         let resume = self.user_data.playback_position_ticks.unwrap_or(0) as f64 / TICKS;
-        let sources: Vec<Source> = self
-            .media_sources
-            .into_iter()
-            .filter_map(MediaSourceDto::into_source)
-            .collect();
-        let playback_hydrated = full_fields || !sources.is_empty();
+        // A slim response can still contain source IDs, without the streams or
+        // chapters needed for quality selection and Cinema Mode. Only expose
+        // playable versions after a full request.
+        let sources = if full_fields {
+            self.media_sources
+                .into_iter()
+                .filter_map(MediaSourceDto::into_source)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let raw_chapters: Vec<(f64, String)> = self
             .chapters
             .into_iter()
@@ -283,7 +288,7 @@ impl ItemDto {
             score,
             credit: None,
             account: account.into(),
-            playback_hydrated,
+            playback_hydrated: full_fields,
         })
     }
 }

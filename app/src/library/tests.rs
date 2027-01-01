@@ -1722,7 +1722,7 @@ fn direct_play_hydrates_slim_library_movie_and_filters_forward_server_params(
                     ]
                 })
             } else if path.starts_with("/Items?") {
-                // Slim response matching real Jellyfin behavior when LIST_FIELDS omits MediaSources/Chapters.
+                // Some servers still include a source ID but omit its streams and chapters.
                 json!({
                     "Items": [{
                         "Id": "movie-slim",
@@ -1733,7 +1733,8 @@ fn direct_play_hydrates_slim_library_movie_and_filters_forward_server_params(
                         "RunTimeTicks": 69_600_000_000_u64,
                         "DateCreated": "2026-12-20",
                         "Genres": ["Science Fiction", "Drama"],
-                        "ProviderIds": { "Tmdb": "329865" }
+                        "ProviderIds": { "Tmdb": "329865" },
+                        "MediaSources": [{"Id": "partial-source"}]
                     }]
                 })
             } else {
