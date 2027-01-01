@@ -890,12 +890,14 @@ struct Surface {
     stop: AtomicBool,
 }
 impl Renderer<'_> {
-    fn run(mut self, surface: &Surface, state: &Mutex<Snapshot>) -> Result<()> {
+    fn run(self, surface: &Surface, state: &Mutex<Snapshot>) -> Result<()> {
         let worker = thread::current();
-        // Drop the context before the wake callback's thread pointer expires.
+        // Locals drop in reverse order, even on a draw error. Free the context
+        // before the update callback's pointer to `worker` expires.
+        let mut renderer = self;
         unsafe {
-            (self.api.render_context_set_update_callback)(
-                self.renderer,
+            (renderer.api.render_context_set_update_callback)(
+                renderer.renderer,
                 wake,
                 ptr::from_ref(&worker).cast_mut().cast(),
             );
@@ -906,11 +908,11 @@ impl Renderer<'_> {
             // Wait for the controller to publish the viewport-clamped render dimensions.
             let dimensions = *surface.dimensions.lock().unwrap();
             if let Some((w, h)) = dimensions {
-                let update = unsafe { (self.api.render_context_update)(self.renderer) };
+                let update = unsafe { (renderer.api.render_context_update)(renderer.renderer) };
                 let resized =
                     surface.rendered.load(Ordering::Acquire) && last_rendered_size != Some((w, h));
                 if (update & 1) != 0 || resized {
-                    let mut frame = self.draw(w, h, &surface.pool)?;
+                    let mut frame = renderer.draw(w, h, &surface.pool)?;
                     if surface.detect_bars.load(Ordering::Relaxed) {
                         frame.active_aspect =
                             detector.active_aspect_at(w, h, &frame.pixels, Instant::now());

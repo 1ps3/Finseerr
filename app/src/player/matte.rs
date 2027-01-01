@@ -3,8 +3,8 @@
 //! cadence so high-resolution playback avoids scanning millions of pixels per frame.
 use std::time::{Duration, Instant};
 
-/// Minimum interval between full matte scans during playback (~10 Hz, matching
-/// ambient edge sampling). Between scans the last detected active aspect is reused.
+/// Minimum interval between boundary searches during playback (~10 Hz, matching
+/// ambient edge sampling). Recheck any area we would paint over on each frame.
 const DETECT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Reference resolution for 1× pixel stride; larger frames scale stride up to
@@ -19,7 +19,6 @@ pub(super) struct Detector {
     streak: u8,
     last_sample: Option<Instant>,
     cached_dims: Option<(u32, u32)>,
-    cached_aspect: f32,
 }
 
 fn scan_strides(w: usize, h: usize) -> (usize, usize) {
@@ -107,8 +106,8 @@ fn vertical_bands_black(
 }
 
 impl Detector {
-    /// Throttled entry point for live playback: runs matte detection at most
-    /// once per `DETECT_INTERVAL` (~10 Hz) unless frame dimensions change.
+    /// Throttle boundary searches, but never apply an old mask blindly. A seek
+    /// or subtitle can change the matte even on the last frame before pausing.
     pub fn active_aspect_at(&mut self, w: u32, h: u32, data: &[u8], now: Instant) -> f32 {
         let dims = (w, h);
         let due = self.cached_dims != Some(dims)
@@ -116,12 +115,11 @@ impl Detector {
                 .last_sample
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= DETECT_INTERVAL);
         if !due {
-            return self.cached_aspect;
+            return self.checked_aspect(w, h, data);
         }
         let aspect = self.active_aspect(w, h, data);
         self.last_sample = Some(now);
         self.cached_dims = Some(dims);
-        self.cached_aspect = aspect;
         aspect
     }
 
@@ -186,10 +184,20 @@ impl Detector {
             1
         };
         self.last = candidate;
-        let Some((_, _, vertical, margin)) = candidate else {
+        self.checked_aspect(w as u32, h as u32, data)
+    }
+
+    fn checked_aspect(&self, w: u32, h: u32, data: &[u8]) -> f32 {
+        if w == 0 || h == 0 {
+            return 16. / 9.;
+        }
+        let original = w as f32 / h as f32;
+        let Some((width, height, vertical, margin)) = self.last else {
             return original;
         };
-        if self.streak < 5 {
+        let (w, h) = (w as usize, h as usize);
+        // `last` only contains dimensions validated in `active_aspect`.
+        if self.streak < 5 || (w, h) != (width, height) || data.len() < w * h * 4 {
             return original;
         }
         // Leave two pixels at the seam for chroma bleed and texture filtering.
@@ -331,11 +339,17 @@ mod tests {
             320. / 138.
         );
 
-        // Within DETECT_INTERVAL, even a changed frame reuses the cached aspect.
+        // A subtitle or a seek into a bright scene must immediately suppress
+        // the glow overlay, even between samples while paused.
+        data[170 * 320 * 4 + 480..170 * 320 * 4 + 800].fill(255);
+        assert_eq!(
+            detector.active_aspect_at(320, 180, &data, t_confirm + Duration::from_millis(16)),
+            320. / 180.
+        );
         let bright = vec![120u8; 320 * 180 * 4];
         assert_eq!(
             detector.active_aspect_at(320, 180, &bright, t_confirm + Duration::from_millis(50)),
-            320. / 138.
+            320. / 180.
         );
         // Once DETECT_INTERVAL elapses, the bright frame drops back to original.
         assert_eq!(
