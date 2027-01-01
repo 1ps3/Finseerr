@@ -907,6 +907,7 @@ impl Session {
             .justify_center()
             .gap(px(pair_gap));
         let visible = game.visible();
+        let choices = self.preferences.snapshot();
         for (i, pos) in visible.into_iter().enumerate() {
             let Some(entry) = d.entry(pos) else {
                 continue;
@@ -997,7 +998,7 @@ impl Session {
                         div()
                             .relative()
                             .w(px(width))
-                            .child(self.discovery_card(pos, entry, width, t, cx)),
+                            .child(self.discovery_card(pos, entry, width, &choices, t, cx)),
                     ),
             );
         }
@@ -1233,7 +1234,10 @@ impl Session {
                     inset: false,
                 },
             ])
-            .child(self.discovery_card(winner_pos, winner_entry, champ_w, t, cx));
+            .child({
+                let choices = self.preferences.snapshot();
+                self.discovery_card(winner_pos, winner_entry, champ_w, &choices, t, cx)
+            });
         gallery = gallery.child(champion_glow);
 
         // Hanging gold crown overlay painted on top of the champion card's top edge (click-through).

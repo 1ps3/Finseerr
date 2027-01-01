@@ -687,6 +687,7 @@ impl Session {
             .as_ref()
             .is_some_and(|v| matches!(v.action, Action::Profile));
         let layout = Grid::new(scene.width, cast, profile);
+        let choices = self.preferences.snapshot();
         for (idx, tile) in tiles {
             let role = if profile && scene.filters[0] == "crew" {
                 tile.crew.as_deref()
@@ -706,14 +707,18 @@ impl Session {
                     fields.push("TV".into());
                 }
                 let score = match &tile.to {
-                    Target::Film(_, movie) => self.rating_badge(
+                    Target::Film(_, movie) => self.rating_badge_with(
+                        choices.rotten_tomatoes,
                         (!movie.series).then(|| movie.tmdb()).flatten(),
                         Some(movie),
                         None,
                     ),
-                    Target::Title(id, tv) => {
-                        self.rating_badge((!*tv).then_some(*id), None, tile.score)
-                    }
+                    Target::Title(id, tv) => self.rating_badge_with(
+                        choices.rotten_tomatoes,
+                        (!*tv).then_some(*id),
+                        None,
+                        tile.score,
+                    ),
                     _ => None,
                 };
                 if let Some(score) = score {
@@ -727,7 +732,6 @@ impl Session {
                 if cast { "cast" } else { "credit" },
                 self.epoch
             );
-            let choices = self.preferences.snapshot();
             let photo = scene.image(&tile.image);
             let caption = artwork::caption_colors(&choices, (!cast).then_some(photo).flatten(), t);
             let footer = div()

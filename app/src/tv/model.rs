@@ -41,11 +41,10 @@ pub(super) struct EpisodeRef<'a> {
 
 /// Deduplicate seasons by ID, drop blank IDs (required by `HikSelect::replace_items`),
 /// and order regular seasons (`number > 0`) ascending with Specials (`number == 0`) last.
-pub(super) fn sort_seasons(seasons: Vec<Season>) -> Vec<SeasonEntry> {
+pub(super) fn sort_seasons(seasons: Vec<Season>) -> Vec<Season> {
     let mut seen = HashSet::with_capacity(seasons.len());
-    let mut entries: Vec<(usize, SeasonEntry)> = seasons
+    let mut entries: Vec<(usize, Season)> = seasons
         .into_iter()
-        .map(SeasonEntry::from)
         .filter(|s| {
             let id = s.id.trim();
             !id.is_empty() && seen.insert(id.to_owned())
@@ -138,6 +137,18 @@ pub(super) fn episode_progress_percent(ep: &Movie) -> Option<f64> {
 pub(super) fn season_watch_counts(episodes: &[Movie]) -> (usize, usize) {
     let watched = episodes.iter().filter(|ep| ep.played).count();
     (watched, episodes.len())
+}
+
+/// True when Jellyfin's season-level `UserData` already proves a regular season
+/// has no unwatched episodes, allowing initial load to skip fetching its episodes
+/// during auto-advance.
+pub(super) fn season_known_watched(season: &Season) -> bool {
+    season.number > 0
+        && match season.unplayed_count {
+            Some(0) => true,
+            Some(_) => false,
+            None => season.played,
+        }
 }
 
 /// True when a regular season is completely finished with no active rewatch resume,

@@ -91,8 +91,21 @@ fn poster_target_of(title: &Title) -> Option<(usize, String)> {
         .find_map(|(server_idx, m)| Some((*server_idx, poster_target_id(m)?.to_owned())))
 }
 
+fn build_series_index(titles: &[Title]) -> HashMap<(usize, String), usize> {
+    let mut index = HashMap::new();
+    for (i, title) in titles.iter().enumerate() {
+        for (account, movie) in &title.copies {
+            if movie.is_series() && !movie.id.is_empty() {
+                index.entry((*account, movie.id.clone())).or_insert(i);
+            }
+        }
+    }
+    index
+}
+
 fn rail_backdrop_target_in(
     titles: &[Title],
+    series_index: &HashMap<(usize, String), usize>,
     index: usize,
 ) -> Option<(usize, String, &'static str)> {
     let title = titles.get(index)?;
@@ -108,13 +121,12 @@ fn rail_backdrop_target_in(
         return None;
     }
     let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
-    titles.iter().find_map(|candidate| {
-        candidate.copies.iter().find_map(|(s, m)| {
-            (*s == *account && m.is_series() && m.id == series_id)
-                .then(|| m.landscape_art())
-                .flatten()
-                .map(|(art_id, kind)| (*s, art_id.to_owned(), kind))
-        })
+    let &series_idx = series_index.get(&(*account, series_id.to_owned()))?;
+    titles.get(series_idx)?.copies.iter().find_map(|(s, m)| {
+        (*s == *account && m.is_series() && m.id == series_id)
+            .then(|| m.landscape_art())
+            .flatten()
+            .map(|(art_id, kind)| (*s, art_id.to_owned(), kind))
     })
 }
 
@@ -141,8 +153,12 @@ enum BackdropKey {
     Title(usize, String),
 }
 
-fn rail_backdrop_keys(titles: &[Title], index: usize) -> impl IntoIterator<Item = BackdropKey> {
-    let art_target = rail_backdrop_target_in(titles, index);
+fn rail_backdrop_keys(
+    titles: &[Title],
+    series_index: &HashMap<(usize, String), usize>,
+    index: usize,
+) -> impl IntoIterator<Item = BackdropKey> {
+    let art_target = rail_backdrop_target_in(titles, series_index, index);
     let title_id = titles
         .get(index)
         .and_then(|t| t.copies.first())
@@ -737,20 +753,6 @@ impl Library {
     fn series_title_for<'a>(&'a self, account: usize, movie: &'a Movie) -> Option<&'a str> {
         if let Some(series_id) = movie.series_id.as_deref().filter(|id| !id.is_empty()) {
             if let Some(name) = self
-                .titles
-                .iter()
-                .find_map(|title| {
-                    title
-                        .copies
-                        .iter()
-                        .find(|(s, m)| *s == account && m.is_series() && m.id == series_id)
-                        .map(|(_, m)| m.title.as_str())
-                })
-                .filter(|name| !name.is_empty())
-            {
-                return Some(name);
-            }
-            if let Some(name) = self
                 .series_names
                 .get(&(account, series_id.to_owned()))
                 .map(String::as_str)
@@ -758,17 +760,36 @@ impl Library {
             {
                 return Some(name);
             }
-            if let Some(name) = self
-                .titles
+            if let Some(idx) = self.series_title_index(account, series_id)
+                && let Some(name) = self
+                    .titles
+                    .get(idx)
+                    .and_then(|title| {
+                        title
+                            .copies
+                            .iter()
+                            .find(|(s, m)| *s == account && m.is_series() && m.id == series_id)
+                            .map(|(_, m)| m.title.as_str())
+                    })
+                    .filter(|name| !name.is_empty())
+            {
+                return Some(name);
+            }
+            if let Some((&(_, _), &idx)) = self
+                .series_index
                 .iter()
-                .find_map(|title| {
-                    title
-                        .copies
-                        .iter()
-                        .find(|(_, m)| m.is_series() && m.id == series_id)
-                        .map(|(_, m)| m.title.as_str())
-                })
-                .filter(|name| !name.is_empty())
+                .find(|((_, id), _)| id == series_id)
+                && let Some(name) = self
+                    .titles
+                    .get(idx)
+                    .and_then(|title| {
+                        title
+                            .copies
+                            .iter()
+                            .find(|(_, m)| m.is_series() && m.id == series_id)
+                            .map(|(_, m)| m.title.as_str())
+                    })
+                    .filter(|name| !name.is_empty())
             {
                 return Some(name);
             }
@@ -778,12 +799,9 @@ impl Library {
 
     fn series_overview_for(&self, account: usize, movie: &Movie) -> Option<&str> {
         let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
-        self.titles.iter().find_map(|title| {
-            title
-                .copies
-                .iter()
-                .find(|(s, m)| *s == account && m.is_series() && m.id == series_id)
-                .map(|(_, m)| m.overview.as_str())
+        let idx = self.series_title_index(account, series_id)?;
+        self.titles.get(idx)?.copies.iter().find_map(|(s, m)| {
+            (*s == account && m.is_series() && m.id == series_id).then_some(m.overview.as_str())
         })
     }
 
@@ -932,6 +950,21 @@ impl Library {
         Some((pos, removed))
     }
 
+    /// A season can be marked watched while one of its episodes is being rewatched.
+    pub(crate) fn resume_season(&self, account: &str, series_id: &str) -> Option<u32> {
+        self.continuing.iter().find_map(|&(index, copy)| {
+            let (_, episode) = self.titles.get(index)?.copies.get(copy)?;
+            if episode.account() == account
+                && episode.series_id.as_deref() == Some(series_id)
+                && episode.resume > 0.
+            {
+                episode.season_number
+            } else {
+                None
+            }
+        })
+    }
+
     fn active(&self) -> Option<&Title> {
         self.titles.get(self.selected)
     }
@@ -1066,6 +1099,8 @@ impl Library {
 
     fn remap_artwork(&mut self, new_titles: &[Title]) -> Vec<Poster> {
         let old_titles = &self.titles;
+        let old_series = &self.series_index;
+        let new_series = build_series_index(new_titles);
         let mut evicted = self.posters.remap(
             old_titles.len(),
             new_titles.len(),
@@ -1076,8 +1111,8 @@ impl Library {
         evicted.extend(self.rail_backdrops.remap(
             old_titles.len(),
             new_titles.len(),
-            |i| rail_backdrop_keys(old_titles, i),
-            |i| rail_backdrop_keys(new_titles, i),
+            |i| rail_backdrop_keys(old_titles, old_series, i),
+            |i| rail_backdrop_keys(new_titles, &new_series, i),
             |poster| poster.image.id,
         ));
         evicted
@@ -1101,7 +1136,7 @@ impl Library {
     }
 
     fn rail_backdrop_target(&self, index: usize) -> Option<(usize, String, &'static str)> {
-        rail_backdrop_target_in(&self.titles, index)
+        rail_backdrop_target_in(&self.titles, &self.series_index, index)
     }
 
     // Discovery can resolve a library ID before it has playback metadata.
@@ -3394,6 +3429,7 @@ impl Session {
         &self,
         index: usize,
         layout: CardLayout,
+        choices: &preferences::Choices,
         t: &HikTheme,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -3401,15 +3437,14 @@ impl Session {
         let poster_height = layout.poster_height;
         let media_layout =
             CardMediaLayout::new(card_width / poster_height).footer_space(px(CARD_FOOTER_HEIGHT));
-        let choices = self.preferences.snapshot();
         let title = &self.library.titles[index];
         let movie = &title.copies[0].1;
         let is_series = movie.is_series();
         let id = format!("movie-{}-{index}", self.library.generation);
         let poster = self.library.poster_for(index);
-        let caption = artwork::caption_colors(&choices, poster, t);
+        let caption = artwork::caption_colors(choices, poster, t);
         let media = match poster {
-            Some(p) => p.media(&choices),
+            Some(p) => p.media(choices),
             None => CardMedia::element(
                 div()
                     .size_full()
@@ -3422,7 +3457,8 @@ impl Session {
             )
             .blend_strength(0.),
         };
-        let score = self.rating_badge(
+        let score = self.rating_badge_with(
+            choices.rotten_tomatoes,
             if is_series { None } else { movie.tmdb() },
             Some(movie),
             None,
@@ -3490,7 +3526,7 @@ impl Session {
             format!("{} {} · Movie details", movie.title, movie.year)
         };
         let mut card = artwork::finish_card(
-            &choices,
+            choices,
             card,
             poster,
             &id,
@@ -3539,6 +3575,8 @@ impl Session {
             grid = grid.child(div().w_full().h(px(top_spacer)).flex_none());
         }
 
+        let choices = self.preferences.snapshot();
+
         for row in window.materialized.clone() {
             let start = row * cols;
             let end = (start + cols).min(total_items);
@@ -3551,7 +3589,7 @@ impl Session {
                 .when(row + 1 < total_rows, |el| el.mb(px(CARD_GAP)));
 
             for &index in &library.feed.grid[start..end] {
-                row_el = row_el.child(self.movie_tile(index, layout, t, cx));
+                row_el = row_el.child(self.movie_tile(index, layout, &choices, t, cx));
             }
             grid = grid.child(row_el);
         }

@@ -1375,6 +1375,75 @@ fn continue_watching_episodes_hide_spoilers_use_series_poster_and_skip_cinema() 
     assert!(!should_prompt_cinema(true, &ep));
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn series_index_and_series_names_resolve_episode_metadata_in_constant_time(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = crate::tests::setup(cx);
+    let mut series = Movie::parse(
+        &json!({
+            "Id": "show-42",
+            "Name": "Severance",
+            "Type": "Series",
+            "Overview": "Lumon Industries mystery.",
+            "BackdropImageTags": ["bg-tag"],
+            "ImageTags": {"Primary": "p-tag"}
+        }),
+        "srv:u",
+    )
+    .unwrap();
+    series.has_poster = true;
+    let episode = Movie::parse(
+        &json!({
+            "Id": "ep-42-1",
+            "Name": "Severance · S01E01 · Good News About Hell",
+            "Type": "Episode",
+            "SeriesId": "show-42",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "RunTimeTicks": 30_000_000_000u64,
+            "UserData": {"PlaybackPositionTicks": 5_000_000_000u64}
+        }),
+        "srv:u",
+    )
+    .unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.library.titles = vec![
+                Title {
+                    copies: vec![(0, series.clone())],
+                },
+                Title {
+                    copies: vec![(0, episode.clone())],
+                },
+            ];
+            v.library.remember_series_names();
+            v.library.continuing = vec![(1, 0)];
+            v.library.titles[1].copies[0].1.played = true;
+            assert_eq!(v.library.resume_season("srv:u", "show-42"), Some(1));
+            assert_eq!(v.library.resume_season("srv:guest", "show-42"), None);
+            assert_eq!(v.library.resume_season("srv:u", "other"), None);
+            v.library.titles[1].copies[0].1.resume = 0.;
+            assert_eq!(v.library.resume_season("srv:u", "show-42"), None);
+            assert_eq!(v.library.series_index.get(&(0, "show-42".into())), Some(&0));
+            assert_eq!(v.library.series_title_for(0, &episode), Some("Severance"));
+            assert_eq!(
+                v.library.series_overview_for(0, &episode),
+                Some("Lumon Industries mystery.")
+            );
+            assert_eq!(
+                v.library.rail_backdrop_target(1),
+                Some((0, "show-42".into(), "Backdrop"))
+            );
+            // series_names HashMap takes precedence before any title scan, even if titles are cleared.
+            v.library.titles.clear();
+            v.library.series_index.clear();
+            assert_eq!(v.library.series_title_for(0, &episode), Some("Severance"));
+        });
+    });
+}
+
 #[gpui::test]
 fn insert_episode_and_series_sources_preserve_grid_and_return_to_series(cx: &mut TestAppContext) {
     let (session, cx) = crate::tests::setup(cx);

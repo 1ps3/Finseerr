@@ -451,7 +451,15 @@ impl Session {
             }
             72 => {
                 self.change_shelf(-1, cx);
+                // A review tick can arrive before the forward slide finishes.
+                // The deck ignores input during motion, so retry on the next tick.
+                if self.discovery.deck.current == 1 {
+                    return false;
+                }
                 assert_eq!(self.discovery.deck.current, 0);
+                // Vertical pagination runs in the grid. Return to shelves for the next search.
+                self.toggle_discovery_grid(w, cx);
+                assert!(self.discovery.grid());
                 w.focus(&self.discovery.search.focus_handle(cx), cx);
                 self.discovery.search.update(cx, |s, cx| {
                     s.set_text("Continuity", cx);
@@ -476,6 +484,7 @@ impl Session {
                     assert_eq!(row.entries.len(), 61);
                     assert_eq!(row.entries[60].item.credit.title, "Continuity 60");
                     assert!(self.discovery.focus.len() < 61);
+                    self.toggle_discovery_grid(w, cx);
                     self.discovery.search.update(cx, |s, cx| {
                         s.set_text("Glass", cx);
                         cx.emit(TextInputChanged(s.text().to_owned()));

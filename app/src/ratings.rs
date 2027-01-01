@@ -132,15 +132,23 @@ impl Session {
         self.ratings.pending = Some((id, job));
     }
 
+    pub(crate) fn rating_badge_with(
+        &self,
+        rotten_tomatoes: bool,
+        id: Option<u64>,
+        local: Option<&Movie>,
+        tmdb: Option<f64>,
+    ) -> Option<String> {
+        self.ratings.get(id).badge(rotten_tomatoes, local, tmdb)
+    }
+
     pub(crate) fn rating_badge(
         &self,
         id: Option<u64>,
         local: Option<&Movie>,
         tmdb: Option<f64>,
     ) -> Option<String> {
-        self.ratings
-            .get(id)
-            .badge(self.preferences.snapshot().rotten_tomatoes, local, tmdb)
+        self.rating_badge_with(self.preferences.snapshot().rotten_tomatoes, id, local, tmdb)
     }
 }
 #[test]

@@ -14,6 +14,8 @@ pub struct Season {
     pub id: String,
     pub name: String,
     pub number: u32,
+    pub played: bool,
+    pub unplayed_count: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,10 +162,16 @@ impl Server {
             } else {
                 format!("Season {number}")
             };
+            let played = item["UserData"]["Played"].as_bool().unwrap_or(false);
+            let unplayed_count = item["UserData"]["UnplayedItemCount"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok());
             seasons.push(Season {
                 id: id.to_owned(),
                 name,
                 number,
+                played,
+                unplayed_count,
             });
         }
         // A series can have playable files even when some or all season containers
@@ -218,6 +226,8 @@ impl Server {
                     id,
                     number: n,
                     name,
+                    played: false,
+                    unplayed_count: None,
                 });
             }
         }
@@ -674,9 +684,9 @@ mod tests {
                 200,
                 json!({
                     "Items": [
-                        {"Id": "s2", "Type": "Season", "SeriesId": series_uuid, "IndexNumber": 2},
+                        {"Id": "s2", "Type": "Season", "SeriesId": series_uuid, "IndexNumber": 2, "UserData": {"Played": false, "UnplayedItemCount": 3}},
                         {"Id": "s0", "Type": "Season", "SeriesId": series_id, "IndexNumber": 0},
-                        {"Id": "s1", "Type": "Season", "SeriesId": series_id, "Name": "Season 1", "IndexNumber": 1},
+                        {"Id": "s1", "Type": "Season", "SeriesId": series_id, "Name": "Season 1", "IndexNumber": 1, "UserData": {"Played": true, "UnplayedItemCount": 0}},
                         {"Id": "s1", "Type": "Season", "SeriesId": series_id, "Name": "Duplicate", "IndexNumber": 1},
                         {"Id": "s3-virt", "Type": "Season", "SeriesId": series_id, "IndexNumber": 3, "LocationType": "Virtual"},
                         {"Id": "not-season", "Type": "Movie", "Name": "Stray"},
@@ -753,16 +763,22 @@ mod tests {
                     id: "s1".into(),
                     name: "Season 1".into(),
                     number: 1,
+                    played: true,
+                    unplayed_count: Some(0),
                 },
                 Season {
                     id: "s2".into(),
                     name: "Season 2".into(),
                     number: 2,
+                    played: false,
+                    unplayed_count: Some(3),
                 },
                 Season {
                     id: "s0".into(),
                     name: "Specials".into(),
                     number: 0,
+                    played: false,
+                    unplayed_count: None,
                 },
             ]
         );

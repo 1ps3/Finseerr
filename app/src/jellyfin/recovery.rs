@@ -6,18 +6,25 @@ use super::{Method, Response, Server, Stream, TICKS, bytes, field, ticks, valid_
 use reqwest::header::DATE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
 const SCHEMA_VERSION: u8 = 1;
 const MAX_ENTRIES: usize = 64;
+const FETCH_BATCH_SIZE: usize = 32;
+const MAX_POST_CONCURRENCY: usize = 4;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_POSITION_TICKS: u64 = 36_000_000_000_000;
 const REPORT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -98,9 +105,16 @@ enum FetchError {
     Transient,
 }
 
+enum BatchFetchError {
+    Rejected,
+    Transient,
+}
+
 #[derive(Clone, Debug)]
 struct Store {
     dir: Option<PathBuf>,
+    #[cfg(test)]
+    flushes: Arc<AtomicUsize>,
 }
 
 impl Store {
@@ -113,7 +127,10 @@ impl Store {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(account)
                 .cloned();
-            Self { dir }
+            Self {
+                dir,
+                flushes: Arc::new(AtomicUsize::new(0)),
+            }
         }
         #[cfg(not(test))]
         {
@@ -124,7 +141,15 @@ impl Store {
 
     #[cfg(test)]
     fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self {
+            dir: Some(dir),
+            flushes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    fn flush_count(&self) -> usize {
+        self.flushes.load(Ordering::Relaxed)
     }
 
     fn path(&self, account: &str) -> Option<PathBuf> {
@@ -190,12 +215,18 @@ impl Store {
         let before = record.items.len();
         record.items.retain(|entry| entry.item != item);
         if record.items.len() != before {
+            #[cfg(test)]
+            self.flushes.fetch_add(1, Ordering::Relaxed);
             let _ = write_or_delete(&path, &record);
         }
     }
 
-    // Only delete an entry if no newer offline failure replaced it while network I/O ran.
-    fn remove_if_unchanged(&self, account: &str, expected: &Pending) {
+    // Remove all reconciled entries in a single locked read-modify-write + sync_all(),
+    // preserving any entry replaced by a newer offline failure while network I/O ran.
+    fn remove_batch_if_unchanged(&self, account: &str, expected: &[Pending]) {
+        if expected.is_empty() {
+            return;
+        }
         let Some(path) = self.path(account) else {
             return;
         };
@@ -204,12 +235,10 @@ impl Store {
             return;
         };
         let before = record.items.len();
-        record.items.retain(|entry| {
-            !(entry.item == expected.item
-                && entry.recorded_at_ms <= expected.recorded_at_ms
-                && entry.position_ticks == expected.position_ticks)
-        });
+        record.items.retain(|entry| !expected.contains(entry));
         if record.items.len() != before {
+            #[cfg(test)]
+            self.flushes.fetch_add(1, Ordering::Relaxed);
             let _ = write_or_delete(&path, &record);
         }
     }
@@ -370,10 +399,11 @@ pub(crate) struct Reporter {
 impl Reporter {
     pub(super) fn new(stream: Stream, account: Option<String>) -> Self {
         let account = account.filter(|id| valid_account(id));
-        let store = account
-            .as_deref()
-            .map(Store::for_account)
-            .unwrap_or(Store { dir: None });
+        let store = account.as_deref().map(Store::for_account).unwrap_or(Store {
+            dir: None,
+            #[cfg(test)]
+            flushes: Arc::new(AtomicUsize::new(0)),
+        });
         Self::with_store(stream, account, store, now_ms())
     }
 
@@ -527,45 +557,172 @@ impl Server {
             return 0;
         }
         let started = Instant::now();
-        let mut applied = 0usize;
+        let active_items: HashSet<String> = {
+            let active = active_playback().lock().unwrap_or_else(|e| e.into_inner());
+            record
+                .items
+                .iter()
+                .filter(|p| active.contains(&(self.id.clone(), p.item.clone())))
+                .map(|p| p.item.clone())
+                .collect()
+        };
+
+        let mut to_remove: Vec<Pending> = Vec::new();
+        let mut candidates: Vec<Pending> = Vec::with_capacity(record.items.len());
         for pending in record.items {
+            if active_items.contains(&pending.item) {
+                continue;
+            }
+            if !valid_id(&pending.item) {
+                to_remove.push(pending);
+                continue;
+            }
+            candidates.push(pending);
+        }
+
+        // Batch-fetch lightweight remote UserData in chunks instead of N serial full-DTO GETs.
+        let mut to_apply: Vec<(Pending, u64)> = Vec::new();
+        for chunk in candidates.chunks(FETCH_BATCH_SIZE) {
             if started.elapsed() >= SYNC_BUDGET {
                 break;
             }
-            let active = active_playback()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(self.id.clone(), pending.item.clone()));
-            if active {
-                continue;
+            let ids: Vec<&str> = chunk.iter().map(|p| p.item.as_str()).collect();
+            let (batch, stopped_on_transient) = self.fetch_remote_progress_batch(&ids, started);
+            let now = clock();
+            for pending in chunk {
+                match batch.get(&pending.item) {
+                    Some(Ok(remote)) => match decide(pending, remote, now) {
+                        Decision::Drop => to_remove.push(pending.clone()),
+                        Decision::Apply(target_ticks) => {
+                            to_apply.push((pending.clone(), target_ticks));
+                        }
+                    },
+                    Some(Err(FetchError::ItemGone)) => to_remove.push(pending.clone()),
+                    Some(Err(FetchError::Transient)) | None => {}
+                }
             }
-            let remote = match self.fetch_remote_progress(&pending.item) {
-                Ok(remote) => remote,
-                Err(FetchError::ItemGone) => {
-                    store.remove_if_unchanged(&self.id, &pending);
-                    continue;
+            if stopped_on_transient {
+                break;
+            }
+        }
+
+        let mut applied = 0usize;
+        if to_apply.len() == 1 {
+            if started.elapsed() < SYNC_BUDGET {
+                let (pending, target_ticks) = to_apply.pop().unwrap();
+                if self.playback_active(&pending.item) {
+                    store.remove_batch_if_unchanged(&self.id, &to_remove);
+                    return 0;
                 }
-                Err(FetchError::Transient) => break,
-            };
-            match decide(&pending, &remote, clock()) {
-                Decision::Drop => {
-                    store.remove_if_unchanged(&self.id, &pending);
-                }
-                Decision::Apply(target_ticks) => {
-                    match self.replay_stopped(&pending, target_ticks) {
-                        ReportResult::Delivered { .. } => {
-                            store.remove_if_unchanged(&self.id, &pending);
-                            applied += 1;
-                        }
-                        ReportResult::Permanent => {
-                            store.remove_if_unchanged(&self.id, &pending);
-                        }
-                        ReportResult::Retryable => break,
+                match self.replay_stopped(&pending, target_ticks) {
+                    ReportResult::Delivered { .. } => {
+                        to_remove.push(pending);
+                        applied += 1;
                     }
+                    ReportResult::Permanent => {
+                        to_remove.push(pending);
+                    }
+                    ReportResult::Retryable => {}
+                }
+            }
+        } else if !to_apply.is_empty() {
+            // Bounded concurrent POST Sessions/Playing/Stopped across independent items.
+            let workers = to_apply.len().min(MAX_POST_CONCURRENCY);
+            let cursor = AtomicUsize::new(0);
+            let retryable_hit = AtomicBool::new(false);
+            let slots: Vec<Mutex<Option<ReportResult>>> =
+                (0..to_apply.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                let items = &to_apply;
+                let slots_ref = &slots;
+                let cursor_ref = &cursor;
+                let retry_ref = &retryable_hit;
+                for _ in 0..workers {
+                    scope.spawn(move || {
+                        loop {
+                            if started.elapsed() >= SYNC_BUDGET || retry_ref.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= items.len() {
+                                break;
+                            }
+                            let (pending, target_ticks) = &items[idx];
+                            // Another playback can begin while earlier requests are running.
+                            if self.playback_active(&pending.item) {
+                                continue;
+                            }
+                            let outcome = self.replay_stopped(pending, *target_ticks);
+                            if matches!(outcome, ReportResult::Retryable) {
+                                retry_ref.store(true, Ordering::Release);
+                            }
+                            *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(outcome);
+                        }
+                    });
+                }
+            });
+            let results: Vec<Option<ReportResult>> = slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            for ((pending, _), outcome) in to_apply.into_iter().zip(results) {
+                match outcome {
+                    Some(ReportResult::Delivered { .. }) => {
+                        to_remove.push(pending);
+                        applied += 1;
+                    }
+                    Some(ReportResult::Permanent) => {
+                        to_remove.push(pending);
+                    }
+                    Some(ReportResult::Retryable) | None => {}
                 }
             }
         }
+
+        // Single batched disk flush (at most 1 sync_all() instead of up to 64).
+        store.remove_batch_if_unchanged(&self.id, &to_remove);
         applied
+    }
+
+    fn playback_active(&self, item: &str) -> bool {
+        active_playback()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(self.id.clone(), item.to_owned()))
+    }
+
+    fn fetch_remote_progress_batch(
+        &self,
+        item_ids: &[&str],
+        started: Instant,
+    ) -> (HashMap<String, Result<RemoteState, FetchError>>, bool) {
+        if item_ids.is_empty() {
+            return (HashMap::new(), false);
+        }
+        let mut results = match self.fetch_remote_progress_batch_once(item_ids) {
+            Ok(results) => results,
+            Err(BatchFetchError::Transient) => return (HashMap::new(), true),
+            Err(BatchFetchError::Rejected) => HashMap::with_capacity(item_ids.len()),
+        };
+        // An Items list can be incomplete or rejected as a whole. Only an
+        // individual lookup can establish that an omitted item is gone.
+        for &id in item_ids {
+            if results.contains_key(id) {
+                continue;
+            }
+            if started.elapsed() >= SYNC_BUDGET {
+                return (results, true);
+            }
+            let result = self.fetch_remote_progress(id);
+            let transient = matches!(result, Err(FetchError::Transient));
+            results.insert(id.to_owned(), result);
+            if transient {
+                return (results, true);
+            }
+        }
+        (results, false)
     }
 
     fn fetch_remote_progress(&self, item_id: &str) -> Result<RemoteState, FetchError> {
@@ -594,43 +751,57 @@ impl Server {
         if field(&item, "Id") != item_id {
             return Err(FetchError::Transient);
         }
-        let Some(user_data) = item.get("UserData").and_then(Value::as_object) else {
-            return Err(FetchError::Transient);
+        parse_remote_state(&item, server_now_ms)
+    }
+
+    fn fetch_remote_progress_batch_once(
+        &self,
+        item_ids: &[&str],
+    ) -> Result<HashMap<String, Result<RemoteState, FetchError>>, BatchFetchError> {
+        let joined = item_ids.join(",");
+        let limit = item_ids.len().to_string();
+        let resp = self
+            .api
+            .request(Method::GET, "Items")
+            .query(&[
+                ("UserId", self.user.as_str()),
+                ("Ids", joined.as_str()),
+                ("Recursive", "true"),
+                ("CollapseBoxSetItems", "false"),
+                ("EnableUserData", "true"),
+                ("EnableImages", "false"),
+                ("EnableTotalRecordCount", "false"),
+                ("Limit", limit.as_str()),
+            ])
+            .timeout(REPORT_TIMEOUT)
+            .send()
+            .map_err(|_| BatchFetchError::Transient)?;
+        match resp.status().as_u16() {
+            200..=299 => {}
+            400 | 404 | 422 => return Err(BatchFetchError::Rejected),
+            _ => return Err(BatchFetchError::Transient),
+        }
+        let server_now_ms = resp
+            .headers()
+            .get(DATE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(parse_http_date_ms);
+        let raw = bytes(resp, 4 << 20).map_err(|_| BatchFetchError::Transient)?;
+        let reply: Value = serde_json::from_slice(&raw).map_err(|_| BatchFetchError::Transient)?;
+        let Some(items) = reply.get("Items").and_then(Value::as_array) else {
+            return Err(BatchFetchError::Transient);
         };
-        let position_ticks = match user_data.get("PlaybackPositionTicks") {
-            None | Some(Value::Null) => 0,
-            Some(v) => v.as_u64().ok_or(FetchError::Transient)?,
-        };
-        let played = match user_data.get("Played") {
-            None | Some(Value::Null) => false,
-            Some(v) => v.as_bool().ok_or(FetchError::Transient)?,
-        };
-        let play_count = match user_data.get("PlayCount") {
-            None | Some(Value::Null) => 0,
-            Some(v) => v.as_u64().ok_or(FetchError::Transient)?,
-        };
-        let (last_played_raw, last_played_ms) = match user_data.get("LastPlayedDate") {
-            None | Some(Value::Null) => (false, None),
-            Some(Value::String(s)) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    (false, None)
-                } else {
-                    (true, parse_rfc3339_ms(trimmed))
-                }
+        let requested: HashSet<&str> = item_ids.iter().copied().collect();
+        let mut results: HashMap<String, Result<RemoteState, FetchError>> =
+            HashMap::with_capacity(item_ids.len());
+        for item in items {
+            let id = field(item, "Id");
+            if !requested.contains(id) {
+                continue;
             }
-            Some(_) => return Err(FetchError::Transient),
-        };
-        let runtime_ticks = item["RunTimeTicks"].as_u64().filter(|&t| t > 0);
-        Ok(RemoteState {
-            position_ticks,
-            played,
-            play_count,
-            last_played_ms,
-            last_played_raw,
-            runtime_ticks,
-            server_now_ms,
-        })
+            results.insert(id.to_owned(), parse_remote_state(item, server_now_ms));
+        }
+        Ok(results)
     }
 
     fn replay_stopped(&self, pending: &Pending, position_ticks: u64) -> ReportResult {
@@ -653,6 +824,46 @@ impl Server {
             .send();
         classify_report(resp)
     }
+}
+
+fn parse_remote_state(item: &Value, server_now_ms: Option<i64>) -> Result<RemoteState, FetchError> {
+    let Some(user_data) = item.get("UserData").and_then(Value::as_object) else {
+        return Err(FetchError::Transient);
+    };
+    let position_ticks = match user_data.get("PlaybackPositionTicks") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or(FetchError::Transient)?,
+    };
+    let played = match user_data.get("Played") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or(FetchError::Transient)?,
+    };
+    let play_count = match user_data.get("PlayCount") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or(FetchError::Transient)?,
+    };
+    let (last_played_raw, last_played_ms) = match user_data.get("LastPlayedDate") {
+        None | Some(Value::Null) => (false, None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                (false, None)
+            } else {
+                (true, parse_rfc3339_ms(trimmed))
+            }
+        }
+        Some(_) => return Err(FetchError::Transient),
+    };
+    let runtime_ticks = item["RunTimeTicks"].as_u64().filter(|&t| t > 0);
+    Ok(RemoteState {
+        position_ticks,
+        played,
+        play_count,
+        last_played_ms,
+        last_played_raw,
+        runtime_ticks,
+        server_now_ms,
+    })
 }
 
 fn decide(pending: &Pending, remote: &RemoteState, local_now_ms: i64) -> Decision {
@@ -1454,14 +1665,16 @@ mod tests {
                     200,
                     Some("Wed, 16 Dec 2026 10:10:00 GMT"),
                     json!({
-                        "Id": "film-1",
-                        "RunTimeTicks": 36_000_000_000u64,
-                        "UserData": {
-                            "PlaybackPositionTicks": 600_000_000u64,
-                            "Played": false,
-                            "PlayCount": 0,
-                            "LastPlayedDate": "2026-12-16T10:01:00.250Z"
-                        }
+                        "Items": [{
+                            "Id": "film-1",
+                            "RunTimeTicks": 36_000_000_000u64,
+                            "UserData": {
+                                "PlaybackPositionTicks": 600_000_000u64,
+                                "Played": false,
+                                "PlayCount": 0,
+                                "LastPlayedDate": "2026-12-16T10:01:00.250Z"
+                            }
+                        }]
                     }),
                 ),
                 (204, Some("Wed, 16 Dec 2026 10:10:00 GMT"), json!({})),
@@ -1474,11 +1687,9 @@ mod tests {
 
         let requests = worker.join().unwrap();
         assert_eq!(requests.len(), 4);
-        assert!(
-            requests[2]
-                .0
-                .starts_with("GET /base/Items/film-1?UserId=usr-alice ")
-        );
+        assert!(requests[2].0.starts_with(
+            "GET /base/Items?UserId=usr-alice&Ids=film-1&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=1 "
+        ));
         assert!(requests[2].0.contains("fresh-token-abc"));
         assert!(
             requests[3]
@@ -1533,13 +1744,15 @@ mod tests {
                 200,
                 Some("Wed, 16 Dec 2026 10:30:00 GMT"),
                 json!({
-                    "Id": "film-1",
-                    "RunTimeTicks": 36_000_000_000u64,
-                    "UserData": {
-                        "PlaybackPositionTicks": 1_200_000_000u64,
-                        "Played": false,
-                        "LastPlayedDate": "2026-12-16T10:20:00Z"
-                    }
+                    "Items": [{
+                        "Id": "film-1",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "UserData": {
+                            "PlaybackPositionTicks": 1_200_000_000u64,
+                            "Played": false,
+                            "LastPlayedDate": "2026-12-16T10:20:00Z"
+                        }
+                    }]
                 }),
             )],
         );
@@ -1588,19 +1801,25 @@ mod tests {
             },
         );
 
-        // First reconnect: film-1 returns 404 (deleted -> removed), film-2 GET ok but POST gets 503
-        // (transient -> retained!).
+        // A separate lookup confirms deletion of the omitted film. Keep the other
+        // record when its Stopped request fails temporarily.
         let (reconnected, worker) = connect_account(
             "srv-retry",
             "usr-alice",
             "tok-1",
             vec![
-                (404, None, json!({})),
                 (
                     200,
                     Some("Wed, 16 Dec 2026 10:15:00 GMT"),
-                    json!({"Id": "film-2", "RunTimeTicks": 36_000_000_000u64, "UserData": {}}),
+                    json!({
+                        "Items": [{
+                            "Id": "film-2",
+                            "RunTimeTicks": 36_000_000_000u64,
+                            "UserData": {}
+                        }]
+                    }),
                 ),
+                (404, None, json!({})),
                 (503, None, json!({})),
             ],
         );
@@ -1764,14 +1983,16 @@ mod tests {
             usr_id,
             "tok-reconnect",
             vec![
-                // 1. Recovery GET item
+                // 1. Recovery batched GET Items
                 (
                     200,
                     None,
                     json!({
-                        "Id": "film-9",
-                        "RunTimeTicks": 36_000_000_000u64,
-                        "UserData": {}
+                        "Items": [{
+                            "Id": "film-9",
+                            "RunTimeTicks": 36_000_000_000u64,
+                            "UserData": {}
+                        }]
                     }),
                 ),
                 // 2. Recovery POST stopped
@@ -1837,11 +2058,9 @@ mod tests {
 
         let requests = worker.join().unwrap();
         assert_eq!(requests.len(), 6);
-        assert!(
-            requests[2]
-                .0
-                .starts_with(&format!("GET /base/Items/film-9?UserId={usr_id} "))
-        );
+        assert!(requests[2].0.starts_with(&format!(
+            "GET /base/Items?UserId={usr_id}&Ids=film-9&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=1 "
+        )));
         assert!(
             requests[3]
                 .0
@@ -1913,14 +2132,16 @@ mod tests {
             usr_id,
             "tok-newer",
             vec![
-                // 1. Recovery GET item -> server already at 900s (newer than local 300s)
+                // 1. Recovery batched GET Items -> server already at 900s (newer than local 300s)
                 (
                     200,
                     None,
                     json!({
-                        "Id": "film-9",
-                        "RunTimeTicks": 36_000_000_000u64,
-                        "UserData": {"PlaybackPositionTicks": 9_000_000_000u64}
+                        "Items": [{
+                            "Id": "film-9",
+                            "RunTimeTicks": 36_000_000_000u64,
+                            "UserData": {"PlaybackPositionTicks": 9_000_000_000u64}
+                        }]
                     }),
                 ),
                 // No POST Sessions/Playing/Stopped! Straight to Library GET Items & Resume.
@@ -1965,11 +2186,9 @@ mod tests {
 
         let requests = worker.join().unwrap();
         assert_eq!(requests.len(), 5);
-        assert!(
-            requests[2]
-                .0
-                .starts_with(&format!("GET /base/Items/film-9?UserId={usr_id} "))
-        );
+        assert!(requests[2].0.starts_with(&format!(
+            "GET /base/Items?UserId={usr_id}&Ids=film-9&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=1 "
+        )));
         assert!(requests[3].0.starts_with("GET /base/Items?"));
         assert!(requests[4].0.starts_with("GET /base/UserItems/Resume?"));
         assert!(!store.has_pending(&account));
@@ -1977,5 +2196,271 @@ mod tests {
             session.library.source(0, 0).unwrap().1.resume
         });
         assert_eq!(resumed, 900.0);
+    }
+
+    #[test]
+    fn batch_recovery_fetches_once_replays_concurrently_and_flushes_disk_once() {
+        let temp = TempDir::new();
+        let store = temp.store();
+        let t0 = parse_rfc3339_ms("2026-12-16T10:00:00Z").unwrap();
+        let t_fail = parse_rfc3339_ms("2026-12-16T10:05:00Z").unwrap();
+        let t_reconnect = parse_rfc3339_ms("2026-12-16T10:15:00Z").unwrap();
+        let srv_id = format!("srv{}", Uuid::new_v4().simple());
+        let usr_id = "usr-batch";
+        let acct = format!("{srv_id}:{usr_id}");
+
+        // 5 items: 3 apply, 1 dropped (remote ahead), 1 gone (deleted on server), plus 1 malformed kept.
+        for (item, src, pos) in [
+            ("film-1", "src-1", 2_000_000_000),
+            ("film-2", "src-2", 3_000_000_000),
+            ("film-3", "src-3", 4_000_000_000),
+            ("film-stale", "src-4", 1_000_000_000),
+            ("film-gone", "src-5", 1_500_000_000),
+            ("film-bad", "src-6", 2_500_000_000),
+        ] {
+            store.upsert(
+                &acct,
+                Pending {
+                    item: item.into(),
+                    source: src.into(),
+                    position_ticks: pos,
+                    started_at_ms: t0,
+                    recorded_at_ms: t_fail,
+                    synced_ticks: None,
+                    synced_at_ms: None,
+                    synced_server_ms: None,
+                },
+            );
+        }
+
+        let (server, worker) = connect_account(
+            &srv_id,
+            usr_id,
+            "tok-batch",
+            vec![
+                // Single batched GET for all 6 items!
+                (
+                    200,
+                    Some("Wed, 16 Dec 2026 10:15:00 GMT"),
+                    json!({
+                        "Items": [
+                            {"Id": "film-1", "RunTimeTicks": 36_000_000_000u64, "UserData": {}},
+                            {"Id": "film-2", "RunTimeTicks": 36_000_000_000u64, "UserData": {}},
+                            {"Id": "film-3", "RunTimeTicks": 36_000_000_000u64, "UserData": {}},
+                            {"Id": "film-stale", "RunTimeTicks": 36_000_000_000u64, "UserData": {"PlaybackPositionTicks": 9_000_000_000u64}},
+                            {"Id": "film-bad", "RunTimeTicks": 36_000_000_000u64}
+                        ]
+                    }),
+                ),
+                (404, None, json!({})), // confirm film-gone
+                // 3 POST Stopped replies for film-1, film-2, film-3.
+                (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
+                (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
+                (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
+            ],
+        );
+
+        let flushes_before = store.flush_count();
+        let applied = server.sync_pending_progress_in(&store, || t_reconnect);
+        let flushes_after = store.flush_count();
+
+        assert_eq!(applied, 3);
+        // Single disk flush for all 5 reconciled items (not 5 separate fsyncs!).
+        assert_eq!(
+            flushes_after - flushes_before,
+            1,
+            "expected exactly 1 batched disk flush"
+        );
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        assert!(requests[3].0.starts_with("GET /base/Items/film-gone?"));
+        assert!(requests[2].0.starts_with(&format!(
+            "GET /base/Items?UserId={usr_id}&Ids=film-1%2Cfilm-2%2Cfilm-3%2Cfilm-stale%2Cfilm-gone%2Cfilm-bad&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=6 "
+        )));
+        let posted_ids: HashSet<String> = requests[4..7]
+            .iter()
+            .map(|(head, body)| {
+                assert!(head.starts_with("POST /base/Sessions/Playing/Stopped "));
+                body["ItemId"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            posted_ids,
+            ["film-1", "film-2", "film-3"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+
+        // Only film-bad (missing UserData -> transient) remains persisted; all 5 others removed.
+        let remaining = store.load(&acct).unwrap();
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].item, "film-bad");
+    }
+
+    #[test]
+    fn remove_batch_if_unchanged_preserves_newer_offline_updates() {
+        let temp = TempDir::new();
+        let store = temp.store();
+        let acct = "srv-race:usr-alice";
+        let old = Pending {
+            item: "film-1".into(),
+            source: "src-1".into(),
+            position_ticks: 2_000_000_000,
+            started_at_ms: 1_000,
+            recorded_at_ms: 5_000,
+            synced_ticks: None,
+            synced_at_ms: None,
+            synced_server_ms: None,
+        };
+        let untouched = Pending {
+            item: "film-2".into(),
+            source: "src-2".into(),
+            position_ticks: 3_000_000_000,
+            started_at_ms: 1_000,
+            recorded_at_ms: 5_000,
+            synced_ticks: None,
+            synced_at_ms: None,
+            synced_server_ms: None,
+        };
+        store.upsert(acct, old.clone());
+        store.upsert(acct, untouched.clone());
+        // Simulate a newer offline failure overwriting film-1 while network sync ran.
+        let newer = Pending {
+            position_ticks: 6_000_000_000,
+            recorded_at_ms: 9_000,
+            ..old.clone()
+        };
+        store.upsert(acct, newer.clone());
+
+        // A new session can save the same position after a clock adjustment.
+        let replaced = Pending {
+            source: "alternate-copy".into(),
+            recorded_at_ms: 4_000,
+            ..untouched.clone()
+        };
+        store.upsert(acct, replaced.clone());
+        store.remove_batch_if_unchanged(acct, &[old, untouched]);
+        let remaining = store.load(acct).unwrap();
+        assert_eq!(remaining.items, vec![newer, replaced]);
+    }
+
+    #[test]
+    fn an_incomplete_list_and_unavailable_detail_do_not_erase_progress() {
+        let temp = TempDir::new();
+        let store = temp.store();
+        let (server, worker) = connect_account(
+            "srv-partial",
+            "usr-alice",
+            "tok-partial",
+            vec![(200, None, json!({"Items": []})), (503, None, json!({}))],
+        );
+        let pending = Pending {
+            item: "film-omitted".into(),
+            source: "src-1".into(),
+            position_ticks: 1_000_000_000,
+            started_at_ms: 1_000,
+            recorded_at_ms: 5_000,
+            synced_ticks: None,
+            synced_at_ms: None,
+            synced_server_ms: None,
+        };
+        store.upsert(&server.id, pending.clone());
+        assert_eq!(server.sync_pending_progress_in(&store, || 10_000), 0);
+        assert_eq!(store.load(&server.id).unwrap().items, vec![pending]);
+        let requests = worker.join().unwrap();
+        assert!(
+            requests[3]
+                .0
+                .contains("/Items/film-omitted?UserId=usr-alice")
+        );
+    }
+
+    #[test]
+    fn multi_item_batch_400_falls_back_to_isolate_bad_id_and_recover_valid_items() {
+        let temp = TempDir::new();
+        let store = temp.store();
+        let t0 = parse_rfc3339_ms("2026-12-16T10:00:00Z").unwrap();
+        let t_fail = parse_rfc3339_ms("2026-12-16T10:05:00Z").unwrap();
+        let t_reconnect = parse_rfc3339_ms("2026-12-16T10:15:00Z").unwrap();
+        let srv_id = format!("srv{}", Uuid::new_v4().simple());
+        let usr_id = "usr-fallback";
+        let acct = format!("{srv_id}:{usr_id}");
+
+        for (item, src, pos) in [
+            ("poison-id", "src-bad", 1_000_000_000),
+            ("film-ok", "src-ok", 2_000_000_000),
+            ("film-later", "src-later", 3_000_000_000),
+            ("film-unprobed", "src-unprobed", 4_000_000_000),
+        ] {
+            store.upsert(
+                &acct,
+                Pending {
+                    item: item.into(),
+                    source: src.into(),
+                    position_ticks: pos,
+                    started_at_ms: t0,
+                    recorded_at_ms: t_fail,
+                    synced_ticks: None,
+                    synced_at_ms: None,
+                    synced_server_ms: None,
+                },
+            );
+        }
+
+        let (server, worker) = connect_account(
+            &srv_id,
+            usr_id,
+            "tok-fallback",
+            vec![
+                // Batch GET fails with 400 due to poison-id.
+                (400, None, json!({})),
+                // Fallback single probe 1: poison-id -> 400 (ItemGone -> removed).
+                (400, None, json!({})),
+                // Fallback single probe 2: film-ok -> 200 (recovered via POST).
+                (
+                    200,
+                    Some("Wed, 16 Dec 2026 10:15:00 GMT"),
+                    json!({
+                        "Id": "film-ok",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "UserData": {}
+                    }),
+                ),
+                // Fallback single probe 3: film-later -> 503 (transient -> stop probing;
+                // both film-later and unprobed film-unprobed must stay persisted!).
+                (503, None, json!({})),
+                // POST Stopped for film-ok -> 204.
+                (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
+            ],
+        );
+
+        let flushes_before = store.flush_count();
+        let applied = server.sync_pending_progress_in(&store, || t_reconnect);
+        assert_eq!(applied, 1);
+        assert_eq!(store.flush_count() - flushes_before, 1);
+
+        let requests = worker.join().unwrap();
+        // 2 auth + 1 batch GET + 3 fallback GETs + 1 POST = 7 requests.
+        assert_eq!(requests.len(), 7);
+        assert!(
+            requests[2]
+                .0
+                .contains("Ids=poison-id%2Cfilm-ok%2Cfilm-later%2Cfilm-unprobed")
+        );
+        assert!(requests[3].0.contains("/Items/poison-id?UserId="));
+        assert!(requests[4].0.contains("/Items/film-ok?UserId="));
+        assert!(requests[5].0.contains("/Items/film-later?UserId="));
+        assert!(
+            requests[6]
+                .0
+                .starts_with("POST /base/Sessions/Playing/Stopped ")
+        );
+        assert_eq!(requests[6].1["ItemId"], "film-ok");
+
+        let remaining = store.load(&acct).unwrap();
+        let remaining_ids: Vec<&str> = remaining.items.iter().map(|p| p.item.as_str()).collect();
+        assert_eq!(remaining_ids, vec!["film-later", "film-unprobed"]);
     }
 }

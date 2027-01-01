@@ -936,7 +936,9 @@ impl Session {
         } else {
             &ep.premiere
         });
-        let score = self.rating_badge(None, Some(ep), None).unwrap_or_default();
+        let score = self
+            .rating_badge_with(choices.rotten_tomatoes, None, Some(ep), None)
+            .unwrap_or_default();
         let rating_len = score.len();
         let meta = join_meta(&[&ep.runtime, &air_date, &score]);
 

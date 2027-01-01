@@ -622,6 +622,7 @@ impl Screening {
         self.break_resume.is_some()
     }
     pub(super) fn drop_images(&mut self, w: &mut Window, cx: &mut App) {
+        curtains::clear_cache(w, cx);
         let end_poster = self.end_card.as_mut().and_then(|c| c.poster.take());
         for image in [
             self.art.take(),

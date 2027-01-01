@@ -193,7 +193,10 @@ fn golden_screening_persists_across_resume_and_reads_legacy_tickets() {
     let legacy_seat = parsed.issued[0].display_seat();
     let row = legacy_seat.chars().next().unwrap();
     let num: u8 = legacy_seat[1..].parse().unwrap();
-    assert!(('C'..='L').contains(&row), "unexpected row in {legacy_seat}");
+    assert!(
+        ('C'..='L').contains(&row),
+        "unexpected row in {legacy_seat}"
+    );
     assert!((3..=22).contains(&num), "unexpected num in {legacy_seat}");
 }
 
@@ -387,17 +390,23 @@ fn small_stubs_wrap_titles_and_keep_the_detail_image_separate(cx: &mut gpui::Tes
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn golden_ticket_paints_sparkles_in_ticket_book(cx: &mut gpui::TestAppContext) {
-    struct StubView(Ticket, Instant, Rc<std::cell::RefCell<PlateCache>>);
+    struct StubView(
+        Ticket,
+        Instant,
+        GoldenShimmer,
+        Rc<std::cell::RefCell<PlateCache>>,
+    );
     impl gpui::Render for StubView {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
             let stamps: Vec<StampKind> = self.0.stamps(1).into_iter().map(|s| s.kind).collect();
             div().w(px(420.)).h(px(164.)).child(self.0.render_ticket(
                 None,
                 self.1,
+                self.2,
                 PlateView::Book,
                 None,
                 stamps,
-                self.2.clone(),
+                self.3.clone(),
             ))
         }
     }
@@ -419,13 +428,56 @@ fn golden_ticket_paints_sparkles_in_ticket_book(cx: &mut gpui::TestAppContext) {
         screening: 1,
     };
     let epoch = Instant::now() - Duration::from_secs(2);
-    let (_view, vcx) = cx.add_window_view(|_, _| StubView(ticket, epoch, Rc::default()));
+    let (view, vcx) =
+        cx.add_window_view(|_, _| StubView(ticket, epoch, GoldenShimmer::Idle, Rc::default()));
+    // Idle golden ticket renders static sparkles with 0 animation frame requests.
     for reduced in [false, true] {
         vcx.update(|w, app| {
             HikUiState::set_reduced_motion(app, reduced);
+            app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = reduced);
             w.draw(app).clear(app);
+            assert_eq!(w.simulate_next_frame(app), 0);
         });
     }
+    // Expired glint settles cleanly to 0 redraws/sec.
+    vcx.update(|w, app| {
+        HikUiState::set_reduced_motion(app, false);
+        app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = false);
+        view.update(app, |v, cx| {
+            v.2 = GoldenShimmer::GlintUntil(Instant::now() - Duration::from_millis(1));
+            cx.notify();
+        });
+        w.draw(app).clear(app);
+        assert_eq!(w.simulate_next_frame(app), 0);
+    });
+    // Hovering and active entrance glint animate while motion is allowed, and obey reduced motion.
+    for mode in [
+        GoldenShimmer::Hovered,
+        GoldenShimmer::GlintUntil(Instant::now() + Duration::from_secs(5)),
+    ] {
+        vcx.update(|w, app| {
+            HikUiState::set_reduced_motion(app, false);
+            app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = false);
+            view.update(app, |v, cx| {
+                v.2 = mode;
+                cx.notify();
+            });
+            w.draw(app).clear(app);
+            assert_eq!(w.simulate_next_frame(app), 1);
+            HikUiState::set_reduced_motion(app, true);
+            w.draw(app).clear(app);
+            assert_eq!(w.simulate_next_frame(app), 0);
+        });
+    }
+}
+
+#[test]
+fn golden_shimmer_state_settles_after_glint_expires() {
+    let now = Instant::now();
+    assert!(!GoldenShimmer::Idle.is_active(now));
+    assert!(GoldenShimmer::Hovered.is_active(now));
+    assert!(GoldenShimmer::GlintUntil(now + Duration::from_millis(10)).is_active(now));
+    assert!(!GoldenShimmer::GlintUntil(now).is_active(now));
 }
 
 #[test]
