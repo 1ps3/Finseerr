@@ -33,6 +33,51 @@ fn resume_start(position: f64, retry: bool, disabled: bool) -> f64 {
         (pos - 5.).max(0.)
     }
 }
+pub(super) fn viewport_pixels(
+    size: gpui::Size<gpui::Pixels>,
+    scale_factor: f32,
+) -> Option<(u32, u32)> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0. {
+        scale_factor
+    } else {
+        1.
+    };
+    let w = f32::from(size.width) * scale;
+    let h = f32::from(size.height) * scale;
+    if !w.is_finite() || !h.is_finite() || w < 1. || h < 1. {
+        return None;
+    }
+    Some((
+        w.round().clamp(1., u32::MAX as f32) as u32,
+        h.round().clamp(1., u32::MAX as f32) as u32,
+    ))
+}
+
+#[test]
+fn viewport_pixels_scales_by_dpi_and_rejects_empty_or_non_finite_sizes() {
+    assert_eq!(
+        viewport_pixels(gpui::size(px(480.), px(270.)), 1.0),
+        Some((480, 270))
+    );
+    assert_eq!(
+        viewport_pixels(gpui::size(px(480.), px(270.)), 2.0),
+        Some((960, 540))
+    );
+    assert_eq!(
+        viewport_pixels(gpui::size(px(480.), px(270.)), 1.25),
+        Some((600, 338))
+    );
+    assert_eq!(
+        viewport_pixels(gpui::size(px(1280.), px(720.)), 0.0),
+        Some((1280, 720))
+    );
+    assert_eq!(viewport_pixels(gpui::size(px(0.), px(270.)), 1.0), None);
+    assert_eq!(
+        viewport_pixels(gpui::size(px(f32::NAN), px(270.)), 1.0),
+        None
+    );
+}
+
 #[test]
 fn deliberate_resume_only_rewinds_once() {
     assert_eq!(resume_start(62., false, false), 57.);
@@ -557,10 +602,22 @@ impl Playback {
     fn show(&mut self) {
         self.controls_until = Instant::now() + Duration::from_secs(3);
     }
+    pub(super) fn video_viewport_pixels(&self, w: &Window) -> Option<(u32, u32)> {
+        let size = self
+            .video_bounds
+            .get()
+            .map(|b| b.size)
+            .unwrap_or_else(|| w.viewport_size());
+        viewport_pixels(size, w.scale_factor())
+    }
     fn tick(&mut self, w: &mut Window, cx: &mut Context<Session>) -> bool {
+        let viewport = self.video_viewport_pixels(w);
         let Some(engine) = self.engine.as_ref() else {
             return false;
         };
+        if let Some((pw, ph)) = viewport {
+            engine.set_viewport(pw, ph);
+        }
         let mut state = engine.poll();
         if let Some(target_speed) = self.pending_switch_speed {
             if state.tracks.loaded && (state.tracks.speed - target_speed).abs() < 0.01 {
@@ -587,18 +644,15 @@ impl Playback {
             || stats_changed
             || !Arc::ptr_eq(&state.tracks, &self.state.tracks);
         if let Some(frame) = state.frame.take()
-            && let Some(pixels) =
-                image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+            && let Ok(image_frame) =
+                gpui::ImageFrame::from_bgra(frame.width, frame.height, frame.pixels, Duration::ZERO)
         {
             self.active_aspect = frame.active_aspect;
             if self.glow != Glow::Off {
                 self.light
-                    .update(frame.width, frame.height, pixels.as_raw());
+                    .update(frame.width, frame.height, image_frame.as_bytes());
             }
-            let image = Arc::new(RenderImage::new(smallvec::SmallVec::from_elem(
-                image::Frame::new(pixels),
-                1,
-            )));
+            let image = Arc::new(RenderImage::from_frames([image_frame]));
             if let Some(old) = self.image.replace(image) {
                 cx.drop_image(old, Some(w));
             }
@@ -953,6 +1007,9 @@ impl Session {
         }
         if self.preferences.snapshot().volume_levelling {
             engine.level_audio();
+        }
+        if let Some((pw, ph)) = watch.video_viewport_pixels(w) {
+            engine.set_viewport(pw, ph);
         }
         // Both text styles share one draggable native overlay. Bitmap tracks stay in mpv.
         engine.boxed_subtitles(true);
@@ -1977,6 +2034,11 @@ impl Session {
             0.
         };
         let video_bounds = watch.video_bounds.clone();
+        let feature_viewport = watch.engine.as_ref().map(Player::viewport_handle);
+        let trailer_viewport = watch
+            .screening
+            .preview_engine()
+            .map(Player::viewport_handle);
         let mut video = div()
             .id("cinema-player")
             .debug_selector(|| "cinema-player".into())
@@ -1990,8 +2052,16 @@ impl Session {
             .child(
                 gpui::canvas(
                     |_, _, _| (),
-                    move |bounds, _, _, _| {
+                    move |bounds, _, w, _| {
                         video_bounds.set(Some(bounds));
+                        if let Some((pw, ph)) = viewport_pixels(bounds.size, w.scale_factor()) {
+                            if let Some(vp) = &feature_viewport {
+                                vp.set(pw, ph);
+                            }
+                            if let Some(vp) = &trailer_viewport {
+                                vp.set(pw, ph);
+                            }
+                        }
                     },
                 )
                 .absolute()

@@ -119,6 +119,7 @@ pub(crate) struct Reel {
     visibility_sub: Option<gpui::Subscription>,
     focus: Option<FocusHandle>,
     stage_hovered: bool,
+    stage_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pointer: Option<gpui::Point<gpui::Pixels>>,
     cursor_until: Option<Instant>,
     seek_hud: Option<SeekHud>,
@@ -231,6 +232,7 @@ impl Reel {
         self.speed = 1.;
         self.applied_volume = 0.;
         self.stage_hovered = false;
+        self.stage_bounds.set(None);
         self.pointer = None;
         self.cursor_until = None;
         self.seek_hud = None;
@@ -660,6 +662,15 @@ impl Session {
             .detach();
         }
         let engine = Player::trailer(video);
+        let stage_size = self
+            .reel
+            .stage_bounds
+            .get()
+            .map(|b| b.size)
+            .unwrap_or_else(|| w.viewport_size());
+        if let Some((pw, ph)) = viewport_pixels(stage_size, w.scale_factor()) {
+            engine.set_viewport(pw, ph);
+        }
         engine.boxed_subtitles(true);
         if self.reel.levelling {
             engine.level_audio();
@@ -816,7 +827,17 @@ impl Session {
             cx.notify();
             return Some(POLL_END_CARD);
         }
-        let state = self.reel.engine.as_ref()?.poll();
+        let engine = self.reel.engine.as_ref()?;
+        let stage_size = self
+            .reel
+            .stage_bounds
+            .get()
+            .map(|b| b.size)
+            .unwrap_or_else(|| w.viewport_size());
+        if let Some((pw, ph)) = viewport_pixels(stage_size, w.scale_factor()) {
+            engine.set_viewport(pw, ph);
+        }
+        let state = engine.poll();
         let delay = self.apply_reel_snapshot(state, visible, resident, w, cx);
         if let Some(hud) = self.reel.seek_hud {
             let elapsed = hud.updated.elapsed();
@@ -926,18 +947,21 @@ impl Session {
         if let Some(frame) = state.frame.take() {
             self.reel.has_frame = true;
             self.reel.consecutive_failures = 0;
-            if visible
-                && !resident
-                && let Some(pixels) =
-                    image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
-            {
-                let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-                    pixels
-                )]));
-                if let Some(old) = self.reel.frame.replace(image) {
-                    cx.drop_image(old, Some(w));
+            if visible && !resident {
+                if let Ok(image_frame) = gpui::ImageFrame::from_bgra(
+                    frame.width,
+                    frame.height,
+                    frame.pixels,
+                    Duration::ZERO,
+                ) {
+                    let image = Arc::new(RenderImage::from_frames([image_frame]));
+                    if let Some(old) = self.reel.frame.replace(image) {
+                        cx.drop_image(old, Some(w));
+                    }
+                    redraw = true;
                 }
-                redraw = true;
+            } else if let Some(engine) = &self.reel.engine {
+                engine.recycle_frame(frame);
             }
         }
 
@@ -1592,9 +1616,27 @@ impl Session {
                 )
             });
 
+        let stage_bounds = self.reel.stage_bounds.clone();
+        let reel_viewport = self.reel.engine.as_ref().map(Player::viewport_handle);
         let mut stage = div()
             .id("reel-video")
             .debug_selector(|| "reel-video".into())
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, w, _| {
+                        stage_bounds.set(Some(bounds));
+                        if let Some((pw, ph)) = viewport_pixels(bounds.size, w.scale_factor())
+                            && let Some(vp) = &reel_viewport
+                        {
+                            vp.set(pw, ph);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
             .on_hover(cx.listener(|v, over: &bool, _, _| {
                 v.reel.stage_hovered = *over;
                 if !*over {

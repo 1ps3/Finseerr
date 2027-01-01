@@ -515,8 +515,8 @@ pub(super) fn sample(
         .with_text(c"video-target-params/gamma", parse_transfer)
         .flatten();
     let target_peak = core.number(c"video-target-params/sig-peak");
-    // FinSeerr currently renders into an 8-bit `bgr0` software surface, which
-    // cannot confirm native HDR display presentation.
+    // FinSeerr currently renders into an 8-bit `bgra` (or `bgr0` fallback)
+    // software surface, which cannot confirm native HDR display presentation.
     let display_output = classify_display_output(source_hdr, target_transfer, target_peak, false);
 
     let bytes_per_sec = core

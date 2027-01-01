@@ -729,6 +729,9 @@ impl Screening {
         self.phase = Phase::Preview;
         let p = Player::trailer(video);
         self.buffering = true;
+        if let Some((pw, ph)) = viewport_pixels(w.viewport_size(), w.scale_factor()) {
+            p.set_viewport(pw, ph);
+        }
         p.boxed_subtitles(true);
         if self.levelling {
             p.level_audio();
@@ -1102,6 +1105,7 @@ impl Playback {
     }
 
     pub(super) fn advance_programme(&mut self, w: &mut Window, cx: &mut Context<Session>) {
+        let viewport = self.video_viewport_pixels(w);
         let volume = if self.reel_muted {
             0.
         } else {
@@ -1167,6 +1171,9 @@ impl Playback {
                     cx.notify();
                     return;
                 };
+                if let Some((pw, ph)) = viewport {
+                    player.set_viewport(pw, ph);
+                }
                 let mut state = player.poll();
                 if let Some(error) = state.error.take() {
                     s.diagnostics.record(trailers::Failure::Mpv);
@@ -1242,20 +1249,23 @@ impl Playback {
                 s.paused = state.paused;
                 s.buffering = state.buffering;
                 if let Some(frame) = state.frame.take()
-                    && let Some(pixels) =
-                        image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+                    && let Ok(image_frame) = gpui::ImageFrame::from_bgra(
+                        frame.width,
+                        frame.height,
+                        frame.pixels,
+                        Duration::ZERO,
+                    )
                 {
                     s.consecutive_failures = 0;
                     s.active_aspect = frame.active_aspect;
                     s.frame_aspect = frame.width as f32 / frame.height as f32;
                     if s.glow != Glow::Off {
-                        s.light.update(frame.width, frame.height, pixels.as_raw());
+                        s.light
+                            .update(frame.width, frame.height, image_frame.as_bytes());
                     }
-                    if let Some(old) =
-                        s.still
-                            .replace(Arc::new(RenderImage::new(smallvec::smallvec![
-                                image::Frame::new(pixels)
-                            ])))
+                    if let Some(old) = s
+                        .still
+                        .replace(Arc::new(RenderImage::from_frames([image_frame])))
                     {
                         cx.drop_image(old, Some(w));
                     }
@@ -3171,7 +3181,8 @@ mod tests {
                         image::Frame::new(image::RgbaImage::new(16, 9))
                     ])));
                     v.watch.screening.phase = Phase::Opening;
-                    v.watch.screening.golden_curtains = style == crate::tickets::TicketRipStyle::HingeTear;
+                    v.watch.screening.golden_curtains =
+                        style == crate::tickets::TicketRipStyle::HingeTear;
                     v.watch.screening.seat_stub = flavour::SeatStub::from_roll(0, true);
                     v.watch.screening.ticket_rip_style = style;
                     v.watch.screening.ticket_rip_started =
