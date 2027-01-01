@@ -373,11 +373,11 @@ guard let src = CGImageSourceCreateWithURL(srcUrl as CFURL, nil),
     exit(1)
 }
 
-// Crop tightly to the transparent mark (alpha bbox 491..1507 x 450..1549 on 2000x2000 source)
-// when using the full-size original PNG so the mark fills ~73% of the 824 px HIG squircle.
+// Crop to the centered 1200x1200 mark box when using the 2000x2000 original PNG
+// so the mark retains its intended optical padding inside the 824 px HIG squircle.
 let drawImg: CGImage
 if img.width == 2000 && img.height == 2000,
-   let cropped = img.cropping(to: CGRect(x: 491, y: 450, width: 1017, height: 1100)) {
+   let cropped = img.cropping(to: CGRect(x: 400, y: 400, width: 1200, height: 1200)) {
     drawImg = cropped
 } else {
     drawImg = img
@@ -435,17 +435,13 @@ ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.96, 0.97, 0.99, 
 ctx.fillPath()
 ctx.restoreGState()
 
-// Draw solid light tile + optically centered zoomed mark clipped once to the squircle.
+// Draw solid light tile + centered mark clipped once to the squircle.
 ctx.saveGState()
 ctx.addPath(squircle)
 ctx.clip()
 ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.975, 0.98, 0.992, 1.0])!)
 ctx.fill(CGRect(x: inset, y: inset, width: side, height: side))
-let markH = side * 0.73
-let markW = markH * (CGFloat(drawImg.width) / CGFloat(drawImg.height))
-let markX = cx - markW / 2.0 + 8.0
-let markY = cy - markH / 2.0 + 5.0
-ctx.draw(drawImg, in: CGRect(x: markX, y: markY, width: markW, height: markH))
+ctx.draw(drawImg, in: CGRect(x: inset, y: inset, width: side, height: side))
 ctx.restoreGState()
 
 guard let outImage = ctx.makeImage(),
