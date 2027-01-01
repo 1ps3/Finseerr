@@ -1175,6 +1175,7 @@ impl Session {
         let kind = self.library.selected_kind(cx);
         let query = self.library.search.read(cx).text().trim().to_owned();
         let filters = self.discovery.local_filters.clone();
+        let server_filter = filters.jellyfin_filter();
         let watchlist = self.watchlist.clone();
         let watchlist_gen = self.watchlist.generation();
         let watchlist_entries = if kind == LibraryKind::Watchlist {
@@ -1212,7 +1213,6 @@ impl Session {
         let requests = staged_feed.next_requests();
         let request_query = query.clone();
         let kind_str = kind.as_str();
-        let server_filter = staged_feed.filters.jellyfin_filter();
 
         self.run(
             w,
@@ -1223,9 +1223,9 @@ impl Session {
                         .into_iter()
                         .filter_map(|(i, start_offset)| {
                             let server = servers.get(i)?;
+                            let filter = &server_filter;
                             let query = request_query.as_str();
                             let wl_entries = watchlist_entries.as_slice();
-                            let filter = &server_filter;
                             Some(scope.spawn(move || {
                                 let (titles_res, server_favorites) = if kind
                                     == LibraryKind::Watchlist

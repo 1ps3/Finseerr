@@ -63,6 +63,24 @@ impl Movie {
     pub(crate) fn merge_series_details(&mut self, details: Movie) {
         // A sparse item response should not replace useful library metadata.
         self.has_poster |= details.has_poster;
+        self.has_backdrop |= details.has_backdrop;
+        self.has_thumb |= details.has_thumb;
+        if details.poster_tag.is_some() {
+            self.poster_tag = details.poster_tag;
+        }
+        if details.backdrop_tag.is_some() {
+            self.backdrop_tag = details.backdrop_tag;
+        }
+        if details.parent_backdrop_id.is_some() {
+            self.parent_backdrop_id = details.parent_backdrop_id;
+            self.parent_backdrop_tag = details.parent_backdrop_tag;
+        }
+        if details.thumb_tag.is_some() {
+            self.thumb_tag = details.thumb_tag;
+        }
+        if details.series_poster_tag.is_some() {
+            self.series_poster_tag = details.series_poster_tag;
+        }
         self.score = details.score.or(self.score);
         self.critic_score = details.critic_score.or(self.critic_score);
         if !details.year.is_empty() {

@@ -4,7 +4,7 @@
 //! `Movie::parse` semantics on nulls, negative ticks, and malformed entries.
 use super::{
     INVALID, Movie, Source, TICKS, build_item_key, format_mbps_from_bps, format_ratings,
-    format_runtime, format_source_quality, normalize_chapters, parse_tmdb_str, valid_id,
+    format_runtime, format_source_quality, normalize_chapters, parse_tmdb_str, valid_id, valid_tag,
 };
 use serde::{
     Deserialize, Deserializer,
@@ -43,10 +43,10 @@ struct UserDataDto {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ImageTagsDto {
-    #[serde(default, deserialize_with = "nonempty_str")]
-    primary: bool,
-    #[serde(default, deserialize_with = "nonempty_str")]
-    thumb: bool,
+    #[serde(default, deserialize_with = "lossy_string")]
+    primary: String,
+    #[serde(default, deserialize_with = "lossy_string")]
+    thumb: String,
 }
 
 #[derive(Deserialize)]
@@ -167,10 +167,12 @@ pub(super) struct ItemDto {
     user_data: UserDataDto,
     #[serde(default, deserialize_with = "null_as_default")]
     image_tags: ImageTagsDto,
-    #[serde(default, deserialize_with = "has_nonempty_str_in_seq")]
-    backdrop_image_tags: bool,
-    #[serde(default, deserialize_with = "has_nonempty_str_in_seq")]
-    parent_backdrop_image_tags: bool,
+    #[serde(default, deserialize_with = "lossy_string")]
+    series_primary_image_tag: String,
+    #[serde(default, deserialize_with = "lossy_string_vec")]
+    backdrop_image_tags: Vec<String>,
+    #[serde(default, deserialize_with = "lossy_string_vec")]
+    parent_backdrop_image_tags: Vec<String>,
     #[serde(default, deserialize_with = "lossy_string")]
     parent_backdrop_item_id: String,
     #[serde(default, deserialize_with = "lossy_vec")]
@@ -245,6 +247,8 @@ impl ItemDto {
         let chapters = normalize_chapters(raw_chapters);
         let parent_backdrop_id = self
             .parent_backdrop_image_tags
+            .iter()
+            .any(|tag| !tag.trim().is_empty())
             .then(|| self.parent_backdrop_item_id.trim())
             .filter(|pid| valid_id(pid))
             .map(str::to_owned);
@@ -280,10 +284,29 @@ impl ItemDto {
             local_playback: None,
             duration: seconds,
             chapters,
-            has_poster: self.image_tags.primary,
-            has_backdrop: self.backdrop_image_tags,
+            has_poster: !self.image_tags.primary.trim().is_empty(),
+            poster_tag: valid_tag(self.image_tags.primary.trim()),
+            has_backdrop: self
+                .backdrop_image_tags
+                .iter()
+                .any(|tag| !tag.trim().is_empty()),
+            backdrop_tag: self
+                .backdrop_image_tags
+                .iter()
+                .find_map(|tag| valid_tag(tag.trim())),
+            parent_backdrop_tag: parent_backdrop_id.as_ref().and_then(|_| {
+                self.parent_backdrop_image_tags
+                    .iter()
+                    .find_map(|tag| valid_tag(tag.trim()))
+            }),
             parent_backdrop_id,
-            has_thumb: self.image_tags.thumb,
+            has_thumb: !self.image_tags.thumb.trim().is_empty(),
+            thumb_tag: valid_tag(self.image_tags.thumb.trim()),
+            series_poster_tag: if episode {
+                valid_tag(self.series_primary_image_tag.trim())
+            } else {
+                None
+            },
             episode,
             score,
             credit: None,
@@ -357,9 +380,14 @@ impl FavoriteSyncItemDto {
             duration: 0.0,
             chapters: Vec::new(),
             has_poster: false,
+            poster_tag: None,
             has_backdrop: false,
+            backdrop_tag: None,
             parent_backdrop_id: None,
+            parent_backdrop_tag: None,
             has_thumb: false,
+            thumb_tag: None,
+            series_poster_tag: None,
             episode,
             score: None,
             credit: None,
@@ -608,96 +636,6 @@ fn lossy_string_vec<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<St
     deserializer.deserialize_any(LossyStrVec)
 }
 
-fn nonempty_str<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    struct NonEmptyStr;
-    impl<'de> Visitor<'de> for NonEmptyStr {
-        type Value = bool;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("optional non-empty string")
-        }
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(!v.trim().is_empty())
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-            drain_seq(seq)?;
-            Ok(false)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            drain_map(map)?;
-            Ok(false)
-        }
-    }
-    deserializer.deserialize_any(NonEmptyStr)
-}
-
-struct NonEmptyStrElem(bool);
-impl<'de> Deserialize<'de> for NonEmptyStrElem {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        nonempty_str(deserializer).map(Self)
-    }
-}
-
-fn has_nonempty_str_in_seq<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    struct HasNonEmptyStr;
-    impl<'de> Visitor<'de> for HasNonEmptyStr {
-        type Value = bool;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("optional sequence of tag strings")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut found = false;
-            while let Some(NonEmptyStrElem(nonempty)) = seq.next_element()? {
-                found |= nonempty;
-            }
-            Ok(found)
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(false)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            drain_map(map)?;
-            Ok(false)
-        }
-    }
-    deserializer.deserialize_any(HasNonEmptyStr)
-}
-
 fn lossy_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -789,6 +727,11 @@ mod tests {
         assert_eq!(from_dto.has_backdrop, from_value.has_backdrop);
         assert_eq!(from_dto.parent_backdrop_id, from_value.parent_backdrop_id);
         assert_eq!(from_dto.has_thumb, from_value.has_thumb);
+        assert_eq!(from_dto.poster_tag, from_value.poster_tag);
+        assert_eq!(from_dto.thumb_tag, from_value.thumb_tag);
+        assert_eq!(from_dto.backdrop_tag, from_value.backdrop_tag);
+        assert_eq!(from_dto.parent_backdrop_tag, from_value.parent_backdrop_tag);
+        assert_eq!(from_dto.series_poster_tag, from_value.series_poster_tag);
         assert_eq!(from_dto.is_episode(), from_value.is_episode());
         assert_eq!(from_dto.account(), from_value.account());
         assert_eq!(from_dto.sources.len(), from_value.sources.len());
@@ -877,6 +820,10 @@ mod tests {
                 "Type": "Episode",
                 "Name": "In Perpetuity",
                 "SeriesId": "show-9",
+                "SeriesPrimaryImageTag": "series-1",
+                "ParentBackdropImageTags": [null, "../invalid", " valid "],
+                "ParentBackdropItemId": "show-9",
+                "ImageTags": { "Primary": "../invalid" },
                 "ParentIndexNumber": 1,
                 "IndexNumber": 3,
                 "RunTimeTicks": 3_000_000_000_u64,

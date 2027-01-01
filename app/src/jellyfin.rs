@@ -166,9 +166,14 @@ pub struct Movie {
     pub duration: f64,
     pub chapters: Vec<(f64, String)>,
     pub has_poster: bool,
+    pub poster_tag: Option<String>,
     pub has_backdrop: bool,
+    pub backdrop_tag: Option<String>,
     pub parent_backdrop_id: Option<String>,
+    pub parent_backdrop_tag: Option<String>,
     pub has_thumb: bool,
+    pub thumb_tag: Option<String>,
+    pub series_poster_tag: Option<String>,
     episode: bool,
     score: Option<f64>,
     credit: Option<Box<details::Credit>>,
@@ -292,6 +297,19 @@ pub(crate) fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub(super) fn valid_tag(value: &str) -> Option<String> {
+    valid_id(value).then(|| value.to_owned())
+}
+
+pub(super) fn first_valid_tag(v: &Value) -> Option<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find_map(valid_tag)
 }
 
 impl Api {
@@ -1484,6 +1502,25 @@ impl Movie {
             .flatten()
             .filter_map(Source::parse)
             .collect();
+        let primary_tag_raw = field(&v["ImageTags"], "Primary");
+        let thumb_tag_raw = field(&v["ImageTags"], "Thumb");
+        let parent_backdrop_has_tags =
+            v["ParentBackdropImageTags"].as_array().is_some_and(|tags| {
+                tags.iter()
+                    .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
+            });
+        let parent_backdrop_id = parent_backdrop_has_tags
+            .then(|| field(v, "ParentBackdropItemId"))
+            .filter(|id| valid_id(id))
+            .map(str::to_owned);
+        let parent_backdrop_tag = parent_backdrop_id
+            .as_ref()
+            .and_then(|_| first_valid_tag(&v["ParentBackdropImageTags"]));
+        let series_poster_tag = if episode {
+            valid_tag(field(v, "SeriesPrimaryImageTag"))
+        } else {
+            None
+        };
         Ok(Self {
             id: id.into(),
             series,
@@ -1521,21 +1558,18 @@ impl Movie {
             last_played: field(&v["UserData"], "LastPlayedDate").into(),
             duration: seconds,
             chapters: chapter_marks(&v["Chapters"], seconds),
-            has_poster: !field(&v["ImageTags"], "Primary").is_empty(),
+            has_poster: !primary_tag_raw.is_empty(),
+            poster_tag: valid_tag(primary_tag_raw),
             has_backdrop: v["BackdropImageTags"].as_array().is_some_and(|tags| {
                 tags.iter()
                     .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
             }),
-            parent_backdrop_id: v["ParentBackdropImageTags"]
-                .as_array()
-                .is_some_and(|tags| {
-                    tags.iter()
-                        .any(|t| !t.as_str().unwrap_or("").trim().is_empty())
-                })
-                .then(|| field(v, "ParentBackdropItemId"))
-                .filter(|id| valid_id(id))
-                .map(str::to_owned),
-            has_thumb: !field(&v["ImageTags"], "Thumb").is_empty(),
+            backdrop_tag: first_valid_tag(&v["BackdropImageTags"]),
+            parent_backdrop_id,
+            parent_backdrop_tag,
+            has_thumb: !thumb_tag_raw.is_empty(),
+            thumb_tag: valid_tag(thumb_tag_raw),
+            series_poster_tag,
             episode,
             account: account.into(),
             playback_hydrated: true,
