@@ -10,8 +10,6 @@ pub(super) struct SeasonEntry {
     pub id: String,
     pub name: String,
     pub number: u32,
-    pub played: bool,
-    pub unplayed_count: Option<u32>,
 }
 
 impl From<Season> for SeasonEntry {
@@ -20,8 +18,6 @@ impl From<Season> for SeasonEntry {
             id: season.id,
             name: season.name,
             number: season.number,
-            played: season.played,
-            unplayed_count: season.unplayed_count,
         }
     }
 }
@@ -45,11 +41,10 @@ pub(super) struct EpisodeRef<'a> {
 
 /// Deduplicate seasons by ID, drop blank IDs (required by `HikSelect::replace_items`),
 /// and order regular seasons (`number > 0`) ascending with Specials (`number == 0`) last.
-pub(super) fn sort_seasons(seasons: Vec<Season>) -> Vec<SeasonEntry> {
+pub(super) fn sort_seasons(seasons: Vec<Season>) -> Vec<Season> {
     let mut seen = HashSet::with_capacity(seasons.len());
-    let mut entries: Vec<(usize, SeasonEntry)> = seasons
+    let mut entries: Vec<(usize, Season)> = seasons
         .into_iter()
-        .map(SeasonEntry::from)
         .filter(|s| {
             let id = s.id.trim();
             !id.is_empty() && seen.insert(id.to_owned())
@@ -147,7 +142,7 @@ pub(super) fn season_watch_counts(episodes: &[Movie]) -> (usize, usize) {
 /// True when Jellyfin's season-level `UserData` already proves a regular season
 /// has no unwatched episodes, allowing initial load to skip fetching its episodes
 /// during auto-advance.
-pub(super) fn season_known_watched(season: &SeasonEntry) -> bool {
+pub(super) fn season_known_watched(season: &Season) -> bool {
     season.number > 0
         && match season.unplayed_count {
             Some(0) => true,

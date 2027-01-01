@@ -108,11 +108,12 @@ fn seasons_sort_regular_ascending_put_specials_last_and_deduplicate() {
     let sorted = model::sort_seasons(raw);
     let ids: Vec<&str> = sorted.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, vec!["s1", "s2", "s3", "s0"]);
-    assert_eq!(model::season_label(&sorted[0]), "Season 1");
-    assert_eq!(model::season_label(&sorted[3]), "Specials");
     assert!(sorted[0].played);
     assert_eq!(sorted[0].unplayed_count, Some(0));
     assert_eq!(sorted[1].unplayed_count, Some(4));
+    let entries: Vec<_> = sorted.into_iter().map(SeasonEntry::from).collect();
+    assert_eq!(model::season_label(&entries[0]), "Season 1");
+    assert_eq!(model::season_label(&entries[3]), "Specials");
 }
 
 #[test]
@@ -375,15 +376,11 @@ fn series_cta_prefers_in_progress_episode_across_loaded_seasons() {
             id: "s1".into(),
             name: "Season 1".into(),
             number: 1,
-            played: true,
-            unplayed_count: Some(0),
         },
         SeasonEntry {
             id: "s2".into(),
             name: "Season 2".into(),
             number: 2,
-            played: false,
-            unplayed_count: Some(1),
         },
     ];
     let mut episodes = HashMap::new();
@@ -430,22 +427,16 @@ fn next_episode_advances_within_season_across_seasons_and_enforces_account_scope
             id: "s1".into(),
             name: "Season 1".into(),
             number: 1,
-            played: false,
-            unplayed_count: Some(1),
         },
         SeasonEntry {
             id: "s2".into(),
             name: "Season 2".into(),
             number: 2,
-            played: false,
-            unplayed_count: Some(1),
         },
         SeasonEntry {
             id: "s0".into(),
             name: "Specials".into(),
             number: 0,
-            played: false,
-            unplayed_count: None,
         },
     ];
     let mut episodes = HashMap::new();
@@ -532,22 +523,16 @@ fn next_episode_never_skips_over_an_unloaded_middle_season() {
             id: "s1".into(),
             name: "Season 1".into(),
             number: 1,
-            played: false,
-            unplayed_count: None,
         },
         SeasonEntry {
             id: "s2".into(),
             name: "Season 2".into(),
             number: 2,
-            played: false,
-            unplayed_count: None,
         },
         SeasonEntry {
             id: "s3".into(),
             name: "Season 3".into(),
             number: 3,
-            played: false,
-            unplayed_count: None,
         },
     ];
     let mut episodes = HashMap::new();
@@ -604,8 +589,6 @@ fn tv_next_and_record_playback_respect_account_scoping_and_update_state() {
         id: "s1".into(),
         name: "Season 1".into(),
         number: 1,
-        played: false,
-        unplayed_count: Some(2),
     }];
     scene.selected_season = Some("s1".into());
     scene.episodes.insert(
@@ -730,7 +713,7 @@ fn spoiler_guard_hides_unwatched_until_individually_revealed_and_shows_watched()
 
 #[test]
 fn season_known_watched_respects_unplayed_count_played_and_specials() {
-    let season = |number, played, unplayed_count| SeasonEntry {
+    let season = |number, played, unplayed_count| Season {
         id: format!("s{number}"),
         name: format!("Season {number}"),
         number,
@@ -939,15 +922,11 @@ fn formatting_helpers_cover_codes_specials_and_air_dates() {
         id: "s1".into(),
         name: "Season 1".into(),
         number: 1,
-        played: false,
-        unplayed_count: None,
     };
     let sp = SeasonEntry {
         id: "s0".into(),
         name: "Specials".into(),
         number: 0,
-        played: false,
-        unplayed_count: None,
     };
     let ep = make_episode(
         "a",
@@ -1033,8 +1012,6 @@ fn long_season_picker_and_featured_resume_keep_original_episode_indices(
                     id: format!("s{n}"),
                     number: n,
                     name: format!("Season {n}"),
-                    played: false,
-                    unplayed_count: None,
                 })
                 .collect();
             scene.selected_season = Some("s40".into());

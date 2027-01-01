@@ -244,7 +244,7 @@ fn load_initial_series(
     }
 
     Ok(InitialSeriesLoad {
-        seasons,
+        seasons: seasons.into_iter().map(SeasonEntry::from).collect(),
         initial_season,
         episodes,
         season_error,
