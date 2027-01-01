@@ -3169,7 +3169,8 @@ mod tests {
                         image::Frame::new(image::RgbaImage::new(16, 9))
                     ])));
                     v.watch.screening.phase = Phase::Opening;
-                    v.watch.screening.golden_curtains = style == crate::tickets::TicketRipStyle::HingeTear;
+                    v.watch.screening.golden_curtains =
+                        style == crate::tickets::TicketRipStyle::HingeTear;
                     v.watch.screening.seat_stub = flavour::SeatStub::from_roll(0, true);
                     v.watch.screening.ticket_rip_style = style;
                     v.watch.screening.ticket_rip_started =
