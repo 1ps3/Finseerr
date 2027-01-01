@@ -1893,52 +1893,6 @@ fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    const TINY_JPG: &[u8] = &[
-        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00,
-        0x60, 0x00, 0x60, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02,
-        0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04,
-        0x05, 0x0a, 0x07, 0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d,
-        0x0e, 0x12, 0x10, 0x0d, 0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14,
-        0x15, 0x15, 0x15, 0x0c, 0x0f, 0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xff,
-        0xdb, 0x00, 0x43, 0x01, 0x03, 0x04, 0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14,
-        0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
-        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
-        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
-        0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02,
-        0x00, 0x02, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
-        0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
-        0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05,
-        0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
-        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
-        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
-        0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
-        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
-        0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
-        0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
-        0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
-        0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
-        0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
-        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
-        0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
-        0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01, 0x02,
-        0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02,
-        0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22,
-        0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
-        0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
-        0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
-        0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
-        0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
-        0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
-        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
-        0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
-        0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
-        0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
-        0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf9, 0xb2, 0x8a, 0x28, 0xaf, 0xd2, 0x0f,
-        0x82, 0x3f, 0xff, 0xd9,
-    ];
-
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -2123,7 +2077,8 @@ fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_
         };
     let hits_for = |path: &str| *image_hits.lock().unwrap().get(path).unwrap_or(&0);
 
-    // 1. Initial load on "All": fetches Items + 1 UserItems/Resume + artwork.
+    // 1. Initial load on "All": fetches Items + 1 UserItems/Resume + grid posters +
+    // ONLY the selected title's rail backdrop (lazy sidebar artwork).
     vcx.update(|w, app| {
         view.update(app, |v, cx| v.connected(server, w, cx));
     });
@@ -2134,12 +2089,16 @@ fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_
                 && v.library.feed.grid.len() == 3
                 && v.library.continuing.len() == 2
                 && v.library.posters.len() >= 3
-                && v.library.rail_backdrops.len() >= 3
+                && v.library.rail_backdrops.len() == 1
+                && v.library.rail_backdrop_workers == 0
         })
     });
     assert_eq!(resume_hits.load(Ordering::Acquire), 1);
+    assert_eq!(hits_for("/Items/movie-a/Images/Backdrop"), 1);
+    assert_eq!(hits_for("/Items/movie-b/Images/Backdrop"), 0);
+    assert_eq!(hits_for("/Items/show-1/Images/Backdrop"), 0);
 
-    // Highlight "Harry Potter" (movie-b) in the sidebar.
+    // Highlight "Harry Potter" (movie-b) in the sidebar and lazily fetch its backdrop.
     let hp_idx = view.read_with(vcx, |v, _| {
         v.library
             .titles
@@ -2150,7 +2109,11 @@ fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_
     vcx.update(|w, app| {
         view.update(app, |v, cx| v.highlight(hp_idx, w, cx));
     });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| v.library.rail_backdrops.get(hp_idx).is_some())
+    });
     draw(vcx);
+    assert_eq!(hits_for("/Items/show-1/Images/Backdrop"), 0);
 
     let (hp_backdrop_id, continuing_snapshot) = view.read_with(vcx, |v, _| {
         let hp_bg = v.library.rail_backdrops.get(hp_idx).unwrap().image.id;
@@ -3597,4 +3560,453 @@ fn source_picker_shows_start_from_beginning_for_resumable_sources(cx: &mut TestA
     draw(cx);
     assert!(cx.debug_bounds("start-1-0").is_some());
     assert!(cx.debug_bounds("restart-1-0").is_none());
+}
+
+#[test]
+fn poster_cache_lru_evicts_oldest_unpinned_and_refreshes_on_touch() {
+    let mut cache: PosterCache<&'static str> = PosterCache::new(3);
+    assert!(cache.insert_lru(0, "a", Some(0)).is_empty());
+    assert!(cache.insert_lru(1, "b", Some(1)).is_empty());
+    assert!(cache.insert_lru(2, "c", Some(2)).is_empty());
+    assert_eq!(cache.len(), 3);
+
+    // Touching entry 0 makes entry 1 the least recently used.
+    assert!(cache.touch(0));
+    assert!(!cache.touch(99));
+    let evicted = cache.insert_lru(3, "d", Some(3));
+    assert_eq!(evicted, vec!["b"]);
+    assert_eq!(cache.get(0), Some(&"a"));
+    assert_eq!(cache.get(1), None);
+    assert_eq!(cache.get(2), Some(&"c"));
+    assert_eq!(cache.get(3), Some(&"d"));
+
+    // Pinning the oldest entry (2) protects it and evicts the next oldest (0).
+    let evicted = cache.insert_lru(4, "e", Some(2));
+    assert_eq!(evicted, vec!["a"]);
+    assert_eq!(cache.get(2), Some(&"c"));
+    assert_eq!(cache.get(0), None);
+    assert_eq!(cache.len(), 3);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn rail_backdrops_load_lazily_respect_sidebar_visibility_and_debounce_hover(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let image_hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let stop_bg = stop.clone();
+    let image_bg = image_hits.clone();
+    let server_thread = std::thread::spawn(move || {
+        let items: Vec<_> = ["film-0", "film-1", "film-2", "film-3"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                json!({
+                    "Id": id,
+                    "Type": "Movie",
+                    "Name": format!("Title {i}"),
+                    "ProductionYear": 2020 + i,
+                    "DateCreated": format!("2026-12-{:02}", 20 - i),
+                    "ProviderIds": { "Tmdb": format!("{}", 500 + i) },
+                    "ImageTags": { "Primary": format!("p-{i}") },
+                    "BackdropImageTags": [format!("bg-{i}")],
+                    "RunTimeTicks": 600_000_000_000u64,
+                })
+            })
+            .collect();
+
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            if path.contains("/Images/") {
+                let key = path.split('?').next().unwrap_or(path).to_owned();
+                *image_bg.lock().unwrap().entry(key).or_insert(0) += 1;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    TINY_JPG.len()
+                );
+                let _ = stream.write_all(TINY_JPG);
+                continue;
+            }
+            let payload = if path.contains("AuthenticateByName") {
+                json!({
+                    "User": { "Id": "user-1" },
+                    "ServerId": "srv-rail-lazy",
+                    "AccessToken": "tok-test"
+                })
+            } else if path.contains("System/Info/Public") {
+                json!({ "ServerName": "Home" })
+            } else if path.contains("/UserItems/Resume") {
+                json!({ "Items": [] })
+            } else if path.contains("/Items?") {
+                json!({ "Items": items.clone() })
+            } else {
+                json!({})
+            };
+            let text = payload.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    struct StopGuard(Arc<AtomicBool>, std::net::SocketAddr);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let _guard = StopGuard(stop.clone(), addr);
+
+    let server = Server::login(&format!("http://{addr}"), "viewer", "pass").unwrap();
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.background_executor.allow_blocking_threads();
+    vcx.simulate_resize(gpui::size(px(1380.), px(960.)));
+
+    let draw = |vcx: &mut gpui::VisualTestContext| vcx.update(|w, app| w.draw(app).clear(app));
+    let pump_until =
+        |vcx: &mut gpui::VisualTestContext,
+         cond: &mut dyn FnMut(&mut gpui::VisualTestContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if cond(vcx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for lazy rail backdrop state"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+    let hits_for = |path: &str| *image_hits.lock().unwrap().get(path).unwrap_or(&0);
+    let total_backdrop_hits = || {
+        image_hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.contains("/Images/Backdrop"))
+            .map(|(_, &v)| v)
+            .sum::<usize>()
+    };
+
+    // 1. Collapsed sidebar on open fetches ZERO rail backdrops while grid posters load.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.go(PageId::Library, cx);
+            v.library.last_rendered_epoch = v.epoch;
+        });
+    });
+    draw(vcx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Sidebar, w, cx));
+        });
+    });
+    draw(vcx);
+    assert!(view.read_with(vcx, |v, _| v.preferences.snapshot().sidebar_collapsed));
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.connected(server, w, cx));
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            !v.busy
+                && !v.library.initial_pending
+                && v.library.feed.grid.len() == 4
+                && v.library.posters.len() == 4
+        })
+    });
+    draw(vcx);
+    assert_eq!(total_backdrop_hits(), 0);
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.library.rail_backdrops.len()),
+        0
+    );
+
+    // Highlighting another item while collapsed still fetches ZERO rail backdrops.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.highlight(1, w, cx));
+    });
+    draw(vcx);
+    assert_eq!(total_backdrop_hits(), 0);
+
+    // 2. Expanding the sidebar immediately fetches ONLY the currently selected item (film-1).
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Sidebar, w, cx));
+        });
+    });
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.rail_backdrops.get(1).is_some() && v.library.rail_backdrop_workers == 0
+        })
+    });
+    draw(vcx);
+    assert_eq!(hits_for("/Items/film-1/Images/Backdrop"), 1);
+    assert_eq!(total_backdrop_hits(), 1);
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.library.rail_backdrops.len()),
+        1
+    );
+
+    // 3. Narrow layout autohides the sidebar (0 fetches), and opening the narrow sidebar
+    // triggers a lazy fetch for the selected item (film-2).
+    vcx.simulate_resize(gpui::size(px(800.), px(760.)));
+    draw(vcx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.highlight(2, w, cx));
+    });
+    draw(vcx);
+    assert_eq!(hits_for("/Items/film-2/Images/Backdrop"), 0);
+    assert_eq!(total_backdrop_hits(), 1);
+
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Sidebar, w, cx));
+        });
+    });
+    draw(vcx);
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.rail_backdrops.get(2).is_some() && v.library.rail_backdrop_workers == 0
+        })
+    });
+    assert_eq!(hits_for("/Items/film-2/Images/Backdrop"), 1);
+    assert_eq!(total_backdrop_hits(), 2);
+
+    // 4. Return to wide layout and verify 120ms debounced pointer hover:
+    // grazing card 0 -> moving to card 3 cancels card 0 and only fetches settled card 3.
+    vcx.simulate_resize(gpui::size(px(1380.), px(960.)));
+    for _ in 0..3 {
+        draw(vcx);
+        vcx.run_until_parked();
+    }
+    let card0 = vcx.debug_bounds("library-card-0").unwrap().center();
+    let card3 = vcx.debug_bounds("library-card-3").unwrap().center();
+    let search_box = vcx.debug_bounds("search").unwrap().center();
+
+    // Hover card 0 briefly then leave before 120ms: must cancel without selecting or fetching.
+    vcx.simulate_mouse_move(card0, None, Default::default());
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 2);
+    assert_eq!(hits_for("/Items/film-0/Images/Backdrop"), 0);
+
+    vcx.simulate_mouse_move(search_box, None, Default::default());
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 2);
+    assert_eq!(hits_for("/Items/film-0/Images/Backdrop"), 0);
+
+    // Graze card 0 for 60ms then settle on card 3: card 0 must be cancelled, card 3 fetched.
+    vcx.simulate_mouse_move(card0, None, Default::default());
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(card3, None, Default::default());
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(70));
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 2);
+    assert_eq!(hits_for("/Items/film-0/Images/Backdrop"), 0);
+    assert_eq!(hits_for("/Items/film-3/Images/Backdrop"), 0);
+
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.selected == 3
+                && v.library.rail_backdrops.get(3).is_some()
+                && v.library.rail_backdrop_workers == 0
+        })
+    });
+    assert_eq!(hits_for("/Items/film-0/Images/Backdrop"), 0);
+    assert_eq!(hits_for("/Items/film-3/Images/Backdrop"), 1);
+
+    // 5. Keyboard focus updates selection immediately (0ms debounce) and cancels pending hover.
+    vcx.simulate_mouse_move(card0, None, Default::default());
+    assert!(view.read_with(vcx, |v, _| v.library.hover_job.is_some()));
+    let card0_focus = view.read_with(vcx, |v, _| {
+        v.library.card_focus.get(&0).unwrap().handle.clone()
+    });
+    // Start a pending hover on card 2, then focus card 0 via keyboard immediately.
+    let card2 = vcx.debug_bounds("library-card-2").unwrap().center();
+    vcx.simulate_mouse_move(card2, None, Default::default());
+    assert!(view.read_with(vcx, |v, _| v.library.hovered == Some(2)));
+    vcx.update(|w, app| w.focus(&card0_focus, app));
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 0);
+    assert!(view.read_with(vcx, |v, _| v.library.hover_job.is_none()));
+    pump_until(vcx, &mut |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.library.rail_backdrops.get(0).is_some() && v.library.rail_backdrop_workers == 0
+        })
+    });
+    assert_eq!(hits_for("/Items/film-0/Images/Backdrop"), 1);
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 0);
+
+    // 6. Revisiting a previously viewed title hits the bounded LRU cache with zero extra fetches.
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| v.highlight(1, w, cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(hits_for("/Items/film-1/Images/Backdrop"), 1);
+
+    // 7. Navigating away cancels any pending hover debounce timer.
+    vcx.simulate_mouse_move(card3, None, Default::default());
+    assert!(view.read_with(vcx, |v, _| v.library.hover_job.is_some()));
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| v.go(PageId::Discovery, cx));
+    });
+    assert!(view.read_with(vcx, |v, _| v.library.hover_job.is_none()));
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 1);
+
+    drop(_guard);
+    let _ = server_thread.join();
+}
+
+#[cfg(debug_assertions)]
+const TINY_JPG: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x60,
+    0x00, 0x60, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03,
+    0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04, 0x05, 0x0a, 0x07,
+    0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d, 0x0e, 0x12, 0x10, 0x0d,
+    0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14, 0x15, 0x15, 0x15, 0x0c, 0x0f,
+    0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x03, 0x04,
+    0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0xff, 0xc0,
+    0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+    0x01, 0xff, 0xc4, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+    0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+    0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+    0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23,
+    0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+    0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+    0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+    0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+    0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5,
+    0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1,
+    0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00,
+    0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+    0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13,
+    0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+    0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27,
+    0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+    0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+    0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4,
+    0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+    0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf9,
+    0xb2, 0x8a, 0x28, 0xaf, 0xd2, 0x0f, 0x82, 0x3f, 0xff, 0xd9,
+];
+
+#[test]
+fn remapping_a_shared_backdrop_respects_the_lru_limit() {
+    let mut cache = PosterCache::new(2);
+    cache.insert_lru(0, "series", None);
+    cache.insert_lru(1, "movie", None);
+    let evicted = cache.remap(2, 40, Some, |i| Some(usize::from(i == 39)), |v| *v);
+    assert_eq!(cache.len(), 2);
+    assert!(evicted.is_empty(), "both textures are still in use");
+    assert_eq!(cache.get(0), Some(&"series"));
+    assert_eq!(cache.get(39), Some(&"movie"));
+}
+
+#[gpui::test]
+fn scrolling_a_hovered_card_into_overscan_cancels_its_preview(cx: &mut TestAppContext) {
+    let (view, vcx) = crate::tests::setup(cx);
+    vcx.update(|w, app| {
+        view.update(app, |v, cx| {
+            v.page = PageId::Library;
+            v.library.last_rendered_epoch = v.epoch;
+            v.library.feed.reset(1, None, 0);
+            v.library.feed.apply_batch(
+                vec![BatchOutcome {
+                    server: 0,
+                    result: Ok(page_of("hover", 0, 24, "srv0")),
+                }],
+                &mut v.library.titles,
+                |copies| Title { copies },
+                |title| &mut title.copies,
+            );
+            v.library.selected = 0;
+            let initial = GridMetrics::default();
+            v.sync_library_viewport(v.library.generation, initial, false, w, cx);
+            v.hover_library_card(1, true, w, cx);
+            assert!(v.library.hover_job.is_some());
+            let scroll = v.library.window.layout.row_stride;
+            let scrolled = GridMetrics {
+                vis_top: scroll,
+                vis_bottom: initial.vis_bottom + scroll,
+                scroll_y: scroll,
+                max_scroll_y: 4. * scroll,
+                ..initial
+            };
+            v.sync_library_viewport(v.library.generation, scrolled, true, w, cx);
+            assert!(v.library.window.materialized.contains(&0));
+            assert!(!v.library.window.visible.contains(&0));
+            assert!(v.library.hover_job.is_none());
+        });
+    });
+    vcx.background_executor.advance_clock(HOVER_DEBOUNCE);
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.library.selected), 0);
 }

@@ -484,12 +484,13 @@ impl ShellHost for Session {
     fn sidebar_preference_changed(
         &mut self,
         collapsed: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.preferences.snapshot().sidebar_collapsed != collapsed {
             self.edit_preferences(|settings| settings.sidebar_collapsed = collapsed, cx);
         }
+        self.sync_rail_backdrop(window, cx);
     }
 }
 
@@ -1104,8 +1105,12 @@ impl Session {
             self.reel.clear(cx);
         }
         self.discovery.dismiss_filters();
+        self.library.cancel_hover();
         self.epoch += 1;
         self.page = page;
+        if !self.library_rail_page(cx) {
+            self.library.clear_rail_backdrop_queue();
+        }
         self.record_page_history(page, cx);
         self.error = None;
         self.busy = false;
@@ -1255,6 +1260,7 @@ impl Render for Session {
         self.sync_filter_modal_dismissal(cx);
         self.refresh_watchlist_view_if_stale(displayed, window, cx);
         self.refresh_ratings(displayed, window, cx);
+        self.sync_rail_backdrop_if_needed(window, cx);
         self.sync_video_cursor(window, cx);
         if displayed == PageId::Player
             && crate::platform::fullscreen(window)

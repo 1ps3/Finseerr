@@ -5,6 +5,8 @@ use std::hash::Hash;
 
 pub(super) const MAX_POSTER_WORKERS: usize = 6;
 pub(super) const MAX_CACHED_POSTERS: usize = 120;
+pub(super) const MAX_RAIL_BACKDROP_WORKERS: usize = 2;
+pub(super) const MAX_CACHED_RAIL_BACKDROPS: usize = 20;
 
 #[derive(Debug, Default)]
 pub(super) struct PosterPlan {
@@ -123,6 +125,17 @@ impl<V> PosterCache<V> {
         self.entries.contains_key(&index)
     }
 
+    pub(super) fn touch(&mut self, index: usize) -> bool {
+        if !self.entries.contains_key(&index) {
+            return false;
+        }
+        let tick = self.next_tick();
+        if let Some((_, touched)) = self.entries.get_mut(&index) {
+            *touched = tick;
+        }
+        true
+    }
+
     pub(super) fn is_failed(&self, index: usize) -> bool {
         self.failed.contains(&index)
     }
@@ -145,6 +158,20 @@ impl<V> PosterCache<V> {
             evicted.push(previous);
         }
         evicted.extend(self.enforce_bounds(retain, pinned));
+        evicted
+    }
+
+    /// Insert `value` into a bounded LRU cache without pruning entries outside
+    /// a viewport retain set. Evicts the least recently touched entry once
+    /// `capacity` is exceeded, avoiding `pinned` unless no other entry exists.
+    pub(super) fn insert_lru(&mut self, index: usize, value: V, pinned: Option<usize>) -> Vec<V> {
+        self.failed.remove(&index);
+        let tick = self.next_tick();
+        let mut evicted = Vec::new();
+        if let Some((previous, _)) = self.entries.insert(index, (value, tick)) {
+            evicted.push(previous);
+        }
+        self.evict_excess(&mut evicted, |key| Some(key) == pinned);
         evicted
     }
 
@@ -218,16 +245,28 @@ impl<V> PosterCache<V> {
                 }
             }
         }
-        let mut keep = HashMap::new();
-        let mut kept_ids = HashSet::new();
+        let mut matched = Vec::new();
         for new_idx in 0..new_len {
             for key in new_keys(new_idx) {
                 if let Some((v, tick)) = by_key.get(&key) {
-                    kept_ids.insert(asset_id(v));
-                    keep.insert(new_idx, (v.clone(), *tick));
+                    matched.push((new_idx, v, *tick));
                     break;
                 }
             }
+        }
+        // A single series image may match many episodes. Limit the remapped
+        // entries even when no subsequent insert or viewport prune runs.
+        if matched.len() > self.capacity {
+            matched.select_nth_unstable_by_key(self.capacity, |&(i, _, tick)| {
+                (std::cmp::Reverse(tick), i)
+            });
+            matched.truncate(self.capacity);
+        }
+        let mut keep = HashMap::with_capacity(matched.len());
+        let mut kept_ids = HashSet::new();
+        for (i, v, tick) in matched {
+            kept_ids.insert(asset_id(v));
+            keep.insert(i, (v.clone(), tick));
         }
         let mut evicted = Vec::new();
         let mut dropped_ids = HashSet::new();
@@ -261,27 +300,24 @@ impl<V> PosterCache<V> {
             }
         }
 
+        self.evict_excess(&mut evicted, |key| pinned.contains(&key));
+        evicted
+    }
+
+    fn evict_excess(&mut self, evicted: &mut Vec<V>, pinned: impl Fn(usize) -> bool) {
         while self.entries.len() > self.capacity {
-            let mut unpinned: Option<(u64, usize)> = None;
-            let mut fallback: Option<(u64, usize)> = None;
-            for (&index, (_, touched)) in &self.entries {
-                let candidate = (*touched, index);
-                if !pinned.contains(&index) && unpinned.is_none_or(|best| candidate < best) {
-                    unpinned = Some(candidate);
-                }
-                if fallback.is_none_or(|best| candidate < best) {
-                    fallback = Some(candidate);
-                }
-            }
-            let Some((_, index)) = unpinned.or(fallback) else {
+            let Some(&index) = self
+                .entries
+                .iter()
+                .min_by_key(|&(&i, &(_, tick))| (pinned(i), tick, i))
+                .map(|(index, _)| index)
+            else {
                 break;
             };
             if let Some((value, _)) = self.entries.remove(&index) {
                 evicted.push(value);
             }
         }
-
-        evicted
     }
 }
 
