@@ -796,8 +796,8 @@ impl Session {
         card_w: f32,
         card_h: f32,
         dt: f32,
-        choices: &preferences::Choices,
-        ui: &hik_gpui::HikUiSnapshot,
+        choices: &crate::preferences::Choices,
+        reduced_motion: bool,
         t: &HikTheme,
         w: &Window,
         cx: &Context<Self>,
@@ -1065,7 +1065,7 @@ impl Session {
             let is_hovered = hover_state.hovered.as_deref() == Some(ep.id.as_str());
             let target = if is_hovered { 1.0_f32 } else { 0.0_f32 };
             let scale = hover_state.scales.entry(ep.id.clone()).or_insert(0.);
-            if ui.reduced_motion {
+            if reduced_motion {
                 *scale = target;
             } else {
                 let factor = 1. - (-dt * 18.).exp();
@@ -1419,6 +1419,8 @@ impl Session {
     fn episodes_section(
         &self,
         scene: &SeriesScene,
+        choices: &crate::preferences::Choices,
+        reduced_motion: bool,
         t: &HikTheme,
         w: &Window,
         cx: &Context<Self>,
@@ -1530,8 +1532,6 @@ impl Session {
                 })
                 .clamp(0.001, 0.05)
         };
-        let choices = self.preferences.snapshot();
-        let ui = HikUiState::snapshot(cx);
         let mut grid = div().w_full().flex().flex_col().gap(px(14.));
         for (row_idx, chunk) in episodes.chunks(cols).enumerate() {
             let mut row = div().w_full().flex().items_start().gap(px(14.));
@@ -1547,8 +1547,8 @@ impl Session {
                     card_w,
                     card_h,
                     dt,
-                    &choices,
-                    &ui,
+                    choices,
+                    reduced_motion,
                     t,
                     w,
                     cx,
@@ -1561,7 +1561,8 @@ impl Session {
 
     /// Render the native TV Series season and episode browser for `PageId::Series`.
     pub fn series_screen(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
-        let t = HikUiState::snapshot(cx).theme;
+        let ui = HikUiState::snapshot(cx);
+        let t = ui.theme;
         let Some(scene) = &self.tv.active else {
             return div()
                 .id("series-empty")
@@ -1584,6 +1585,7 @@ impl Session {
                 )
                 .into_any_element();
         };
+        let choices = self.preferences.snapshot();
 
         let body = div()
             .id("series")
@@ -1600,7 +1602,7 @@ impl Session {
             .child(self.series_probe(scene, cx))
             .child(self.series_hero(scene, &t, w, cx))
             .children(self.warning(cx))
-            .child(self.episodes_section(scene, &t, w, cx));
+            .child(self.episodes_section(scene, &choices, ui.reduced_motion, &t, w, cx));
 
         self.align_series_canvas(body, &t).into_any_element()
     }

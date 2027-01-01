@@ -729,6 +729,138 @@ fn spoiler_guard_hides_unwatched_until_individually_revealed_and_shows_watched()
 }
 
 #[test]
+fn season_known_watched_respects_unplayed_count_played_and_specials() {
+    let season = |number, played, unplayed_count| SeasonEntry {
+        id: format!("s{number}"),
+        name: format!("Season {number}"),
+        number,
+        played,
+        unplayed_count,
+    };
+    assert!(model::season_known_watched(&season(1, true, Some(0))));
+    assert!(model::season_known_watched(&season(2, false, Some(0))));
+    assert!(model::season_known_watched(&season(3, true, None)));
+    // Non-zero UnplayedItemCount overrides stale Played=true.
+    assert!(!model::season_known_watched(&season(4, true, Some(2))));
+    assert!(!model::season_known_watched(&season(5, false, Some(1))));
+    // Missing UserData falls back conservatively to fetching episodes.
+    assert!(!model::season_known_watched(&season(6, false, None)));
+    // Specials (season 0) are never auto-skipped.
+    assert!(!model::season_known_watched(&season(0, true, Some(0))));
+}
+
+#[test]
+fn initial_series_load_skips_watched_seasons_without_serial_episode_requests() {
+    let mock_server = |replies: Vec<(u16, serde_json::Value)>| {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/base", listener.local_addr().unwrap());
+        let mut all = vec![
+            (
+                200,
+                json!({"User":{"Id":"u1"}, "ServerId":"srv1", "AccessToken":"tok"}),
+            ),
+            (200, json!({"ServerName": "Mock"})),
+        ];
+        all.extend(replies);
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for (code, body) in all {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                let mut buf = vec![0; len];
+                let _ = reader.read_exact(&mut buf);
+                heads.push(head);
+                let text = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+            heads
+        });
+        let server = Server::login(&addr, "viewer", "pw").unwrap();
+        (server, handle)
+    };
+
+    // Case 1: Seasons 1..3 watched, Season 4 unwatched -> ONLY 1 episodes() HTTP call (Season 4).
+    let (server, worker) = mock_server(vec![
+        (
+            200,
+            json!({
+                "Items": [
+                    {"Id": "s1", "Type": "Season", "SeriesId": "show1", "IndexNumber": 1, "UserData": {"Played": true, "UnplayedItemCount": 0}},
+                    {"Id": "s2", "Type": "Season", "SeriesId": "show1", "IndexNumber": 2, "UserData": {"Played": true, "UnplayedItemCount": 0}},
+                    {"Id": "s3", "Type": "Season", "SeriesId": "show1", "IndexNumber": 3, "UserData": {"Played": true, "UnplayedItemCount": 0}},
+                    {"Id": "s4", "Type": "Season", "SeriesId": "show1", "IndexNumber": 4, "UserData": {"Played": false, "UnplayedItemCount": 5}},
+                    {"Id": "s5", "Type": "Season", "SeriesId": "show1", "IndexNumber": 5, "UserData": {"Played": false, "UnplayedItemCount": 8}}
+                ]
+            }),
+        ),
+        (
+            200,
+            json!({
+                "Items": [
+                    {"Id": "s4e1", "Type": "Episode", "SeriesId": "show1", "Name": "Next Up", "ParentIndexNumber": 4, "IndexNumber": 1, "UserData": {"Played": false}}
+                ]
+            }),
+        ),
+    ]);
+    let loaded = load_initial_series(&server, "show1", None, None).unwrap();
+    let reqs = worker.join().unwrap();
+    assert_eq!(loaded.initial_season.as_deref(), Some("s4"));
+    assert_eq!(loaded.episodes.len(), 1);
+    assert!(loaded.episodes.contains_key("s4"));
+    // login + public info + 1 Seasons GET + 1 Episodes GET (s4 only!).
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[3].contains("SeasonId=s4"));
+
+    // Case 2: All regular seasons watched -> skips all during scan and fetches ONLY Season 1 once.
+    let (server, worker) = mock_server(vec![
+        (
+            200,
+            json!({
+                "Items": [
+                    {"Id": "s1", "Type": "Season", "SeriesId": "show2", "IndexNumber": 1, "UserData": {"Played": true, "UnplayedItemCount": 0}},
+                    {"Id": "s2", "Type": "Season", "SeriesId": "show2", "IndexNumber": 2, "UserData": {"Played": true, "UnplayedItemCount": 0}},
+                    {"Id": "s3", "Type": "Season", "SeriesId": "show2", "IndexNumber": 3, "UserData": {"Played": true, "UnplayedItemCount": 0}},
+                    {"Id": "s0", "Type": "Season", "SeriesId": "show2", "IndexNumber": 0, "UserData": {"Played": false, "UnplayedItemCount": 2}}
+                ]
+            }),
+        ),
+        (
+            200,
+            json!({
+                "Items": [
+                    {"Id": "s1e1", "Type": "Episode", "SeriesId": "show2", "Name": "Pilot", "ParentIndexNumber": 1, "IndexNumber": 1, "UserData": {"Played": true}}
+                ]
+            }),
+        ),
+    ]);
+    let loaded = load_initial_series(&server, "show2", None, None).unwrap();
+    let reqs = worker.join().unwrap();
+    assert_eq!(loaded.initial_season.as_deref(), Some("s1"));
+    assert_eq!(loaded.episodes.len(), 1);
+    assert!(loaded.episodes.contains_key("s1"));
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[3].contains("SeasonId=s1"));
+}
+
+#[test]
 fn auto_advance_season_stops_on_unwatched_or_active_rewatch() {
     let finished = vec![
         make_episode("a", "s", "e1", "One", Some(1), Some(1), 2400., 0., true, ""),
@@ -961,136 +1093,4 @@ fn long_season_picker_and_featured_resume_keep_original_episode_indices(
     draw(cx);
     assert!(cx.debug_bounds("episode-blurred-text-0").is_some());
     assert!(cx.debug_bounds("episode-blurred-text-1").is_some());
-}
-
-#[test]
-fn season_known_watched_respects_unplayed_count_played_and_specials() {
-    let season = |number, played, unplayed_count| SeasonEntry {
-        id: format!("s{number}"),
-        name: format!("Season {number}"),
-        number,
-        played,
-        unplayed_count,
-    };
-    assert!(model::season_known_watched(&season(1, true, Some(0))));
-    assert!(model::season_known_watched(&season(2, false, Some(0))));
-    assert!(model::season_known_watched(&season(3, true, None)));
-    // Non-zero UnplayedItemCount overrides stale Played=true.
-    assert!(!model::season_known_watched(&season(4, true, Some(2))));
-    assert!(!model::season_known_watched(&season(5, false, Some(1))));
-    // Missing UserData falls back conservatively to fetching episodes.
-    assert!(!model::season_known_watched(&season(6, false, None)));
-    // Specials (season 0) are never auto-skipped.
-    assert!(!model::season_known_watched(&season(0, true, Some(0))));
-}
-
-#[test]
-fn initial_series_load_skips_watched_seasons_without_serial_episode_requests() {
-    let mock_server = |replies: Vec<(u16, serde_json::Value)>| {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = format!("http://{}/base", listener.local_addr().unwrap());
-        let mut all = vec![
-            (
-                200,
-                json!({"User":{"Id":"u1"}, "ServerId":"srv1", "AccessToken":"tok"}),
-            ),
-            (200, json!({"ServerName": "Mock"})),
-        ];
-        all.extend(replies);
-        let handle = std::thread::spawn(move || {
-            let mut heads = Vec::new();
-            for (code, body) in all {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut head = String::new();
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    head.push_str(&line);
-                }
-                let mut buf = vec![0; len];
-                let _ = reader.read_exact(&mut buf);
-                heads.push(head);
-                let text = body.to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                    text.len()
-                )
-                .unwrap();
-            }
-            heads
-        });
-        let server = Server::login(&addr, "viewer", "pw").unwrap();
-        (server, handle)
-    };
-
-    // Case 1: Seasons 1..3 watched, Season 4 unwatched -> ONLY 1 episodes() HTTP call (Season 4).
-    let (server, worker) = mock_server(vec![
-        (
-            200,
-            json!({
-                "Items": [
-                    {"Id": "s1", "Type": "Season", "SeriesId": "show1", "IndexNumber": 1, "UserData": {"Played": true, "UnplayedItemCount": 0}},
-                    {"Id": "s2", "Type": "Season", "SeriesId": "show1", "IndexNumber": 2, "UserData": {"Played": true, "UnplayedItemCount": 0}},
-                    {"Id": "s3", "Type": "Season", "SeriesId": "show1", "IndexNumber": 3, "UserData": {"Played": true, "UnplayedItemCount": 0}},
-                    {"Id": "s4", "Type": "Season", "SeriesId": "show1", "IndexNumber": 4, "UserData": {"Played": false, "UnplayedItemCount": 5}},
-                    {"Id": "s5", "Type": "Season", "SeriesId": "show1", "IndexNumber": 5, "UserData": {"Played": false, "UnplayedItemCount": 8}}
-                ]
-            }),
-        ),
-        (
-            200,
-            json!({
-                "Items": [
-                    {"Id": "s4e1", "Type": "Episode", "SeriesId": "show1", "Name": "Next Up", "ParentIndexNumber": 4, "IndexNumber": 1, "UserData": {"Played": false}}
-                ]
-            }),
-        ),
-    ]);
-    let loaded = load_initial_series(&server, "show1", None, None).unwrap();
-    let reqs = worker.join().unwrap();
-    assert_eq!(loaded.initial_season.as_deref(), Some("s4"));
-    assert_eq!(loaded.episodes.len(), 1);
-    assert!(loaded.episodes.contains_key("s4"));
-    // login + public info + 1 Seasons GET + 1 Episodes GET (s4 only!).
-    assert_eq!(reqs.len(), 4);
-    assert!(reqs[3].contains("SeasonId=s4"));
-
-    // Case 2: All regular seasons watched -> skips all during scan and fetches ONLY Season 1 once.
-    let (server, worker) = mock_server(vec![
-        (
-            200,
-            json!({
-                "Items": [
-                    {"Id": "s1", "Type": "Season", "SeriesId": "show2", "IndexNumber": 1, "UserData": {"Played": true, "UnplayedItemCount": 0}},
-                    {"Id": "s2", "Type": "Season", "SeriesId": "show2", "IndexNumber": 2, "UserData": {"Played": true, "UnplayedItemCount": 0}},
-                    {"Id": "s3", "Type": "Season", "SeriesId": "show2", "IndexNumber": 3, "UserData": {"Played": true, "UnplayedItemCount": 0}},
-                    {"Id": "s0", "Type": "Season", "SeriesId": "show2", "IndexNumber": 0, "UserData": {"Played": false, "UnplayedItemCount": 2}}
-                ]
-            }),
-        ),
-        (
-            200,
-            json!({
-                "Items": [
-                    {"Id": "s1e1", "Type": "Episode", "SeriesId": "show2", "Name": "Pilot", "ParentIndexNumber": 1, "IndexNumber": 1, "UserData": {"Played": true}}
-                ]
-            }),
-        ),
-    ]);
-    let loaded = load_initial_series(&server, "show2", None, None).unwrap();
-    let reqs = worker.join().unwrap();
-    assert_eq!(loaded.initial_season.as_deref(), Some("s1"));
-    assert_eq!(loaded.episodes.len(), 1);
-    assert!(loaded.episodes.contains_key("s1"));
-    assert_eq!(reqs.len(), 4);
-    assert!(reqs[3].contains("SeasonId=s1"));
 }
