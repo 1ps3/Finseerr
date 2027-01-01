@@ -22,6 +22,55 @@ pub(crate) struct DiscoveryIndex {
     ready: std::sync::Condvar,
 }
 
+// Own the single in-flight request without holding the index lock during I/O.
+// Dropping an unfinished load (e.g. cancellation or panic) lets a waiter retry.
+struct IndexLoad<'a> {
+    index: &'a DiscoveryIndex,
+    complete: bool,
+}
+
+impl DiscoveryIndex {
+    fn begin<'a>(&'a self, mut state: std::sync::MutexGuard<'a, IndexState>) -> IndexLoad<'a> {
+        *state = IndexState::Loading;
+        IndexLoad {
+            index: self,
+            complete: false,
+        }
+    }
+}
+
+impl IndexLoad<'_> {
+    fn finish(mut self, result: Result<ProviderMap, String>) -> Result<(), String> {
+        let mut state = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = match result {
+            Ok(items) => {
+                *state = IndexState::Ready(items);
+                Ok(())
+            }
+            Err(err) => {
+                *state = IndexState::Failed(err.clone());
+                Err(err)
+            }
+        };
+        self.index.ready.notify_all();
+        self.complete = true;
+        outcome
+    }
+}
+
+impl Drop for IndexLoad<'_> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        let mut state = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, IndexState::Loading) {
+            *state = IndexState::Pending;
+        }
+        self.index.ready.notify_all();
+    }
+}
+
 impl Server {
     fn discovery_items(&self, params: &[(&str, &str)]) -> Result<Value, String> {
         let request = self.api.request(Method::GET, "Items").query(&[
@@ -91,63 +140,21 @@ impl Server {
         }
         Err("Jellyfin could not verify the full list of library IDs.".into())
     }
+
     fn ensure_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
-        let mut guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
+        let mut state = index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        while matches!(*state, IndexState::Loading) {
+            waited = true;
+            state = index.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        match &*state {
             IndexState::Ready(_) => return Ok(()),
-            IndexState::Loading => {
-                while matches!(*guard, IndexState::Loading) {
-                    guard = index.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-                return match &*guard {
-                    IndexState::Ready(_) => Ok(()),
-                    IndexState::Failed(err) => Err(err.clone()),
-                    _ => Err(INVALID.to_owned()),
-                };
-            }
-            IndexState::Pending | IndexState::Failed(_) => {
-                *guard = IndexState::Loading;
-            }
+            IndexState::Failed(err) if waited => return Err(err.clone()),
+            _ => {}
         }
-        drop(guard);
-
-        // Guard against a panic inside `discovery_ids()` leaving waiters blocked forever.
-        struct LoadingGuard<'a> {
-            index: &'a DiscoveryIndex,
-            completed: bool,
-        }
-        impl Drop for LoadingGuard<'_> {
-            fn drop(&mut self) {
-                if !self.completed {
-                    let mut guard = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(*guard, IndexState::Loading) {
-                        *guard = IndexState::Failed("Library index unavailable.".into());
-                    }
-                    self.index.ready.notify_all();
-                }
-            }
-        }
-        let mut loading = LoadingGuard {
-            index,
-            completed: false,
-        };
-
-        let result = self.discovery_ids();
-        let mut guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-        match result {
-            Ok(fetched) => {
-                *guard = IndexState::Ready(fetched);
-                loading.completed = true;
-                index.ready.notify_all();
-                Ok(())
-            }
-            Err(err) => {
-                *guard = IndexState::Failed(err.clone());
-                loading.completed = true;
-                index.ready.notify_all();
-                Err(err)
-            }
-        }
+        let load = index.begin(state);
+        load.finish(self.discovery_ids())
     }
 
     pub fn warm_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
