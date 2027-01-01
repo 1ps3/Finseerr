@@ -2098,3 +2098,147 @@ fn toggling_library_kind_keeps_sidebar_visible_and_avoids_reloading_resumes_and_
     drop(_guard);
     let _ = server_thread.join();
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn source_picker_shows_start_from_beginning_for_resumable_sources(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn mock_server(server_id: &str, name: &str) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_id = server_id.to_owned();
+        let name = name.to_owned();
+        let handle = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = if i == 0 {
+                    json!({
+                        "AccessToken": format!("tok-{server_id}"),
+                        "ServerId": server_id,
+                        "User": { "Id": "user-1", "Name": "viewer" }
+                    })
+                    .to_string()
+                } else {
+                    json!({ "Id": server_id, "ServerName": name }).to_string()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let server = Server::login(&format!("http://{addr}"), "viewer", "pass").unwrap();
+        handle.join().unwrap();
+        server
+    }
+
+    let server_a = mock_server("srv-a", "Hyp3z");
+    let server_b = mock_server("srv-b", "Bones Media");
+
+    let mut copy_a = make_movie("digger-a", Some("999"), "2026-12-20", &server_a.id);
+    copy_a.title = "Digger".into();
+    copy_a.sources = vec![jellyfin::Source {
+        id: "src-a".into(),
+        quality: "1080p · SDR · HEVC · EAC3".into(),
+        bitrate: "1.9 Mbps".into(),
+        bitrate_bps: Some(1_900_000),
+        name: "Digger.mkv".into(),
+    }];
+
+    let mut copy_b = make_movie("digger-b", Some("999"), "2026-12-20", &server_b.id);
+    copy_b.title = "Digger".into();
+    copy_b.resume = 4.;
+    copy_b.sources = vec![jellyfin::Source {
+        id: "src-b".into(),
+        quality: "1080p · SDR · HEVC · AAC".into(),
+        bitrate: "2.0 Mbps".into(),
+        bitrate_bps: Some(2_000_000),
+        name: "Digger.mkv".into(),
+    }];
+
+    let (session, cx) = crate::tests::setup(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|w, app| w.draw(app).clear(app));
+            cx.run_until_parked();
+        }
+    };
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    cx.update(|w, app| {
+        session.update(app, |v, cx| {
+            v.go(PageId::Library, cx);
+            v.library.accounts = vec![server_a, server_b];
+            v.library.titles = vec![Title {
+                copies: vec![(0, copy_a), (1, copy_b)],
+            }];
+            v.library.selected = 0;
+            v.edit_preferences(|p| p.cinema.enabled = true, cx);
+            v.show_sources(0, w, cx);
+        });
+    });
+    draw(cx);
+
+    // Non-resumable source has only Play; resumable source has both Start from beginning and Resume.
+    assert!(cx.debug_bounds("start-0-0").is_some());
+    assert!(cx.debug_bounds("restart-0-0").is_none());
+    let panel = cx.debug_bounds("source-picker").unwrap();
+    let restart = cx.debug_bounds("restart-1-0").unwrap();
+    let resume = cx.debug_bounds("start-1-0").unwrap();
+    assert!(restart.left() >= panel.left() && resume.right() <= panel.right());
+    assert!(restart.right() <= resume.left());
+
+    // Compact layout keeps both buttons inside the picker without overlapping.
+    cx.simulate_resize(crate::COMPACT_SIZE);
+    draw(cx);
+    let compact_panel = cx.debug_bounds("source-picker").unwrap();
+    let compact_restart = cx.debug_bounds("restart-1-0").unwrap();
+    let compact_resume = cx.debug_bounds("start-1-0").unwrap();
+    assert!(compact_restart.left() >= compact_panel.left());
+    assert!(compact_resume.right() <= compact_panel.right());
+    assert!(
+        compact_restart.right() <= compact_resume.left()
+            || compact_restart.bottom() <= compact_resume.top()
+    );
+
+    // Clicking Start from beginning on a resumable movie treats resume as 0 and offers Cinema Mode.
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    let restart_center = cx.debug_bounds("restart-1-0").unwrap().center();
+    cx.simulate_click(restart_center, Default::default());
+    draw(cx);
+    session.read_with(cx, |v, _| {
+        assert!(v.library.restart_once);
+        assert!(v.library.starting_from_beginning());
+        assert_eq!(v.library.choice, Some((1, 0)));
+    });
+
+    // Backing out of Cinema Mode clears restart_once and restores both buttons in the source list.
+    let back_center = cx.debug_bounds("other-source").unwrap().center();
+    cx.simulate_click(back_center, Default::default());
+    draw(cx);
+    session.read_with(cx, |v, _| {
+        assert!(!v.library.restart_once);
+        assert!(!v.library.starting_from_beginning());
+        assert_eq!(v.library.choice, None);
+    });
+    assert!(cx.debug_bounds("restart-1-0").is_some());
+    assert!(cx.debug_bounds("start-1-0").is_some());
+
+    // When opened already in restart_from_beginning mode, no duplicate restart button is rendered.
+    cx.update(|_, app| {
+        session.update(app, |v, cx| {
+            v.library.restart_from_beginning = true;
+            cx.notify();
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("start-1-0").is_some());
+    assert!(cx.debug_bounds("restart-1-0").is_none());
+}
