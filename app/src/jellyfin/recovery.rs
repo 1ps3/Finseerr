@@ -235,13 +235,7 @@ impl Store {
             return;
         };
         let before = record.items.len();
-        record.items.retain(|entry| {
-            !expected.iter().any(|exp| {
-                entry.item == exp.item
-                    && entry.recorded_at_ms <= exp.recorded_at_ms
-                    && entry.position_ticks == exp.position_ticks
-            })
-        });
+        record.items.retain(|entry| !expected.contains(entry));
         if record.items.len() != before {
             #[cfg(test)]
             self.flushes.fetch_add(1, Ordering::Relaxed);
@@ -612,16 +606,14 @@ impl Server {
             }
         }
 
-        // Re-check active playback right before replaying Stopped reports.
-        if !to_apply.is_empty() {
-            let active = active_playback().lock().unwrap_or_else(|e| e.into_inner());
-            to_apply.retain(|(p, _)| !active.contains(&(self.id.clone(), p.item.clone())));
-        }
-
         let mut applied = 0usize;
         if to_apply.len() == 1 {
             if started.elapsed() < SYNC_BUDGET {
                 let (pending, target_ticks) = to_apply.pop().unwrap();
+                if self.playback_active(&pending.item) {
+                    store.remove_batch_if_unchanged(&self.id, &to_remove);
+                    return 0;
+                }
                 match self.replay_stopped(&pending, target_ticks) {
                     ReportResult::Delivered { .. } => {
                         to_remove.push(pending);
@@ -657,6 +649,10 @@ impl Server {
                                 break;
                             }
                             let (pending, target_ticks) = &items[idx];
+                            // Another playback can begin while earlier requests are running.
+                            if self.playback_active(&pending.item) {
+                                continue;
+                            }
                             let outcome = self.replay_stopped(pending, *target_ticks);
                             if matches!(outcome, ReportResult::Retryable) {
                                 retry_ref.store(true, Ordering::Release);
@@ -690,6 +686,13 @@ impl Server {
         applied
     }
 
+    fn playback_active(&self, item: &str) -> bool {
+        active_playback()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(self.id.clone(), item.to_owned()))
+    }
+
     fn fetch_remote_progress_batch(
         &self,
         item_ids: &[&str],
@@ -698,42 +701,57 @@ impl Server {
         if item_ids.is_empty() {
             return (HashMap::new(), false);
         }
-        match self.fetch_remote_progress_batch_once(item_ids) {
-            Ok(results) => (results, false),
-            Err(BatchFetchError::Transient) => (HashMap::new(), true),
-            Err(BatchFetchError::Rejected) if item_ids.len() == 1 => {
-                let mut results = HashMap::with_capacity(1);
-                results.insert(item_ids[0].to_owned(), Err(FetchError::ItemGone));
-                (results, false)
+        let mut results = match self.fetch_remote_progress_batch_once(item_ids) {
+            Ok(results) => results,
+            Err(BatchFetchError::Transient) => return (HashMap::new(), true),
+            Err(BatchFetchError::Rejected) => HashMap::with_capacity(item_ids.len()),
+        };
+        // An Items list can be incomplete or rejected as a whole. Only an
+        // individual lookup can establish that an omitted item is gone.
+        for &id in item_ids {
+            if results.contains_key(id) {
+                continue;
             }
-            Err(BatchFetchError::Rejected) => {
-                // One non-GUID/rejected ID can make Jellyfin return 400 for the whole
-                // batch. Fall back to probing items individually so the offending ID is
-                // isolated and dropped while valid siblings still recover.
-                let mut results = HashMap::with_capacity(item_ids.len());
-                for &id in item_ids {
-                    if started.elapsed() >= SYNC_BUDGET {
-                        return (results, true);
-                    }
-                    match self.fetch_remote_progress_batch_once(&[id]) {
-                        Ok(mut one) => {
-                            results.insert(
-                                id.to_owned(),
-                                one.remove(id).unwrap_or(Err(FetchError::ItemGone)),
-                            );
-                        }
-                        Err(BatchFetchError::Rejected) => {
-                            results.insert(id.to_owned(), Err(FetchError::ItemGone));
-                        }
-                        Err(BatchFetchError::Transient) => {
-                            results.insert(id.to_owned(), Err(FetchError::Transient));
-                            return (results, true);
-                        }
-                    }
-                }
-                (results, false)
+            if started.elapsed() >= SYNC_BUDGET {
+                return (results, true);
+            }
+            let result = self.fetch_remote_progress(id);
+            let transient = matches!(result, Err(FetchError::Transient));
+            results.insert(id.to_owned(), result);
+            if transient {
+                return (results, true);
             }
         }
+        (results, false)
+    }
+
+    fn fetch_remote_progress(&self, item_id: &str) -> Result<RemoteState, FetchError> {
+        if !valid_id(item_id) {
+            return Err(FetchError::ItemGone);
+        }
+        let resp = self
+            .api
+            .request(Method::GET, &format!("Items/{item_id}"))
+            .query(&[("UserId", self.user.as_str())])
+            .timeout(REPORT_TIMEOUT)
+            .send()
+            .map_err(|_| FetchError::Transient)?;
+        match resp.status().as_u16() {
+            200..=299 => {}
+            400 | 404 | 422 => return Err(FetchError::ItemGone),
+            _ => return Err(FetchError::Transient),
+        }
+        let server_now_ms = resp
+            .headers()
+            .get(DATE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(parse_http_date_ms);
+        let raw = bytes(resp, 4 << 20).map_err(|_| FetchError::Transient)?;
+        let item: Value = serde_json::from_slice(&raw).map_err(|_| FetchError::Transient)?;
+        if field(&item, "Id") != item_id {
+            return Err(FetchError::Transient);
+        }
+        parse_remote_state(&item, server_now_ms)
     }
 
     fn fetch_remote_progress_batch_once(
@@ -782,11 +800,6 @@ impl Server {
                 continue;
             }
             results.insert(id.to_owned(), parse_remote_state(item, server_now_ms));
-        }
-        for &id in item_ids {
-            results
-                .entry(id.to_owned())
-                .or_insert(Err(FetchError::ItemGone));
         }
         Ok(results)
     }
@@ -1788,8 +1801,8 @@ mod tests {
             },
         );
 
-        // First reconnect: single batched GET omits deleted film-1 (removed) and returns film-2,
-        // whose POST gets 503 (transient -> retained!).
+        // A separate lookup confirms deletion of the omitted film. Keep the other
+        // record when its Stopped request fails temporarily.
         let (reconnected, worker) = connect_account(
             "srv-retry",
             "usr-alice",
@@ -1806,6 +1819,7 @@ mod tests {
                         }]
                     }),
                 ),
+                (404, None, json!({})),
                 (503, None, json!({})),
             ],
         );
@@ -2238,6 +2252,7 @@ mod tests {
                         ]
                     }),
                 ),
+                (404, None, json!({})), // confirm film-gone
                 // 3 POST Stopped replies for film-1, film-2, film-3.
                 (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
                 (204, Some("Wed, 16 Dec 2026 10:15:00 GMT"), json!({})),
@@ -2258,12 +2273,12 @@ mod tests {
         );
 
         let requests = worker.join().unwrap();
-        // 2 auth + 1 batched GET + 3 POSTs = 6 total (instead of 2 + 6 GETs + 3 POSTs = 11).
-        assert_eq!(requests.len(), 6);
+        assert_eq!(requests.len(), 7);
+        assert!(requests[3].0.starts_with("GET /base/Items/film-gone?"));
         assert!(requests[2].0.starts_with(&format!(
             "GET /base/Items?UserId={usr_id}&Ids=film-1%2Cfilm-2%2Cfilm-3%2Cfilm-stale%2Cfilm-gone%2Cfilm-bad&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&EnableImages=false&EnableTotalRecordCount=false&Limit=6 "
         )));
-        let posted_ids: HashSet<String> = requests[3..6]
+        let posted_ids: HashSet<String> = requests[4..7]
             .iter()
             .map(|(head, body)| {
                 assert!(head.starts_with("POST /base/Sessions/Playing/Stopped "));
@@ -2319,9 +2334,47 @@ mod tests {
         };
         store.upsert(acct, newer.clone());
 
+        // A new session can save the same position after a clock adjustment.
+        let replaced = Pending {
+            source: "alternate-copy".into(),
+            recorded_at_ms: 4_000,
+            ..untouched.clone()
+        };
+        store.upsert(acct, replaced.clone());
         store.remove_batch_if_unchanged(acct, &[old, untouched]);
         let remaining = store.load(acct).unwrap();
-        assert_eq!(remaining.items, vec![newer]);
+        assert_eq!(remaining.items, vec![newer, replaced]);
+    }
+
+    #[test]
+    fn an_incomplete_list_and_unavailable_detail_do_not_erase_progress() {
+        let temp = TempDir::new();
+        let store = temp.store();
+        let (server, worker) = connect_account(
+            "srv-partial",
+            "usr-alice",
+            "tok-partial",
+            vec![(200, None, json!({"Items": []})), (503, None, json!({}))],
+        );
+        let pending = Pending {
+            item: "film-omitted".into(),
+            source: "src-1".into(),
+            position_ticks: 1_000_000_000,
+            started_at_ms: 1_000,
+            recorded_at_ms: 5_000,
+            synced_ticks: None,
+            synced_at_ms: None,
+            synced_server_ms: None,
+        };
+        store.upsert(&server.id, pending.clone());
+        assert_eq!(server.sync_pending_progress_in(&store, || 10_000), 0);
+        assert_eq!(store.load(&server.id).unwrap().items, vec![pending]);
+        let requests = worker.join().unwrap();
+        assert!(
+            requests[3]
+                .0
+                .contains("/Items/film-omitted?UserId=usr-alice")
+        );
     }
 
     #[test]
@@ -2370,11 +2423,9 @@ mod tests {
                     200,
                     Some("Wed, 16 Dec 2026 10:15:00 GMT"),
                     json!({
-                        "Items": [{
-                            "Id": "film-ok",
-                            "RunTimeTicks": 36_000_000_000u64,
-                            "UserData": {}
-                        }]
+                        "Id": "film-ok",
+                        "RunTimeTicks": 36_000_000_000u64,
+                        "UserData": {}
                     }),
                 ),
                 // Fallback single probe 3: film-later -> 503 (transient -> stop probing;
@@ -2398,9 +2449,9 @@ mod tests {
                 .0
                 .contains("Ids=poison-id%2Cfilm-ok%2Cfilm-later%2Cfilm-unprobed")
         );
-        assert!(requests[3].0.contains("Ids=poison-id&"));
-        assert!(requests[4].0.contains("Ids=film-ok&"));
-        assert!(requests[5].0.contains("Ids=film-later&"));
+        assert!(requests[3].0.contains("/Items/poison-id?UserId="));
+        assert!(requests[4].0.contains("/Items/film-ok?UserId="));
+        assert!(requests[5].0.contains("/Items/film-later?UserId="));
         assert!(
             requests[6]
                 .0
