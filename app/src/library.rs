@@ -540,18 +540,8 @@ impl Library {
 
     fn remember_series_names(&mut self) {
         self.series_index.clear();
-        for (idx, title) in self.titles.iter().enumerate() {
-            for (account, movie) in &title.copies {
-                if movie.is_series() && !movie.id.is_empty() {
-                    let key = (*account, movie.id.clone());
-                    self.series_index.entry(key.clone()).or_insert(idx);
-                    if !movie.title.is_empty()
-                        && (self.series_names.len() < 2048 || self.series_names.contains_key(&key))
-                    {
-                        self.series_names.insert(key, movie.title.clone());
-                    }
-                }
-            }
+        for index in 0..self.titles.len() {
+            self.index_series_at(index);
         }
         for title in &self.titles {
             for (account, movie) in &title.copies {
@@ -842,24 +832,31 @@ impl Library {
         if let Some(poster) = self.posters.get(index) {
             return Some(poster);
         }
+        self.posters.get(self.episode_series_index(index)?)
+    }
+
+    fn episode_series_index(&self, index: usize) -> Option<usize> {
         let (account, movie) = self.titles.get(index)?.copies.first()?;
         if !movie.is_episode() {
             return None;
         }
         let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
-        let series_index = self.series_title_index(*account, series_id)?;
-        self.posters.get(series_index)
+        self.series_title_index(*account, series_id)
+    }
+
+    fn cached_rail_backdrop_index(&self, index: usize) -> Option<usize> {
+        if self.rail_backdrops.contains(index) {
+            return Some(index);
+        }
+        let series_index = self.episode_series_index(index)?;
+        self.rail_backdrops
+            .contains(series_index)
+            .then_some(series_index)
     }
 
     fn rail_artwork(&self, index: usize) -> Option<&Poster> {
-        if let Some(backdrop) = self.rail_backdrops.get(index) {
-            return Some(backdrop);
-        }
-        if let Some((account, movie)) = self.titles.get(index).and_then(|t| t.copies.first())
-            && movie.is_episode()
-            && let Some(series_id) = movie.series_id.as_deref().filter(|id| !id.is_empty())
-            && let Some(series_index) = self.series_title_index(*account, series_id)
-            && let Some(backdrop) = self.rail_backdrops.get(series_index)
+        if let Some(cached) = self.cached_rail_backdrop_index(index)
+            && let Some(backdrop) = self.rail_backdrops.get(cached)
         {
             return Some(backdrop);
         }
