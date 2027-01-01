@@ -46,7 +46,7 @@ impl Server {
                 if !matches!(field(item, "Type"), "" | "Movie" | "Series") {
                     continue;
                 }
-                if let Ok(movie) = self.parse_movie(item) {
+                if let Ok(movie) = Movie::parse(item, &self.id) {
                     favorites.push(movie);
                 }
             }

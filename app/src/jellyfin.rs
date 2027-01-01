@@ -917,12 +917,14 @@ impl Server {
         let items: Vec<Movie> = raw_items
             .iter()
             .filter(|v| accept(field(v, "Type")))
-            .map(|v| self.parse_movie(v))
+            .map(|v| Movie::parse(v, &self.id))
             .collect::<Result<_, _>>()?;
+        for movie in &items {
+            self.record_movie_tags(movie);
+        }
         Ok((items, raw_len))
     }
 
-    #[cfg(test)]
     pub fn poster(&self, item_id: &str) -> Result<Vec<u8>, String> {
         self.art(item_id, "Primary", 420)
     }
@@ -1556,6 +1558,11 @@ impl Movie {
             episode,
             account: account.into(),
         })
+    }
+
+    pub fn landscape_art(&self) -> Option<(&str, &'static str)> {
+        self.landscape_art_with_tag()
+            .map(|(id, kind, _)| (id, kind))
     }
 
     pub fn landscape_art_with_tag(&self) -> Option<(&str, &'static str, Option<&str>)> {
@@ -2380,83 +2387,6 @@ mod tests {
     }
 
     #[test]
-    fn throughput_probe_counts_actual_bytes_and_distinguishes_unknown_from_offline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/base", listener.local_addr().unwrap());
-        let worker = thread::spawn(move || {
-            let mut seen_sizes = Vec::new();
-            for step in 0..5 {
-                let (mut conn, _) = listener.accept().unwrap();
-                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut reader = BufReader::new(&mut conn);
-                let mut head = String::new();
-                let mut length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    assert!(reader.read_line(&mut line).unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
-                        length = v.trim().parse().unwrap();
-                    }
-                    head.push_str(&line);
-                }
-                let mut req_body = vec![0u8; length];
-                reader.read_exact(&mut req_body).unwrap();
-                match step {
-                    0 => {
-                        let text = credentials().to_string();
-                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
-                    }
-                    1 => {
-                        let text = json!({"ServerName":"Home"}).to_string();
-                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
-                    }
-                    2 | 3 => {
-                        // Record requested Size and return a different actual byte count (1 MiB)
-                        // with a short delay so both probes run and total 2 MiB sustained.
-                        seen_sizes.push(head);
-                        thread::sleep(Duration::from_millis(40));
-                        let payload = vec![0x55u8; 1024 * 1024];
-                        write!(
-                            conn,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            payload.len()
-                        )
-                        .unwrap();
-                        conn.write_all(&payload).unwrap();
-                    }
-                    _ => {
-                        write!(
-                            conn,
-                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-            seen_sizes
-        });
-
-        let server = Server::login(&address, "me", "secret").unwrap();
-        let samples = server.measure_throughput().unwrap();
-        assert_eq!(samples.len(), 2);
-        assert!(samples.iter().all(|s| s.bytes == 1024 * 1024));
-        // HTTP 404 means endpoint unavailable (Unknown), not Offline.
-        assert_eq!(server.measure_throughput().err(), Some(ProbeError::Unknown));
-
-        let seen = worker.join().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(seen[0].contains("/base/Playback/BitrateTest?Size=1048576"));
-        assert!(seen[1].contains("/base/Playback/BitrateTest?Size="));
-        assert!(!seen[1].contains("Size=1048576 "));
-
-        // Listener has now stopped, so a subsequent probe reports Offline.
-        assert_eq!(server.measure_throughput().err(), Some(ProbeError::Offline));
-    }
-
-    #[test]
     fn image_tags_parse_valid_tags_and_ignore_unsafe_ones() {
         let movie = Movie::parse(
             &json!({
@@ -2626,9 +2556,27 @@ mod tests {
         assert_eq!(image_hits.load(Ordering::Acquire), 0);
 
         // Parsing library items records image tags on both Movie and Server.
-        let (items, _) = server.library_titles_page(0, "", "movies").unwrap();
+        let items = server.library_titles(0, "", "movies").unwrap();
         assert_eq!(items[0].poster_tag.as_deref(), Some("tag-v1"));
         assert_eq!(items[0].backdrop_tag.as_deref(), Some("bg-v1"));
+
+        let episode = json!({
+            "Id": "ep1", "Type": "Episode", "Name": "Pilot",
+            "ImageTags": { "Primary": "still-v1" },
+            "SeriesPrimaryImageTag": "series-v1",
+            "ParentBackdropItemId": "show1", "ParentBackdropImageTags": ["wide-v1"]
+        });
+        server.parse_episode(&episode, Some("show1")).unwrap();
+        // TV artwork and sidebar workers use cloned clients and only carry IDs.
+        let client = server.clone();
+        for (id, kind, tag) in [
+            ("film1", "Backdrop", "bg-v1"),
+            ("ep1", "Primary", "still-v1"),
+            ("show1", "Primary", "series-v1"),
+            ("show1", "Backdrop", "wide-v1"),
+        ] {
+            assert_eq!(client.cached_image_tag(id, kind).as_deref(), Some(tag));
+        }
 
         // First fetch hits server once and appends &Tag=tag-v1 automatically.
         assert_eq!(server.poster("film1").unwrap(), sample_v1);
@@ -2725,5 +2673,81 @@ mod tests {
 
         drop(_guard);
         let _ = worker.join();
+    }
+    #[test]
+    fn throughput_probe_counts_actual_bytes_and_distinguishes_unknown_from_offline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/base", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let mut seen_sizes = Vec::new();
+            for step in 0..5 {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&mut conn);
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                let mut req_body = vec![0u8; length];
+                reader.read_exact(&mut req_body).unwrap();
+                match step {
+                    0 => {
+                        let text = credentials().to_string();
+                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+                    }
+                    1 => {
+                        let text = json!({"ServerName":"Home"}).to_string();
+                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+                    }
+                    2 | 3 => {
+                        // Record requested Size and return a different actual byte count (1 MiB)
+                        // with a short delay so both probes run and total 2 MiB sustained.
+                        seen_sizes.push(head);
+                        thread::sleep(Duration::from_millis(40));
+                        let payload = vec![0x55u8; 1024 * 1024];
+                        write!(
+                            conn,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .unwrap();
+                        conn.write_all(&payload).unwrap();
+                    }
+                    _ => {
+                        write!(
+                            conn,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            seen_sizes
+        });
+
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let samples = server.measure_throughput().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|s| s.bytes == 1024 * 1024));
+        // HTTP 404 means endpoint unavailable (Unknown), not Offline.
+        assert_eq!(server.measure_throughput().err(), Some(ProbeError::Unknown));
+
+        let seen = worker.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("/base/Playback/BitrateTest?Size=1048576"));
+        assert!(seen[1].contains("/base/Playback/BitrateTest?Size="));
+        assert!(!seen[1].contains("Size=1048576 "));
+
+        // Listener has now stopped, so a subsequent probe reports Offline.
+        assert_eq!(server.measure_throughput().err(), Some(ProbeError::Offline));
     }
 }

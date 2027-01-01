@@ -89,14 +89,14 @@ fn poster_target_of(title: &Title) -> Option<(usize, String)> {
 fn rail_backdrop_target_in(
     titles: &[Title],
     index: usize,
-) -> Option<(usize, String, &'static str, Option<String>)> {
+) -> Option<(usize, String, &'static str)> {
     let title = titles.get(index)?;
-    if let Some((server_idx, (art_id, kind, tag))) = title
+    if let Some((server_idx, (art_id, kind))) = title
         .copies
         .iter()
-        .find_map(|(server_idx, m)| Some((*server_idx, m.landscape_art_with_tag()?)))
+        .find_map(|(server_idx, m)| Some((*server_idx, m.landscape_art()?)))
     {
-        return Some((server_idx, art_id.to_owned(), kind, tag.map(str::to_owned)));
+        return Some((server_idx, art_id.to_owned(), kind));
     }
     let (account, movie) = title.copies.first()?;
     if !movie.is_episode() {
@@ -106,9 +106,9 @@ fn rail_backdrop_target_in(
     titles.iter().find_map(|candidate| {
         candidate.copies.iter().find_map(|(s, m)| {
             (*s == *account && m.is_series() && m.id == series_id)
-                .then(|| m.landscape_art_with_tag())
+                .then(|| m.landscape_art())
                 .flatten()
-                .map(|(art_id, kind, tag)| (*s, art_id.to_owned(), kind, tag.map(str::to_owned)))
+                .map(|(art_id, kind)| (*s, art_id.to_owned(), kind))
         })
     })
 }
@@ -142,33 +142,23 @@ fn rail_backdrop_keys(titles: &[Title], index: usize) -> impl IntoIterator<Item 
         .get(index)
         .and_then(|t| t.copies.first())
         .map(|(server, movie)| (*server, title_key(movie)));
-    let exact = art_target.as_ref().and_then(|(server, id, kind, _)| {
+    let exact = art_target.as_ref().and_then(|(server, id, kind)| {
         let (_, key) = title_id.as_ref()?;
         Some(BackdropKey::Exact(*server, key.clone(), id.clone(), kind))
     });
-    let art = art_target.map(|(server, id, kind, _)| BackdropKey::Art(server, id, kind));
+    let art = art_target.map(|(server, id, kind)| BackdropKey::Art(server, id, kind));
     let title = title_id.map(|(server, key)| BackdropKey::Title(server, key));
     [exact, art, title].into_iter().flatten()
 }
 
 /// Episodes never request their own `Primary` still frame (spoilers / landscape);
 /// always target the parent series portrait poster when available.
-fn poster_target(movie: &Movie) -> Option<(&str, Option<&str>)> {
-    if movie.is_episode() {
-        movie
-            .series_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .map(|sid| (sid, movie.series_poster_tag.as_deref()))
-    } else {
-        movie
-            .has_poster
-            .then_some((movie.id.as_str(), movie.poster_tag.as_deref()))
-    }
-}
-
 fn poster_target_id(movie: &Movie) -> Option<&str> {
-    poster_target(movie).map(|(id, _)| id)
+    if movie.is_episode() {
+        movie.series_id.as_deref().filter(|id| !id.is_empty())
+    } else {
+        movie.has_poster.then_some(movie.id.as_str())
+    }
 }
 
 fn episode_code(season: Option<u32>, episode: Option<u32>) -> Option<String> {
@@ -896,10 +886,7 @@ impl Library {
         }
     }
 
-    fn rail_backdrop_target(
-        &self,
-        index: usize,
-    ) -> Option<(usize, String, &'static str, Option<String>)> {
+    fn rail_backdrop_target(&self, index: usize) -> Option<(usize, String, &'static str)> {
         rail_backdrop_target_in(&self.titles, index)
     }
 
@@ -994,11 +981,7 @@ impl Library {
         }
     }
 
-    fn pop_poster_job(
-        &mut self,
-        generation: u64,
-        page: PageId,
-    ) -> Option<(usize, Server, String, Option<String>)> {
+    fn pop_poster_job(&mut self, generation: u64, page: PageId) -> Option<(usize, Server, String)> {
         if self.generation != generation || page != PageId::Library {
             return None;
         }
@@ -1012,26 +995,18 @@ impl Library {
             let Some(title) = self.titles.get(index) else {
                 continue;
             };
-            let Some((server_idx, target_id, mut tag)) = title.copies.iter().find_map(|(s, m)| {
-                let (id, tag) = poster_target(m)?;
-                Some((*s, id.to_owned(), tag.map(str::to_owned)))
-            }) else {
+            let Some((server_idx, target_id)) = title
+                .copies
+                .iter()
+                .find_map(|(server_idx, m)| Some((*server_idx, poster_target_id(m)?.to_owned())))
+            else {
                 continue;
             };
-            if tag.is_none() {
-                tag = self.titles.iter().find_map(|candidate| {
-                    candidate.copies.iter().find_map(|(s, m)| {
-                        (*s == server_idx && m.is_series() && m.id == target_id)
-                            .then(|| m.poster_tag.clone())
-                            .flatten()
-                    })
-                });
-            }
             let Some(server) = self.accounts.get(server_idx).cloned() else {
                 continue;
             };
             self.poster_in_flight.insert(index);
-            return Some((index, server, target_id, tag));
+            return Some((index, server, target_id));
         }
         None
     }
@@ -1046,7 +1021,7 @@ impl Library {
         &mut self,
         generation: u64,
         page: PageId,
-    ) -> Option<(usize, Server, String, &'static str, Option<String>)> {
+    ) -> Option<(usize, Server, String, &'static str)> {
         if self.generation != generation || page != PageId::Library {
             return None;
         }
@@ -1057,14 +1032,14 @@ impl Library {
             {
                 continue;
             }
-            let Some((server_idx, art_id, kind, tag)) = self.rail_backdrop_target(index) else {
+            let Some((server_idx, art_id, kind)) = self.rail_backdrop_target(index) else {
                 continue;
             };
             let Some(server) = self.accounts.get(server_idx).cloned() else {
                 continue;
             };
             self.rail_backdrop_in_flight.insert(index);
-            return Some((index, server, art_id, kind, tag));
+            return Some((index, server, art_id, kind));
         }
         None
     }
@@ -1326,6 +1301,13 @@ impl Session {
                                 };
                                 match titles_res {
                                     Ok((list, raw_len)) => {
+                                        // Watchlist results combine favorites and separately
+                                        // resolved items, outside the usual paged list path.
+                                        if kind == LibraryKind::Watchlist {
+                                            for movie in &list {
+                                                server.record_movie_tags(movie);
+                                            }
+                                        }
                                         let in_progress = if fetch_resumes {
                                             server
                                                 .resume_movies()
@@ -1860,7 +1842,7 @@ impl Session {
                             view.library.pop_poster_job(generation, view.page)
                         })
                     });
-                    let Ok(Ok(Some((index, server, movie_id, tag)))) = next else {
+                    let Ok(Ok(Some((index, server, movie_id)))) = next else {
                         let _ = cx.update(|_, cx| {
                             let _ = this.update(cx, |view, _| {
                                 view.library.finish_poster_worker(generation);
@@ -1871,7 +1853,7 @@ impl Session {
                     let renderer = renderer.clone();
                     let decoded = executor
                         .spawn(async move {
-                            let bytes = server.poster_with_tag(&movie_id, tag.as_deref()).ok()?;
+                            let bytes = server.poster(&movie_id).ok()?;
                             Poster::decode(bytes, renderer)
                         })
                         .await;
@@ -1962,7 +1944,7 @@ impl Session {
                             view.library.pop_rail_backdrop_job(generation, view.page)
                         })
                     });
-                    let Ok(Ok(Some((index, server, art_id, kind, tag)))) = next else {
+                    let Ok(Ok(Some((index, server, art_id, kind)))) = next else {
                         let _ = cx.update(|_, cx| {
                             let _ = this.update(cx, |view, _| {
                                 view.library.finish_rail_backdrop_worker(generation);
@@ -1973,9 +1955,7 @@ impl Session {
                     let renderer = renderer.clone();
                     let decoded = executor
                         .spawn(async move {
-                            let bytes = server
-                                .art_with_tag(&art_id, kind, 780, tag.as_deref())
-                                .ok()?;
+                            let bytes = server.art(&art_id, kind, 780).ok()?;
                             Poster::decode(bytes, renderer)
                         })
                         .await;

@@ -143,10 +143,19 @@ impl ArtworkDiskCache {
     }
 
     pub(crate) fn with_config(dir: PathBuf, config: CacheConfig) -> Self {
+        // Short sessions may never reach the normal write threshold. Recheck
+        // existing caches on the first write after a restart.
+        let writes = if config.prune_interval > 0
+            && fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some())
+        {
+            config.prune_interval - 1
+        } else {
+            0
+        };
         Self {
             dir,
             config,
-            writes_since_prune: AtomicUsize::new(0),
+            writes_since_prune: AtomicUsize::new(writes),
             pruning: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -363,7 +372,10 @@ fn prune_dir(dir: &Path, max_bytes: u64, max_files: usize, now: SystemTime) {
             }
             continue;
         }
-        if !name.ends_with(".img") {
+        if !name
+            .strip_suffix(".img")
+            .is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
             continue;
         }
         let size = meta.len();
@@ -798,6 +810,44 @@ mod tests {
         assert!(!count_cache.path_for(&k1).exists());
         assert!(count_cache.path_for(&k4).exists());
         assert!(count_cache.path_for(&k5).exists());
+    }
+
+    #[test]
+    fn short_sessions_still_prune_on_restart_and_preserve_unrelated_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let unrelated = dir.path().join("other.img");
+        fs::write(&unrelated, b"leave alone").unwrap();
+        let old = seerr_key("t/p/w342/old.jpg");
+        let new = seerr_key("t/p/w342/new.jpg");
+        let prior = ArtworkDiskCache::with_config(
+            dir.path().to_path_buf(),
+            CacheConfig {
+                prune_interval: 0,
+                ..CacheConfig::default()
+            },
+        );
+        assert!(prior.put(&old, &sample_jpeg(32, 1)));
+        set_mtime(
+            &prior.path_for(&old),
+            SystemTime::now() - Duration::from_secs(120),
+        );
+
+        let cache = ArtworkDiskCache::with_config(
+            dir.path().to_path_buf(),
+            CacheConfig {
+                max_files: 1,
+                ..CacheConfig::default()
+            },
+        );
+        assert!(cache.put(&new, &sample_jpeg(32, 2)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.is_pruning() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!cache.path_for(&old).exists());
+        assert!(cache.path_for(&new).exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

@@ -399,7 +399,6 @@ impl Server {
         Err("Jellyfin returned too many movie results.".into())
     }
 
-    #[cfg(test)]
     pub fn art(&self, id: &str, kind: &str, width: u32) -> Result<Vec<u8>, String> {
         self.art_with_tag(id, kind, width, None)
     }
