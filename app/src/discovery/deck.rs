@@ -265,7 +265,7 @@ impl Discovery {
     }
 
     pub(super) fn deck_inset(&self) -> f32 {
-        if self.width < 610. { 16. } else { 24. }
+        crate::browse::canvas_inset(false, self.width)
     }
 
     pub(super) fn deck_peek(&self) -> f32 {
@@ -833,12 +833,7 @@ impl Session {
     ) -> Div {
         let d = &self.discovery;
         let inset = d.deck_inset();
-        let stacked_bar = d.width
-            < if self.catalog.connections.len() > 1 {
-                830.
-            } else {
-                710.
-            };
+        let stacked_bar = self.browse_toolbar_layout().stacked;
         let effective_height = d.height - if stacked_bar { 44. } else { 0. };
         let short = effective_height < 535.;
         let tiny = effective_height < 365.;

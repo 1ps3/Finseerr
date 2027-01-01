@@ -1018,10 +1018,8 @@ fn resize_preserves_scroll_anchor_focus_and_sidebar_selection(cx: &mut TestAppCo
 }
 
 #[cfg(debug_assertions)]
-#[gpui::test]
-fn library_cards_fill_each_row_and_scroll_under_a_fixed_toolbar(cx: &mut TestAppContext) {
+fn library_with_cards(cx: &mut TestAppContext) -> (Entity<Session>, &mut gpui::VisualTestContext) {
     let (session, cx) = crate::tests::setup(cx);
-    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
     cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
     cx.update(|w, app| {
         session.update(app, |v, cx| {
@@ -1041,6 +1039,75 @@ fn library_cards_fill_each_row_and_scroll_under_a_fixed_toolbar(cx: &mut TestApp
             v.sync_after_data_change(w, cx);
         })
     });
+    (session, cx)
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_viewport_tracks_the_grid_across_matte_and_glass(cx: &mut TestAppContext) {
+    use hik_gpui::tokens::ThemeId;
+
+    let (session, cx) = library_with_cards(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        for _ in 0..3 {
+            cx.update(|w, app| w.draw(app).clear(app));
+            cx.run_until_parked();
+        }
+    };
+    for theme in [
+        ThemeId::Obsidian,
+        ThemeId::GlassLight,
+        ThemeId::GlassDark,
+        ThemeId::Obsidian,
+    ] {
+        cx.update(|_, app| HikUiState::set_theme(app, theme));
+        draw(cx);
+        let tools = cx.debug_bounds("browse-tools").unwrap();
+        let grid = cx.debug_bounds("browse-results-viewport").unwrap();
+        assert_eq!(grid, cx.debug_bounds("browse-canvas").unwrap());
+        assert!(cx.debug_bounds("hi-canvas-scroll-viewport").is_none());
+        assert_eq!(tools.top(), grid.top());
+        assert!(cx.debug_bounds("library-card-0").unwrap().top() > tools.bottom());
+        assert_eq!(
+            session.read_with(cx, |v, _| v.discovery.height),
+            grid.size.height.as_f32()
+        );
+        if theme.is_glass() {
+            assert_eq!(
+                grid.top(),
+                cx.debug_bounds("window-toolbar").unwrap().bottom()
+            );
+        }
+        let shell_offset = session.read_with(cx, |v, _| v.shell.canvas_scroll().offset());
+        for y in [-170., 0.] {
+            session.update(cx, |v, cx| {
+                v.library.scroll.set_offset(gpui::point(px(0.), px(y)));
+                cx.notify();
+            });
+            draw(cx);
+            assert_eq!(cx.debug_bounds("browse-tools"), Some(tools));
+            assert_eq!(
+                session.read_with(cx, |v, _| v.library.scroll.offset().y),
+                px(y)
+            );
+            assert_eq!(
+                session.read_with(cx, |v, _| v.shell.canvas_scroll().offset()),
+                shell_offset
+            );
+            assert_eq!(
+                cx.debug_bounds("canvas-scroll-edge").is_some(),
+                theme.is_glass() && y < 0.,
+                "{theme:?}, y = {y}"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_cards_fill_each_row_and_scroll_under_a_fixed_toolbar(cx: &mut TestAppContext) {
+    let (session, cx) = library_with_cards(cx);
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
     let mut width = px(0.);
     for x in [1240., 1275.] {
         cx.simulate_resize(gpui::size(px(x), px(760.)));

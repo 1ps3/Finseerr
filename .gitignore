@@ -1,5 +1,6 @@
 /target/
 /app/target/
+/scripts/migrate-update-key/target/
 /.hik-new-*/
 *.pdb
 .DS_Store

@@ -295,7 +295,7 @@ impl PasswordField {
         }
     }
     fn paint(&mut self, bounds: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
-        let t = HikUiState::snapshot(cx).theme;
+        let t = HikUiState::window_snapshot(w, cx).theme;
         let empty = self.text().is_empty();
         let display = if empty {
             "Password".to_string()
@@ -503,7 +503,7 @@ impl Render for PasswordField {
                 .detach();
             }
         }
-        let t = HikUiState::snapshot(cx).theme;
+        let t = HikUiState::window_snapshot(w, cx).theme;
         let focused = self.focus.is_focused(w);
         let field = cx.entity();
         let (label, icon) = if self.revealed {
@@ -604,17 +604,15 @@ impl Render for PasswordField {
             .pl(px(10.))
             .pr(px(2.))
             .bg(t.bg_inset)
-            .rounded(px(if t.id.is_glass() { 10. } else { 8. }))
+            .rounded(px(8.))
             .border_1()
             .border_color(if focused { t.slider_accent } else { t.border })
             .child(input)
             .child(
-                HikButton::new(format!("{}-visibility", self.id), label)
+                crate::buttons::icon_button(format!("{}-visibility", self.id), label, icon)
                     .small(true)
-                    .icon(icon)
+                    .toggled(self.revealed)
                     .track_focus(&self.eye)
-                    .tooltip(HikTooltip::new(label))
-                    .aria_label(label)
                     .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
             )
     }

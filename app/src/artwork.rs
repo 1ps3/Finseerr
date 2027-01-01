@@ -12,11 +12,29 @@ use gpui::{DevicePixels, Div, Hsla, ObjectFit, RenderImage, Rgba, Size, SvgRende
 
 pub(crate) const POSTER_HOVER_SCALE: f32 = 1.022;
 
+/// Keep posters and episode stills sharp until the last 1/32 of the artwork.
+/// HIK uses the same undimmed surface to choose the caption ink.
+pub(crate) fn poster_media(
+    image: Arc<RenderImage>,
+    choices: &crate::preferences::Choices,
+) -> CardMedia {
+    let media = CardMedia::image(image)
+        .fit(ObjectFit::Cover)
+        .position(0.5, 0.5);
+    if choices.hide_wash {
+        media.blend_strength(0.)
+    } else {
+        media
+            .blend(CardBlend::ProgressiveBlur)
+            .blur_transition(1. / 32.)
+            .blur_shade(0.)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Artwork {
     pub image: Arc<RenderImage>,
     pub accent: Option<Hsla>,
-    pub bottom_light: bool,
 }
 
 impl Artwork {
@@ -27,15 +45,9 @@ impl Artwork {
     /// Run only on the existing background artwork workers.
     pub fn decode(bytes: Vec<u8>, renderer: SvgRenderer) -> Option<Self> {
         let image = Self::decode_image(bytes, renderer)?;
-        let size = image.size(0);
         let bytes = image.as_bytes(0)?;
         let accent = average(bytes);
-        let bottom_light = is_bottom_light(bytes, size.width.0 as usize, size.height.0 as usize);
-        Some(Self {
-            image,
-            accent,
-            bottom_light,
-        })
+        Some(Self { image, accent })
     }
 
     /// Skip full-frame color averaging for large backdrops that never tint cards.
@@ -43,7 +55,6 @@ impl Artwork {
         Some(Self {
             image: Self::decode_image(bytes, renderer)?,
             accent: None,
-            bottom_light: false,
         })
     }
 
@@ -192,16 +203,9 @@ impl Artwork {
     }
 
     pub fn media(&self, choices: &crate::preferences::Choices) -> CardMedia {
-        let media = CardMedia::image(self.image.clone())
-            .fit(ObjectFit::Cover)
-            .position(0.5, 0.5)
+        poster_media(self.image.clone(), choices)
             .radius(px(10.))
-            .hover_zoom(POSTER_HOVER_SCALE);
-        if choices.hide_wash {
-            media.blend_strength(0.)
-        } else {
-            media.blend(CardBlend::ProgressiveBlur)
-        }
+            .hover_zoom(POSTER_HOVER_SCALE)
     }
 
     pub fn cast_media(&self) -> CardMedia {
@@ -296,78 +300,58 @@ fn average(bytes: &[u8]) -> Option<Hsla> {
     Some(color)
 }
 
-fn srgb_to_linear(channel: f32) -> f32 {
-    if channel <= 0.04045 {
-        channel / 12.92
-    } else {
-        ((channel + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// True when the poster's bottom edge is light enough that dark ink provides
-/// much better legibility than white ink over an un-darkened blurred footer.
-fn is_bottom_light(bytes: &[u8], width: usize, height: usize) -> bool {
-    if width == 0 || height == 0 {
-        return false;
-    }
-    let rows = (height / 16).max(1);
-    let start = (height - rows).saturating_mul(width).saturating_mul(4);
-    let Some(strip) = bytes.get(start..) else {
-        return false;
-    };
-    let mut lum_sum = 0.0_f64;
-    let mut alpha_sum = 0.0_f64;
-    for &[b, g, r, a] in strip.as_chunks::<4>().0 {
-        if a == 0 {
-            continue;
-        }
-        let w = f64::from(a) / 255.0;
-        let lum = 0.2126 * f64::from(srgb_to_linear(f32::from(r) / 255.0))
-            + 0.7152 * f64::from(srgb_to_linear(f32::from(g) / 255.0))
-            + 0.0722 * f64::from(srgb_to_linear(f32::from(b) / 255.0));
-        lum_sum += lum * w;
-        alpha_sum += w;
-    }
-    alpha_sum > 0.0 && (lum_sum / alpha_sum) >= 0.34
-}
-
 pub(crate) fn progress(position: f64, duration: f64) -> Option<f64> {
     (duration.is_finite() && position > 0. && position < duration)
         .then_some(100. * (position / duration))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct CaptionColors {
-    pub title: Hsla,
-    pub meta: Hsla,
-    pub light_surface: bool,
+pub(crate) enum PosterNote {
+    Rating(Option<String>),
+    Watchlist,
 }
 
-pub(crate) fn caption_colors(
-    choices: &crate::preferences::Choices,
-    art: Option<&Artwork>,
-    t: &HikTheme,
-) -> CaptionColors {
-    if let Some(art) = art.filter(|_| !choices.hide_wash) {
-        if art.bottom_light {
-            CaptionColors {
-                title: gpui::rgba(0x111216f0).into(),
-                meta: gpui::rgba(0x111216b8).into(),
-                light_surface: true,
-            }
-        } else {
-            CaptionColors {
-                title: gpui::white(),
-                meta: gpui::white().opacity(0.84),
-                light_surface: false,
-            }
-        }
-    } else {
-        CaptionColors {
-            title: t.text_primary,
-            meta: t.text_secondary,
-            light_surface: t.id.is_light(),
-        }
+/// Build inside HIK's footer scope so the text follows the fitted artwork,
+/// including cropped posters, or the window theme when the wash is off.
+pub(crate) fn poster_footer(
+    title: String,
+    weight: FontWeight,
+    subtitle: String,
+    note: PosterNote,
+) -> impl FnOnce(&mut Window, &mut App) -> Div {
+    move |window, cx| {
+        let t = HikUiState::window_snapshot(window, cx).theme;
+        let note = match note {
+            PosterNote::Rating(score) => score.map(|text| {
+                div()
+                    .flex_none()
+                    .child(ratings::score_text(text, t.is_light_surface()))
+            }),
+            PosterNote::Watchlist => Some(div().flex_none().child("Watchlist")),
+        };
+        div()
+            .w_full()
+            .pb(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .truncate()
+                    .text_role(TextRole::Label, &t)
+                    .font_weight(weight)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .text_role(TextRole::Caption, &t)
+                    .child(div().min_w_0().truncate().child(subtitle))
+                    .children(note),
+            )
     }
 }
 
@@ -478,7 +462,6 @@ mod tests {
                         image::RgbaImage::new(160, 240)
                     )])),
                     accent: None,
-                    bottom_light: false,
                 },
                 crate::preferences::Choices::default(),
             )
@@ -498,46 +481,74 @@ mod tests {
         assert!(poster_w > 150. && (poster_h - 232.).abs() < 1e-3);
     }
 
-    #[test]
-    fn bottom_luminance_picks_dark_ink_on_bright_posters_and_white_on_dark() {
-        let solid = |b: u8, g: u8, r: u8, a: u8| {
-            let mut buf = Vec::with_capacity(16 * 16 * 4);
-            for _ in 0..(16 * 16) {
-                buf.extend_from_slice(&[b, g, r, a]);
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn poster_caption_tracks_hik_surface_and_respects_disabled_wash(cx: &mut gpui::TestAppContext) {
+        use hik_gpui::tokens::contrast_ratio;
+
+        struct Poster(Artwork, crate::preferences::Choices);
+        impl Render for Poster {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let footer = poster_footer(
+                    "Sample".into(),
+                    FontWeight::MEDIUM,
+                    "2026".into(),
+                    PosterNote::Rating(Some("★ 7".into())),
+                );
+                HikInteractiveCard::new("sample", px(160.))
+                    .media_with_layout(
+                        self.0.media(&self.1),
+                        CardMediaLayout::new(1.).footer_space(px(56.)),
+                    )
+                    .footer_with(move |w, cx| footer(w, cx).underline())
             }
-            buf
-        };
-        assert!(is_bottom_light(&solid(255, 255, 255, 255), 16, 16));
-        assert!(is_bottom_light(&solid(185, 205, 215, 255), 16, 16));
-        assert!(!is_bottom_light(&solid(54, 62, 70, 255), 16, 16));
-        assert!(!is_bottom_light(&solid(0, 0, 0, 255), 16, 16));
-        assert!(!is_bottom_light(&solid(255, 255, 255, 0), 16, 16));
-
-        // Dark top with a pure white bottom strip must still read as light-bottomed.
-        let mut split = solid(10, 10, 10, 255);
-        for px in split[15 * 16 * 4..].as_chunks_mut::<4>().0 {
-            *px = [255, 255, 255, 255];
         }
-        assert!(is_bottom_light(&split, 16, 16));
-
-        let theme = hik_gpui::tokens::theme_tokens(hik_gpui::tokens::ThemeId::Obsidian);
-        let choices = crate::preferences::Choices::default();
-        let make_art = |bottom_light| Artwork {
+        let art = |shade, alpha| Artwork {
             image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-                image::RgbaImage::new(2, 2)
+                image::RgbaImage::from_pixel(32, 32, image::Rgba([shade, shade, shade, alpha]))
             )])),
             accent: None,
-            bottom_light,
         };
-        let light = caption_colors(&choices, Some(&make_art(true)), &theme);
-        assert!(light.light_surface && light.title.l < 0.2);
-        let dark = caption_colors(&choices, Some(&make_art(false)), &theme);
-        assert!(!dark.light_surface && dark.title.l > 0.9);
-        let mut plain_choices = choices;
-        plain_choices.hide_wash = true;
-        let plain = caption_colors(&plain_choices, Some(&make_art(true)), &theme);
-        assert_eq!(plain.light_surface, theme.id.is_light());
-        assert_eq!(plain.title, theme.text_primary);
+        cx.update(|app| hik_gpui::init(app, Default::default()));
+        let (view, cx) = cx.add_window_view(|_, _| Poster(art(255, 255), Default::default()));
+        cx.simulate_resize(size(px(300.), px(300.)));
+        for (shade, alpha, wash) in [
+            (255, 255, true),
+            // HIK's default 20% shade would flip the caption ink on this grey.
+            (132, 255, true),
+            (0, 255, true),
+            (255, 0, true),
+            (255, 255, false),
+        ] {
+            view.update(cx, |v, cx| {
+                v.0 = art(shade, alpha);
+                v.1.hide_wash = !wash;
+                cx.notify();
+            });
+            for _ in 0..3 {
+                cx.update(|w, app| w.draw(app).clear(app));
+                cx.run_until_parked();
+            }
+            cx.update(|w, app| {
+                w.draw(app).clear(app);
+                let lines = w.painted_underlines();
+                assert!(lines.len() >= 3, "missing title, year or rating");
+                if wash && alpha > 0 {
+                    let ground = Hsla::from(gpui::rgb(u32::from(shade) * 0x010101));
+                    for line in &lines {
+                        assert!(
+                            contrast_ratio(line.color, ground) >= 4.5,
+                            "caption {:?} on {ground:?}",
+                            line.color
+                        );
+                    }
+                } else {
+                    let t = HikUiState::window_snapshot(w, app).theme;
+                    assert_eq!(lines[0].color, t.text_primary);
+                    assert_eq!(lines[1].color, t.text_secondary);
+                }
+            });
+        }
     }
 
     #[test]
@@ -549,7 +560,6 @@ mod tests {
                 raw
             )])),
             accent: None,
-            bottom_light: false,
         };
         let mono = art.monochrome().unwrap();
         let px = mono.as_bytes(0).unwrap();

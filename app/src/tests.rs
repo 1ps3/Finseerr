@@ -278,6 +278,37 @@ fn play_while_hidden_requires_an_explicit_settings_change(cx: &mut TestAppContex
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn settings_search_opens_subtitles_by_alias(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let draw = |cx: &mut VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
+    cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
+    draw(cx);
+    cx.update(|w, app| {
+        view.update(app, |v, cx| {
+            assert!(v.dispatch_shell_action(ShellAction::Settings, w, cx));
+        });
+    });
+    draw(cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    });
+    draw(cx);
+    cx.simulate_input("captions");
+    draw(cx);
+    draw(cx);
+    let result = cx.debug_bounds("settings-result-subtitle-enabled").unwrap();
+    cx.simulate_click(result.center(), Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("subtitle-enabled").is_some());
+    assert!(view.read_with(cx, |v, app| v.settings.read(app).selected()
+        == Some("subtitles")));
+    assert!(cx.debug_bounds("settings-highlight").is_some());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn settings_switches_all_hik_themes_and_restores_saved_theme(cx: &mut TestAppContext) {
     use hik_gpui::tokens::ThemeId;
 
@@ -309,15 +340,32 @@ fn settings_switches_all_hik_themes_and_restores_saved_theme(cx: &mut TestAppCon
         assert!(vcx.debug_bounds("selectMenuCard").is_none());
         assert!(view.read_with(vcx, |v, app| v.settings.read(app).is_open()));
 
-        for &theme in available.iter().skip(1) {
+        // Custom appears as the current value. The first preset on macOS is
+        // Liquid Glass, while other platforms start with Obsidian.
+        vcx.update(|_, app| {
+            let spec = hik_gpui::tokens::CustomThemeSpec::new(true, 0xfafafa, 0x265ac9);
+            HikUiState::set_custom_theme(app, spec);
+            view.update(app, |v, cx| {
+                v.edit_preferences(|p| p.custom_theme = Some(spec), cx);
+            });
+        });
+        draw(vcx);
+        for (index, &theme) in available.iter().enumerate() {
             let picker = vcx.debug_bounds("theme").unwrap().center();
             vcx.simulate_click(picker, Default::default());
             draw(vcx);
-            vcx.simulate_keystrokes("down enter");
+            vcx.simulate_keystrokes(if index == 0 {
+                "home enter"
+            } else {
+                "down enter"
+            });
             draw(vcx);
             vcx.update(|_, app| {
-                assert_eq!(HikUiState::snapshot(app).theme_id, theme);
-                assert_eq!(view.read(app).preferences.snapshot().theme, theme.id_str());
+                let ui = HikUiState::snapshot(app);
+                let saved = view.read(app).preferences.snapshot();
+                assert_eq!(ui.theme_id, theme);
+                assert_eq!(saved.theme, theme.id_str());
+                assert!(ui.custom_theme.is_none() && saved.custom_theme.is_none());
             });
         }
         vcx.simulate_keystrokes("escape");

@@ -9,13 +9,13 @@ publish = false
 
 [package.metadata.hik]
 element-checks = true
-policy = 8
+policy = 10
 repository = "https://github.com/1ps3/HIK"
-rev = "d0716a0b88526f52e1c6191db460955f5f035cff"
-kit-sha256 = "26fc5fee8d828f7e046d778262b66c859d041d032615d79fe2ba44e8f281d92f"
+rev = "041c4a5ca251bbdb6c1e00fad1ce60a2ac745c03"
+kit-sha256 = "dcdbde5b1680d5d0107aada9b8a3e4d66d3278c1cfe0a0c40c029e6f14f4d605"
 
 [dependencies]
-gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615" }
+gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b" }
 hik-gpui = { path = "../kit", default-features = false, features = ["app-shell","desktop","settings-ui","updater"] }
 tempfile = "3.27"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "http2", "json", "rustls-tls"] }
@@ -41,7 +41,7 @@ objc2-app-kit = {version="0.3.2",default-features=false,features=["NSCursor","NS
 objc2-foundation = {version="0.3.2",default-features=false,features=["NSGeometry"]}
 
 [dev-dependencies]
-gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615", features = ["test-support"] }
+gpui = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b", features = ["test-support"] }
 
 # Optimize external dependencies (including `hik-gpui`, outside `[workspace]`)
 # and `build.rs` SVG icon rasterization in `dev`/`test` builds while keeping
@@ -59,4 +59,4 @@ codegen-units = 1
 strip = "symbols"
 
 [target.'cfg(windows)'.dev-dependencies]
-gpui_platform_windows = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "7579db11a561d921197e2b39ffe75afe53f4d615", features = ["test-support"] }
+gpui_platform_windows = { version = "=0.3.0", git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b", features = ["test-support"] }

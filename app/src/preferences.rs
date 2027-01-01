@@ -322,46 +322,28 @@ fn select_row(id: &'static str, label: &'static str, field: Entity<HikSelect>) -
 
 fn theme_row(
     shell: &HikAppShell<Session>,
-    choices: &Choices,
+    window: &Window,
     cx: &mut Context<Session>,
 ) -> SettingsRow {
-    let items: Vec<SelectItem> = ThemeId::available()
-        .map(|theme| SelectItem::new(theme.id_str(), theme.display_name()).group(theme.group()))
-        .collect();
-    let current = choices.resolved_theme();
-    let index = ThemeId::available()
-        .position(|theme| theme == current)
-        .unwrap_or(0);
-    let select = cx.new(|cx| {
-        HikSelect::new(
-            "theme",
-            "Theme",
-            SelectState::new(items, index),
-            shell.overlays(),
-            cx,
-        )
-    });
+    // HIK applies the selection and synchronizes the picker across windows.
+    let select = cx.new(|cx| HikSelect::themes("theme", "Theme", shell.overlays(), window, cx));
     cx.subscribe(&select, |view, _, change: &SelectChanged, cx| {
-        let theme = ThemeId::parse_id(&change.0.value);
-        HikUiState::set_theme(cx, theme);
         view.edit_preferences(
             |settings| {
-                settings.theme = theme.id_str().into();
+                settings.theme = change.value().into();
                 settings.custom_theme = None;
             },
             cx,
         );
-        cx.notify();
-    })
-    .detach();
-    let synced = select.clone();
-    cx.observe_global::<HikUiState>(move |_, cx| {
-        let id = HikUiState::snapshot(cx).theme_id.id_str();
-        synced.update(cx, |picker, cx| picker.set_by_value(id, cx));
     })
     .detach();
     select_row("theme", "Theme", select)
         .initial_focus()
+        .keywords(if cfg!(target_os = "macos") {
+            "light dark mode presets liquid glass system"
+        } else {
+            "light dark mode presets"
+        })
         .description("Choose any HIK theme. Changes apply immediately.")
 }
 
@@ -604,7 +586,7 @@ pub fn configure(
         custom_options = custom_options.initial(spec);
     }
     let appearance = SettingsCategory::new("appearance", "Appearance")
-        .row(theme_row(&shell, &choices, cx))
+        .row(theme_row(&shell, window, cx))
         .row(custom_theme_row(custom_options));
     let appearance = if cfg!(target_os = "macos") {
         let label = "Show FinSeerr icon in title bar";
@@ -650,11 +632,13 @@ pub fn configure(
                     "Hide unwatched episode spoilers",
                     move |_, _, cx| SettingsControl::focusable(episode_spoilers.clone(), cx),
                 )
-                .description("Mask summaries and thumbnails for unwatched episodes until revealed."),
+                .description("Mask summaries and thumbnails for unwatched episodes until revealed.")
+                .keywords("hide spoilers blur previews"),
             ),
         SettingsCategory::new("subtitles","Subtitles")
             .row(SettingsRow::new("subtitle-enabled","Show subtitles",move|_,_,cx|SettingsControl::focusable(subtitles.clone(),cx))
-                .description("Remember the last language you chose in Player. Prefer English if it’s missing."))
+                .description("Remember the last language you chose in Player. Prefer English if it’s missing.")
+                .keywords("captions closed captions cc"))
             .row(SettingsRow::new("subtitle-box", "Show box", move |_, _, cx| {
                 SettingsControl::focusable(show_box.clone(), cx)
             }).description("Add a background behind text subtitles. Image subtitles keep their original artwork."))
@@ -735,7 +719,8 @@ pub fn configure(
             .row(github_releases),
         tools::diagnostics(&choices, cx),
     ])
-    .expect("Unique settings preferences");
+    .expect("Unique settings preferences")
+    .searchable(true);
     let sheet = plan
         .mount(shell.overlays(), cx)
         .expect("FinSeerr preferences");

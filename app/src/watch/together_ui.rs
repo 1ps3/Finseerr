@@ -1472,12 +1472,8 @@ impl Session {
     }
 
     fn watch_together_panel(&self, w: &Window, scroll: &ScrollHandle, cx: &Context<Self>) -> Panel {
-        let t = &HikUiState::snapshot(cx).theme;
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let t = &HikUiState::window_snapshot(w, cx).theme;
+        let bg = crate::appearance::panel_background(t);
         let mut order = vec![
             self.watch_together.settings_focus.clone(),
             self.watch_together.close_focus.clone(),
@@ -1772,7 +1768,7 @@ impl Session {
             .max_w(gpui::relative(0.92))
             .bg(bg)
             .text_color(t.text_primary)
-            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .rounded(px(crate::appearance::PANEL_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(t.border_strong)

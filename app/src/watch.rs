@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     timeline::{Changed, Timeline},
-    transport::Transport,
+    transport,
 };
 use gpui::{ObjectFit, RenderImage, black, linear_color_stop, linear_gradient, white};
 
@@ -1540,7 +1540,7 @@ impl Session {
     ) -> impl IntoElement + use<> {
         let volume = &self.watch.volume;
         let muted = volume.read(cx).value() == 0.;
-        let speaker = Transport::new(
+        let speaker = transport::icon(
             "speaker",
             if muted { "Unmute" } else { "Mute" },
             if muted {
@@ -1549,6 +1549,7 @@ impl Session {
                 icon!("speaker-high")
             },
         )
+        .toggled(muted)
         .on_click(cx.listener(|v, _, _, cx| v.mute(cx)));
         let expanded = !compact
             || self.watch.volume_hovered
@@ -1578,7 +1579,7 @@ impl Session {
         if compact {
             return div();
         }
-        let back = Transport::new("end", "Back to library", icon!("arrow-left"))
+        let back = transport::icon("end", "Back to library", icon!("arrow-left"))
             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx)));
         let row = div().flex().items_center().gap(px(8.)).child(back);
         row.child(
@@ -1634,7 +1635,7 @@ impl Session {
                 );
         }
         let fullscreen = crate::platform::fullscreen(w);
-        let expand = Transport::new(
+        let expand = transport::icon(
             "fullscreen",
             if fullscreen {
                 "Exit fullscreen"
@@ -1659,19 +1660,19 @@ impl Session {
         if !in_trailer && !watch.chapters.is_empty() {
             buttons = buttons
                 .child(
-                    Transport::new("previous-chapter", "Previous chapter", icon!("skip-back"))
+                    transport::icon("previous-chapter", "Previous chapter", icon!("skip-back"))
                         .disabled(prev.is_none())
                         .on_click(cx.listener(|v, _, _, cx| v.jump_chapter(false, cx))),
                 )
                 .child(
-                    Transport::new("next-chapter", "Next chapter", icon!("skip-forward"))
+                    transport::icon("next-chapter", "Next chapter", icon!("skip-forward"))
                         .disabled(next.is_none())
                         .on_click(cx.listener(|v, _, _, cx| v.jump_chapter(true, cx))),
                 );
         }
         buttons = buttons
             .child(
-                Transport::new(
+                transport::icon(
                     "rewind",
                     "Back 10 seconds",
                     icon!("arrow-counter-clockwise"),
@@ -1680,7 +1681,7 @@ impl Session {
                 .on_click(cx.listener(|v, _, _, cx| v.skip(-10., cx))),
             )
             .child(
-                Transport::new("forward", "Forward 30 seconds", icon!("arrow-clockwise"))
+                transport::icon("forward", "Forward 30 seconds", icon!("arrow-clockwise"))
                     .disabled(!watch.can_seek_any())
                     .on_click(cx.listener(|v, _, _, cx| v.skip(30., cx))),
             )
@@ -1690,7 +1691,7 @@ impl Session {
             .child(self.media_buttons(cx))
             .when(!in_trailer, |row| {
                 row.child(
-                    Transport::new(
+                    transport::icon(
                         "watch-together",
                         if self.watch_together_active() {
                             "Watch Together (Active)"
@@ -1705,7 +1706,7 @@ impl Session {
                     })),
                 )
                 .child(
-                    Transport::new(
+                    transport::icon(
                         "stats-toggle",
                         if watch.stats_visible(self.preferences.snapshot().stats_enabled) {
                             "Hide Stats for Nerds"
@@ -1954,11 +1955,11 @@ impl Session {
         }
         let compact = self.shell.is_compact();
         let watch = &self.watch;
-        if let Some(next) = self.countdown_panel(cx) {
+        if let Some(next) = self.countdown_panel(w, cx) {
             return next.into_any_element();
         }
         if watch.engine.is_none() && watch.image.is_none() {
-            let t = HikUiState::snapshot(cx).theme;
+            let t = HikUiState::window_snapshot(w, cx).theme;
             return div()
                 .id("player-empty")
                 .debug_selector(|| "player-empty".into())
@@ -2021,7 +2022,7 @@ impl Session {
         let controls = watch.controls_visible(self.media.open(), w, cx);
         let fullscreen = crate::platform::fullscreen(w);
         let inset_player = !compact && !fullscreen;
-        let ui = HikUiState::snapshot(cx);
+        let ui = HikUiState::window_snapshot(w, cx);
         let layout = hik_gpui::layout::ShellLayout::for_theme(ui.theme_id);
         let corner_radius = if inset_player {
             artwork::canvas_inner_radius(&ui.theme, compact)
@@ -2521,9 +2522,9 @@ impl Playback {
         }
         self.show();
     }
-    fn toggle_button(&self, id: &'static str, cx: &Context<Session>) -> Transport {
+    fn toggle_button(&self, id: &'static str, cx: &Context<Session>) -> HikButton {
         let paused = self.screening.preview_paused().unwrap_or(self.state.paused);
-        Transport::new(
+        transport::icon(
             id,
             if paused { "Play" } else { "Pause" },
             if paused {

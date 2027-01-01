@@ -354,7 +354,7 @@ impl Timeline {
 
 impl Render for Timeline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ui = HikUiState::snapshot(cx);
+        let ui = HikUiState::window_snapshot(window, cx);
         let focused = ui.shows_focus_ring(&self.focus, window);
         let dragging = self.dragging();
         let enabled = self.enabled;

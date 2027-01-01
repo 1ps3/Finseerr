@@ -12,8 +12,6 @@ const PLAY_FILL: &[u8] = include_bytes!("../../../artwork/phosphor/play-fill.svg
 const SPEAKER_HIGH: &[u8] = include_bytes!("../../../artwork/phosphor/speaker-high.svg");
 const SPEAKER_SLASH: &[u8] = include_bytes!("../../../artwork/phosphor/speaker-slash.svg");
 const VIDEO_CAMERA: &[u8] = include_bytes!("../../../artwork/phosphor/video-camera.svg");
-const WATCHLIST_ADD: &[u8] = include_bytes!("../../../artwork/phosphor/plus.svg");
-const WATCHLIST_SAVED: &[u8] = include_bytes!("../../../artwork/phosphor/check-circle.svg");
 
 const END_CARD_SECS: f32 = 4.0;
 
@@ -1399,7 +1397,7 @@ impl Session {
         } else {
             "Couldn’t play trailer reel".into()
         };
-        let card_bg = if t.id.is_glass() {
+        let card_bg = if t.id.controls().elevated_on_canvas {
             t.bg_panel
         } else {
             t.bg_card
@@ -1505,9 +1503,9 @@ impl Session {
             )
     }
 
-    fn reel_play_cta(&self, compact: bool, cx: &Context<Self>) -> Transport {
-        Transport::new("reel-center-play", "Play trailer", PLAY_FILL)
-            .primary(compact)
+    fn reel_play_cta(&self, compact: bool, cx: &Context<Self>) -> HikButton {
+        transport::icon("reel-center-play", "Play trailer", PLAY_FILL)
+            .face(transport::primary(compact))
             .on_click(cx.listener(|v, _, w, cx| v.toggle_reel_pause(w, cx)))
     }
 
@@ -1555,7 +1553,7 @@ impl Session {
             .items_center()
             .gap(px(10.))
             .child(
-                Transport::new("reel-playing-back", back_label, ARROW_LEFT)
+                transport::icon("reel-playing-back", back_label, ARROW_LEFT)
                     .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
             )
             .child(
@@ -1588,25 +1586,11 @@ impl Session {
             .when_some(watchlist_entry, |row, entry| {
                 let saved = self.watchlist.contains_entry(&entry);
                 row.child(
-                    HikButton::new(
-                        "reel-watchlist",
-                        if saved { "In watchlist" } else { "Watchlist" },
-                    )
-                    .small(true)
-                    .icon(if saved {
-                        WATCHLIST_SAVED
-                    } else {
-                        WATCHLIST_ADD
-                    })
-                    .tooltip(HikTooltip::new(if saved {
-                        "In watchlist"
-                    } else {
-                        "Add to watchlist"
-                    }))
-                    .when(saved, |b| b.variant(ButtonVariant::Active))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.toggle_watchlist_entry(entry.clone(), cx);
-                    })),
+                    crate::buttons::watchlist("reel-watchlist", saved, false)
+                        .small(true)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.toggle_watchlist_entry(entry.clone(), cx);
+                        })),
                 )
             });
 
@@ -1659,7 +1643,7 @@ impl Session {
             .justify_center();
 
         if let Some(ref card) = self.reel.end_card {
-            let ui = HikUiState::snapshot(cx);
+            let ui = HikUiState::window_snapshot(w, cx);
             let t = &ui.theme;
             let dur = if ui.reduced_motion {
                 END_CARD_SECS + 0.5
@@ -1703,7 +1687,7 @@ impl Session {
             );
             stage = stage.child(end_box);
         } else if let Some((ref failed, ref message)) = self.reel.failed_trailer {
-            let t = &HikUiState::snapshot(cx).theme;
+            let t = &HikUiState::window_snapshot(w, cx).theme;
             let recommend_skip = self.reel.consecutive_failures >= 3;
             let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
             if recommend_skip {
@@ -1888,28 +1872,29 @@ impl Session {
             .items_center()
             .gap(px(if narrow { 6. } else { 8. }))
             .child(
-                Transport::new("reel-play-pause", toggle_label, toggle_icon)
+                transport::icon("reel-play-pause", toggle_label, toggle_icon)
                     .on_click(cx.listener(|v, _, w, cx| v.toggle_reel_pause(w, cx))),
             )
             .when(!narrow, |row| {
                 row.child(
-                    Transport::new("reel-back-ten", "Back 10 seconds", b"")
-                        .skip("−10")
+                    transport::skip("reel-back-ten", "Back 10 seconds", "−10")
                         .disabled(!can_seek)
                         .on_click(cx.listener(|v, _, _, cx| v.skip_reel(-10., cx))),
                 )
                 .child(
-                    Transport::new("reel-ahead-thirty", "Forward 30 seconds", b"")
-                        .skip("+30")
+                    transport::skip("reel-ahead-thirty", "Forward 30 seconds", "+30")
                         .disabled(!can_seek)
                         .on_click(cx.listener(|v, _, _, cx| v.skip_reel(30., cx))),
                 )
             })
             .when(!single_movie, |row| {
                 row.child(
-                    Transport::new("reel-skip", "Skip trailer", b"")
-                        .skip(if narrow { "Skip" } else { "Skip trailer" })
-                        .on_click(cx.listener(|v, _, w, cx| v.skip_reel_trailer(w, cx))),
+                    transport::skip(
+                        "reel-skip",
+                        "Skip trailer",
+                        if narrow { "Skip" } else { "Skip trailer" },
+                    )
+                    .on_click(cx.listener(|v, _, w, cx| v.skip_reel_trailer(w, cx))),
                 )
             })
             .child(
@@ -1919,7 +1904,7 @@ impl Session {
                     .gap(px(if narrow { 6. } else { 8. }))
                     .on_scroll(cx.listener(Self::volume_scroll))
                     .child(
-                        Transport::new(
+                        transport::icon(
                             "reel-mute",
                             if muted { "Unmute" } else { "Mute" },
                             if muted { SPEAKER_SLASH } else { SPEAKER_HIGH },
@@ -1951,13 +1936,11 @@ impl Session {
         button_row = button_row
             .child(div().flex_1().min_w_0())
             .child(
-                Transport::new("reel-speed", "Playback speed", b"")
-                    .skip(speed_label)
+                transport::skip("reel-speed", "Playback speed", speed_label)
                     .on_click(cx.listener(|v, _, _, cx| v.cycle_reel_speed(cx))),
             )
             .child(
-                Transport::new("reel-stop", "Stop trailer reel", b"")
-                    .skip("Stop")
+                transport::skip("reel-stop", "Stop trailer reel", "Stop")
                     .on_click(cx.listener(|v, _, w, cx| v.stop_year_reel(w, cx))),
             );
 
@@ -2410,7 +2393,7 @@ mod tests {
     #[cfg(debug_assertions)]
     impl gpui::Render for ReelHarness {
         fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let t = HikUiState::snapshot(cx).theme;
+            let t = HikUiState::window_snapshot(w, cx).theme;
             let panel = self.session.update(cx, |v, cx| v.reel_panel(&t, w, cx));
             div().relative().size_full().flex().flex_col().child(panel)
         }

@@ -19,7 +19,7 @@ pub(crate) fn box_office_marquee(
     subtitle: Option<gpui::SharedString>,
     t: &HikTheme,
 ) -> gpui::Div {
-    let is_light = t.id.is_light();
+    let is_light = t.is_light_surface();
     let frame_bg = if is_light {
         t.bg_well
     } else {
@@ -248,6 +248,45 @@ fn paint_ticket_highlight(
                 ),
             );
         }
+    }
+}
+
+impl SparkleClock {
+    fn moving(w: &Window, cx: &App) -> bool {
+        w.is_visible()
+            && !hik_gpui::backend::system::resident(cx)
+            && !HikUiState::window_snapshot(w, cx).reduced_motion
+    }
+
+    fn sample(&self, w: &Window, cx: &App) -> f32 {
+        if !Self::moving(w, cx) {
+            return 0.;
+        }
+        // Only painted, unclipped golden tickets ask for the next tick.
+        // Cap idle twinkles at 20 Hz without slowing HIK's hover motion.
+        let mut views = self.pending.borrow_mut();
+        if views.is_empty() {
+            let pending = self.pending.clone();
+            w.spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let _ = cx.update(|w, cx| {
+                    let views = pending.take();
+                    if Self::moving(w, cx) {
+                        for view in views {
+                            cx.notify(view);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        let view = w.current_view();
+        if !views.contains(&view) {
+            views.push(view);
+        }
+        self.epoch.elapsed().as_secs_f32()
     }
 }
 
@@ -741,7 +780,7 @@ impl Ticket {
             return None;
         }
 
-        let paper = match (self.cinema || self.golden, t.id.is_light()) {
+        let paper = match (self.cinema || self.golden, t.is_light_surface()) {
             (true, true) => rgb(0xffedc9),
             (true, false) => rgb(0x392e20),
             (false, true) => rgb(0xe5eaf2),
@@ -812,12 +851,10 @@ impl Ticket {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_ticket(
         &self,
         dir: Option<&Path>,
-        sparkle_epoch: Instant,
-        shimmer_mode: GoldenShimmer,
+        sparkles: SparkleClock,
         view: PlateView,
         highlight: Option<Hsla>,
         stamps: Vec<StampKind>,
@@ -868,18 +905,12 @@ impl Ticket {
                     if let Some(image) = image {
                         let _ = w.paint_image(bounds, bounds, Default::default(), image, 0, false);
                     }
-                    let reduced = HikUiState::window_snapshot(w, cx).reduced_motion;
-                    let animate =
-                        ticket.golden && !reduced && shimmer_mode.is_active(Instant::now());
-                    let shimmer = if animate {
-                        sparkle_epoch.elapsed().as_secs_f32()
+                    let shimmer = if ticket.golden {
+                        sparkles.sample(w, cx)
                     } else {
                         0.
                     };
                     ticket.paint(bounds, shimmer, torn, highlight, w, cx);
-                    if animate && w.is_visible() && !hik_gpui::backend::system::resident(cx) {
-                        w.request_animation_frame();
-                    }
                 },
             )
             .absolute()
@@ -1278,13 +1309,6 @@ impl Session {
         } else {
             t.slider_accent
         };
-        let shimmer_mode = if book.sidebar_hovered {
-            GoldenShimmer::Hovered
-        } else if let Some(until) = book.glint_until {
-            GoldenShimmer::GlintUntil(until)
-        } else {
-            GoldenShimmer::Idle
-        };
         let card = HikInteractiveCard::new(format!("rail-ticket-{}", ticket.serial), px(width))
             .height(px(height))
             .radius(px(8.))
@@ -1295,8 +1319,7 @@ impl Session {
             .media(
                 CardMedia::element(ticket.render_ticket(
                     dir,
-                    book.sparkle_epoch,
-                    shimmer_mode,
+                    book.sparkles.clone(),
                     PlateView::Sidebar,
                     None,
                     Vec::new(),
@@ -1314,15 +1337,6 @@ impl Session {
                 v.go(PageId::Tickets, cx);
                 cx.notify();
             }));
-        let card_slot = div()
-            .id(format!("rail-ticket-hover-{}", ticket.serial))
-            .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
-                if v.tickets.sidebar_hovered != *hovered {
-                    v.tickets.sidebar_hovered = *hovered;
-                    cx.notify();
-                }
-            }))
-            .child(card);
         Some(
             div()
                 .w_full()
@@ -1338,7 +1352,7 @@ impl Session {
                             v.rail_ticket_open.toggle();
                             cx.notify();
                         }))
-                        .content(div().pt(px(6.)).child(card_slot)),
+                        .content(div().pt(px(6.)).child(card)),
                 ),
         )
     }
@@ -1425,7 +1439,6 @@ impl Session {
         let flip_focus = cx.focus_handle().tab_stop(true);
         let close_focus = cx.focus_handle().tab_stop(true);
         let star_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
-        self.tickets.detail_hovered = false;
         self.tickets.inspect = Some(InspectState {
             serial,
             flipped: true,
@@ -1483,7 +1496,7 @@ impl Session {
         let modal_w = (w.viewport_size().width.as_f32() - 48.).clamp(320., 620.);
         let ticket_w = modal_w - 36.;
         let ticket_h = (ticket_w * (plate::TORN_H / plate::TORN_W)).round();
-        let is_light = t.id.is_light();
+        let is_light = t.is_light_surface();
 
         let mut ring = vec![flip_focus.clone()];
         let stage = if flipped {
@@ -1645,13 +1658,6 @@ impl Session {
                         ),
                 )
         } else {
-            let detail_shimmer = if self.tickets.detail_hovered {
-                GoldenShimmer::Hovered
-            } else if let Some(until) = self.tickets.glint_until {
-                GoldenShimmer::GlintUntil(until)
-            } else {
-                GoldenShimmer::Idle
-            };
             div()
                 .id("ticket-front-face")
                 .debug_selector(|| "ticket-front-face".into())
@@ -1660,16 +1666,9 @@ impl Session {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
-                    if v.tickets.detail_hovered != *hovered {
-                        v.tickets.detail_hovered = *hovered;
-                        cx.notify();
-                    }
-                }))
                 .child(ticket.render_ticket(
                     dir,
-                    self.tickets.sparkle_epoch,
-                    detail_shimmer,
+                    self.tickets.sparkles.clone(),
                     PlateView::Detail,
                     None,
                     stamp_kinds,
@@ -1678,19 +1677,14 @@ impl Session {
         };
         ring.push(close_focus.clone());
 
-        let is_golden = ticket.golden;
         let flip_btn = HikButton::new(
             "ticket-flip-btn",
             if flipped { "Show front" } else { "Show back" },
         )
         .track_focus(&flip_focus)
-        .on_click(cx.listener(move |v, _, _, cx| {
-            v.tickets.detail_hovered = false;
+        .on_click(cx.listener(|v, _, _, cx| {
             if let Some(st) = v.tickets.inspect.as_mut() {
                 st.flipped = !st.flipped;
-                if !st.flipped && is_golden {
-                    v.tickets.glint_until = Some(Instant::now() + GOLDEN_GLINT_DURATION);
-                }
             }
             cx.notify();
         }));
@@ -1698,7 +1692,6 @@ impl Session {
             .variant(ButtonVariant::PrimaryCta)
             .track_focus(&close_focus)
             .on_click(cx.listener(|v, _, w, cx| {
-                v.tickets.detail_hovered = false;
                 v.tickets.inspect = None;
                 v.shell.overlays().dismiss(w, cx);
                 cx.notify();
@@ -1973,11 +1966,6 @@ impl Session {
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.open_ticket_modal(serial, same_day, w, cx);
                     }));
-                let book_shimmer = if book.hovered_serial == Some(serial) {
-                    GoldenShimmer::Hovered
-                } else {
-                    GoldenShimmer::Idle
-                };
                 let mut artwork = div()
                     .absolute()
                     .left_0()
@@ -1986,8 +1974,7 @@ impl Session {
                     .debug_selector(move || format!("ticket-art-{serial}"))
                     .child(ticket.render_ticket(
                         dir,
-                        book.sparkle_epoch,
-                        book_shimmer,
+                        book.sparkles.clone(),
                         PlateView::Book,
                         highlight,
                         stamp_kinds,
@@ -2067,7 +2054,7 @@ impl Session {
             }
         }
 
-        let is_light = t.id.is_light();
+        let is_light = t.is_light_surface();
         let paper_bg = if is_light {
             rgb(0xf5f0e6)
         } else {

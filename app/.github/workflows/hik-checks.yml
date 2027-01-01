@@ -33,7 +33,7 @@ jobs:
           python-version: "3.13"
       - name: Check kit provenance
         env:
-          SOURCE_REV: "d0716a0b88526f52e1c6191db460955f5f035cff"
+          SOURCE_REV: "041c4a5ca251bbdb6c1e00fad1ce60a2ac745c03"
           PREPARED_KIT: ${{ vars.HIK_KIT_REPOSITORY }}
           PREPARED_REV: ${{ vars.HIK_KIT_REV }}
         run: |
@@ -47,7 +47,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: ${{ vars.HIK_KIT_REPOSITORY || '1ps3/HIK' }}
-          ref: ${{ vars.HIK_KIT_REPOSITORY && vars.HIK_KIT_REV || 'd0716a0b88526f52e1c6191db460955f5f035cff' }}
+          ref: ${{ vars.HIK_KIT_REPOSITORY && vars.HIK_KIT_REV || '041c4a5ca251bbdb6c1e00fad1ce60a2ac745c03' }}
           path: dependency
           persist-credentials: false
       - name: Prepare test workspace

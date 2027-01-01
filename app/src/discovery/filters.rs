@@ -825,78 +825,66 @@ impl Session {
                 path,
                 gpui::Rgba::from(t.ctrl_text).into(),
             )));
-            let button = HikButton::new(
-                format!("network-{id}"),
-                if logo.is_some() { " " } else { name },
-            )
-            .full_width(true)
-            .aria_label(name)
-            .tooltip(HikTooltip::new(name))
-            .track_focus(&menu.network_focus[idx])
-            .aria_toggled(if active {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .when(active, |b| b.variant(ButtonVariant::Active))
-            .on_click(cx.listener(move |v, _, _, cx| {
-                let controls = &mut v.discovery.controls;
-                controls.network = (!active).then_some(id);
-                if !active {
-                    controls.selectors[0]
-                        .1
-                        .update(cx, |s, cx| s.set_by_value("tv", cx));
-                    v.discovery.menu.sync_media_control("tv", cx);
-                }
-                v.error = None;
-                cx.notify();
-            }));
-            div()
-                .relative()
-                .flex_1()
-                .min_w(px(76.))
-                .child(button)
-                .when_some(logo, |el, image| {
-                    let (max_w, max_h) = match id {
-                        213 => (48., 13.5),  // Netflix
-                        2739 => (50., 17.0), // Disney+ (tall arc)
-                        1024 => (52., 16.0), // Prime Video
-                        2552 => (46., 15.0), // Apple TV+
-                        453 => (42., 13.0),  // Hulu
-                        49 => (42., 13.0),   // HBO
-                        _ => (46., 14.0),
-                    };
-                    let (width, height) = artwork::contained_size(image.size(0), max_w, max_h);
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .overflow_hidden()
-                            .rounded(px(8.))
-                            .px(px(8.))
-                            .py(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                gpui::img(image)
-                                    .w(px(width))
-                                    .h(px(height))
-                                    .opacity(if active { 1.0 } else { 0.86 }),
-                            )
-                            .when(active, |frame| {
-                                frame.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(2.))
-                                        .w(px(22.))
-                                        .h(px(2.))
-                                        .rounded_full()
-                                        .bg(t.slider_accent),
-                                )
-                            }),
+            let key = format!("network-{id}");
+            let button = if let Some(image) = logo {
+                let (max_w, max_h) = match id {
+                    213 => (48., 13.5),  // Netflix
+                    2739 => (50., 17.0), // Disney+ (tall arc)
+                    1024 => (52., 16.0), // Prime Video
+                    2552 => (46., 15.0), // Apple TV+
+                    453 => (42., 13.0),  // Hulu
+                    49 => (42., 13.0),   // HBO
+                    _ => (46., 14.0),
+                };
+                let (width, height) = artwork::contained_size(image.size(0), max_w, max_h);
+                let content = div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui::img(image)
+                            .w(px(width))
+                            .h(px(height))
+                            .opacity(if active { 1. } else { 0.86 }),
                     )
-                })
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .w(px(22.))
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(t.slider_accent),
+                        )
+                    });
+                HikButton::bare(key, name)
+                    .face(ButtonFace::new().padding(px(6.)))
+                    .leading(gpui::size(px(52.), px(24.)), content)
+            } else {
+                HikButton::new(key, name)
+            };
+            let button = button
+                .full_width(true)
+                .tooltip(HikTooltip::new(name))
+                .track_focus(&menu.network_focus[idx])
+                .toggled(active)
+                .when(active, |b| b.variant(ButtonVariant::Active))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    let controls = &mut v.discovery.controls;
+                    controls.network = (!active).then_some(id);
+                    if !active {
+                        controls.selectors[0]
+                            .1
+                            .update(cx, |s, cx| s.set_by_value("tv", cx));
+                        v.discovery.menu.sync_media_control("tv", cx);
+                    }
+                    v.error = None;
+                    cx.notify();
+                }));
+            div().flex_1().min_w(px(76.)).child(button)
         });
         let current = NETWORKS
             .iter()

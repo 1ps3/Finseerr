@@ -4,8 +4,8 @@ import hashlib
 import re
 
 
-POLICY = 8
-BODY = "0d8c094e43ccfd11f0fc3a7fc39e0cd497099edbe6c471e2fa3c1c61579fca49"
+POLICY = 10
+BODY = "0b04a77635eec313502b33b0a64de0ccdebe6c194e16e793f7dc5ae742dc2eb1"
 _MARKER = re.compile(rb"<!--\s*(?:end\s+)?HIK\s+policy\b", re.I)
 _BLOCK = re.compile(
     rb"^<!-- HIK policy ([1-9][0-9]*) sha256=([0-9a-f]{64}) -->(\r?\n)"

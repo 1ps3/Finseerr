@@ -3,7 +3,7 @@
 use super::*;
 use genre::Choice;
 use gpui::{
-    Bounds, HoverListenerMode, KeyDownEvent, Pixels, Role, ScrollHandle, Toggled, anchored, canvas,
+    Bounds, HoverListenerMode, KeyDownEvent, Pixels, Role, ScrollHandle, anchored, canvas,
     deferred, size,
 };
 use hik_gpui::foundation::{
@@ -58,6 +58,7 @@ impl FilterMenu {
                 "any",
                 cx,
             )
+            .role(SegmentedRole::ValueSelection)
         });
         cx.subscribe_in(
             &mode_control,
@@ -89,6 +90,7 @@ impl FilterMenu {
                 "any",
                 cx,
             )
+            .role(SegmentedRole::ValueSelection)
         });
         cx.subscribe_in(
             &media_control,
@@ -309,11 +311,7 @@ impl Session {
         let vp = w.viewport_size();
         let card_w = (f32::from(vp.width) - 36.).clamp(320., 700.);
         let body_max_h = (f32::from(vp.height) - 172.).clamp(160., 600.);
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let bg = crate::appearance::panel_background(t);
 
         let (body, footer, mut stops) = self.filters_modal_sections(local, time, t, cx);
         stops.push(menu.close_focus.clone());
@@ -486,7 +484,7 @@ impl Session {
         let trigger = button
             .track_focus(&menu.trigger)
             .track_bounds(menu.anchor.clone())
-            .aria_toggled(if open { Toggled::True } else { Toggled::False });
+            .aria_expanded(open);
         let root = div()
             .id("filter-anchor")
             .flex_none()
@@ -674,6 +672,46 @@ mod tests {
             assert_eq!(v.discovery.local_controls.genres[10], genre::Choice::Off);
             assert!(v.discovery.menu.trigger.is_focused(w));
         });
+    }
+
+    #[gpui::test]
+    fn applied_filter_buttons_expose_overflow_and_clear_on_narrow_screens(cx: &mut TestAppContext) {
+        use hik_gpui::testing::{
+            NamedBounds, assert_children_fit_parent, assert_no_sibling_overlaps,
+        };
+        let (view, cx) = crate::tests::setup(cx);
+        cx.simulate_resize(gpui::size(px(760.), px(680.)));
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.go(PageId::Library, cx);
+                v.discovery.local_filters.genres[..4].fill(genre::Choice::Must);
+                cx.notify();
+            });
+        });
+        draw(cx);
+        let mut bounds = |id| NamedBounds::new(id, cx.debug_bounds(id).unwrap());
+        let container = bounds("browse-search-container");
+        let buttons = [
+            "applied-chip-0",
+            "applied-filters-more",
+            "applied-filters-clear",
+        ]
+        .map(bounds);
+        assert_children_fit_parent(&container, &buttons);
+        assert_no_sibling_overlaps(&buttons);
+        cx.update(|w, _| {
+            let tree = w.debug_a11y_tree_json().unwrap();
+            for label in ["Remove Action", "more active filters", "Clear all filters"] {
+                assert!(tree.contains(label), "{label}");
+            }
+        });
+        click(cx, "applied-filters-more");
+        assert!(view.read_with(cx, |v, _| v.filters_open()));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        click(cx, "applied-filters-clear");
+        assert!(view.read_with(cx, |v, _| v.discovery.local_filters.chips().is_empty()));
+        assert!(cx.debug_bounds("applied-filter-strip").is_none());
     }
 
     #[gpui::test]

@@ -1741,7 +1741,7 @@ impl Session {
 
                 let compact = view.shell.is_compact();
                 let sidebar_collapsed = view.preferences.snapshot().sidebar_collapsed;
-                let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).theme_id);
+                let shell_layout = ShellLayout::for_theme(HikUiState::snapshot(cx).appearance_id());
                 let library = &mut view.library;
                 library.initial_pending = false;
                 if fetch_resumes && !succeeded.is_empty() {
@@ -3158,9 +3158,7 @@ impl Session {
                         media_tag: Some("TV"),
                         score: self.rating_badge(None, Some(movie), None),
                         status: None,
-                        action: HikButton::new("open-series", "View series")
-                            .icon(TV_ICON)
-                            .tooltip(HikTooltip::new("View series"))
+                        action: crate::buttons::icon_button("open-series", "View series", TV_ICON)
                             .variant(ButtonVariant::PrimaryCta)
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 if let Some(movie) = v
@@ -3205,9 +3203,7 @@ impl Session {
                             media_tag: Some("TV"),
                             score: None,
                             status: None,
-                            action: HikButton::new("play-now", label)
-                                .icon(PLAY_ICON)
-                                .tooltip(HikTooltip::new(label))
+                            action: crate::buttons::icon_button("play-now", label, PLAY_ICON)
                                 .variant(ButtonVariant::PrimaryCta)
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.show_sources(preview_index, w, cx)
@@ -3233,9 +3229,7 @@ impl Session {
                             media_tag: Some("MOVIE"),
                             score: self.rating_badge(movie.tmdb(), Some(movie), None),
                             status: None,
-                            action: HikButton::new("play-now", label)
-                                .icon(PLAY_ICON)
-                                .tooltip(HikTooltip::new(label))
+                            action: crate::buttons::icon_button("play-now", label, PLAY_ICON)
                                 .variant(ButtonVariant::PrimaryCta)
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.show_sources(preview_index, w, cx)
@@ -3442,7 +3436,6 @@ impl Session {
         let is_series = movie.is_series();
         let id = format!("movie-{}-{index}", self.library.generation);
         let poster = self.library.poster_for(index);
-        let caption = artwork::caption_colors(choices, poster, t);
         let media = match poster {
             Some(p) => p.media(choices),
             None => CardMedia::element(
@@ -3463,42 +3456,15 @@ impl Session {
             Some(movie),
             None,
         );
-        let footer = div()
-            .w_full()
-            .pb(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .truncate()
-                    .text_color(caption.title)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .child(movie.title.clone()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(caption.meta)
-                    .child(div().min_w_0().truncate().child(movie.year.clone()))
-                    .children(score.map(|score| {
-                        div()
-                            .flex_none()
-                            .child(ratings::score_text(score, caption.light_surface))
-                    })),
-            );
         let card = HikInteractiveCard::new(id.clone(), px(card_width))
             .media_with_layout(media, media_layout)
             .top_right_badge(rail::media_tag(if is_series { "TV" } else { "MOVIE" }))
-            .footer(footer)
+            .footer_with(artwork::poster_footer(
+                movie.title.clone(),
+                FontWeight::MEDIUM,
+                movie.year.clone(),
+                artwork::PosterNote::Rating(score),
+            ))
             .on_click(cx.listener(move |v, _, w, cx| v.inspect_movie(index, 0, w, cx)));
         let resume = if is_series {
             None
@@ -3608,22 +3574,18 @@ impl Session {
         window: &Window,
         cx: &Context<Self>,
     ) -> ShellContent<'static> {
-        let page = self.compact_library(t, window, cx);
-        let content = ShellContent::new(page.opacity(opacity));
-        content.sidebar(
-            self.sidebar(t, cx)
-                .track_focus(&self.rail_presence)
-                .opacity(opacity),
-        )
-    }
-
-    pub fn compact_library(&self, t: &HikTheme, w: &Window, cx: &Context<Self>) -> gpui::Div {
         self.browse_frame(
             self.library_body(t, cx),
             Some(&self.library.scroll),
+            opacity,
             t,
-            w,
+            window,
             cx,
+        )
+        .sidebar(
+            self.sidebar(t, cx)
+                .track_focus(&self.rail_presence)
+                .opacity(opacity),
         )
     }
 
@@ -4196,7 +4158,6 @@ impl Session {
             CardMediaLayout::new(card_width / poster_h).footer_space(px(CARD_FOOTER_HEIGHT));
         let id = format!("watchlist-saved-{idx}");
         let poster = self.library.watchlist_posters.get(entry.id.as_str());
-        let caption = artwork::caption_colors(choices, poster, t);
         let media = match poster {
             Some(p) => p.media(choices),
             None => CardMedia::element(
@@ -4221,41 +4182,18 @@ impl Session {
             })
             .map(|y| y.to_string())
             .unwrap_or_default();
-        let footer = div()
-            .w_full()
-            .pb(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .truncate()
-                    .text_color(caption.title)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .child(entry.title.clone()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(caption.meta)
-                    .child(div().min_w_0().truncate().child(year_text.clone()))
-                    .child(div().flex_none().child("Watchlist")),
-            );
         let tmdb = entry.tmdb.filter(|&n| n > 0);
         let tv = entry.tv;
         let title = entry.title.clone();
         let card = HikInteractiveCard::new(id.clone(), px(card_width))
             .media_with_layout(media, media_layout)
             .top_right_badge(rail::media_tag(if tv { "TV" } else { "MOVIE" }))
-            .footer(footer)
+            .footer_with(artwork::poster_footer(
+                entry.title.clone(),
+                FontWeight::MEDIUM,
+                year_text.clone(),
+                artwork::PosterNote::Watchlist,
+            ))
             .on_click(cx.listener(move |v, _, w, cx| {
                 if let Some(tmdb) = tmdb {
                     v.open_pick(tmdb, tv, None, w, cx);
@@ -4436,14 +4374,10 @@ impl Session {
         handles: &mut Vec<FocusHandle>,
         cx: &Context<Self>,
     ) -> Panel {
-        let t = &HikUiState::snapshot(cx).theme;
+        let t = &HikUiState::window_snapshot(w, cx).theme;
         let mut order = vec![cancel.clone()];
         let mut count = 0;
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let bg = crate::appearance::panel_background(t);
         let mut body = div()
             .flex()
             .flex_col()
@@ -5075,7 +5009,7 @@ impl Session {
             .max_w(px(540.))
             .bg(bg)
             .text_color(t.text_primary)
-            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .rounded(px(crate::appearance::PANEL_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(t.border_strong)

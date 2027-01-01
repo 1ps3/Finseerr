@@ -1,8 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod appearance;
 mod artwork;
 mod availability;
 mod browse;
+mod buttons;
 mod catalog;
 mod cinema;
 mod connect;
@@ -417,7 +419,7 @@ type HideOverride = Rc<dyn Fn(&mut Window, &mut App) -> std::io::Result<()>>;
 
 struct Session {
     shell: HikAppShell<Self>,
-    spotlight: Entity<spotlight::Spotlight>,
+    spotlight: spotlight::Spotlight,
     settings: Entity<hik_gpui::settings::SettingsSheet>,
     close_select: Entity<HikSelect>,
     preferences: preferences::Store,
@@ -541,10 +543,13 @@ impl Session {
         cx.observe_window_visibility(window, |view, _, window, cx| {
             if !window.is_visible() {
                 view.cursor.set_hidden(None, false);
+                return;
             }
-            if window.is_visible() && hik_gpui::backend::system::resident(cx) {
+            if hik_gpui::backend::system::resident(cx) {
                 let _ = hik_gpui::backend::system::set_resident(false, TITLE, window, cx);
             }
+            // Resume visible artwork that stopped requesting frames while hidden.
+            cx.notify();
         })
         .detach();
         cx.observe_window_activation(window, |view, window, _| {
@@ -726,7 +731,7 @@ impl Session {
         let discovery = discovery::Discovery::new(&shell, window, cx);
         let watch = watch::Playback::new(preferences.snapshot().glow, cx);
         let watch_together = watch::together_ui::WatchTogetherUi::new(cx);
-        let spotlight = Self::make_spotlight(&shell, window, cx);
+        let spotlight = spotlight::Spotlight::new(&shell, None, cx);
         let mut tickets = tickets::Book::new();
         tickets.init_controls(window, cx);
         let watchlist = watchlist::Watchlist::new();
@@ -1233,7 +1238,7 @@ impl Session {
 
 impl Render for Session {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ui = HikUiState::snapshot(cx);
+        let ui = HikUiState::window_snapshot(window, cx);
         let t = ui.theme;
         let compact = self.shell.is_compact();
         if compact && !self.quitting {
@@ -1345,7 +1350,8 @@ impl Render for Session {
                     .sidebar(self.sidebar(&t, cx).track_focus(&self.rail_presence))
                     .navigation(&self.discovery.nav),
                 PageId::Details => {
-                    let content = ShellContent::new(self.details_screen(&t, window, cx))
+                    let content = self
+                        .details_screen(&t, window, cx)
                         .navigation(&self.discovery.nav);
                     if self.browsing_discovery(cx) {
                         content.sidebar(self.discovery_sidebar(&t, cx))

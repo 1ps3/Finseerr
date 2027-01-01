@@ -1,16 +1,7 @@
 use super::*;
+use crate::browse::canvas_inset;
 
 pub(super) const GAP: f32 = 14.;
-
-pub(super) fn detail_inset(compact: bool, canvas_width: f32) -> f32 {
-    if compact {
-        12.
-    } else if canvas_width < 610. {
-        16.
-    } else {
-        24.
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Grid {
@@ -77,7 +68,7 @@ impl Session {
         let generation = self.details.artwork_generation;
         let current_width = scene.width;
         let current_canvas = self.discovery.width;
-        let inset = detail_inset(self.shell.is_compact(), current_canvas);
+        let inset = canvas_inset(self.shell.is_compact(), current_canvas);
         let scroll = scene.scroll.clone();
         let mounted = scene.mounted.clone();
         gpui::canvas(
@@ -256,6 +247,7 @@ mod tests {
         cx.simulate_resize(WindowSpec::DESKTOP_SIZE);
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
         cx.update(|_, app| {
+            HikUiState::set_theme(app, hik_gpui::tokens::ThemeId::GlassLight);
             view.update(app, |v, cx| {
                 v.go(PageId::Details, cx);
                 v.details.pages.push(profile());
@@ -265,6 +257,9 @@ mod tests {
         draw(cx);
         draw(cx);
         let search = cx.debug_bounds("search-credits").unwrap();
+        assert!(cx.debug_bounds("browse-results-viewport").is_some());
+        assert!(cx.debug_bounds("hi-canvas-scroll-viewport").is_none());
+        assert!(cx.debug_bounds("canvas-scroll-edge").is_none());
         assert!(cx.debug_bounds("prior-credits").is_none());
         assert!(cx.debug_bounds("credit-sort").is_none());
         cx.update(|_, app| {
@@ -279,6 +274,7 @@ mod tests {
         draw(cx);
         draw(cx);
         assert_eq!(cx.debug_bounds("search-credits"), Some(search));
+        assert!(cx.debug_bounds("canvas-scroll-edge").is_some());
         view.read_with(cx, |v, _| {
             let page = v.details.pages.last().unwrap();
             assert!(page.cards.contains_key(&(false, 102)));
@@ -348,11 +344,11 @@ mod tests {
 
     #[test]
     fn detail_inset_matches_browse_breakpoints() {
-        assert_eq!(detail_inset(true, 1200.), 12.);
-        assert_eq!(detail_inset(false, 580.), 16.);
-        assert_eq!(detail_inset(false, 609.9), 16.);
-        assert_eq!(detail_inset(false, 610.), 24.);
-        assert_eq!(detail_inset(false, 1200.), 24.);
+        assert_eq!(canvas_inset(true, 1200.), 12.);
+        assert_eq!(canvas_inset(false, 580.), 16.);
+        assert_eq!(canvas_inset(false, 609.9), 16.);
+        assert_eq!(canvas_inset(false, 610.), 24.);
+        assert_eq!(canvas_inset(false, 1200.), 24.);
     }
 
     #[cfg(debug_assertions)]

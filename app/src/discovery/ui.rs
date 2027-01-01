@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::buttons::icon_button as icon;
 use gpui::Div;
 pub(super) const PREV: &[u8] = include_bytes!("../../../artwork/phosphor/caret-left.svg");
 pub(super) const NEXT: &[u8] = include_bytes!("../../../artwork/phosphor/caret-right.svg");
@@ -18,15 +19,6 @@ pub(super) fn card_height(width: f32) -> f32 {
     (width * 1.5).round() + CARD_FOOTER_HEIGHT
 }
 
-pub(super) fn icon(
-    id: impl Into<gpui::SharedString>,
-    label: &'static str,
-    data: &'static [u8],
-) -> HikButton {
-    HikButton::new(id, label)
-        .icon(data)
-        .tooltip(HikTooltip::new(label))
-}
 pub(super) fn meta_with(view: &Session, rotten_tomatoes: bool, e: &Entry) -> (String, usize) {
     let c = &e.item.credit;
     let mut parts = vec![if c.tv {
@@ -66,6 +58,58 @@ fn badge(e: &Entry) -> Option<String> {
     }
 }
 
+fn filter_button_face() -> ButtonFace {
+    ButtonFace::new()
+        .radius(Radius::Full)
+        .height(px(26.))
+        .padding(px(8.))
+        .label_role(TextRole::Eyebrow)
+        .fill(Color::Theme(|t| t.ctrl_bg))
+        .border_color(Color::Theme(|t| t.border))
+        .hover_border_color(Color::Theme(|t| t.border_strong))
+}
+
+fn applied_filter_face(role: genre::Choice) -> ButtonFace {
+    use hik_gpui::tokens::{mix_srgb, with_alpha};
+
+    fn tint(t: &HikTheme, accent: gpui::Hsla, light: f32, dark: f32) -> gpui::Hsla {
+        if t.is_light_surface() {
+            mix_srgb(accent, t.bg_card, light)
+        } else {
+            mix_srgb(accent, t.bg_panel, dark)
+        }
+    }
+
+    fn optional(t: &HikTheme) -> gpui::Hsla {
+        mix_srgb(t.glow_teal, t.glow_cyan, 0.5)
+    }
+
+    let face = filter_button_face()
+        .icon_size(px(12.))
+        .text_color(Color::Theme(|t| t.text_primary));
+    match role {
+        genre::Choice::Must => face
+            .fill(Color::Theme(|t| tint(t, t.accent_warn, 0.14, 0.20)))
+            .border_color(Color::Theme(|t| with_alpha(t.accent_warn, 0.50))),
+        genre::Choice::Can => face
+            .fill(Color::Theme(|t| tint(t, optional(t), 0.14, 0.18)))
+            .border_color(Color::Theme(|t| with_alpha(optional(t), 0.48))),
+        genre::Choice::Exclude => face
+            .fill(Color::Theme(|t| tint(t, t.accent_danger, 0.13, 0.22)))
+            .border_color(Color::Theme(|t| {
+                with_alpha(
+                    if t.is_light_surface() {
+                        t.accent_danger
+                    } else {
+                        t.glow_red
+                    },
+                    0.48,
+                )
+            })),
+        genre::Choice::Off => face,
+    }
+}
+
 impl Session {
     pub(crate) fn browse_status(&self) -> Option<&'static str> {
         if self.displayed_page() == PageId::Library {
@@ -83,14 +127,7 @@ impl Session {
         }
         let multiple = !library && self.catalog.connections.len() > 1;
         let width = d.width;
-        let stack = width
-            < if library {
-                730.
-            } else if multiple {
-                830.
-            } else {
-                710.
-            };
+        let stack = self.browse_toolbar_layout().stacked;
         let narrow = width < 805.;
         let filters = if library {
             &d.local_filters
@@ -128,11 +165,7 @@ impl Session {
                         GRID,
                     )
                     .when(d.grid(), |b| b.variant(ButtonVariant::Active))
-                    .aria_toggled(if d.grid() {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
+                    .toggled(d.grid())
                     .on_click(cx.listener(|v, _, w, cx| v.toggle_discovery_grid(w, cx))),
                 )
                 .child(
@@ -211,8 +244,6 @@ impl Session {
                 2
             };
             let overflow = applied_chips.len().saturating_sub(max_visible);
-            let light = t.id.is_light();
-            let base = if light { t.bg_card } else { t.bg_panel };
             let mut strip = div()
                 .id("applied-filter-strip")
                 .debug_selector(|| "applied-filter-strip".into())
@@ -221,140 +252,52 @@ impl Session {
                 .gap(px(4.))
                 .flex_none();
 
-            for (idx, chip) in applied_chips.iter().take(max_visible).enumerate() {
-                let (bg, border, fg, prefix) = match chip.role {
-                    genre::Choice::Must => {
-                        let accent = t.accent_warn;
-                        (
-                            hik_gpui::tokens::mix_srgb(
-                                accent,
-                                base,
-                                if light { 0.14 } else { 0.20 },
-                            ),
-                            hik_gpui::tokens::with_alpha(accent, 0.50),
-                            t.text_primary,
-                            Some("★"),
-                        )
-                    }
-                    genre::Choice::Can => {
-                        let accent = hik_gpui::tokens::mix_srgb(t.glow_teal, t.glow_cyan, 0.5);
-                        (
-                            hik_gpui::tokens::mix_srgb(
-                                accent,
-                                base,
-                                if light { 0.14 } else { 0.18 },
-                            ),
-                            hik_gpui::tokens::with_alpha(accent, 0.48),
-                            t.text_primary,
-                            Some("✓"),
-                        )
-                    }
-                    genre::Choice::Exclude => {
-                        let accent = if light { t.accent_danger } else { t.glow_red };
-                        (
-                            hik_gpui::tokens::mix_srgb(
-                                t.accent_danger,
-                                base,
-                                if light { 0.13 } else { 0.22 },
-                            ),
-                            hik_gpui::tokens::with_alpha(accent, 0.48),
-                            t.text_primary,
-                            Some("×"),
-                        )
-                    }
-                    genre::Choice::Off => (t.ctrl_bg, t.border, t.text_primary, None),
-                };
-                let kind = chip.kind.clone();
-                let label = chip.label.clone();
-                let tip = format!("Remove {label}");
+            let has_multiple = applied_chips.len() >= 2;
+            for (idx, chip) in applied_chips.into_iter().take(max_visible).enumerate() {
+                let tip = format!("Remove {}", chip.label);
                 strip = strip.child(
-                    HikTooltip::new(tip.clone()).attach(
-                        div()
-                            .id(("applied-chip", idx))
-                            .debug_selector(move || format!("applied-chip-{idx}"))
-                            .role(gpui::Role::Button)
-                            .aria_label(tip)
-                            .cursor_pointer()
-                            .h(px(26.))
-                            .px(px(8.))
-                            .rounded_full()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg)
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .hover(move |s| s.border_color(t.border_strong))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.remove_applied_filter_chip(library, kind.clone(), w, cx);
-                            }))
-                            .when_some(prefix, |el, sym| el.child(sym))
-                            .child(label)
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(fg.opacity(0.65))
-                                    .child("×"),
-                            ),
-                    ),
+                    HikButton::new(format!("applied-chip-{idx}"), format!("{} ×", chip.label))
+                        .face(applied_filter_face(chip.role))
+                        .when_some(chip.role.badge(), |b, icon| b.leading_icon(icon))
+                        .aria_label(tip.clone())
+                        .tooltip(HikTooltip::new(tip))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.remove_applied_filter_chip(library, chip.kind.clone(), w, cx);
+                        })),
                 );
             }
 
             if overflow > 0 {
-                let full_summary = filters.summary();
                 strip = strip.child(
-                    HikTooltip::new(full_summary).attach(
-                        div()
-                            .id("applied-filters-more")
-                            .debug_selector(|| "applied-filters-more".into())
-                            .role(gpui::Role::Button)
-                            .aria_label(format!("{overflow} more active filters"))
-                            .cursor_pointer()
-                            .h(px(26.))
-                            .px(px(8.))
-                            .rounded_full()
-                            .bg(t.ctrl_bg)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_secondary)
-                            .flex()
-                            .items_center()
-                            .hover(move |s| {
-                                s.border_color(t.border_strong).text_color(t.text_primary)
-                            })
-                            .on_click(cx.listener(|v, _, w, cx| v.open_filter_modal(w, cx)))
-                            .child(format!("+{overflow}")),
-                    ),
+                    HikButton::new("applied-filters-more", format!("+{overflow}"))
+                        .face(
+                            filter_button_face()
+                                .text_color(Color::Theme(|t| t.text_secondary))
+                                .hover_text_color(Color::Theme(|t| t.text_primary)),
+                        )
+                        .aria_label(format!("{overflow} more active filters"))
+                        .tooltip(HikTooltip::new(filters.summary()))
+                        .on_click(cx.listener(|v, _, w, cx| v.open_filter_modal(w, cx))),
                 );
             }
 
-            if applied_chips.len() >= 2 {
+            if has_multiple {
                 strip = strip.child(
-                    HikTooltip::new("Clear all filters").attach(
-                        div()
-                            .id("applied-filters-clear")
-                            .debug_selector(|| "applied-filters-clear".into())
-                            .role(gpui::Role::Button)
-                            .aria_label("Clear all filters")
-                            .cursor_pointer()
-                            .h(px(26.))
-                            .px(px(7.))
-                            .rounded_full()
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .flex()
-                            .items_center()
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.clear_applied_filters(library, w, cx);
-                            }))
-                            .child("Clear"),
-                    ),
+                    HikButton::new("applied-filters-clear", "Clear")
+                        .face(
+                            filter_button_face()
+                                .padding(px(7.))
+                                .fill(Color::CLEAR)
+                                .hover_fill(Color::Theme(|t| t.bg_hover))
+                                .border_width(px(0.))
+                                .text_color(Color::Theme(|t| t.text_secondary))
+                                .hover_text_color(Color::Theme(|t| t.text_primary)),
+                        )
+                        .aria_label("Clear all filters")
+                        .tooltip(HikTooltip::new("Clear all filters"))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.clear_applied_filters(library, w, cx);
+                        })),
                 );
             }
 
@@ -463,8 +406,6 @@ impl Session {
             CardMediaLayout::new(width / poster_h).footer_space(px(CARD_FOOTER_HEIGHT));
         let id = format!("discover-{}-{}", pos.0, pos.1);
         let poster = d.artwork(e.poster());
-        let caption =
-            artwork::caption_colors(choices, (!e.item.person).then_some(poster).flatten(), t);
         let media = match poster {
             Some(p) if e.item.person => p.cast_media(),
             Some(p) => p.media(choices),
@@ -503,42 +444,15 @@ impl Session {
         } else {
             "MOVIE"
         };
-        let footer = div()
-            .w_full()
-            .pb(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .truncate()
-                    .text_color(caption.title)
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(c.title.clone()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(caption.meta)
-                    .child(div().min_w_0().truncate().child(subtitle_left))
-                    .children(score.map(|score| {
-                        div()
-                            .flex_none()
-                            .child(ratings::score_text(score, caption.light_surface))
-                    })),
-            );
         let card = HikInteractiveCard::new(id.clone(), px(width))
             .media_with_layout(media, media_layout)
             .top_right_badge(crate::library::rail::media_tag(tag))
-            .footer(footer)
+            .footer_with(artwork::poster_footer(
+                c.title.clone(),
+                FontWeight::SEMIBOLD,
+                subtitle_left,
+                artwork::PosterNote::Rating(score),
+            ))
             .on_click(cx.listener(move |v, _, w, cx| v.select_discovery_card(pos, w, cx)));
         let label = format!(
             "{} · {} · {}",
@@ -760,7 +674,12 @@ impl Session {
         }
         track
     }
-    pub fn discovery_body(&self, t: &HikTheme, w: &Window, cx: &Context<Self>) -> Div {
+    fn discovery_body(
+        &self,
+        t: &HikTheme,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> ShellContent<'static> {
         let d = &self.discovery;
         let mut body = div()
             .flex()
@@ -769,18 +688,18 @@ impl Session {
             .gap(px(14.))
             .text_color(t.text_primary);
         if self.catalog.current().is_none() {
-            return body.child(HikEmptyState::new("discovery-setup","Connect Seerr for Discovery")
-                .description("Choose a Seerr account in Settings to explore movies and shows beyond your library."))
-                .child(Page::row().child(HikButton::new("connect-discovery","Open Settings")
-                    .variant(ButtonVariant::PrimaryCta).on_click(cx.listener(|v,_,w,cx|{
-                        v.connection_settings(w,cx);
-                    }))));
+            let empty = HikEmptyState::new("discovery-setup", "Connect Seerr for Discovery")
+                .description("Choose a Seerr account in Settings to explore movies and shows beyond your library.");
+            let settings = HikButton::new("connect-discovery", "Open Settings")
+                .variant(ButtonVariant::PrimaryCta)
+                .on_click(cx.listener(|v, _, w, cx| v.connection_settings(w, cx)));
+            return ShellContent::new(body.child(empty).child(Page::row().child(settings)));
         }
         if self.reel.active() {
-            return self.reel_panel(t, w, cx);
+            return ShellContent::new(self.reel_panel(t, w, cx));
         }
         if let Some(game) = &d.showdown {
-            return self.browse_frame(self.showdown_body(game, t, w, cx), None, t, w, cx);
+            return self.browse_frame(self.showdown_body(game, t, w, cx), None, 1., t, w, cx);
         }
         if d.grid() {
             body = body.children(self.warning(cx));
@@ -788,9 +707,9 @@ impl Session {
             if let Some(row) = d.rows.get(row_index) {
                 body = body.child(self.discovery_results(row_index, row, t, cx));
             }
-            self.browse_frame(body, Some(&d.scroll), t, w, cx)
+            self.browse_frame(body, Some(&d.scroll), 1., t, w, cx)
         } else {
-            self.browse_frame(self.discovery_deck(t, w, cx), None, t, w, cx)
+            self.browse_frame(self.discovery_deck(t, w, cx), None, 1., t, w, cx)
         }
     }
 
@@ -800,8 +719,8 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> ShellContent<'static> {
-        let content = ShellContent::new(self.discovery_body(t, w, cx));
-        content.sidebar(self.discovery_sidebar(t, cx))
+        self.discovery_body(t, w, cx)
+            .sidebar(self.discovery_sidebar(t, cx))
     }
     pub(crate) fn discovery_sidebar(&self, t: &HikTheme, cx: &Context<Self>) -> Div {
         let d = &self.discovery;

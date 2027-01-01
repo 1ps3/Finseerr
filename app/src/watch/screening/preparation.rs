@@ -373,7 +373,11 @@ impl Session {
             .text_color(white())
             .child(quiet_preparation_center(status, compact));
         if watch.state.paused {
-            layer = layer.child(watch.toggle_button("loading-play", cx).primary(compact));
+            layer = layer.child(
+                watch
+                    .toggle_button("loading-play", cx)
+                    .face(transport::primary(compact)),
+            );
         }
         if revealed && !compact {
             layer = layer.child(hover_guard(

@@ -14,9 +14,14 @@ import stat
 RESERVED = frozenset({
     "org.hik.gpuishowcase", "org.hik.gpui.disposable", "org.hik.gpui.demo.import",
     "org.hik.example.preferences", "org.hik.example.commands", "org.hik.example.reading",
+    "org.hik.example.window-frame",
+    "org.hik.example.edge-to-edge",
+    "org.hik.example.workbench",
     "org.hik.example.media-cards", "org.hik.example.tally", "org.hik.example.grid",
     "org.hik.example.journal", "org.hik.example.panels", "org.hik.example.exposure",
-    "org.hik.example.filters",
+    "org.hik.example.filters", "org.hik.example.jogwheel", "org.hik.example.rows",
+    "org.hik.example.split", "org.hik.example.table", "org.hik.example.chart",
+    "org.hik.example.tree",
     "org.example.hik.resize-preview", "org.example.hik.import-preview",
     "org.example.file-preview",
 })

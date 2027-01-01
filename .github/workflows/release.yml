@@ -57,14 +57,7 @@ jobs:
       - name: Prepare pinned HIK kit
         env:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -n "${HIK_REPO_TOKEN:-}" ]]; then
-            export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="url.https://x-access-token:${HIK_REPO_TOKEN}@github.com/1ps3/HIK.insteadOf"
-            export GIT_CONFIG_VALUE_0="https://github.com/1ps3/HIK"
-          fi
-          python3 scripts/setup-hik.py
+        run: python3 scripts/setup-hik.py
 
       - name: Fetch locked Cargo dependencies
         run: |
@@ -288,14 +281,7 @@ jobs:
       - name: Prepare pinned HIK kit
         env:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
-        run: |
-          if ($env:HIK_REPO_TOKEN) {
-            $env:GIT_CONFIG_COUNT = "1"
-            $env:GIT_CONFIG_KEY_0 = "url.https://x-access-token:$($env:HIK_REPO_TOKEN)@github.com/1ps3/HIK.insteadOf"
-            $env:GIT_CONFIG_VALUE_0 = "https://github.com/1ps3/HIK"
-          }
-          python scripts/setup-hik.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: python scripts/setup-hik.py
 
       - name: Fetch locked Cargo dependencies
         run: |
@@ -397,12 +383,8 @@ jobs:
           HIK_REPO_TOKEN: ${{ secrets.HIK_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -n "$HIK_REPO_TOKEN" ]]; then
-            export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="url.https://x-access-token:$HIK_REPO_TOKEN@github.com/1ps3/HIK.insteadOf"
-            export GIT_CONFIG_VALUE_0="https://github.com/1ps3/HIK"
-          fi
           python3 scripts/setup-hik.py
+          unset HIK_REPO_TOKEN
           cargo build --manifest-path kit/Cargo.toml --target-dir "$RUNNER_TEMP/hik-signer" --locked --no-default-features --features updater --bin hik-release-sign
 
       - name: Download macOS release artifacts
@@ -421,7 +403,7 @@ jobs:
           name: finseerr-windows-x86_64
           path: ${{ runner.temp }}/release-assets
 
-      - name: Sign and verify both updater manifests
+      - name: Sign and verify the combined and legacy updater manifests
         env:
           HIK_UPDATE_KEY_BASE64: ${{ secrets.HIK_UPDATE_KEY_BASE64 || secrets.FINSEERR_UPDATE_KEY_BASE64 }}
           MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
@@ -456,19 +438,16 @@ jobs:
           fi
           hdiutil detach -quiet -force "$mnt"
           trap - EXIT
-          "$RUNNER_TEMP/hik-signer/debug/hik-release-sign" sign --product com.1ps3.finseerr --version "${TAG#v}" --stem FinSeerr --pin app/update-public-key.hex --dir "$assets"
+          # Keep the build artifact names above compatible with source_run retries.
+          # HIK signs the short names and generates verified copies for older clients.
+          mv "$assets/FinSeerr-windows-x86_64.exe" "$assets/FinSeerr.exe"
+          mv "$assets/FinSeerr-macos-aarch64.dmg" "$assets/FinSeerr.dmg"
+          "$RUNNER_TEMP/hik-signer/debug/hik-release-sign" sign --product com.1ps3.finseerr --version "${TAG#v}" --stem FinSeerr --pin app/update-public-key.hex --dir "$assets" --legacy-assets
           cd "$assets"
           for name in macos-aarch64.dmg windows-x86_64.exe; do
-            shasum -a 256 "FinSeerr-$name" "FinSeerr-$name.update.json" > "SHA256SUMS-${name%.*}.txt"
+            cmp -s "FinSeerr-$name" "FinSeerr.${name##*.}"
+            shasum -a 256 "FinSeerr.${name##*.}" update.json "FinSeerr-$name" "FinSeerr-$name.update.json" > "SHA256SUMS-${name%.*}.txt"
           done
-
-          # Keep the signed updater names stable and offer shorter manual downloads.
-          cp FinSeerr-windows-x86_64.exe FinSeerr.exe
-          cp FinSeerr-macos-aarch64.dmg FinSeerr.dmg
-          cmp -s FinSeerr-windows-x86_64.exe FinSeerr.exe
-          cmp -s FinSeerr-macos-aarch64.dmg FinSeerr.dmg
-          shasum -a 256 FinSeerr.exe >> SHA256SUMS-windows-x86_64.txt
-          shasum -a 256 FinSeerr.dmg >> SHA256SUMS-macos-aarch64.txt
 
       - name: Publish GitHub Release with all assets
         env:
@@ -480,6 +459,7 @@ jobs:
           assets=(
             "$assets_dir/FinSeerr.exe#FinSeerr (Windows)"
             "$assets_dir/FinSeerr.dmg#FinSeerr (macOS)"
+            "$assets_dir/update.json#Auto-update manifest (both platforms)"
             "$assets_dir/FinSeerr-windows-x86_64.exe#Auto-update package (Windows x64)"
             "$assets_dir/FinSeerr-macos-aarch64.dmg#Auto-update package (macOS Apple Silicon)"
             "$assets_dir/FinSeerr-windows-x86_64.exe.update.json#Auto-update manifest (Windows x64)"

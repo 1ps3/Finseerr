@@ -76,29 +76,72 @@ fn loading_bar_sized(
         )
 }
 
+pub(crate) fn canvas_inset(compact: bool, width: f32) -> f32 {
+    if compact {
+        12.
+    } else if width < 610. {
+        16.
+    } else {
+        24.
+    }
+}
+
+pub(crate) struct ToolbarLayout {
+    pub stacked: bool,
+    top: f32,
+    bottom: f32,
+    pub height: f32,
+}
+
 impl Session {
+    // The controls and the content beneath them must switch rows together.
+    pub(crate) fn browse_toolbar_layout(&self) -> ToolbarLayout {
+        let page = self.displayed_page();
+        let showdown = page == PageId::Discovery && self.discovery.showdown_active();
+        let stack_at = match page {
+            PageId::Details => 390.,
+            PageId::Discovery if showdown => 555.,
+            PageId::Discovery if self.catalog.connections.len() > 1 => 830.,
+            PageId::Discovery => 710.,
+            _ => 730.,
+        };
+        let stacked = self.discovery.width < stack_at;
+        let (top, bottom) = if self.shell.is_compact() {
+            (4., 6.)
+        } else {
+            (15., 14.)
+        };
+        let rows = if stacked { 36. * 2. + 9. } else { 36. };
+        let machine = page == PageId::Discovery && !showdown && self.discovery.machine_active();
+        ToolbarLayout {
+            stacked,
+            top,
+            bottom,
+            height: top + rows + bottom + if machine { 44. } else { 0. },
+        }
+    }
+
     pub(super) fn browse_frame(
         &self,
         body: Div,
         scroll: Option<&ScrollHandle>,
+        opacity: f32,
         t: &HikTheme,
         w: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> ShellContent<'static> {
         let layout = ShellLayout::for_theme(t.id);
         let compact = self.shell.is_compact();
-        let covered = if layout.glass && !compact {
+        // HIK extends shell-scrolled pages under the Glass toolbar. A grid
+        // owns its viewport and already starts below that toolbar.
+        let glass_toolbar = layout.glass && !compact;
+        let covered = if scroll.is_none() && glass_toolbar {
             layout.toolbar
         } else {
             0.
         };
-        let inset = if compact {
-            12.
-        } else if self.discovery.width < 610. {
-            16.
-        } else {
-            24.
-        };
+        let inset = canvas_inset(compact, self.discovery.width);
+        let tools = self.browse_toolbar_layout();
         let owner = cx.weak_entity();
         let size = (self.discovery.width, self.discovery.height);
         let measure = gpui::canvas(
@@ -130,7 +173,8 @@ impl Session {
         )
         .absolute()
         .inset_0();
-        let mut stage = div()
+        let stage = div()
+            .opacity(opacity)
             .absolute()
             .inset_0()
             .debug_selector(|| "browse-canvas".into())
@@ -148,8 +192,8 @@ impl Session {
             .flex_none()
             .w_full()
             .px(px(inset))
-            .pt(px(if compact { 4. } else { 15. }))
-            .pb(px(if compact { 6. } else { 14. }))
+            .pt(px(tools.top))
+            .pb(px(tools.bottom))
             .debug_selector(|| "browse-tools".into())
             .child(toolbar);
         let status = if profile {
@@ -177,112 +221,23 @@ impl Session {
                 .with_priority(1),
             );
         }
-        if let Some(scroll) = scroll {
-            let page = self.displayed_page();
-            let floating = matches!(page, PageId::Library | PageId::Discovery | PageId::Details);
-            let glass_scroll = floating && layout.glass && !compact;
-            let surface = div()
-                .absolute()
-                .inset_0()
-                .when(!glass_scroll, |el| el.top(px(covered)))
-                .flex()
-                .flex_col();
-            let stack_at = if page == PageId::Discovery {
-                if self.discovery.showdown_active() {
-                    555.
-                } else if self.catalog.connections.len() > 1 {
-                    830.
-                } else {
-                    710.
-                }
-            } else if page == PageId::Details {
-                390.
-            } else {
-                730.
-            };
-            let extra_row = if page == PageId::Discovery
-                && !self.discovery.showdown_active()
-                && self.discovery.machine_active()
-            {
-                44.
-            } else {
-                0.
-            };
-            let toolbar_height =
-                if page == PageId::Details && !compact && self.discovery.width >= 640. {
-                    (inset - 10.).max(0.)
-                } else {
-                    let base = if self.discovery.width < stack_at {
-                        81.
-                    } else {
-                        36.
-                    };
-                    base + extra_row + if compact { 10. } else { 29. }
-                };
-            let grid = HikScrollArea::new("browse-results", scroll)
-                .corner_radius(px(layout.canvas_radius))
-                .map(|area| {
-                    if glass_scroll {
-                        area.covered_edges(px(covered), px(0.)).padding_trbl(
-                            px(covered + 10. + toolbar_height),
-                            px(inset),
-                            px(24.),
-                            px(inset),
-                        )
-                    } else {
-                        area.fade_bg(t.bg_canvas).padding_trbl(
-                            px(10. + if floating { toolbar_height } else { 0. }),
-                            px(inset),
-                            px(24.),
-                            px(inset),
-                        )
-                    }
-                })
-                .content(body);
-            if floating {
-                let mut surface = surface.child(grid);
-                if glass_scroll {
-                    let browse_scroll = scroll.clone();
-                    let shell_scroll = self.shell.canvas_scroll().clone();
-                    surface = surface.child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |_, _, _, _| {
-                                let y = browse_scroll.offset().y;
-                                if shell_scroll.offset().y != y {
-                                    shell_scroll.set_offset(gpui::point(px(0.), y));
-                                }
-                            },
-                        )
-                        .absolute()
-                        .size_0(),
-                    );
-                }
-                return stage.child(
-                    surface.child(
-                        header
-                            .absolute()
-                            .top(px(if glass_scroll { covered } else { 0. }))
-                            .left_0()
-                            .right_0(),
-                    ),
-                );
-            }
-            stage = stage.child(
-                surface
-                    .child(header)
-                    .child(div().relative().min_h_0().flex_1().child(grid)),
-            );
+        let header = header.absolute().top(px(covered)).left_0().right_0();
+        let Some(scroll) = scroll else {
+            return ShellContent::new(stage.child(body).child(header));
+        };
+
+        // Wide profiles place the portrait beside the controls. All other grids
+        // start below the controls and scroll behind them to the canvas edge.
+        let start = if profile && !compact && self.discovery.width >= 640. {
+            inset
         } else {
-            stage = stage.child(body).child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(covered))
-                    .child(header),
-            );
-        }
-        stage
+            tools.height + 10.
+        };
+        let grid = HikScrollArea::new("browse-results", scroll)
+            .corner_radius(px(layout.canvas_radius))
+            .padding_trbl(px(start), px(inset), px(24.), px(inset))
+            .when(!glass_toolbar, |grid| grid.fade_bg(t.bg_canvas))
+            .content(body);
+        ShellContent::viewport(stage.child(grid).child(header), scroll)
     }
 }

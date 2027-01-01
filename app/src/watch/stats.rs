@@ -637,7 +637,7 @@ impl Session {
                     .child("Stats for Nerds"),
             )
             .child(
-                Transport::new("hide-stats", "Hide Stats for Nerds", CLOSE_ICON)
+                transport::icon("hide-stats", "Hide Stats for Nerds", CLOSE_ICON)
                     .on_click(cx.listener(|v, _, _, cx| v.hide_stats_overlay(cx))),
             );
 

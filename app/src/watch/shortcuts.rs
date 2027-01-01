@@ -755,12 +755,8 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> Panel {
-        let t = &HikUiState::snapshot(cx).theme;
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let t = &HikUiState::window_snapshot(w, cx).theme;
+        let bg = crate::appearance::panel_background(t);
         let groups = shortcut_groups(cfg!(target_os = "macos"));
         let mut body = div().flex().flex_col().w_full().gap(px(14.));
         let mut row_index = 0usize;
@@ -824,7 +820,7 @@ impl Session {
             .text_color(t.text_primary)
             .border_1()
             .border_color(t.border_strong)
-            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .rounded(px(crate::appearance::PANEL_RADIUS))
             .shadow(t.float_shadows())
             .on_key_down(cx.listener(|v, event: &KeyDownEvent, w, cx| {
                 if !event.is_held && is_question_mark(&event.keystroke) {

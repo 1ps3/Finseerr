@@ -222,7 +222,7 @@ pub(crate) fn highlighted(text: String, score_len: usize, light: bool) -> gpui::
             spans.push((
                 start..start + part.len(),
                 gpui::HighlightStyle {
-                    color: Some(color),
+                    color: Some(ink_here(color, InkFor::Words)),
                     font_weight: Some(FontWeight::SEMIBOLD),
                     ..Default::default()
                 },

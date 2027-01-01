@@ -1,9 +1,11 @@
 //! Native HIK Series screen: hero backdrop + portrait poster, episode-resume CTA,
 //! season dropdown and a responsive spoiler-safe cinema episode card grid.
 use super::*;
+use crate::browse::canvas_inset;
+use crate::buttons::icon_button;
 use gpui::{
-    AnyElement, Div, Font, MouseButton, ObjectFit, Role, ScrollHandle, SharedString, TextRun,
-    Toggled, black, img, linear_color_stop, linear_gradient, rgba, svg, white,
+    AnyElement, Div, Font, ObjectFit, ScrollHandle, SharedString, TextRun, black, img,
+    linear_color_stop, linear_gradient, rgba, svg, white,
 };
 use hik_gpui::{
     foundation::{focus::FocusTrap, overlay::Panel},
@@ -215,12 +217,6 @@ pub(super) fn blurred_footer_image(
 #[cfg(test)]
 pub(super) use super::viewport::episode_grid_layout;
 
-fn icon_button(id: impl Into<SharedString>, label: &'static str, data: &'static [u8]) -> HikButton {
-    HikButton::new(id, label)
-        .icon(data)
-        .tooltip(HikTooltip::new(label))
-}
-
 fn heading(title: impl Into<SharedString>, t: &HikTheme) -> Div {
     div()
         .flex()
@@ -234,7 +230,7 @@ fn heading(title: impl Into<SharedString>, t: &HikTheme) -> Div {
                 .rounded_full()
                 .bg(with_alpha(
                     t.slider_accent,
-                    if t.id.is_light() { 0.80 } else { 0.88 },
+                    if t.is_light_surface() { 0.80 } else { 0.88 },
                 )),
         )
         .child(
@@ -250,7 +246,10 @@ fn section_rule(t: &HikTheme) -> Div {
     div().flex_none().w_full().h(px(1.)).bg(linear_gradient(
         90.,
         linear_color_stop(
-            with_alpha(t.slider_accent, if t.id.is_light() { 0.30 } else { 0.38 }),
+            with_alpha(
+                t.slider_accent,
+                if t.is_light_surface() { 0.30 } else { 0.38 },
+            ),
             0.,
         ),
         linear_color_stop(t.border_subtle, 0.34),
@@ -264,16 +263,6 @@ fn join_meta(parts: &[&str]) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("   ·   ")
-}
-
-fn detail_inset(compact: bool, canvas_width: f32) -> f32 {
-    if compact {
-        12.
-    } else if canvas_width < 610. {
-        16.
-    } else {
-        24.
-    }
 }
 
 fn poster_fallback(width: f32, height: f32, t: &HikTheme) -> Div {
@@ -295,7 +284,7 @@ fn poster_fallback(width: f32, height: f32, t: &HikTheme) -> Div {
 impl Session {
     fn align_series_canvas<E: Styled>(&self, el: E, _t: &HikTheme) -> E {
         let compact = self.shell.is_compact();
-        let inset = detail_inset(compact, self.discovery.width);
+        let inset = canvas_inset(compact, self.discovery.width);
         let (top, right, left) = if compact {
             (4. - 6., inset - 16., inset - 16.)
         } else {
@@ -314,7 +303,7 @@ impl Session {
         let current_width = scene.width;
         let current_canvas = self.discovery.width;
         let compact = self.shell.is_compact();
-        let inset = detail_inset(compact, current_canvas);
+        let inset = canvas_inset(compact, current_canvas);
         let scroll = self.shell.canvas_scroll().clone();
         let saved_scroll = scene.scroll_offset.clone();
         let last_rendered_epoch = self.tv.last_rendered_epoch.clone();
@@ -527,7 +516,7 @@ impl Session {
             .map(|art| art.image.clone());
 
         let layout = ShellLayout::for_theme(t.id);
-        let inset = detail_inset(compact, self.discovery.width);
+        let inset = canvas_inset(compact, self.discovery.width);
         let top_bleed = if compact {
             4.
         } else if layout.glass {
@@ -952,25 +941,15 @@ impl Session {
         let has_image = chosen_image.is_some();
 
         let media = match chosen_image {
-            Some(image) => {
-                let mut m = CardMedia::image(image)
-                    .fit(ObjectFit::Cover)
-                    .position(0.5, 0.5)
-                    .height(px(card_h))
-                    .inset(px(0.))
-                    .radius(px(11.))
-                    .hover_zoom(if hidden {
-                        1.0
-                    } else {
-                        artwork::POSTER_HOVER_SCALE
-                    });
-                m = if choices.hide_wash {
-                    m.blend_strength(0.)
+            Some(image) => artwork::poster_media(image, choices)
+                .height(px(card_h))
+                .inset(px(0.))
+                .radius(px(11.))
+                .hover_zoom(if hidden {
+                    1.0
                 } else {
-                    m.blend(CardBlend::ProgressiveBlur)
-                };
-                m
-            }
+                    artwork::POSTER_HOVER_SCALE
+                }),
             None => CardMedia::element(
                 div()
                     .size_full()
@@ -1038,27 +1017,6 @@ impl Session {
             format!("Hide thumbnail and details for {code}")
         };
 
-        let badge_btn = |id: String, icon: &'static [u8], label: &'static str, aria: String| {
-            HikTooltip::new(label).attach(
-                div()
-                    .id(SharedString::from(id))
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .bg(rgba(0x0b0c12c8))
-                    .border_1()
-                    .border_color(white().opacity(0.16))
-                    .hover(|s| s.bg(rgba(0x1c1f2be6)).border_color(white().opacity(0.32)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .role(Role::Button)
-                    .aria_label(aria)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(svg().data(icon).size(px(13.)).text_color(white())),
-            )
-        };
-
         let mut top_right = div().flex().items_center().gap(px(5.));
         if ep.played {
             top_right = top_right.child(
@@ -1078,17 +1036,13 @@ impl Session {
             );
         } else if hide_spoilers {
             top_right = top_right.child(
-                badge_btn(
+                crate::buttons::episode_action(
                     toggle_id,
                     if hidden { EYE } else { EYE_SLASH },
                     reveal_label,
                     reveal_aria,
                 )
-                .aria_toggled(if hidden {
-                    Toggled::False
-                } else {
-                    Toggled::True
-                })
+                .toggled(!hidden)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     cx.stop_propagation();
                     v.toggle_reveal(&ep_id_reveal, cx);
@@ -1096,7 +1050,7 @@ impl Session {
             );
         }
         top_right = top_right.child(
-            badge_btn(
+            crate::buttons::episode_action(
                 info_id,
                 INFO,
                 "Episode synopsis",
@@ -1116,7 +1070,7 @@ impl Session {
         };
 
         let footer: Div = if hidden {
-            let dark_surface = has_image || !t.id.is_light();
+            let dark_surface = has_image || !t.is_light_surface();
             let avail_w = (card_w - 22.).round().max(120.);
             let logical_h = if meta.is_empty() { 18. } else { 35. };
             let sig =
@@ -1181,7 +1135,7 @@ impl Session {
                             .child(ratings::highlighted(
                                 meta,
                                 rating_len,
-                                !has_image && t.id.is_light(),
+                                !has_image && t.is_light_surface(),
                             )),
                     )
                 })
@@ -1332,12 +1286,8 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> Panel {
-        let t = &HikUiState::snapshot(cx).theme;
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let t = &HikUiState::window_snapshot(w, cx).theme;
+        let bg = crate::appearance::panel_background(t);
         let Some(scene) = &self.tv.active else {
             return Panel::new(
                 div()
@@ -1507,7 +1457,7 @@ impl Session {
                     div()
                         .text_size(px(12.))
                         .text_color(t.text_secondary)
-                        .child(ratings::highlighted(meta, rating_len, t.id.is_light())),
+                        .child(ratings::highlighted(meta, rating_len, t.is_light_surface())),
                 )
             })
             .child(
@@ -1753,7 +1703,7 @@ impl Session {
 
     /// Render the native TV Series season and episode browser for `PageId::Series`.
     pub fn series_screen(&self, w: &mut Window, cx: &Context<Self>) -> AnyElement {
-        let ui = HikUiState::snapshot(cx);
+        let ui = HikUiState::window_snapshot(w, cx);
         let t = ui.theme;
         let Some(scene) = &self.tv.active else {
             return div()

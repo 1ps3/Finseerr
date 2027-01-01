@@ -195,19 +195,18 @@ Unbundled macOS builds and Inno installations use the release links.
 ### Publish both platforms from GitHub Actions
 
 Push a stable version tag matching the Cargo version. After both builds pass,
-the publish job checks the tag, verifies both checksums and signs both HIK
-update manifests with the same key. It copies each verified package to a
-shorter filename for manual downloads and checks that the bytes match.
+the publish job checks the tag and verifies both checksums. HIK signs one
+`update.json` covering both downloads. Its `--legacy-assets` option also creates
+byte-identical packages and signed per-platform manifests for older clients.
 
-| Platform | Manual download | HIK auto-update package | Checksums |
+| Platform | Download and current updater | Legacy updater package | Checksums |
 | --- | --- | --- | --- |
 | Windows x64 | `FinSeerr.exe` | `FinSeerr-windows-x86_64.exe` | `SHA256SUMS-windows-x86_64.txt` |
 | macOS Apple Silicon | `FinSeerr.dmg` | `FinSeerr-macos-aarch64.dmg` | `SHA256SUMS-macos-aarch64.txt` |
 
-Each checksum file covers both filenames and the signed manifest, which
-uses the HIK package name followed by `.update.json`. The job publishes the
-release as latest after uploading all eight assets. A `source_run` retry
-recreates the manual downloads from the original build artifacts.
+Each checksum file covers both filenames, `update.json` and the legacy package
+name followed by `.update.json`. The job publishes the release as latest after
+uploading all nine assets. A `source_run` retry uses the original build artifacts.
 
 Configure the repository secret `HIK_UPDATE_KEY_BASE64` (legacy name
 `FINSEERR_UPDATE_KEY_BASE64`) with the base64 PKCS#8 Ed25519 key matching
@@ -225,14 +224,14 @@ the secret and rerun failed jobs while the build artifacts are still available.
    ```powershell
    .\scripts\build-portable.ps1
    $out = New-Item -ItemType Directory -Path target\release-assets
-   Copy-Item target\portable\FinSeerr.exe (Join-Path $out.FullName 'FinSeerr-windows-x86_64.exe')
+   Copy-Item target\portable\FinSeerr.exe (Join-Path $out.FullName 'FinSeerr.exe')
    $ver = python -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])'
    cargo run --manifest-path kit/Cargo.toml --target-dir target\hik-signer --locked --offline --no-default-features --features updater --bin hik-release-sign -- `
-     sign --product com.1ps3.finseerr --version $ver --stem FinSeerr --pin app/update-public-key.hex --dir $out.FullName --keychain
+     sign --product com.1ps3.finseerr --version $ver --stem FinSeerr --pin app/update-public-key.hex --dir $out.FullName --keychain --legacy-assets
    ```
 
-3. Attach `FinSeerr-windows-x86_64.exe`, a byte-identical copy named
-   `FinSeerr.exe` and `FinSeerr-windows-x86_64.exe.update.json` to the same
+3. Attach `FinSeerr.exe`, `update.json`, `FinSeerr-windows-x86_64.exe`
+   and `FinSeerr-windows-x86_64.exe.update.json` to the same
    GitHub draft release. Check uploaded sizes and hashes, then publish as
    the latest stable release.
 

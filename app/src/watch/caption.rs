@@ -484,7 +484,7 @@ fn aria_caption_label(clean: &str) -> String {
 }
 
 fn boxed_surface(theme: &HikTheme) -> (Hsla, Hsla, Hsla) {
-    let alpha = if theme.id.is_light() { 0.92 } else { 0.88 };
+    let alpha = if theme.is_light_surface() { 0.92 } else { 0.88 };
     (
         with_alpha(theme.bg_panel, alpha),
         theme.border_strong,
@@ -1023,7 +1023,7 @@ impl RenderOnce for Overlay {
             (cap.position, cap.is_moved())
         };
 
-        let ui = HikUiState::snapshot(cx);
+        let ui = HikUiState::window_snapshot(window, cx);
         let t = ui.theme;
 
         let (caption_focus, reset_focus, dragging, hovered, geometry) = {
@@ -1056,13 +1056,7 @@ impl RenderOnce for Overlay {
         let font_size = px(font_px);
         let line_height = px((font_px * 1.28).round());
         let radius = px(if self.boxed {
-            if t.id.is_glass() {
-                12.
-            } else if self.compact {
-                8.
-            } else {
-                10.
-            }
+            if self.compact { 8. } else { 10. }
         } else {
             8.
         });

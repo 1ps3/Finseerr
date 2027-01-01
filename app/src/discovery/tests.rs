@@ -279,6 +279,7 @@ fn search_stays_in_deck_and_grid_button_toggles_between_deck_and_grid(
     cx: &mut gpui::TestAppContext,
 ) {
     let (view, cx) = populated(cx);
+    cx.update(|_, app| HikUiState::set_theme(app, hik_gpui::tokens::ThemeId::GlassDark));
     let draw = |cx: &mut gpui::VisualTestContext| cx.update(|w, app| w.draw(app).clear(app));
     draw(cx);
     cx.run_until_parked();
@@ -293,15 +294,22 @@ fn search_stays_in_deck_and_grid_button_toggles_between_deck_and_grid(
     // Search stays in the fancy Discovery Deck by default.
     assert!(view.read_with(cx, |v, _| !v.discovery.grid()));
     assert!(cx.debug_bounds("shelf-0").is_some());
+    let tools = cx.debug_bounds("browse-tools").unwrap();
+    assert!(cx.debug_bounds("hi-canvas-scroll-viewport").is_some());
     // Clicking "Show Grid" beside Movie Showdown switches to Grid mode and back.
     let grid_btn = cx.debug_bounds("discovery-grid").unwrap().center();
     cx.simulate_click(grid_btn, Default::default());
     draw(cx);
     assert!(view.read_with(cx, |v, _| v.discovery.grid()));
+    assert!(cx.debug_bounds("browse-results-viewport").is_some());
+    assert!(cx.debug_bounds("hi-canvas-scroll-viewport").is_none());
+    assert_eq!(cx.debug_bounds("browse-tools"), Some(tools));
     let deck_btn = cx.debug_bounds("discovery-grid").unwrap().center();
     cx.simulate_click(deck_btn, Default::default());
     draw(cx);
     assert!(view.read_with(cx, |v, _| !v.discovery.grid()));
+    assert!(cx.debug_bounds("hi-canvas-scroll-viewport").is_some());
+    assert_eq!(cx.debug_bounds("browse-tools"), Some(tools));
 }
 
 #[cfg(debug_assertions)]

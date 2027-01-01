@@ -638,12 +638,8 @@ impl Session {
     }
 
     fn request_panel(&self, dialog: &ReviewDialog, w: &Window, cx: &Context<Self>) -> Panel {
-        let t = &HikUiState::snapshot(cx).theme;
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let t = &HikUiState::window_snapshot(w, cx).theme;
+        let bg = crate::appearance::panel_background(t);
         let Some(r) = self.catalog.pending.as_ref() else {
             return Panel::new(
                 div().id("review-request-empty").track_focus(&dialog.cancel),
@@ -755,7 +751,7 @@ impl Session {
             .max_w(px(528.))
             .flex()
             .flex_col()
-            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .rounded(px(crate::appearance::PANEL_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(t.border_strong)

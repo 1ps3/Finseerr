@@ -298,7 +298,11 @@ impl Session {
             crate::platform::toggle_fullscreen(w);
         }
     }
-    pub(super) fn countdown_panel(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn countdown_panel(
+        &self,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let remaining = seconds_left(self.watch.episodes.deadline?, Instant::now());
         let next = self.watch.episodes.next.as_ref()?;
         let hide_spoilers = !self.preferences.snapshot().disable_episode_spoilers
@@ -310,7 +314,7 @@ impl Session {
             (_, _, true) => "Next episode".into(),
             (_, _, false) => next.title.clone(),
         };
-        let t = HikUiState::snapshot(cx).theme;
+        let t = HikUiState::window_snapshot(w, cx).theme;
         Some(
             div()
                 .id("next-episode-panel")

@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Div, Toggled};
+use gpui::Div;
 
 const CC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 10a3 3 0 1 0 0 4m8-4a3 3 0 1 0 0 4"/></svg>"#;
 const SPEED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"><path d="M4 18a10 10 0 1 1 16 0M12 15l5-6"/><circle cx="12" cy="15" r="1.5"/></svg>"#;
@@ -55,7 +55,8 @@ impl Session {
                     .into_iter()
                     .map(|menu| {
                         let (id, title, icon, _) = menu.info();
-                        let active = (self.media.open() && self.media.current == Some(menu))
+                        let expanded = self.media.open() && self.media.current == Some(menu);
+                        let active = expanded
                             || match menu {
                                 Menu::Captions => {
                                     tracks.subtitles.iter().any(|track| track.selected)
@@ -70,11 +71,15 @@ impl Session {
                                 }
                                 Menu::Timer => self.sleep_timer_active(),
                             };
-                        Transport::new(id, title, icon)
+                        transport::icon(id, title, icon)
                             .track_focus(&self.media.openers[menu as usize])
-                            .popup(self.media.anchors[menu as usize].clone(), active)
+                            .track_bounds(self.media.anchors[menu as usize].clone())
+                            .face(transport::media(active))
+                            .aria_expanded(expanded)
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                if v.media_ready() {
+                                if v.media.open() && v.media.current == Some(menu) {
+                                    v.shell.overlays().dismiss(w, cx);
+                                } else if v.media_ready() {
                                     v.show_media_panel(menu, w, cx);
                                 }
                             }))
@@ -171,8 +176,13 @@ impl Session {
         self.shell
             .overlays()
             .clone()
-            .present(layer, w, cx, move |v, place, _, cx| {
-                popup.render(v, place.expect("anchored popup").size.height.as_f32(), cx)
+            .present(layer, w, cx, move |v, place, w, cx| {
+                popup.render(
+                    v,
+                    place.expect("anchored popup").size.height.as_f32(),
+                    w,
+                    cx,
+                )
             });
         self.media.dialog = self.shell.overlays().instance(cx);
     }
@@ -197,13 +207,9 @@ fn sync_select(
 }
 
 impl Popup {
-    fn render(&self, v: &Session, height: f32, cx: &Context<Session>) -> Panel {
-        let t = &HikUiState::snapshot(cx).theme;
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+    fn render(&self, v: &Session, height: f32, w: &Window, cx: &Context<Session>) -> Panel {
+        let t = &HikUiState::window_snapshot(w, cx).theme;
+        let bg = crate::appearance::panel_background(t);
         let mut order = vec![self.close.clone()];
         let mut body = div().flex().flex_col().w_full().gap(px(12.));
         let dropdown =
@@ -247,11 +253,7 @@ impl Popup {
                         .small(true)
                         .disabled(item.disabled)
                         .track_focus(&handle)
-                        .aria_toggled(if active {
-                            Toggled::True
-                        } else {
-                            Toggled::False
-                        })
+                        .toggled(active)
                         .when(active, |b| b.variant(ButtonVariant::Active))
                         .on_click(cx.listener(move |v, _, w, cx| {
                             apply(v, item.value.as_str(), w, cx);
@@ -458,15 +460,18 @@ impl Popup {
                     .flex_none()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(
-                        HikButton::new("media-done", "Close")
-                            .icon(include_bytes!("../../../../artwork/phosphor/x.svg"))
-                            .small(true)
-                            .track_focus(&self.close)
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.shell.overlays().dismiss(w, cx);
-                                v.watch.show();
-                                cx.notify();
-                            })),
+                        crate::buttons::icon_button(
+                            "media-done",
+                            "Close",
+                            include_bytes!("../../../../artwork/phosphor/x.svg"),
+                        )
+                        .small(true)
+                        .track_focus(&self.close)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.shell.overlays().dismiss(w, cx);
+                            v.watch.show();
+                            cx.notify();
+                        })),
                     ),
             )
             .child(

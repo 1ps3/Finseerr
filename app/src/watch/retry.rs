@@ -1468,13 +1468,9 @@ impl Session {
         w: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let t = HikUiState::snapshot(cx).theme;
+        let t = HikUiState::window_snapshot(w, cx).theme;
         let compact = self.shell.is_compact();
-        let bg = if t.id.is_glass() {
-            t.bg_canvas
-        } else {
-            t.bg_card
-        };
+        let bg = crate::appearance::panel_background(&t);
         let Some(target) = self.watch.retry.captured.as_ref() else {
             return div().into_any_element();
         };
@@ -1938,7 +1934,7 @@ impl Session {
             .max_w(px(if compact { 456. } else { 540. }))
             .bg(bg)
             .text_color(t.text_primary)
-            .rounded(px(if t.id.is_glass() { 18. } else { 14. }))
+            .rounded(px(crate::appearance::PANEL_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(t.border_strong)

@@ -496,27 +496,12 @@ struct PlateCache {
     in_flight: std::collections::HashSet<PlateKey>,
 }
 
-/// Bounded entrance glint duration when a golden ticket is awarded or inspected.
-const GOLDEN_GLINT_DURATION: Duration = Duration::from_secs(3);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GoldenShimmer {
-    /// Settled static golden sparkles: 0 redraws/sec while idle.
-    Idle,
-    /// Continuous shimmer while actively hovered.
-    Hovered,
-    /// Bounded celebratory glint that automatically settles to `Idle` at `until`.
-    GlintUntil(Instant),
-}
-
-impl GoldenShimmer {
-    pub(super) fn is_active(self, now: Instant) -> bool {
-        match self {
-            Self::Idle => false,
-            Self::Hovered => true,
-            Self::GlintUntil(until) => now < until,
-        }
-    }
+/// All visible copies of the tickets share one wake-up, even across the
+/// sidebar, book and inspection dialog.
+#[derive(Clone)]
+struct SparkleClock {
+    epoch: Instant,
+    pending: Rc<std::cell::RefCell<smallvec::SmallVec<[gpui::EntityId; 3]>>>,
 }
 
 pub(crate) struct Book {
@@ -531,10 +516,7 @@ pub(crate) struct Book {
     edition_control: Option<Entity<HikSegmentedControl>>,
     search_control: Option<Entity<HikSearch>>,
     canvas_width: f32,
-    sparkle_epoch: Instant,
-    glint_until: Option<Instant>,
-    sidebar_hovered: bool,
-    detail_hovered: bool,
+    sparkles: SparkleClock,
     inspect: Option<InspectState>,
     plates: Rc<std::cell::RefCell<PlateCache>>,
     hovered_serial: Option<usize>,
@@ -623,10 +605,10 @@ impl Book {
             edition_control: None,
             search_control: None,
             canvas_width: 820.,
-            sparkle_epoch: Instant::now(),
-            glint_until: None,
-            sidebar_hovered: false,
-            detail_hovered: false,
+            sparkles: SparkleClock {
+                epoch: Instant::now(),
+                pending: Rc::default(),
+            },
             inspect: None,
             plates: Rc::default(),
             hovered_serial: None,
@@ -806,7 +788,7 @@ impl Book {
                 },
                 art: s.art.clone(),
                 art_revision: s.art_revision,
-                sparkle_epoch: self.sparkle_epoch,
+                sparkle_epoch: self.sparkles.epoch,
             };
         }
         let (date, time) = local_stamp();
@@ -842,7 +824,7 @@ impl Book {
             },
             art: None,
             art_revision: 0,
-            sparkle_epoch: self.sparkle_epoch,
+            sparkle_epoch: self.sparkles.epoch,
         }
     }
     pub(crate) fn set_cinema_seat(&mut self, number: u8, seat: String) {
@@ -932,9 +914,6 @@ impl Book {
                 date,
                 time,
             };
-            if ticket.golden {
-                self.glint_until = Some(now + GOLDEN_GLINT_DURATION);
-            }
             artwork = Some((ticket.serial, ticket.cinema, s.art.take()));
             self.ledger.issued.push(ticket);
         }

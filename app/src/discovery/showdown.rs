@@ -484,14 +484,13 @@ impl Session {
                         }
                     })),
             );
+        let stacked = self.browse_toolbar_layout().stacked;
         div()
             .flex()
             .w_full()
             .gap(px(9.))
-            .when(self.discovery.width < 555., |d| d.flex_col())
-            .when(self.discovery.width >= 555., |d| {
-                d.items_center().justify_between()
-            })
+            .when(stacked, |d| d.flex_col())
+            .when(!stacked, |d| d.items_center().justify_between())
             .child(left)
             .child(right)
     }
@@ -505,7 +504,7 @@ impl Session {
         } else {
             0.
         };
-        let toolbar_h = (if d.width < 555. { 81. } else { 36. }) + if compact { 10. } else { 29. };
+        let toolbar_h = self.browse_toolbar_layout().height;
         let top_pad = covered + toolbar_h + 6.;
         let avail_h = (d.height - toolbar_h - 24.).max(260.);
         let radius = artwork::canvas_inner_radius(t, compact);
@@ -603,7 +602,7 @@ impl Session {
         cx: &Context<Self>,
     ) -> Div {
         let d = &self.discovery;
-        let light = t.id.is_light();
+        let light = t.is_light_surface();
         let contenders = bracket.contenders();
         let count = contenders.len();
         let phase2 = elapsed > fx::INTRO_PHASE1_END;
@@ -829,7 +828,7 @@ impl Session {
         cx: &Context<Self>,
     ) -> Div {
         let d = &self.discovery;
-        let light = t.id.is_light();
+        let light = t.is_light_surface();
         let hovered_side = game.hovered_side;
         let left_count = bracket.remaining() + 1;
         let completed = bracket.completed();
@@ -1071,7 +1070,7 @@ impl Session {
         cx: &Context<Self>,
     ) -> Div {
         let d = &self.discovery;
-        let light = t.id.is_light();
+        let light = t.is_light_surface();
         let Some(winner_entry) = d.entry(winner_pos) else {
             return root;
         };

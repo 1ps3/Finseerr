@@ -389,95 +389,148 @@ fn small_stubs_wrap_titles_and_keep_the_detail_image_separate(cx: &mut gpui::Tes
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn golden_ticket_paints_sparkles_in_ticket_book(cx: &mut gpui::TestAppContext) {
-    struct StubView(
-        Ticket,
-        Instant,
-        GoldenShimmer,
-        Rc<std::cell::RefCell<PlateCache>>,
-    );
-    impl gpui::Render for StubView {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            let stamps: Vec<StampKind> = self.0.stamps(1).into_iter().map(|s| s.kind).collect();
-            div().w(px(420.)).h(px(164.)).child(self.0.render_ticket(
-                None,
-                self.1,
-                self.2,
-                PlateView::Book,
-                None,
-                stamps,
-                self.3.clone(),
-            ))
-        }
-    }
-    let ticket = Ticket {
-        account: "s:u".into(),
-        key: "t:123".into(),
-        title: "Golden Feature".into(),
-        quality: "4K UHD".into(),
-        cinema: true,
-        golden: true,
-        cinema_number: 7,
-        seat: "A1".into(),
-        stamp_seed: 42,
-        rating: 5,
-        note: "Great night".into(),
-        date: "24 DEC 2026".into(),
-        time: "8:00 PM".into(),
-        serial: 7,
-        screening: 1,
-    };
-    let epoch = Instant::now() - Duration::from_secs(2);
-    let (view, vcx) =
-        cx.add_window_view(|_, _| StubView(ticket, epoch, GoldenShimmer::Idle, Rc::default()));
-    // Idle golden ticket renders static sparkles with 0 animation frame requests.
-    for reduced in [false, true] {
-        vcx.update(|w, app| {
-            HikUiState::set_reduced_motion(app, reduced);
-            app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = reduced);
-            w.draw(app).clear(app);
-            assert_eq!(w.simulate_next_frame(app), 0);
-        });
-    }
-    // Expired glint settles cleanly to 0 redraws/sec.
-    vcx.update(|w, app| {
+fn golden_ticket_sparkles_change_without_hovering(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = ticket_book_with_film(cx);
+    cx.update(|_, app| {
         HikUiState::set_reduced_motion(app, false);
         app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = false);
         view.update(app, |v, cx| {
-            v.2 = GoldenShimmer::GlintUntil(Instant::now() - Duration::from_millis(1));
+            v.tickets.ledger.issued[0].golden = true;
+            v.tickets.sparkles.epoch -= Duration::from_secs(10);
             cx.notify();
         });
-        w.draw(app).clear(app);
-        assert_eq!(w.simulate_next_frame(app), 0);
     });
-    // Hovering and active entrance glint animate while motion is allowed, and obey reduced motion.
-    for mode in [
-        GoldenShimmer::Hovered,
-        GoldenShimmer::GlintUntil(Instant::now() + Duration::from_secs(5)),
-    ] {
-        vcx.update(|w, app| {
-            HikUiState::set_reduced_motion(app, false);
-            app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = false);
-            view.update(app, |v, cx| {
-                v.2 = mode;
-                cx.notify();
-            });
-            w.draw(app).clear(app);
-            assert_eq!(w.simulate_next_frame(app), 1);
-            HikUiState::set_reduced_motion(app, true);
-            w.draw(app).clear(app);
-            assert_eq!(w.simulate_next_frame(app), 0);
-        });
-    }
+    draw(cx);
+    draw(cx);
+    let highlights = |cx: &mut gpui::VisualTestContext| {
+        let card = cx.debug_bounds("ticket-card-1").unwrap();
+        cx.update(|w, app| {
+            assert!(view.read(app).tickets.hovered_serial.is_none());
+            w.painted_quads()
+                .into_iter()
+                .filter_map(|q| {
+                    let center = q.bounds.center().map(|v| px(v.as_f32() / w.scale_factor()));
+                    let color = q.background.as_solid()?;
+                    (card.contains(&center) && color.l == 1. && color.a > 0. && color.a < 1.)
+                        .then_some(color.a)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = highlights(cx);
+    assert!(!before.is_empty());
+    view.update(cx, |v, _| {
+        v.tickets.sparkles.epoch -= Duration::from_secs(1)
+    });
+    draw(cx);
+    assert_ne!(before, highlights(cx));
+
+    let pending = view.read_with(cx, |v, _| v.tickets.sparkles.pending.clone());
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert!(pending.borrow().is_empty());
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert!(
+        !pending.borrow().is_empty(),
+        "restore resumes the sparkle without input"
+    );
 }
 
-#[test]
-fn golden_shimmer_state_settles_after_glint_expires() {
-    let now = Instant::now();
-    assert!(!GoldenShimmer::Idle.is_active(now));
-    assert!(GoldenShimmer::Hovered.is_active(now));
-    assert!(GoldenShimmer::GlintUntil(now + Duration::from_millis(10)).is_active(now));
-    assert!(!GoldenShimmer::GlintUntil(now).is_active(now));
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn only_visible_golden_tickets_share_a_capped_tick(cx: &mut gpui::TestAppContext) {
+    struct Stubs {
+        ticket: Ticket,
+        book: Book,
+        clipped: bool,
+        draws: usize,
+    }
+    impl gpui::Render for Stubs {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            self.draws += 1;
+            let mut row = div().flex().w_full().h(px(180.)).overflow_hidden();
+            for (i, view) in [PlateView::Sidebar, PlateView::Book, PlateView::Detail]
+                .into_iter()
+                .enumerate()
+            {
+                let mut ticket = self.ticket.clone();
+                ticket.serial = i + 1;
+                row = row.child(
+                    div()
+                        .relative()
+                        .w(px(240.))
+                        .h(px(120.))
+                        .when(self.clipped, |el| el.top(px(500.)))
+                        .child(ticket.render_ticket(
+                            None,
+                            self.book.sparkles.clone(),
+                            view,
+                            None,
+                            vec![],
+                            self.book.plates.clone(),
+                        )),
+                );
+            }
+            row
+        }
+    }
+    let mut book = Book::new();
+    book.start("s:u", &film(), true, "2160p".into(), None);
+    assert_eq!(watch(&mut book, 0, 90), 1);
+    let mut ticket = book.ledger.issued.remove(0);
+    ticket.golden = true;
+    let pending = book.sparkles.pending.clone();
+    cx.update(|app| {
+        HikUiState::set_reduced_motion(app, false);
+        app.update_global::<HikUiState, _>(|ui, _| ui.os_reduced_motion = false);
+    });
+    let (view, cx) = cx.add_window_view(|_, _| Stubs {
+        ticket,
+        book,
+        clipped: false,
+        draws: 0,
+    });
+    cx.simulate_resize(gpui::size(px(820.), px(420.)));
+    draw(cx);
+    draw(cx);
+    let advance = |cx: &mut gpui::VisualTestContext, ms| {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    assert_eq!(pending.borrow().len(), 1);
+    cx.update(|w, app| assert_eq!(w.simulate_next_frame(app), 0));
+    let draws = view.read_with(cx, |v, _| v.draws);
+    advance(cx, 20);
+    assert_eq!(view.read_with(cx, |v, _| v.draws), draws);
+    advance(cx, 40);
+    assert_eq!(view.read_with(cx, |v, _| v.draws), draws + 1);
+
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    advance(cx, 60);
+    draw(cx);
+    assert!(pending.borrow().is_empty());
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    draw(cx);
+    assert_eq!(pending.borrow().len(), 1);
+    cx.update(|_, app| HikUiState::set_reduced_motion(app, true));
+    draw(cx);
+    advance(cx, 60);
+    assert!(pending.borrow().is_empty());
+    cx.update(|_, app| HikUiState::set_reduced_motion(app, false));
+    view.update(cx, |v, _| v.clipped = true);
+    draw(cx);
+    advance(cx, 60);
+    assert!(pending.borrow().is_empty());
+    view.update(cx, |v, _| {
+        v.clipped = false;
+        v.ticket.golden = false;
+    });
+    draw(cx);
+    assert!(pending.borrow().is_empty());
 }
 
 #[test]

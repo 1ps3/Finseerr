@@ -1068,17 +1068,17 @@ fn long_season_picker_and_featured_resume_keep_original_episode_indices(
     assert!(cx.debug_bounds("episode-play-hover-0").is_some());
 
     // Revealing e1 unblurs e1's text while keeping e2 blurred.
-    cx.update(|_, app| view.update(app, |v, cx| v.toggle_reveal("e1", cx)));
+    let reveal = cx.debug_bounds("ep-reveal-0-e1").unwrap();
+    assert_eq!(reveal.size, gpui::size(px(24.), px(24.)));
+    cx.simulate_click(reveal.center(), Default::default());
     draw(cx);
+    assert!(view.read_with(cx, |v, _| v.page == PageId::Series));
     assert!(cx.debug_bounds("episode-blurred-text-0").is_none());
     assert!(cx.debug_bounds("episode-blurred-text-1").is_some());
 
     // Opening the episode synopsis dialog renders the modal cleanly and can be dismissed.
-    cx.update(|w, app| {
-        view.update(app, |v, cx| {
-            v.open_episode_synopsis("s40".into(), "e3".into(), 2, w, cx);
-        });
-    });
+    let info = cx.debug_bounds("ep-info-0-e3").unwrap();
+    cx.simulate_click(info.center(), Default::default());
     draw(cx);
     assert!(cx.debug_bounds("episode-synopsis-dialog").is_some());
     cx.update(|w, app| {
@@ -1357,7 +1357,6 @@ fn large_viewport_keeps_visible_thumbnails_and_releases_them_after_resize(
                     image::Frame::new(image::RgbaImage::new(1, 1))
                 ])),
                 accent: None,
-                bottom_light: false,
             };
             scene.images.insert(ArtKey::EpisodeThumb(target.ep_id), art);
         }

@@ -31,6 +31,15 @@ pub enum Choice {
 }
 
 impl Choice {
+    pub(super) fn badge(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Can => Some(SVG_CHECK),
+            Self::Must => Some(SVG_STAR),
+            Self::Exclude => Some(SVG_X),
+            Self::Off => None,
+        }
+    }
+
     fn cycle(self) -> Self {
         match self {
             Self::Off => Self::Can,
@@ -156,7 +165,7 @@ struct Palette {
 }
 
 fn palette(choice: Choice, t: &HikTheme) -> Palette {
-    let light = t.id.is_light();
+    let light = t.is_light_surface();
     let base = if light { t.bg_card } else { t.bg_panel };
     let base_hover = if light { t.ctrl_bg } else { t.bg_hover };
     match choice {
@@ -240,7 +249,7 @@ struct GenreChip {
 
 impl RenderOnce for GenreChip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let ui = HikUiState::snapshot(cx);
+        let ui = HikUiState::window_snapshot(window, cx);
         let t = self.theme;
         let supplied_focus = self.focus;
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| State {
@@ -272,12 +281,7 @@ impl RenderOnce for GenreChip {
 
         let radius = px(14.);
         let icon_color = colors.icon.unwrap_or(sample.fg);
-        let badge = match self.choice {
-            Choice::Can => Some(SVG_CHECK),
-            Choice::Must => Some(SVG_STAR),
-            Choice::Exclude => Some(SVG_X),
-            Choice::Off => None,
-        };
+        let badge = self.choice.badge();
         let face = div()
             .relative()
             .top(px(sample.offset_y))

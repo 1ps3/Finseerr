@@ -224,18 +224,10 @@ pub(super) fn render_trailer_end_card(
                 .gap(px(10.))
                 .child(
                     div().flex_1().min_w_0().child(
-                        HikButton::new(
-                            view.watchlist_id,
-                            if view.saved {
-                                "✓  In watchlist"
-                            } else {
-                                "+  Add to watchlist"
-                            },
-                        )
-                        .small(view.compact)
-                        .when(view.saved, |b| b.variant(ButtonVariant::Active))
-                        .full_width(true)
-                        .on_click(on_watchlist),
+                        crate::buttons::watchlist(view.watchlist_id, view.saved, true)
+                            .small(view.compact)
+                            .full_width(true)
+                            .on_click(on_watchlist),
                     ),
                 )
                 .child(
@@ -1932,7 +1924,7 @@ impl Session {
             .flex()
             .gap(px(8.));
         if s.in_break() {
-            let ui = HikUiState::snapshot(cx);
+            let ui = HikUiState::window_snapshot(w, cx);
             let t = &ui.theme;
             let now = Instant::now();
             let resume_state = s.break_resume.as_ref().map(|resume| resume.state(now));
@@ -2362,7 +2354,7 @@ impl Session {
         let trailer_hud =
             s.phase == Phase::Preview && s.still.is_some() && s.failed_trailer.is_none();
         if let Some((ref failed, ref message)) = s.failed_trailer {
-            let t = &HikUiState::snapshot(cx).theme;
+            let t = &HikUiState::window_snapshot(w, cx).theme;
             let recommend_skip = s.consecutive_failures >= 3;
             let mut card_body = div().flex().flex_col().gap(px(12.)).w_full();
             if recommend_skip {
@@ -2426,7 +2418,7 @@ impl Session {
             if !compact {
                 prompt = prompt.child(
                     div().absolute().left(px(18.)).top(px(15.)).child(
-                        Transport::pill("exit-screening", "Back")
+                        transport::pill("exit-screening", "Back")
                             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
                     ),
                 );
@@ -2445,7 +2437,7 @@ impl Session {
         }
         if s.phase == Phase::Opening {
             let p = s.progress();
-            let ui = HikUiState::snapshot(cx);
+            let ui = HikUiState::window_snapshot(w, cx);
             let shimmer = if ui.reduced_motion {
                 0.
             } else {
@@ -2483,7 +2475,7 @@ impl Session {
                 layer = layer.child(banner);
             }
             controls = controls.child(
-                Transport::pill("skip-intro", "Skip intro")
+                transport::pill("skip-intro", "Skip intro")
                     .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
             );
         } else {
@@ -2555,18 +2547,19 @@ impl Session {
                     if let Some(entry) = trailer_entry {
                         let saved = self.watchlist.contains_entry(&entry);
                         let label = if saved { "In watchlist" } else { "+ Watchlist" };
-                        skip_pills =
-                            skip_pills.child(Transport::pill("trailer-watchlist", label).on_click(
-                                cx.listener(move |v, _, _, cx| {
+                        skip_pills = skip_pills.child(
+                            transport::pill("trailer-watchlist", label)
+                                .toggled(saved)
+                                .on_click(cx.listener(move |v, _, _, cx| {
                                     v.toggle_watchlist_entry(entry.clone(), cx);
-                                }),
-                            ));
+                                })),
+                        );
                     }
                     let skip_pills = skip_pills
-                        .child(Transport::pill("skip-trailer", "Skip trailer").on_click(
+                        .child(transport::pill("skip-trailer", "Skip trailer").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
                         ))
-                        .child(Transport::pill("skip-feature", "Skip to feature").on_click(
+                        .child(transport::pill("skip-feature", "Skip to feature").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
                         ));
                     layer = layer
@@ -2603,7 +2596,7 @@ impl Session {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                Transport::new(
+                                transport::icon(
                                     "exit-screening",
                                     "Back to library",
                                     include_bytes!("../../../artwork/phosphor/arrow-left.svg"),
@@ -2688,7 +2681,7 @@ impl Session {
                     );
                 }
             } else if let Some(ref card) = s.end_card {
-                let ui = HikUiState::snapshot(cx);
+                let ui = HikUiState::window_snapshot(w, cx);
                 let t = &ui.theme;
                 let dur = if ui.reduced_motion {
                     END_CARD_SECS + 0.5
@@ -2731,11 +2724,11 @@ impl Session {
                 );
                 layer = layer.child(end_box);
                 controls = controls.child(
-                    Transport::pill("skip-feature", "Skip to feature")
+                    transport::pill("skip-feature", "Skip to feature")
                         .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
                 );
             } else if let Some((started, slide_idx)) = s.lobby_slide {
-                let ui = HikUiState::snapshot(cx);
+                let ui = HikUiState::window_snapshot(w, cx);
                 layer = layer.child(flavour::lobby_slide_overlay(
                     slide_idx,
                     started.elapsed().as_secs_f32(),
@@ -2749,10 +2742,10 @@ impl Session {
                 }
                 controls =
                     controls
-                        .child(Transport::pill("skip-slide", "Next").on_click(
+                        .child(transport::pill("skip-slide", "Next").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
                         ))
-                        .child(Transport::pill("skip-feature", "Skip to feature").on_click(
+                        .child(transport::pill("skip-feature", "Skip to feature").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx)),
                         ));
             } else {
@@ -2762,12 +2755,12 @@ impl Session {
                 ));
                 if s.phase == Phase::Preview {
                     controls =
-                        controls.child(Transport::pill("skip-trailer", "Skip trailer").on_click(
+                        controls.child(transport::pill("skip-trailer", "Skip trailer").on_click(
                             cx.listener(|v, _, w, cx| v.watch.skip_programme(false, w, cx)),
                         ));
                 }
                 controls = controls.child(
-                    Transport::pill("skip-feature", "Skip to feature")
+                    transport::pill("skip-feature", "Skip to feature")
                         .on_click(cx.listener(|v, _, w, cx| v.watch.skip_programme(true, w, cx))),
                 );
             }
@@ -2787,7 +2780,7 @@ impl Session {
                 layer = layer.child(preparation::hover_guard(
                     1,
                     div().absolute().left(px(18.)).top(px(15.)).child(
-                        Transport::pill("exit-screening", "Back")
+                        transport::pill("exit-screening", "Back")
                             .on_click(cx.listener(|v, _, w, cx| v.back_to_library(w, cx))),
                     ),
                     cx,
@@ -2795,7 +2788,7 @@ impl Session {
             }
         }
         if let Some(started) = s.ticket_rip_started {
-            let ui = HikUiState::snapshot(cx);
+            let ui = HikUiState::window_snapshot(w, cx);
             let elapsed = started.elapsed().as_secs_f32();
             let st = flavour::eval_ticket_rip(s.ticket_rip_style, elapsed, ui.reduced_motion);
             if !st.done && st.card_opacity > 0.005 {

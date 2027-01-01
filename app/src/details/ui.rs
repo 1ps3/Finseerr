@@ -1,4 +1,5 @@
 use super::*;
+use crate::buttons::icon_button;
 use gpui::{Div, linear_color_stop, linear_gradient, rgba, white};
 use hik_gpui::{layout::ShellLayout, tokens::with_alpha};
 
@@ -6,19 +7,7 @@ const BACK: &[u8] = include_bytes!("../../../artwork/phosphor/arrow-left.svg");
 const CLOSE: &[u8] = include_bytes!("../../../artwork/phosphor/x.svg");
 const SPIN: &[u8] = include_bytes!("../../../artwork/phosphor/dice-five.svg");
 const TRAILER: &[u8] = include_bytes!("../../../artwork/phosphor/video-camera.svg");
-const WATCHLIST_ADD: &[u8] = include_bytes!("../../../artwork/phosphor/plus.svg");
-const WATCHLIST_SAVED: &[u8] = include_bytes!("../../../artwork/phosphor/check-circle.svg");
 const FILTER: &[u8] = include_bytes!("../../../artwork/phosphor/sliders-horizontal.svg");
-
-fn icon_button(
-    id: impl Into<gpui::SharedString>,
-    label: &'static str,
-    data: &'static [u8],
-) -> HikButton {
-    HikButton::new(id, label)
-        .icon(data)
-        .tooltip(HikTooltip::new(label))
-}
 
 fn heading(title: impl Into<gpui::SharedString>, t: &HikTheme) -> Div {
     div()
@@ -33,7 +22,7 @@ fn heading(title: impl Into<gpui::SharedString>, t: &HikTheme) -> Div {
                 .rounded_full()
                 .bg(with_alpha(
                     t.slider_accent,
-                    if t.id.is_light() { 0.80 } else { 0.88 },
+                    if t.is_light_surface() { 0.80 } else { 0.88 },
                 )),
         )
         .child(
@@ -49,7 +38,10 @@ fn section_rule(t: &HikTheme) -> Div {
     div().flex_none().w_full().h(px(1.)).bg(linear_gradient(
         90.,
         linear_color_stop(
-            with_alpha(t.slider_accent, if t.id.is_light() { 0.30 } else { 0.38 }),
+            with_alpha(
+                t.slider_accent,
+                if t.is_light_surface() { 0.30 } else { 0.38 },
+            ),
             0.,
         ),
         linear_color_stop(t.border_subtle, 0.34),
@@ -176,7 +168,7 @@ impl Scene {
 impl Session {
     fn align_canvas<E: Styled>(&self, el: E, _t: &HikTheme, _cx: &Context<Self>) -> E {
         let compact = self.shell.is_compact();
-        let inset = layout::detail_inset(compact, self.discovery.width);
+        let inset = crate::browse::canvas_inset(compact, self.discovery.width);
         let top_pad = if compact { 4. } else { inset };
         let (top, right, left) = if compact {
             (top_pad - 6., inset - 16., inset - 16.)
@@ -284,11 +276,11 @@ impl Session {
         });
         let title = view.title.clone();
         Some(
-            HikButton::new("detail-trailer", "Watch trailer")
-                .icon(TRAILER)
-                .on_click(cx.listener(move |v, _, w, cx| {
+            icon_button("detail-trailer", "Watch trailer", TRAILER).on_click(cx.listener(
+                move |v, _, w, cx| {
                     v.start_movie_trailer(Some(tmdb), title.clone(), year, w, cx);
-                })),
+                },
+            )),
         )
     }
 
@@ -319,19 +311,12 @@ impl Session {
             _ => return None,
         };
         let saved = self.watchlist.contains_entry(&entry);
-        let label = if saved { "In watchlist" } else { "Watchlist" };
         Some(
-            HikButton::new("detail-watchlist", label)
-                .icon(if saved {
-                    WATCHLIST_SAVED
-                } else {
-                    WATCHLIST_ADD
-                })
-                .tooltip(HikTooltip::new(label))
-                .when(saved, |b| b.variant(ButtonVariant::Active))
-                .on_click(cx.listener(move |v, _, _, cx| {
+            crate::buttons::watchlist("detail-watchlist", saved, false).on_click(cx.listener(
+                move |v, _, _, cx| {
                     v.toggle_watchlist_entry(entry.clone(), cx);
-                })),
+                },
+            )),
         )
     }
 
@@ -491,7 +476,7 @@ impl Session {
             .gap(px(if narrow { 16. } else { 24. }))
             .pb(px(if profile { 10. } else { 32. }));
         let compact = self.shell.is_compact();
-        let inset = layout::detail_inset(compact, self.discovery.width);
+        let inset = crate::browse::canvas_inset(compact, self.discovery.width);
         if !profile {
             let background = scene.image(&view.background).map(|p| p.image.clone());
             // Align the hero backdrop to the exact shell canvas origin and size
@@ -733,51 +718,15 @@ impl Session {
                 self.epoch
             );
             let photo = scene.image(&tile.image);
-            let caption = artwork::caption_colors(&choices, (!cast).then_some(photo).flatten(), t);
-            let footer = div()
-                .w_full()
-                .pb(px(6.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(caption.title)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .child(tile.name.clone()),
-                )
-                .when(profile, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .text_color(caption.meta)
-                            .truncate()
-                            .child(
-                                if role.is_empty() {
-                                    "Role unavailable"
-                                } else {
-                                    role
-                                }
-                                .to_owned(),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
-                        .text_color(caption.meta)
-                        .truncate()
-                        .child(ratings::highlighted(
-                            info.clone(),
-                            score_len,
-                            caption.light_surface,
-                        )),
-                );
+            let title = tile.name.clone();
+            let profile_role = profile.then(|| {
+                if role.is_empty() {
+                    "Role unavailable"
+                } else {
+                    role
+                }
+                .to_owned()
+            });
             let target = tile.to.clone();
             let mut label = format!("{} {} {}", tile.name, info, if profile { role } else { "" });
             if !cast && tile.owned() {
@@ -796,7 +745,34 @@ impl Session {
             };
             let card = HikInteractiveCard::new(id.clone(), px(layout.width))
                 .media_with_layout(media, media_layout)
-                .footer(footer)
+                .footer_with(move |window, cx| {
+                    let t = HikUiState::window_snapshot(window, cx).theme;
+                    let metadata = || {
+                        div()
+                            .text_role(TextRole::Caption, &t)
+                            .text_metrics(TextRole::Body, &t)
+                            .truncate()
+                    };
+                    div()
+                        .w_full()
+                        .pb(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_role(TextRole::Label, &t)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .children(profile_role.map(|role| metadata().child(role)))
+                        .child(metadata().child(ratings::highlighted(
+                            info,
+                            score_len,
+                            t.is_light_surface(),
+                        )))
+                })
                 .on_click(cx.listener(move |v, _, w, cx| v.open_target(target.clone(), w, cx)));
             let card = if cast {
                 artwork::finish_actor_card(card, label, t)
@@ -832,7 +808,7 @@ impl Session {
             button = button.variant(ButtonVariant::Active);
         }
         let compact = self.shell.is_compact();
-        let stack = self.discovery.width < 390.;
+        let stack = self.browse_toolbar_layout().stacked;
         div()
             .w_full()
             .flex()
@@ -964,9 +940,9 @@ impl Session {
         t: &HikTheme,
         w: &Window,
         cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> ShellContent<'static> {
         if self.reel.active() {
-            return self.reel_panel(t, w, cx).into_any_element();
+            return ShellContent::new(self.reel_panel(t, w, cx));
         }
         let scene = self
             .details
@@ -984,27 +960,24 @@ impl Session {
             .text_color(t.text_primary);
         let Some(view) = &scene.view else {
             let compact = self.shell.is_compact();
-            let inset = layout::detail_inset(compact, self.discovery.width);
+            let inset = crate::browse::canvas_inset(compact, self.discovery.width);
             body = self
                 .align_canvas(body, t, cx)
                 .children(self.details_navigation(cx))
                 .children(self.floating_spin_again(inset, cx))
                 .children(self.warning(cx));
-            if self.busy {
-                return body
-                    .child(crate::browse::loading_bar(
-                        "detail-loading",
-                        "Loading details",
-                        t,
-                    ))
-                    .into_any_element();
-            }
-            return body
-                .child(
+            return ShellContent::new(if self.busy {
+                body.child(crate::browse::loading_bar(
+                    "detail-loading",
+                    "Loading details",
+                    t,
+                ))
+            } else {
+                body.child(
                     HikButton::new("retry-detail", "Try again")
                         .on_click(cx.listener(|v, _, w, cx| v.reload_detail(w, cx))),
                 )
-                .into_any_element();
+            });
         };
         body = body
             .child(self.hero(scene, view, t, w, cx))
@@ -1028,9 +1001,7 @@ impl Session {
             let content = div()
                 .w_full()
                 .child(body.w_full().child(self.credits(scene, t, cx)));
-            return self
-                .browse_frame(content, Some(&scene.scroll), t, w, cx)
-                .into_any_element();
+            return self.browse_frame(content, Some(&scene.scroll), 1., t, w, cx);
         }
         body = self
             .align_canvas(body, t, cx)
@@ -1090,7 +1061,7 @@ impl Session {
                     cx,
                 ));
         }
-        body.into_any_element()
+        ShellContent::new(body)
     }
 }
 

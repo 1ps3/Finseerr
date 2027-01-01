@@ -1,6 +1,8 @@
 """Prepare the external HIK dependency using its own pinned packaging tool."""
 import argparse
+import base64
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,14 +12,37 @@ import tomllib
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL_PATCHES = [
-    ROOT / "scripts/patches/hik-hover-zoom.patch",
-    ROOT / "scripts/patches/hik-blur-transition.patch",
-    ROOT / "scripts/patches/hik-opaque-card-corners.patch",
-    ROOT / "scripts/patches/hik-settings-no-sidebar-title.patch",
-]
-PATCHED_KIT_SHA256 = "fe465ca4423d30078841d78407980eb3fa052dbb418ce908fca1670652b42183"
-HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+MANIFEST = ROOT / "app/Cargo.toml"
+
+
+def fetch(source, repository, revision, token):
+    if (not isinstance(repository, str) or not repository or repository.startswith("-")
+            or repository != repository.strip() or any(ord(c) < 32 for c in repository)):
+        raise SystemExit("Invalid HIK repository in [package.metadata.hik].")
+    if repository.lower().startswith(("http:", "https:")) and not re.fullmatch(
+            r"https?://[a-zA-Z0-9.-]+(?::[0-9]+)?/[^@?#\\\s]+", repository, re.IGNORECASE):
+        raise SystemExit("Use a plain HIK repository URL without credentials, query or fragment.")
+
+    env = None
+    if token and re.fullmatch(r"https://github\.com/1ps3/HIK(?:\.git)?/?", repository):
+        # Keep the header out of URLs, arguments and config files. Ignore inherited
+        # rewrites, credential helpers and tracing for this authenticated fetch.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+            GIT_CONFIG_COUNT="3",
+            GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="",
+            GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
+            GIT_CONFIG_KEY_2=f"http.{repository.rstrip('/')}.extraHeader",
+            GIT_CONFIG_VALUE_2=f"Authorization: Basic {encoded}",
+        )
+    try:
+        subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "--", repository, revision],
+                       cwd=source, check=True, env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        raise SystemExit("HIK fetch failed. Check the repository, pinned revision and read access.") from None
 
 
 def kit_hash(kit):
@@ -32,93 +57,22 @@ def kit_hash(kit):
     return hashlib.sha256(manifest.encode()).hexdigest()
 
 
-def apply_unified_patch(kit, patch_path):
-    """Apply a UTF-8 LF unified diff strictly inside `kit`, independent of Git or CRLF settings."""
-    lines = patch_path.read_bytes().decode("utf-8").splitlines(keepends=True)
-    i = 0
-    while i < len(lines):
-        if not lines[i].startswith("--- "):
-            i += 1
-            continue
-        if i + 1 >= len(lines) or not lines[i + 1].startswith("+++ "):
-            raise SystemExit(f"Malformed patch header in {patch_path}")
-        target_rel = lines[i + 1][4:].strip()
-        if target_rel.startswith("b/"):
-            target_rel = target_rel[2:]
-        target = (kit / target_rel).resolve()
-        if kit.resolve() not in target.parents or not target.is_file():
-            raise SystemExit(f"Invalid patch target {target_rel} in {patch_path}")
-        i += 2
-
-        orig = target.read_bytes().decode("utf-8").splitlines(keepends=True)
-        out = []
-        cursor = 0
-        while i < len(lines) and not lines[i].startswith(("diff --git ", "--- ")):
-            m = HUNK_RE.match(lines[i])
-            if not m:
-                i += 1
-                continue
-            old_start = int(m.group(1))
-            i += 1
-            target_idx = max(old_start - 1, 0)
-            if target_idx < cursor or target_idx > len(orig):
-                raise SystemExit(f"Hunk out of range for {target_rel} in {patch_path}")
-            out.extend(orig[cursor:target_idx])
-            cursor = target_idx
-            while i < len(lines) and not lines[i].startswith(("@@ ", "diff --git ", "--- ")):
-                line = lines[i]
-                tag, body = line[0], line[1:]
-                if tag == " ":
-                    if cursor >= len(orig) or orig[cursor] != body:
-                        raise SystemExit(f"Context mismatch in {target_rel} at line {cursor + 1}")
-                    out.append(orig[cursor])
-                    cursor += 1
-                elif tag == "-":
-                    if cursor >= len(orig) or orig[cursor] != body:
-                        raise SystemExit(f"Removal mismatch in {target_rel} at line {cursor + 1}")
-                    cursor += 1
-                elif tag == "+":
-                    out.append(body)
-                elif line.startswith("\\ No newline"):
-                    pass
-                else:
-                    raise SystemExit(f"Unexpected patch line in {patch_path}: {line!r}")
-                i += 1
-        out.extend(orig[cursor:])
-        target.write_bytes("".join(out).encode("utf-8"))
-
-
-def apply_local_patches(kit):
-    for patch in LOCAL_PATCHES:
-        apply_unified_patch(kit, patch)
-    if kit_hash(kit) != PATCHED_KIT_SHA256:
-        raise SystemExit(
-            f"Patched HIK kit checksum {kit_hash(kit)} differs from expected {PATCHED_KIT_SHA256}."
-        )
-
-
 def main():
+    token = os.environ.pop("HIK_REPO_TOKEN", "")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="Skip Cargo fetch. Git access is still needed.")
     args = parser.parse_args()
-    with (ROOT / "app/Cargo.toml").open("rb") as stream:
+    with MANIFEST.open("rb") as stream:
         pin = tomllib.load(stream)["package"]["metadata"]["hik"]
     revision, expected = pin["rev"], pin["kit-sha256"]
     if not re.fullmatch("[a-f0-9]{40}", revision) or not re.fullmatch("[a-f0-9]{64}", expected):
-        raise SystemExit("Invalid HIK pin.")
+        raise SystemExit("Invalid HIK pin in [package.metadata.hik].")
     kit = ROOT / "kit"
     if kit.exists() or kit.is_symlink():
-        if kit.is_symlink() or not kit.is_dir():
+        if kit.is_symlink() or not kit.is_dir() or kit_hash(kit) != expected:
             raise SystemExit("Existing kit differs from the pin. Left it untouched.")
-        current = kit_hash(kit)
-        if current == PATCHED_KIT_SHA256:
-            print(f"Verified existing patched HIK kit {PATCHED_KIT_SHA256}")
-            return
-        if current == expected:
-            apply_local_patches(kit)
-            print(f"Applied local patches to HIK kit {PATCHED_KIT_SHA256}")
-            return
-        raise SystemExit("Existing kit differs from the pin. Left it untouched.")
+        print(f"Verified existing HIK kit {expected}")
+        return
 
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
@@ -129,7 +83,7 @@ def main():
             subprocess.run(cmd, cwd=source, check=True)
 
         run("git", "init", "--quiet")
-        run("git", "fetch", "--no-tags", "--depth=1", pin["repository"], revision)
+        fetch(source, pin["repository"], revision, token)
         run("git", "-c", "core.autocrlf=false", "-c", "core.eol=lf",
             "checkout", "--quiet", "--detach", revision)
         if not args.offline:
@@ -138,17 +92,11 @@ def main():
         run(sys.executable, "-B", "scripts/hik/package_kit.py", str(stage))
         (package,) = stage.glob("hik-gpui-*")
         if kit_hash(package) != expected:
-            # The reviewed Windows snapshots included this one CRLF source file.
-            # Reproduce those bytes only in staging, then verify the entire tree.
-            setup = package / "src/identity/setup.rs"
-            setup.write_bytes(setup.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
-        if kit_hash(package) != expected:
             raise SystemExit("Prepared HIK package differs from the pinned checksum.")
-        apply_local_patches(package)
         if kit.exists() or kit.is_symlink():
             raise SystemExit("Another kit appeared during setup. Left it untouched.")
         package.rename(kit)
-    print(f"Installed HIK {revision} with local patches in {kit}")
+    print(f"Installed HIK {revision} in {kit}")
 
 
 if __name__ == "__main__":

@@ -129,10 +129,12 @@ mod tests {
             "https://github.com/1ps3/Finseerr/releases"
         );
         for (pkg, asset_name) in [
-            (Package::WindowsX64, "FinSeerr-windows-x86_64.exe"),
-            (Package::MacArm64, "FinSeerr-macos-aarch64.dmg"),
+            (Package::WindowsX64, "FinSeerr.exe"),
+            (Package::MacArm64, "FinSeerr.dmg"),
         ] {
-            assert_eq!(config.channel_for(pkg).unwrap().asset_name(), asset_name);
+            let channel = config.channel_for(pkg).unwrap();
+            assert_eq!(channel.asset_name(), asset_name);
+            assert_eq!(channel.feed_name(), "update.json");
             assert!(config.verifier_for(pkg).is_ok());
         }
     }
