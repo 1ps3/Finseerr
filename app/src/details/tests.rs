@@ -916,7 +916,13 @@ impl Session {
             }
             48 => {
                 assert_ne!(loaded().title, "The Last Tram");
-                assert!(loaded().background.is_none() && loaded().photo.is_some());
+                // This related title has a Jellyfin poster but no local backdrop.
+                // The connected Seerr fixture supplies the missing landscape art.
+                assert!(loaded().photo.is_some());
+                assert!(matches!(
+                    &loaded().background,
+                    Some(Art::Seerr(path, _)) if path == "/backdrop.jpg"
+                ));
             }
             49 => {
                 capture("related-title");

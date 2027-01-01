@@ -10,7 +10,8 @@
 use super::cover_bounds;
 use gpui::{
     App, Bounds, ContentMask, Corners, DevicePixels, Div, Hsla, Pixels, RenderImage, Rgba, Size,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    Task, Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px,
+    size,
 };
 use hik_gpui::{layout::ShellLayout, tokens::HikTheme};
 use image::{
@@ -19,45 +20,209 @@ use image::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
+    time::Duration,
 };
 
-const MAX_SCRIM_CACHE_ENTRIES: usize = 8;
+const MAX_BACKDROP_CACHE_ENTRIES: usize = 16;
+const MAX_RAIL_SCRIM_CACHE_ENTRIES: usize = 24;
+const BACKDROP_KEY_BUCKET_PX: f32 = 16.0;
+const BACKDROP_RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
+const SOLID_FILL_SIZE: (u32, u32) = (64, 256);
+
+struct CachedBackdrop {
+    exact_key: u64,
+    content_key: u64,
+    image: Arc<RenderImage>,
+}
+
+struct PendingBackdropBake {
+    exact_key: u64,
+    generation: u64,
+    /// Dropping this task cancels any queued resize debounce timer or stale
+    /// completion handler when a newer quantized bucket supersedes it.
+    _task: Task<()>,
+}
 
 #[derive(Default)]
-struct ScrimImageCache {
+struct BackdropScrimCache {
+    entries: Vec<CachedBackdrop>,
+    pending: HashMap<u64, PendingBackdropBake>,
+    next_generation: u64,
+}
+
+impl gpui::Global for BackdropScrimCache {}
+
+impl BackdropScrimCache {
+    fn get_exact(&mut self, exact_key: u64, content_key: u64) -> Option<Arc<RenderImage>> {
+        let pos = self.entries.iter().position(|e| e.exact_key == exact_key)?;
+        let entry = self.entries.remove(pos);
+        let image = entry.image.clone();
+        self.entries.push(entry);
+        // Any previously queued bake for a different size is now obsolete.
+        self.pending.remove(&content_key);
+        Some(image)
+    }
+
+    fn latest_for_content(&self, content_key: u64) -> Option<Arc<RenderImage>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.content_key == content_key)
+            .map(|e| e.image.clone())
+    }
+
+    fn should_schedule(&self, content_key: u64, exact_key: u64, has_fallback: bool) -> bool {
+        match self.pending.get(&content_key) {
+            None => true,
+            // On a cold miss, let the already-in-flight job finish instead of
+            // starving first paint during a continuous resize.
+            Some(_) if !has_fallback => false,
+            // On a warm resize, keep the existing timer when repaints occur at
+            // the same target bucket, and replace/reset only when the bucket moves.
+            Some(pending) => pending.exact_key != exact_key,
+        }
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
+
+    fn register_pending(
+        &mut self,
+        content_key: u64,
+        exact_key: u64,
+        generation: u64,
+        task: Task<()>,
+    ) {
+        // Each queued bake holds its full-size source. Rapid navigation between
+        // different titles must not retain an unbounded queue of decoded photos.
+        if self.pending.len() >= MAX_BACKDROP_CACHE_ENTRIES
+            && !self.pending.contains_key(&content_key)
+            && let Some((&oldest, _)) = self.pending.iter().min_by_key(|(_, p)| p.generation)
+        {
+            self.pending.remove(&oldest);
+        }
+        self.pending.insert(
+            content_key,
+            PendingBackdropBake {
+                exact_key,
+                generation,
+                _task: task,
+            },
+        );
+    }
+
+    fn finish_pending(&mut self, content_key: u64, generation: u64) -> bool {
+        if self
+            .pending
+            .get(&content_key)
+            .is_none_or(|p| p.generation != generation)
+        {
+            return false;
+        }
+        self.pending.remove(&content_key);
+        true
+    }
+
+    fn insert(
+        &mut self,
+        exact_key: u64,
+        content_key: u64,
+        image: Arc<RenderImage>,
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(pos) = self.entries.iter().position(|e| e.exact_key == exact_key) {
+            let old = self.entries.remove(pos).image;
+            self.entries.push(CachedBackdrop {
+                exact_key,
+                content_key,
+                image,
+            });
+            return Some(old);
+        }
+        self.entries.push(CachedBackdrop {
+            exact_key,
+            content_key,
+            image,
+        });
+        if self.entries.len() > MAX_BACKDROP_CACHE_ENTRIES {
+            Some(self.entries.remove(0).image)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct RailScrimCache {
     entries: Vec<(u64, Arc<RenderImage>)>,
 }
 
-impl gpui::Global for ScrimImageCache {}
+impl gpui::Global for RailScrimCache {}
 
-fn cached_scrim_image(
+impl RailScrimCache {
+    fn get(&mut self, key: u64) -> Option<Arc<RenderImage>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(pos);
+        let image = entry.1.clone();
+        self.entries.push(entry);
+        Some(image)
+    }
+
+    fn insert(&mut self, key: u64, image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let old = self.entries.remove(pos).1;
+            self.entries.push((key, image));
+            return Some(old);
+        }
+        self.entries.push((key, image));
+        if self.entries.len() > MAX_RAIL_SCRIM_CACHE_ENTRIES {
+            Some(self.entries.remove(0).1)
+        } else {
+            None
+        }
+    }
+}
+
+fn cached_rail_scrim_image(
     key: u64,
     window: &mut Window,
     cx: &mut App,
     build: impl FnOnce() -> Option<Arc<RenderImage>>,
 ) -> Option<Arc<RenderImage>> {
-    {
-        let cache = cx.default_global::<ScrimImageCache>();
-        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
-            let entry = cache.entries.remove(pos);
-            let image = entry.1.clone();
-            cache.entries.push(entry);
-            return Some(image);
-        }
+    if let Some(image) = cx.default_global::<RailScrimCache>().get(key) {
+        return Some(image);
     }
     let image = build()?;
-    let evicted = {
-        let cache = cx.default_global::<ScrimImageCache>();
-        cache.entries.push((key, image.clone()));
-        if cache.entries.len() > MAX_SCRIM_CACHE_ENTRIES {
-            Some(cache.entries.remove(0).1)
-        } else {
-            None
-        }
-    };
+    let evicted = cx
+        .default_global::<RailScrimCache>()
+        .insert(key, image.clone());
+    if let Some(old) = evicted {
+        cx.drop_image(old, Some(window));
+    }
+    Some(image)
+}
+
+fn cached_solid_backdrop_image(
+    exact_key: u64,
+    content_key: u64,
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce() -> Option<Arc<RenderImage>>,
+) -> Option<Arc<RenderImage>> {
+    if let Some(image) = cx
+        .default_global::<BackdropScrimCache>()
+        .get_exact(exact_key, content_key)
+    {
+        return Some(image);
+    }
+    let image = build()?;
+    let evicted =
+        cx.default_global::<BackdropScrimCache>()
+            .insert(exact_key, content_key, image.clone());
     if let Some(old) = evicted {
         cx.drop_image(old, Some(window));
     }
@@ -116,33 +281,40 @@ impl Scrim {
         }
     }
 
-    fn hash_into<H: Hasher>(self, h: &mut H) {
-        fn hash_hsla<H: Hasher>(c: Hsla, h: &mut H) {
-            let r: Rgba = c.into();
-            (r.r.to_bits(), r.g.to_bits(), r.b.to_bits(), r.a.to_bits()).hash(h);
-        }
+    fn hash_hsla<H: Hasher>(c: Hsla, h: &mut H) {
+        let r: Rgba = c.into();
+        (r.r.to_bits(), r.g.to_bits(), r.b.to_bits(), r.a.to_bits()).hash(h);
+    }
+
+    fn hash_identity<H: Hasher>(self, h: &mut H) {
         match self {
             Self::Horizontal { from, to } => {
                 0u8.hash(h);
-                hash_hsla(from, h);
-                hash_hsla(to, h);
+                Self::hash_hsla(from, h);
+                Self::hash_hsla(to, h);
             }
             Self::BottomUp { from, to } => {
                 1u8.hash(h);
-                hash_hsla(from, h);
-                hash_hsla(to, h);
+                Self::hash_hsla(from, h);
+                Self::hash_hsla(to, h);
             }
             Self::TopDown { from, to } => {
                 2u8.hash(h);
-                hash_hsla(from, h);
-                hash_hsla(to, h);
+                Self::hash_hsla(from, h);
+                Self::hash_hsla(to, h);
             }
-            Self::PosterFade { offset, from, to } => {
+            Self::PosterFade { from, to, .. } => {
                 3u8.hash(h);
-                offset.round().to_bits().hash(h);
-                hash_hsla(from, h);
-                hash_hsla(to, h);
+                Self::hash_hsla(from, h);
+                Self::hash_hsla(to, h);
             }
+        }
+    }
+
+    fn hash_into<H: Hasher>(self, h: &mut H) {
+        self.hash_identity(h);
+        if let Self::PosterFade { offset, .. } = self {
+            offset.round().to_bits().hash(h);
         }
     }
 
@@ -431,7 +603,7 @@ pub(crate) fn rail_scrimmed_image(
     )
         .hash(&mut hasher);
     let key = hasher.finish();
-    cached_scrim_image(key, window, cx, || {
+    cached_rail_scrim_image(key, window, cx, || {
         build_rail_scrimmed_image(source, dw, dh, anchor_x, anchor_y)
     })
 }
@@ -682,14 +854,85 @@ fn local_backdrop_fitted(
     enclose(covered, vertical_span)
 }
 
+fn quantize_backdrop_px(v: Pixels) -> i32 {
+    let n = f32::from(v);
+    if !n.is_finite() {
+        return 0;
+    }
+    ((n / BACKDROP_KEY_BUCKET_PX).round() as i32) * BACKDROP_KEY_BUCKET_PX as i32
+}
+
+/// Viewport-clamped physical pixel target for baking a backdrop photo.
+/// Downscales oversized sources before running per-pixel scrim + Bayer dithering,
+/// snaps to bucket boundaries to avoid per-pixel cache misses, and never upscales
+/// past the source image's native dimensions.
+fn target_backdrop_size(
+    source_size: Size<DevicePixels>,
+    local_fitted: Bounds<Pixels>,
+    scale_factor: f32,
+) -> Option<(u32, u32)> {
+    let sw = u32::try_from(source_size.width.0).ok()?;
+    let sh = u32::try_from(source_size.height.0).ok()?;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0. {
+        scale_factor
+    } else {
+        1.
+    };
+    let bucket = BACKDROP_KEY_BUCKET_PX;
+    let quantize_dim = |logical: Pixels, max_dim: u32| -> u32 {
+        let logical_f = f32::from(logical);
+        if !logical_f.is_finite() {
+            return max_dim;
+        }
+        let physical = (logical_f.max(1.) * scale).ceil();
+        if physical >= max_dim as f32 {
+            return max_dim;
+        }
+        let rounded = ((physical / bucket).round().max(1.) as u32).saturating_mul(bucket as u32);
+        rounded.clamp(1, max_dim)
+    };
+    Some((
+        quantize_dim(local_fitted.size.width, sw),
+        quantize_dim(local_fitted.size.height, sh),
+    ))
+}
+
+fn backdrop_content_key(
+    image_id: Option<gpui::ImageId>,
+    fill_color: Hsla,
+    scrims: &[Scrim],
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match image_id {
+        Some(id) => {
+            1u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        None => {
+            0u8.hash(&mut hasher);
+            let r: Rgba = fill_color.into();
+            (r.r.to_bits(), r.g.to_bits(), r.b.to_bits(), r.a.to_bits()).hash(&mut hasher);
+        }
+    }
+    scrims.len().hash(&mut hasher);
+    for &s in scrims {
+        s.hash_identity(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn backdrop_cache_key(
     image_id: Option<gpui::ImageId>,
     fill_color: Hsla,
     local_fitted: Bounds<Pixels>,
     source_size: Size<Pixels>,
+    target_size: (u32, u32),
     scrims: &[Scrim],
 ) -> u64 {
-    let q = |v: Pixels| f32::from(v).round() as i32;
+    let q = quantize_backdrop_px;
     let mut hasher = DefaultHasher::new();
     match image_id {
         Some(id) => {
@@ -709,6 +952,8 @@ fn backdrop_cache_key(
         q(local_fitted.size.height),
         q(source_size.width),
         q(source_size.height),
+        target_size.0,
+        target_size.1,
     )
         .hash(&mut hasher);
     scrims.len().hash(&mut hasher);
@@ -722,16 +967,45 @@ fn build_scrimmed_backdrop_photo(
     source: &RenderImage,
     local_fitted: Bounds<Pixels>,
     source_size: Size<Pixels>,
+    target_size: (u32, u32),
     scrims: &[Scrim],
 ) -> Option<Arc<RenderImage>> {
     let img_size = source.size(0);
-    let w = u32::try_from(img_size.width.0).ok()?;
-    let h = u32::try_from(img_size.height.0).ok()?;
-    if w == 0 || h == 0 {
+    let sw = u32::try_from(img_size.width.0).ok()?;
+    let sh = u32::try_from(img_size.height.0).ok()?;
+    if sw == 0 || sh == 0 {
         return None;
     }
     let bytes = source.as_bytes(0)?;
-    let mut pixels = RgbaImage::from_raw(w, h, bytes.to_vec())?;
+    let tw = target_size.0.clamp(1, sw);
+    let th = target_size.1.clamp(1, sh);
+    let mut pixels = if tw == sw && th == sh {
+        RgbaImage::from_raw(sw, sh, bytes.to_vec())?
+    } else {
+        let input = ImageBuffer::<image::Rgba<u8>, _>::from_raw(sw, sh, bytes)?;
+        if bytes.as_chunks::<4>().0.iter().any(|px| px[3] != 255) {
+            let mut premul = RgbaImage::from_raw(sw, sh, bytes.to_vec())?;
+            for p in premul.pixels_mut() {
+                let a = p[3] as u16;
+                for v in &mut p.0[..3] {
+                    *v = ((*v as u16 * a + 127) / 255) as u8;
+                }
+            }
+            let mut resized = resize(&premul, tw, th, FilterType::Triangle);
+            for p in resized.pixels_mut() {
+                let a = p[3] as u16;
+                for v in &mut p.0[..3] {
+                    *v = (*v as u16 * 255 + a / 2)
+                        .checked_div(a)
+                        .unwrap_or(0)
+                        .min(255) as u8;
+                }
+            }
+            resized
+        } else {
+            resize(&input, tw, th, FilterType::Triangle)
+        }
+    };
     bake_scrims_onto(
         &mut pixels,
         f32::from(local_fitted.origin.x),
@@ -752,8 +1026,7 @@ fn build_scrimmed_solid_fill(
     source_size: Size<Pixels>,
     scrims: &[Scrim],
 ) -> Option<Arc<RenderImage>> {
-    const W: u32 = 64;
-    const H: u32 = 256;
+    let (w, h) = SOLID_FILL_SIZE;
     let c: Rgba = fill_color.into();
     let base = image::Rgba([
         (c.b * 255.).round().clamp(0., 255.) as u8,
@@ -761,13 +1034,162 @@ fn build_scrimmed_solid_fill(
         (c.r * 255.).round().clamp(0., 255.) as u8,
         (c.a * 255.).round().clamp(0., 255.) as u8,
     ]);
-    let mut pixels = RgbaImage::from_pixel(W, H, base);
+    let mut pixels = RgbaImage::from_pixel(w, h, base);
     let bw = f32::from(source_size.width).max(1.);
     let bh = f32::from(source_size.height).max(1.);
     bake_scrims_onto(&mut pixels, 0., 0., bw, bh, bw, bh, scrims);
     Some(Arc::new(RenderImage::new(
         SmallVec::<[Frame; 1]>::from_elem(Frame::new(pixels), 1),
     )))
+}
+
+/// Immediate GPU-quad scrim fallback for the single first-paint frame while a
+/// brand-new backdrop's background bake is in flight, preventing both bright
+/// un-scrimmed flashes and blank frames without touching the UI thread CPU.
+fn paint_fallback_scrims(
+    window: &mut Window,
+    source: Bounds<Pixels>,
+    paint: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    scrims: &[Scrim],
+) {
+    let bw = f32::from(source.size.width).max(1.);
+    let bh = f32::from(source.size.height).max(1.);
+    let left_rel = f32::from(paint.left() - source.left());
+    let right_rel = f32::from(paint.right() - source.left());
+    let top_rel = f32::from(paint.top() - source.top());
+    let bottom_rel = f32::from(paint.bottom() - source.top());
+    let paint_h = f32::from(paint.size.height);
+
+    for &scrim in scrims {
+        match scrim {
+            Scrim::Horizontal { .. } => {
+                let c0: Hsla = scrim.sample_rgba(left_rel, 0., bw, bh).into();
+                let c1: Hsla = scrim.sample_rgba(right_rel, 0., bw, bh).into();
+                let bg = linear_gradient(90., linear_color_stop(c0, 0.), linear_color_stop(c1, 1.));
+                window.paint_quad(fill(paint, bg).corner_radii(corners));
+            }
+            Scrim::BottomUp { .. } | Scrim::TopDown { .. } => {
+                let c0: Hsla = scrim.sample_rgba(0., top_rel, bw, bh).into();
+                let c1: Hsla = scrim.sample_rgba(0., bottom_rel, bw, bh).into();
+                let bg =
+                    linear_gradient(180., linear_color_stop(c0, 0.), linear_color_stop(c1, 1.));
+                window.paint_quad(fill(paint, bg).corner_radii(corners));
+            }
+            Scrim::PosterFade { offset, from, to } => {
+                if paint_h <= 0. || bh <= offset {
+                    let color = if bottom_rel <= offset { to } else { from };
+                    window.paint_quad(fill(paint, color).corner_radii(corners));
+                    continue;
+                }
+                let start_y = offset.max(top_rel);
+                let end_y = bh.min(bottom_rel);
+                if end_y <= start_y {
+                    let c: Hsla = scrim.sample_rgba(0., bottom_rel, bw, bh).into();
+                    window.paint_quad(fill(paint, c).corner_radii(corners));
+                    continue;
+                }
+                let p0 = ((start_y - top_rel) / paint_h).clamp(0., 1.);
+                let p1 = ((end_y - top_rel) / paint_h).clamp(0., 1.);
+                if (p1 - p0) < 1e-4 {
+                    let c: Hsla = scrim.sample_rgba(0., bottom_rel, bw, bh).into();
+                    window.paint_quad(fill(paint, c).corner_radii(corners));
+                } else {
+                    let c0: Hsla = scrim.sample_rgba(0., start_y, bw, bh).into();
+                    let c1: Hsla = scrim.sample_rgba(0., end_y, bw, bh).into();
+                    let bg =
+                        linear_gradient(180., linear_color_stop(c0, p0), linear_color_stop(c1, p1));
+                    window.paint_quad(fill(paint, bg).corner_radii(corners));
+                }
+            }
+        }
+    }
+}
+
+fn resolve_baked_backdrop_photo(
+    window: &mut Window,
+    cx: &mut App,
+    art: &Arc<RenderImage>,
+    fill_color: Hsla,
+    local_fitted: Bounds<Pixels>,
+    source_size: Size<Pixels>,
+    scrims: &Arc<[Scrim]>,
+) -> Option<Arc<RenderImage>> {
+    let target_size = target_backdrop_size(art.size(0), local_fitted, window.scale_factor())?;
+    let content_key = backdrop_content_key(Some(art.id), fill_color, scrims);
+    let exact_key = backdrop_cache_key(
+        Some(art.id),
+        fill_color,
+        local_fitted,
+        source_size,
+        target_size,
+        scrims,
+    );
+    let (fallback, schedule_gen) = {
+        let cache = cx.default_global::<BackdropScrimCache>();
+        if let Some(exact) = cache.get_exact(exact_key, content_key) {
+            return Some(exact);
+        }
+        let fallback = cache.latest_for_content(content_key);
+        let schedule_gen = cache
+            .should_schedule(content_key, exact_key, fallback.is_some())
+            .then(|| cache.alloc_generation());
+        (fallback, schedule_gen)
+    };
+
+    if let Some(generation) = schedule_gen {
+        let debounce = fallback.is_some().then_some(BACKDROP_RESIZE_DEBOUNCE);
+        let source = art.clone();
+        let scrims = Arc::clone(scrims);
+        let bg = cx.background_executor().clone();
+        let app = cx.to_async();
+        let task = window.spawn(cx, async move |cx| {
+            if let Some(delay) = debounce {
+                bg.timer(delay).await;
+            }
+            let baked = bg
+                .spawn(async move {
+                    build_scrimmed_backdrop_photo(
+                        &source,
+                        local_fitted,
+                        source_size,
+                        target_size,
+                        &scrims,
+                    )
+                })
+                .await;
+            let updated = cx.update(|window, cx| {
+                let produced = baked.is_some();
+                let evicted = {
+                    let cache = cx.default_global::<BackdropScrimCache>();
+                    if !cache.finish_pending(content_key, generation) {
+                        return;
+                    }
+                    baked.and_then(|image| cache.insert(exact_key, content_key, image))
+                };
+                if let Some(old) = evicted {
+                    cx.drop_image(old, Some(window));
+                }
+                if produced {
+                    window.refresh();
+                }
+            });
+            if updated.is_err() {
+                app.update(|cx| {
+                    cx.default_global::<BackdropScrimCache>()
+                        .finish_pending(content_key, generation);
+                });
+            }
+        });
+        cx.default_global::<BackdropScrimCache>().register_pending(
+            content_key,
+            exact_key,
+            generation,
+            task,
+        );
+    }
+
+    fallback
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -780,7 +1202,7 @@ fn paint_backdrop_layer(
     source: Bounds<Pixels>,
     paint: Bounds<Pixels>,
     corners: Corners<Pixels>,
-    scrims: &[Scrim],
+    scrims: &Arc<[Scrim]>,
 ) {
     if let Some(art) = photo {
         let local_fitted = local_backdrop_fitted(frame, source, art.size(0));
@@ -788,23 +1210,36 @@ fn paint_backdrop_layer(
             Bounds::new(source.origin + local_fitted.origin, local_fitted.size),
             paint,
         );
-        let painted = if scrims.is_empty() {
-            art.clone()
+        if scrims.is_empty() {
+            let _ = window.paint_image(paint, fitted, corners, art.clone(), 0, false);
+        } else if let Some(baked) = resolve_baked_backdrop_photo(
+            window,
+            cx,
+            art,
+            fill_color,
+            local_fitted,
+            source.size,
+            scrims,
+        ) {
+            let _ = window.paint_image(paint, fitted, corners, baked, 0, false);
         } else {
-            let key =
-                backdrop_cache_key(Some(art.id), fill_color, local_fitted, source.size, scrims);
-            cached_scrim_image(key, window, cx, || {
-                build_scrimmed_backdrop_photo(art, local_fitted, source.size, scrims)
-            })
-            .unwrap_or_else(|| art.clone())
-        };
-        let _ = window.paint_image(paint, fitted, corners, painted, 0, false);
+            let _ = window.paint_image(paint, fitted, corners, art.clone(), 0, false);
+            paint_fallback_scrims(window, source, paint, corners, scrims);
+        }
     } else if scrims.is_empty() {
         window.paint_quad(fill(paint, fill_color).corner_radii(corners));
     } else {
         let local_bounds = Bounds::new(point(px(0.), px(0.)), source.size);
-        let key = backdrop_cache_key(None, fill_color, local_bounds, source.size, scrims);
-        if let Some(baked) = cached_scrim_image(key, window, cx, || {
+        let content_key = backdrop_content_key(None, fill_color, scrims);
+        let exact_key = backdrop_cache_key(
+            None,
+            fill_color,
+            local_bounds,
+            source.size,
+            SOLID_FILL_SIZE,
+            scrims,
+        );
+        if let Some(baked) = cached_solid_backdrop_image(exact_key, content_key, window, cx, || {
             build_scrimmed_solid_fill(fill_color, source.size, scrims)
         }) {
             let fitted = enclose(source, paint);
@@ -997,15 +1432,24 @@ mod tests {
             white_img.size(0),
         );
         assert_eq!(f1, f2);
+        let target = target_backdrop_size(white_img.size(0), f1, 1.0).unwrap();
         assert_eq!(
-            backdrop_cache_key(Some(white_img.id), dark, f1, hero_top.size, &scrims),
-            backdrop_cache_key(Some(white_img.id), dark, f2, hero_scrolled.size, &scrims)
+            backdrop_cache_key(Some(white_img.id), dark, f1, hero_top.size, target, &scrims,),
+            backdrop_cache_key(
+                Some(white_img.id),
+                dark,
+                f2,
+                hero_scrolled.size,
+                target,
+                &scrims,
+            )
         );
 
         let baked = build_scrimmed_backdrop_photo(
             &white_img,
             Bounds::new(point(px(0.), px(0.)), size(px(64.), px(64.))),
             size(px(64.), px(64.)),
+            (64, 64),
             &[
                 Scrim::horizontal(dark.opacity(0.77), dark.opacity(0.04)),
                 Scrim::bottom_up(dark.opacity(0.95), dark.opacity(0.04)),
@@ -1022,6 +1466,357 @@ mod tests {
         // Bottom-left corner: 255 * (1-0.77) * (1-0.95) * (1-0.0) ~= 3.
         let bl = raw[63 * 64 * 4];
         assert!(bl <= 6, "bottom-left pixel={bl}");
+    }
+
+    #[test]
+    fn target_backdrop_size_downscales_oversized_sources_and_never_upscales() {
+        let uhd = size(DevicePixels(3840), DevicePixels(2160));
+        let hd = size(DevicePixels(1280), DevicePixels(720));
+        let viewport = rect(0., 0., 900., 506.);
+
+        // Oversized 4K source at 1x downscales to quantized viewport pixel size.
+        assert_eq!(target_backdrop_size(uhd, viewport, 1.0), Some((896, 512)));
+        // Same viewport at 2x HiDPI targets 1808x1008 for 4K, but clamps to native 1280x720 for w1280.
+        assert_eq!(target_backdrop_size(uhd, viewport, 2.0), Some((1808, 1008)));
+        assert_eq!(target_backdrop_size(hd, viewport, 2.0), Some((1280, 720)));
+        // Small sources never upscale past native dimensions.
+        let tiny = size(DevicePixels(64), DevicePixels(36));
+        assert_eq!(target_backdrop_size(tiny, viewport, 1.0), Some((64, 36)));
+        assert_eq!(
+            target_backdrop_size(size(DevicePixels(0), DevicePixels(100)), viewport, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn build_scrimmed_backdrop_photo_downscales_before_baking_and_preserves_scrim_values() {
+        let large = RenderImage::new(SmallVec::<[Frame; 1]>::from_elem(
+            Frame::new(RgbaImage::from_pixel(
+                640,
+                360,
+                image::Rgba([255, 255, 255, 255]),
+            )),
+            1,
+        ));
+        let dark = gpui::black();
+        let scrims = [
+            Scrim::horizontal(dark.opacity(0.77), dark.opacity(0.04)),
+            Scrim::bottom_up(dark.opacity(0.95), dark.opacity(0.04)),
+            Scrim::top_down(dark.opacity(0.54), dark.opacity(0.)),
+        ];
+        let baked = build_scrimmed_backdrop_photo(
+            &large,
+            rect(0., 0., 160., 96.),
+            size(px(160.), px(96.)),
+            (160, 96),
+            &scrims,
+        )
+        .unwrap();
+        assert_eq!(baked.size(0), size(DevicePixels(160), DevicePixels(96)));
+        let raw = baked.as_bytes(0).unwrap();
+        // Top-left ~ 26, top-right ~ 108, bottom-left <= 6 — identical to full-res math.
+        assert!((raw[0] as i32 - 26).abs() <= 3, "top-left={}", raw[0]);
+        let tr = raw[159 * 4];
+        assert!((tr as i32 - 108).abs() <= 4, "top-right={tr}");
+        let bl = raw[(95 * 160) * 4];
+        assert!(bl <= 6, "bottom-left={bl}");
+
+        // Semi-transparent source downscaling must preserve straight-alpha BGRA
+        // cleanly without dark premultiplication fringes.
+        let translucent = RenderImage::new(SmallVec::<[Frame; 1]>::from_elem(
+            Frame::new(RgbaImage::from_pixel(
+                128,
+                64,
+                image::Rgba([200, 100, 50, 128]),
+            )),
+            1,
+        ));
+        let downscaled = build_scrimmed_backdrop_photo(
+            &translucent,
+            rect(0., 0., 64., 32.),
+            size(px(64.), px(32.)),
+            (64, 32),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(downscaled.size(0), size(DevicePixels(64), DevicePixels(32)));
+        let px0 = &downscaled.as_bytes(0).unwrap()[0..4];
+        assert!((px0[0] as i32 - 200).abs() <= 2, "b={}", px0[0]);
+        assert!((px0[1] as i32 - 100).abs() <= 2, "g={}", px0[1]);
+        assert!((px0[2] as i32 - 50).abs() <= 2, "r={}", px0[2]);
+        assert!((px0[3] as i32 - 128).abs() <= 2, "a={}", px0[3]);
+    }
+
+    #[test]
+    fn backdrop_cache_keys_bucket_small_resizes_and_share_content_key_across_sizes() {
+        let img = RenderImage::new(SmallVec::<[Frame; 1]>::from_elem(
+            Frame::new(RgbaImage::from_pixel(
+                1280,
+                720,
+                image::Rgba([200, 200, 200, 255]),
+            )),
+            1,
+        ));
+        let dark = gpui::black();
+        let scrims = [
+            Scrim::horizontal(dark.opacity(0.77), dark.opacity(0.04)),
+            Scrim::bottom_up(dark.opacity(0.95), dark.opacity(0.04)),
+            Scrim::top_down(dark.opacity(0.54), dark.opacity(0.)),
+        ];
+        let f_a = rect(-4., 0., 900., 510.);
+        let f_b = rect(-2., 0., 903., 512.);
+        let t_a = target_backdrop_size(img.size(0), f_a, 1.0).unwrap();
+        let t_b = target_backdrop_size(img.size(0), f_b, 1.0).unwrap();
+        assert_eq!(t_a, t_b);
+        assert_eq!(
+            backdrop_cache_key(
+                Some(img.id),
+                dark,
+                f_a,
+                size(px(900.), px(510.)),
+                t_a,
+                &scrims
+            ),
+            backdrop_cache_key(
+                Some(img.id),
+                dark,
+                f_b,
+                size(px(903.), px(512.)),
+                t_b,
+                &scrims
+            ),
+        );
+
+        // Moving across buckets (or changing HiDPI scale) changes exact key,
+        // while keeping the same content key for stale-size fallback during resize.
+        let f_large = rect(0., 0., 1200., 680.);
+        let t_large = target_backdrop_size(img.size(0), f_large, 1.0).unwrap();
+        assert_ne!(
+            backdrop_cache_key(
+                Some(img.id),
+                dark,
+                f_a,
+                size(px(900.), px(510.)),
+                t_a,
+                &scrims
+            ),
+            backdrop_cache_key(
+                Some(img.id),
+                dark,
+                f_large,
+                size(px(1200.), px(680.)),
+                t_large,
+                &scrims,
+            ),
+        );
+        let t_hidpi = target_backdrop_size(img.size(0), f_a, 2.0).unwrap();
+        assert_ne!(t_a, t_hidpi);
+        assert_ne!(
+            backdrop_cache_key(
+                Some(img.id),
+                dark,
+                f_a,
+                size(px(900.), px(510.)),
+                t_a,
+                &scrims
+            ),
+            backdrop_cache_key(
+                Some(img.id),
+                dark,
+                f_a,
+                size(px(900.), px(510.)),
+                t_hidpi,
+                &scrims,
+            ),
+        );
+
+        // Different scrim sets (e.g. Discovery vs Details PosterFade) must never
+        // share a content key.
+        let details_scrims = [
+            scrims[0],
+            scrims[1],
+            scrims[2],
+            Scrim::poster_fade(320., dark, dark.opacity(0.)),
+        ];
+        assert_ne!(
+            backdrop_content_key(Some(img.id), dark, &scrims),
+            backdrop_content_key(Some(img.id), dark, &details_scrims),
+        );
+    }
+
+    #[test]
+    fn backdrop_and_rail_caches_evict_lru_and_stay_isolated() {
+        let make_img = || {
+            Arc::new(RenderImage::new(SmallVec::<[Frame; 1]>::from_elem(
+                Frame::new(RgbaImage::new(4, 4)),
+                1,
+            )))
+        };
+
+        let mut backdrop_cache = BackdropScrimCache::default();
+        let mut inserted_ids = Vec::new();
+        for i in 0..MAX_BACKDROP_CACHE_ENTRIES as u64 {
+            let img = make_img();
+            inserted_ids.push(img.id);
+            assert!(backdrop_cache.insert(i, i, img).is_none());
+        }
+        // Touch entry 0 so entry 1 becomes least-recently-used.
+        assert_eq!(backdrop_cache.get_exact(0, 0).unwrap().id, inserted_ids[0]);
+        let evicted = backdrop_cache
+            .insert(999, 999, make_img())
+            .expect("exceeding backdrop cache capacity must evict LRU");
+        assert_eq!(evicted.id, inserted_ids[1]);
+        assert!(backdrop_cache.get_exact(1, 1).is_none());
+        assert!(backdrop_cache.get_exact(0, 0).is_some());
+
+        let mut rail_cache = RailScrimCache::default();
+        let mut rail_ids = Vec::new();
+        for i in 0..MAX_RAIL_SCRIM_CACHE_ENTRIES as u64 {
+            let img = make_img();
+            rail_ids.push(img.id);
+            assert!(rail_cache.insert(i, img).is_none());
+        }
+        assert_eq!(rail_cache.get(0).unwrap().id, rail_ids[0]);
+        let evicted_rail = rail_cache
+            .insert(999, make_img())
+            .expect("exceeding rail cache capacity must evict LRU");
+        assert_eq!(evicted_rail.id, rail_ids[1]);
+        // Backdrop cache remains completely untouched by rail evictions.
+        assert_eq!(backdrop_cache.entries.len(), MAX_BACKDROP_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn pending_backdrop_bakes_are_bounded_and_reject_stale_completions() {
+        let mut cache = BackdropScrimCache::default();
+        for key in 0..MAX_BACKDROP_CACHE_ENTRIES as u64 {
+            let generation = cache.alloc_generation();
+            cache.register_pending(key, key, generation, Task::ready(()));
+        }
+        // Replacing a pending resize must not cancel an unrelated title.
+        let resized = cache.alloc_generation();
+        cache.register_pending(0, 100, resized, Task::ready(()));
+        assert_eq!(cache.pending.len(), MAX_BACKDROP_CACHE_ENTRIES);
+        assert!(!cache.finish_pending(0, 1));
+
+        let next = cache.alloc_generation();
+        cache.register_pending(99, 99, next, Task::ready(()));
+        assert_eq!(cache.pending.len(), MAX_BACKDROP_CACHE_ENTRIES);
+        assert!(!cache.pending.contains_key(&1));
+        assert!(!cache.finish_pending(1, 2));
+        assert!(cache.finish_pending(0, resized));
+        assert!(cache.finish_pending(99, next));
+    }
+
+    #[gpui::test]
+    fn backdrop_bakes_off_thread_and_debounces_resize_without_ui_stall(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Stage {
+            image: Option<Arc<RenderImage>>,
+            width: f32,
+            height: f32,
+        }
+        impl Render for Stage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let dark = gpui::black();
+                let mut root = div()
+                    .relative()
+                    .w(px(self.width))
+                    .h(px(self.height))
+                    .overflow_hidden();
+                if let Some(image) = self.image.clone() {
+                    root = root.child(
+                        Backdrop::new(dark, 10.)
+                            .image(Some(image))
+                            .scrim(Scrim::horizontal(dark.opacity(0.77), dark.opacity(0.04)))
+                            .scrim(Scrim::bottom_up(dark.opacity(0.95), dark.opacity(0.04)))
+                            .scrim(Scrim::top_down(dark.opacity(0.54), dark.opacity(0.)))
+                            .render(),
+                    );
+                }
+                root
+            }
+        }
+
+        let source = Arc::new(RenderImage::new(SmallVec::<[Frame; 1]>::from_elem(
+            Frame::new(RgbaImage::from_pixel(
+                1280,
+                720,
+                image::Rgba([255, 255, 255, 255]),
+            )),
+            1,
+        )));
+        let (view, vcx) = cx.add_window_view(|_, _| Stage {
+            image: None,
+            width: 320.,
+            height: 180.,
+        });
+        view.update(vcx, |stage, cx| {
+            stage.image = Some(source.clone());
+            cx.notify();
+        });
+
+        // First draw (cold miss): must NOT bake synchronously on the UI thread;
+        // paints raw image + GPU fallback scrims and queues 1 immediate background bake.
+        vcx.update(|w, app| w.draw(app).clear(app));
+        let (entries_before, pending_before) = vcx.read(|app| {
+            let cache = app.global::<BackdropScrimCache>();
+            (cache.entries.len(), cache.pending.len())
+        });
+        assert_eq!(entries_before, 0, "cold miss must not block UI thread");
+        assert_eq!(pending_before, 1, "cold miss must schedule background bake");
+
+        // Let the immediate background bake finish: baked texture is downscaled
+        // from 1280x720 to the quantized physical viewport dimensions (TestWindow uses 2x scale).
+        vcx.run_until_parked();
+        let first_baked = vcx.read(|app| {
+            let cache = app.global::<BackdropScrimCache>();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.pending.is_empty());
+            cache.entries[0].image.clone()
+        });
+        assert!(
+            first_baked.size(0).width.0 < 1280 && first_baked.size(0).height.0 < 720,
+            "baked backdrop should be downscaled to viewport: {:?}",
+            first_baked.size(0)
+        );
+
+        // Simulate rapid window resize across multiple buckets: must keep the
+        // warm cached backdrop painted and debounce without baking intermediate sizes.
+        for (w, h) in [(368., 208.), (416., 240.), (480., 272.)] {
+            view.update(vcx, |stage, cx| {
+                stage.width = w;
+                stage.height = h;
+                cx.notify();
+            });
+            vcx.update(|win, app| win.draw(app).clear(app));
+        }
+        vcx.run_until_parked();
+        let (entries_during_drag, pending_during_drag) = vcx.read(|app| {
+            let cache = app.global::<BackdropScrimCache>();
+            (cache.entries.len(), cache.pending.len())
+        });
+        assert_eq!(
+            entries_during_drag, 1,
+            "intermediate resize frames must not bake before debounce settles"
+        );
+        assert_eq!(pending_during_drag, 1);
+
+        // After debounce settles, exactly one background bake runs for the final size.
+        vcx.background_executor
+            .advance_clock(BACKDROP_RESIZE_DEBOUNCE);
+        vcx.run_until_parked();
+        let settled_size = vcx.read(|app| {
+            let cache = app.global::<BackdropScrimCache>();
+            assert_eq!(cache.entries.len(), 2);
+            assert!(cache.pending.is_empty());
+            cache.entries[1].image.size(0)
+        });
+        assert!(
+            settled_size.width.0 > first_baked.size(0).width.0,
+            "settled resize bake ({settled_size:?}) should be larger than initial ({:?})",
+            first_baked.size(0)
+        );
     }
 
     #[test]
