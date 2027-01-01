@@ -711,7 +711,7 @@ impl Session {
         let Some((server, mut movie, source)) = self.library.source(copy, version) else {
             return;
         };
-        if self.library.restart_from_beginning {
+        if self.library.starting_from_beginning() {
             movie.resume = 0.;
         } else if let Some(at) = self.watch.retry.override_resume(&server, &movie) {
             movie.resume = at;
@@ -802,8 +802,13 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         let (server, mut movie, source) = info;
-        if !seamless_switch && let Some(at) = self.watch.retry.override_resume(&server, &movie) {
-            movie.resume = at;
+        if !seamless_switch {
+            if self.library.starting_from_beginning() {
+                movie.resume = 0.;
+            } else if let Some(at) = self.watch.retry.override_resume(&server, &movie) {
+                movie.resume = at;
+            }
+            self.library.restart_once = false;
         }
         let cinema = !seamless_switch
             && cinema
@@ -851,6 +856,8 @@ impl Session {
             self.library.quality_prompt = None;
             self.library.quality_override = None;
             self.library.allow_conversion_once = false;
+            self.library.restart_from_beginning = false;
+            self.library.restart_once = false;
             self.library.throughput.cancel_measuring();
             if self.sources_open() {
                 self.restore_episode_selection();
