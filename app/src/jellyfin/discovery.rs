@@ -90,11 +90,16 @@ impl Server {
     // Jellyfin's Items controller can ignore AnyProviderIdEquals. Read only IDs
     // once per account for Discovery so absence is never inferred from a truncated page.
     fn discovery_ids(&self) -> Result<ProviderMap, String> {
+        self.discovery_ids_with_timeout(None)
+    }
+
+    fn discovery_ids_with_timeout(&self, timeout: Option<Duration>) -> Result<ProviderMap, String> {
+        let started = std::time::Instant::now();
         let mut map = ProviderMap::new();
         let mut seen = HashSet::new();
         let mut offset = 0;
         for _ in 0..512 {
-            let raw = data(self.api.request(Method::GET, "Items").query(&[
+            let mut request = self.api.request(Method::GET, "Items").query(&[
                 ("UserId", self.user.as_str()),
                 ("IncludeItemTypes", "Movie,Series"),
                 ("Fields", "ProviderIds"),
@@ -107,7 +112,15 @@ impl Server {
                 ("SortBy", "SortName"),
                 ("StartIndex", &offset.to_string()),
                 ("Limit", "1000"),
-            ]))?;
+            ]);
+            if let Some(timeout) = timeout {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err("Library index prefetch timed out.".into());
+                }
+                request = request.timeout(remaining);
+            }
+            let raw = data(request)?;
             let items = raw["Items"].as_array().ok_or(INVALID)?;
             let total = raw["TotalRecordCount"].as_u64().ok_or(INVALID)?;
             if items.len() > 1000 || (items.is_empty() && offset < total) {
@@ -301,6 +314,49 @@ impl Server {
     }
 }
 
+impl DiscoveryIndex {
+    /// Returns `Some(Some(item_id))` when the index is ready and contains this
+    /// movie, `Some(None)` when the index is ready and the movie is absent, or
+    /// `None` when the index is pending/failed or `tmdb == 0`.
+    pub(crate) fn movie_id_if_ready(&self, tmdb: u64) -> Option<Option<String>> {
+        if tmdb == 0 {
+            return None;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            IndexState::Ready(map) => {
+                Some(map.get(&(tmdb, false)).and_then(|ids| ids.first()).cloned())
+            }
+            IndexState::Pending | IndexState::Loading | IndexState::Failed(_) => None,
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*guard, IndexState::Pending)
+    }
+}
+
+impl Server {
+    /// Trailer prefetch must not wait behind a foreground library scan or mark
+    /// the shared index as failed when its shorter time budget runs out.
+    pub(crate) fn warm_discovery_index_if_pending(
+        &self,
+        index: &DiscoveryIndex,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let state = index.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            IndexState::Ready(_) | IndexState::Loading => return Ok(()),
+            IndexState::Failed(err) => return Err(err.clone()),
+            IndexState::Pending => {}
+        }
+        let load = index.begin(state);
+        let items = self.discovery_ids_with_timeout(Some(timeout))?;
+        load.finish(Ok(items))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +385,25 @@ mod tests {
 
     fn param<'a>(params: &'a HashMap<String, String>, key: &str) -> &'a str {
         params.get(key).map_or("", String::as_str)
+    }
+
+    #[test]
+    fn trailer_timeout_leaves_index_available_for_discovery() {
+        let (server, worker) = connect(vec![(
+            200,
+            json!({"TotalRecordCount":1,"Items":[{"Id":"m","Type":"Movie","ProviderIds":{"Tmdb":"8"}}]}),
+        )]);
+        let index = DiscoveryIndex::default();
+        assert!(
+            server
+                .warm_discovery_index_if_pending(&index, Duration::ZERO)
+                .is_err()
+        );
+        assert!(index.is_pending());
+        assert_eq!(index.movie_id_if_ready(8), None);
+        server.warm_discovery_index(&index).unwrap();
+        assert_eq!(index.movie_id_if_ready(8), Some(Some("m".into())));
+        assert_eq!(worker.join().unwrap().len(), 3);
     }
 
     #[test]

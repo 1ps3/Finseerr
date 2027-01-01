@@ -43,6 +43,8 @@ use dates::Day;
 const MAX_CLIPS: usize = 8;
 /// Films resolved and downloaded at the same time.
 const MAX_WORKERS: usize = 3;
+/// Candidate metadata lookups fetched concurrently per Seerr batch.
+const META_BATCH_SIZE: usize = 8;
 /// Longest wait for the next playable cut before giving up on the rest.
 const CLIP_TIMEOUT: Duration = Duration::from_secs(75);
 
@@ -267,8 +269,61 @@ impl Screening<'_> {
 }
 
 pub(crate) struct Sources {
-    pub servers: Vec<Server>,
+    pub servers: Vec<(Server, Option<Arc<crate::jellyfin::DiscoveryIndex>>)>,
     pub diagnostics: Diagnostics,
+    warmed: std::sync::Once,
+}
+
+impl Sources {
+    pub(crate) fn new(
+        servers: Vec<(Server, Option<Arc<crate::jellyfin::DiscoveryIndex>>)>,
+        diagnostics: Diagnostics,
+    ) -> Self {
+        Self {
+            servers,
+            diagnostics,
+            warmed: std::sync::Once::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self::new(Vec::new(), Diagnostics::default())
+    }
+
+    pub(crate) fn warm_pending_indexes(&self, cancel: &AtomicBool) {
+        self.warmed.call_once(|| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let pending: Vec<_> = self
+                .servers
+                .iter()
+                .filter_map(|(server, index)| {
+                    let index = index.as_ref()?;
+                    index.is_pending().then_some((server, index))
+                })
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            if pending.len() == 1 {
+                let (server, index) = pending[0];
+                let _ = server.warm_discovery_index_if_pending(index, Duration::from_secs(3));
+                return;
+            }
+            std::thread::scope(|scope| {
+                for (server, index) in pending {
+                    scope.spawn(move || {
+                        if !cancel.load(Ordering::Relaxed) {
+                            let _ = server
+                                .warm_discovery_index_if_pending(index, Duration::from_secs(3));
+                        }
+                    });
+                }
+            });
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,15 +719,53 @@ impl Flight {
     }
 }
 
-// Candidates are admitted one at a time and in order, then resolved in
-// parallel. A film only starts if there is still an unclaimed place for it, so
-// no finished download is discarded and the programme is the same one a
-// sequential search would pick, whichever worker happens to finish first.
+fn fetch_candidate_batch(
+    client: &Seerr,
+    screening: &Screening<'_>,
+    batch: &[u64],
+    reel: bool,
+) -> Vec<(u64, Option<Film>)> {
+    let parse = |tmdb: u64| -> (u64, Option<Film>) {
+        if screening.stopped() {
+            return (tmdb, None);
+        }
+        let Ok(meta) = client.cinema_movie(tmdb) else {
+            return (tmdb, None);
+        };
+        let film = if reel {
+            reel::candidate(screening, &meta)
+        } else {
+            screening.candidate(&meta)
+        };
+        (tmdb, film)
+    };
+    if batch.len() <= 1 {
+        return batch.iter().copied().map(parse).collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = batch
+            .iter()
+            .copied()
+            .map(|tmdb| scope.spawn(move || parse(tmdb)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(batch.iter().copied())
+            .map(|(handle, tmdb)| handle.join().unwrap_or((tmdb, None)))
+            .collect()
+    })
+}
+
+// Candidates are fetched in bounded parallel metadata batches (preserving input
+// order) and admitted one at a time, then resolved in parallel. A film only
+// starts if there is still an unclaimed place for it, so no finished download
+// is discarded and the programme is the same one a sequential search would
+// pick, whichever worker happens to finish first.
 #[allow(clippy::too_many_arguments)]
 fn fill_into(
     client: &Seerr,
     screening: &Screening<'_>,
-    ids: impl Iterator<Item = u64>,
+    mut ids: impl Iterator<Item = u64>,
     count: usize,
     reel: bool,
     results: &mut Vec<u64>,
@@ -684,9 +777,10 @@ fn fill_into(
     let normal_budget = (count + 3).max(count.saturating_mul(3).saturating_sub(2));
     let blocked = || screening.verification_required.load(Ordering::Acquire);
     let (done, landed) = mpsc::channel();
+    let mut prefetched: VecDeque<(u64, Option<Film>)> = VecDeque::new();
     std::thread::scope(|scope| {
         let mut flight = Flight::default();
-        for tmdb in ids {
+        loop {
             loop {
                 landed.try_iter().for_each(|clip| flight.land(clip));
                 flight.flush(screening.cancel, results, emit);
@@ -709,14 +803,17 @@ fn fill_into(
             {
                 break;
             }
-            let Ok(meta) = client.cinema_movie(tmdb) else {
-                continue;
-            };
-            let Some(mut film) = (if reel {
-                reel::candidate(screening, &meta)
-            } else {
-                screening.candidate(&meta)
-            }) else {
+            if prefetched.is_empty() {
+                let batch: Vec<u64> = ids.by_ref().take(META_BATCH_SIZE).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                prefetched.extend(fetch_candidate_batch(client, screening, &batch, reel));
+                if screening.stopped() {
+                    break;
+                }
+            }
+            let Some((tmdb, Some(mut film))) = prefetched.pop_front() else {
                 continue;
             };
             let had_cuts = !film.cuts.is_empty();

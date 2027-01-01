@@ -1002,13 +1002,11 @@ impl Session {
         }
         if find {
             let client = self.catalog.current().unwrap().client.clone();
+            let diagnostics = self.tools.trailers.clone();
+            let sources = self.trailer_sources(diagnostics.clone());
             let s = &mut self.watch.screening;
             s.seerr = Some(client.clone());
-            s.diagnostics = self.tools.trailers.clone();
-            let sources = trailers::Sources {
-                servers: self.library.servers(),
-                diagnostics: s.diagnostics.clone(),
-            };
+            s.diagnostics = diagnostics;
             let cancel = s.cancel.clone();
             let region = s.options.region.clone();
             let count = s.options.count.min(8);

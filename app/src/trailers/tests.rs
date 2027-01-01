@@ -31,16 +31,8 @@ fn live_preview_stream() {
         poster: None,
         cuts: vec![cut],
     };
-    let (_, video) = resolver::resolve(
-        &Sources {
-            servers: vec![],
-            diagnostics: Default::default(),
-        },
-        &job,
-        &film,
-        false,
-    )
-    .expect("no playable upload");
+    let (_, video) =
+        resolver::resolve(&Sources::empty(), &job, &film, false).expect("no playable upload");
     check_playback(video);
 }
 
@@ -63,16 +55,8 @@ fn live_trailer_with_youtube_blocked() {
     raw["releases"]["results"][1]["release_dates"] =
         json!([{"type":3,"release_date":"1999-04-08"}]);
     let film = reel::candidate(&job, &raw).expect("regional film");
-    let (_, video) = resolver::resolve(
-        &Sources {
-            servers: vec![],
-            diagnostics: Default::default(),
-        },
-        &job,
-        &film,
-        true,
-    )
-    .expect("no non-YouTube source");
+    let (_, video) =
+        resolver::resolve(&Sources::empty(), &job, &film, true).expect("no non-YouTube source");
     check_playback(video);
 }
 
@@ -101,10 +85,7 @@ fn live_pre_show_after_youtube_challenge() {
         (200, "", matrix),
     ]);
     let seerr = Seerr::login(&address, "test", "test", false).unwrap();
-    let sources = Sources {
-        servers: vec![],
-        diagnostics: Default::default(),
-    };
+    let sources = Sources::empty();
     let mut clips = vec![];
     select(
         &seerr,
@@ -294,33 +275,196 @@ fn resolver_checks_upload_source_audio_and_rejects_late_recuts() {
     assert!(check(&later).is_none());
 }
 
+struct ConcurrentSeerr {
+    seerr: Seerr,
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<String>>>,
+    peak_movie_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConcurrentSeerr {
+    fn start(
+        movies: std::collections::HashMap<u64, Value>,
+        discover_pages: std::collections::HashMap<u32, Value>,
+        movie_delay: impl Fn(u64) -> Duration + Send + Sync + 'static,
+    ) -> Self {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicUsize,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let movies = Arc::new(movies);
+        let discover_pages = Arc::new(discover_pages);
+        let delay = Arc::new(movie_delay);
+        let stop_flag = stop.clone();
+        let calls_ref = calls.clone();
+        let inflight_ref = inflight.clone();
+        let peak_ref = peak.clone();
+        let worker = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let movies = movies.clone();
+                let discover_pages = discover_pages.clone();
+                let calls = calls_ref.clone();
+                let inflight = inflight_ref.clone();
+                let peak = peak_ref.clone();
+                let delay = delay.clone();
+                handlers.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        match reader.read_line(&mut head) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                    }
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0; length];
+                    if length > 0 && reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    drop(reader);
+                    let first_line = head.lines().next().unwrap_or_default().to_owned();
+                    calls.lock().unwrap().push(first_line.clone());
+                    let target = first_line.split_whitespace().nth(1).unwrap_or_default();
+                    let (code, extra_headers, payload) = match target {
+                        "/seerr/api/v1/settings/public" => (200, "", json!({"initialized": true})),
+                        "/seerr/api/v1/auth/jellyfin" => (
+                            200,
+                            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
+                            json!({"id": 1}),
+                        ),
+                        "/seerr/api/v1/auth/me" => (200, "", json!({"id": 1})),
+                        path if path.starts_with("/seerr/api/v1/movie/") => {
+                            let id = path
+                                .trim_start_matches("/seerr/api/v1/movie/")
+                                .parse::<u64>()
+                                .unwrap_or(0);
+                            let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            let wait = delay(id);
+                            if !wait.is_zero() {
+                                std::thread::sleep(wait);
+                            }
+                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            match movies.get(&id) {
+                                Some(movie) => (200, "", movie.clone()),
+                                None => (404, "", json!({"message": "not found"})),
+                            }
+                        }
+                        path if path.starts_with("/seerr/api/v1/discover/movies?") => {
+                            let page = path
+                                .split_once('?')
+                                .and_then(|(_, q)| {
+                                    q.split('&').find_map(|kv| {
+                                        kv.strip_prefix("page=")
+                                            .and_then(|v| v.parse::<u32>().ok())
+                                    })
+                                })
+                                .unwrap_or(1);
+                            match discover_pages.get(&page) {
+                                Some(reply) => (200, "", reply.clone()),
+                                None => (404, "", json!({"message": "no page"})),
+                            }
+                        }
+                        _ => (404, "", json!({"message": "unknown"})),
+                    };
+                    let data = payload.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {code} Mock\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                        data.len()
+                    );
+                    let _ = stream.flush();
+                }));
+            }
+            for handle in handlers {
+                let _ = handle.join();
+            }
+        });
+        let address = format!("http://{addr}/seerr");
+        let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+        Self {
+            seerr,
+            addr,
+            stop,
+            calls,
+            peak_movie_inflight: peak,
+            worker: Some(worker),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn movie_calls(&self) -> Vec<u64> {
+        self.calls()
+            .into_iter()
+            .filter_map(|line| {
+                let path = line.split_whitespace().nth(1)?;
+                path.strip_prefix("/seerr/api/v1/movie/")?.parse().ok()
+            })
+            .collect()
+    }
+
+    fn peak_movie_inflight(&self) -> usize {
+        self.peak_movie_inflight.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ConcurrentSeerr {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[test]
 fn only_regional_candidates_reach_the_resolver() {
-    // The loopback server returns fixed responses in order. Mark 3 as the
-    // previous pick so this also verifies the next programme favours 2.
+    use std::collections::HashMap;
     RECENT.lock().unwrap().push_front((1, vec![3]));
-    let (address, worker) = crate::seerr::tests::mock(vec![
-        (200, "", json!({"initialized":true})),
-        (
-            200,
-            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
-            json!({"id":1}),
-        ),
-        (200, "", json!({"id":1})),
-        (200, "", meta(1, "2024-02-15")),
-        (
-            200,
-            "",
+    let mock = ConcurrentSeerr::start(
+        HashMap::from([
+            (1, meta(1, "2024-02-15")),
+            (2, meta(2, "2024-03-31")),
+            (3, meta(3, "2024-01-14")),
+        ]),
+        HashMap::from([(
+            1,
             json!({"results":[{"id":1,"title":"Feature"},{"id":2,"title":"Film 2"},{"id":3,"title":"Already screened"}]}),
-        ),
-        (200, "", meta(2, "2024-03-31")),
-        (200, "", meta(3, "2024-01-14")),
-    ]);
-    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+        )]),
+        |_| Duration::ZERO,
+    );
     let cancel = AtomicBool::new(false);
     let mut result = vec![];
     select(
-        &seerr,
+        &mock.seerr,
         1,
         "AU",
         3,
@@ -332,22 +476,24 @@ fn only_regional_candidates_reach_the_resolver() {
     .unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].title, "Film 2");
-    let calls = worker.join().unwrap();
-    assert!(calls[4].0.contains("primaryReleaseDateGte=2023-12-17"));
-    assert!(calls[4].0.contains("primaryReleaseDateLte=2024-06-14"));
-    assert!(calls[5].0.starts_with("GET /seerr/api/v1/movie/2 "));
-    assert!(calls[6].0.starts_with("GET /seerr/api/v1/movie/3 "));
+    let calls = mock.calls();
+    let discover = calls
+        .iter()
+        .find(|line| line.contains("/discover/movies?"))
+        .unwrap();
+    assert!(discover.contains("primaryReleaseDateGte=2023-12-17"));
+    assert!(discover.contains("primaryReleaseDateLte=2024-06-14"));
+    let mut movie_ids = mock.movie_calls();
+    movie_ids.sort();
+    assert_eq!(movie_ids, [1, 2, 3]);
     let movie = Movie::parse(
         &json!({"Name":"Feature","Id":"demo","ProviderIds":{"Tmdb":"1"}}),
         "test",
     )
     .unwrap();
-    let sources = Sources {
-        servers: vec![],
-        diagnostics: Default::default(),
-    };
+    let sources = Sources::empty();
     programme(
-        &seerr,
+        &mock.seerr,
         &movie,
         "AU",
         0,
@@ -358,7 +504,7 @@ fn only_regional_candidates_reach_the_resolver() {
     .unwrap();
     cancel.store(true, Ordering::Relaxed);
     programme(
-        &seerr,
+        &mock.seerr,
         &movie,
         "AU",
         8,
@@ -380,30 +526,24 @@ fn fresh_films_precede_repeats_even_with_a_small_pool() {
 
 #[test]
 fn verification_on_one_candidate_still_plays_the_next_trailer() {
-    // Keep the randomized candidates in the loopback server’s response order.
+    use std::collections::HashMap;
+    // Mark 42 as recently played so 41 is ordered before 42.
     RECENT.lock().unwrap().push_front((40, vec![42]));
-    let alternate = meta(42, "2024-03-14");
-    let (address, worker) = crate::seerr::tests::mock(vec![
-        (200, "", json!({"initialized":true})),
-        (
-            200,
-            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
-            json!({"id":1}),
-        ),
-        (200, "", json!({"id":1})),
-        (200, "", meta(40, "2024-02-15")),
-        (
-            200,
-            "",
+    let mock = ConcurrentSeerr::start(
+        HashMap::from([
+            (40, meta(40, "2024-02-15")),
+            (41, meta(41, "2024-03-10")),
+            (42, meta(42, "2024-03-14")),
+        ]),
+        HashMap::from([(
+            1,
             json!({"results":[{"id":41,"title":"First"},{"id":42,"title":"Next"}]}),
-        ),
-        (200, "", meta(41, "2024-03-10")),
-        (200, "", alternate),
-    ]);
-    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+        )]),
+        |_| Duration::ZERO,
+    );
     let mut clips = vec![];
     select(
-        &seerr,
+        &mock.seerr,
         40,
         "AU",
         1,
@@ -411,8 +551,10 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
         &AtomicBool::new(false),
         |screen, film| {
             if !screen.verification_required.swap(true, Ordering::Relaxed) {
+                assert_eq!(film.tmdb, 41);
                 return None;
             }
+            assert_eq!(film.tmdb, 42);
             assert!(film.cuts.is_empty(), "shared upload must stay deduplicated");
             assert!(!screen.stopped());
             Some(((2, 0), Trailer::fixture(&film.title)))
@@ -421,7 +563,7 @@ fn verification_on_one_candidate_still_plays_the_next_trailer() {
     )
     .unwrap();
     assert_eq!(clips[0].title, "Film 42");
-    assert_eq!(worker.join().unwrap().len(), 7);
+    assert_eq!(mock.calls().len(), 7);
 }
 
 #[test]
@@ -471,24 +613,16 @@ fn vimeo_precedes_youtube_and_local_files_do_not_require_a_remote_cdn() {
 
 #[test]
 fn blocked_youtube_allows_late_alternatives_without_expanding_normal_budget() {
+    use std::collections::HashMap;
     for blocked in [false, true] {
-        let mut replies = vec![
-            (200, "", json!({"initialized":true})),
-            (
-                200,
-                "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
-                json!({"id":1}),
-            ),
-            (200, "", json!({"id":1})),
-        ];
-        let attempts = if blocked { 5 } else { 4 };
-        for id in 1..=attempts {
+        let mut movies = HashMap::new();
+        for id in 1..=6u64 {
             let mut info = meta(id, "2024-03-14");
             info["relatedVideos"][0]["key"] = json!(format!("{id:011}"));
-            replies.push((200, "", info));
+            movies.insert(id, info);
         }
-        let (address, worker) = crate::seerr::tests::mock(replies);
-        let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+        let mock = ConcurrentSeerr::start(movies, HashMap::new(), |_| Duration::ZERO);
+        let attempts = if blocked { 5 } else { 4 };
         let screen = Screening {
             verification_required: Arc::default(),
             opening: day("2024-02-01"),
@@ -498,7 +632,7 @@ fn blocked_youtube_allows_late_alternatives_without_expanding_normal_budget() {
             cancel: &AtomicBool::new(false),
         };
         let (results, tried) = fill(
-            &seerr,
+            &mock.seerr,
             &screen,
             1..=6,
             1,
@@ -517,47 +651,35 @@ fn blocked_youtube_allows_late_alternatives_without_expanding_normal_budget() {
         );
         assert_eq!(tried, attempts as usize);
         assert_eq!(results, if blocked { vec![5] } else { vec![] });
-        assert_eq!(worker.join().unwrap().len(), 3 + tried);
     }
 }
 
 #[test]
 fn select_scans_multiple_discover_pages_to_fill_requested_trailer_count() {
-    // Pin deterministic order within 2-item pages via RECENT so the mock server's
-    // sequential replies match cinema_movie(tmdb)'s id validation.
+    use std::collections::HashMap;
     RECENT.lock().unwrap().push_front((100, vec![102, 104]));
-    let mut replies = vec![
-        (200, "", json!({"initialized":true})),
-        (
-            200,
-            "Set-Cookie: connect.sid=disposable; HttpOnly\r\n",
-            json!({"id":1}),
-        ),
-        (200, "", json!({"id":1})),
-        (200, "", meta(100, "2024-02-15")),
-    ];
+    let mut movies = HashMap::from([(100, meta(100, "2024-02-15"))]);
+    let mut discover_pages = HashMap::new();
     let pages: &[(u32, &[u64])] = &[(1, &[101, 102]), (2, &[103, 104]), (3, &[105])];
     for &(page_num, ids) in pages {
         let items: Vec<_> = ids
             .iter()
             .map(|id| json!({"id": id, "title": format!("Film {id}")}))
             .collect();
-        replies.push((
-            200,
-            "",
+        discover_pages.insert(
+            page_num,
             json!({"page": page_num, "totalPages": 3, "results": items}),
-        ));
+        );
         for &id in ids {
             let mut info = meta(id, "2024-03-20");
             info["relatedVideos"][0]["key"] = json!(format!("{id:011}"));
-            replies.push((200, "", info));
+            movies.insert(id, info);
         }
     }
-    let (address, worker) = crate::seerr::tests::mock(replies);
-    let seerr = Seerr::login(&address, "test", "test", false).unwrap();
+    let mock = ConcurrentSeerr::start(movies, discover_pages, |_| Duration::ZERO);
     let mut clips = vec![];
     select(
-        &seerr,
+        &mock.seerr,
         100,
         "AU",
         5,
@@ -568,20 +690,21 @@ fn select_scans_multiple_discover_pages_to_fill_requested_trailer_count() {
     )
     .unwrap();
     assert_eq!(clips.len(), 5);
-    let calls = worker.join().unwrap();
-    let discover_calls: Vec<_> = calls
-        .iter()
-        .filter(|(req, _)| req.contains("/discover/movies?"))
+    assert_eq!(
+        clips.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+        ["Film 101", "Film 102", "Film 103", "Film 104", "Film 105"]
+    );
+    let discover_calls: Vec<_> = mock
+        .calls()
+        .into_iter()
+        .filter(|req| req.contains("/discover/movies?"))
         .collect();
     assert_eq!(discover_calls.len(), 3);
 }
 
 #[test]
 fn movie_trailer_cancels_cleanly_and_rejects_blank_title() {
-    let sources = Sources {
-        servers: vec![],
-        diagnostics: Default::default(),
-    };
+    let sources = Sources::empty();
     let cancel = AtomicBool::new(true);
     let mut emitted = 0;
     movie_trailer(
@@ -766,4 +889,231 @@ fn cancelling_stops_every_worker_and_emits_nothing_more() {
     assert_eq!(started.load(Ordering::SeqCst), MAX_WORKERS);
     assert_eq!(stopped.load(Ordering::SeqCst), MAX_WORKERS);
     assert!(begun.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn fill_fetches_candidate_metadata_in_bounded_parallel_batches_preserving_order() {
+    use std::collections::HashMap;
+    // 20 candidates across 3 batches (8, 8, 4).
+    // Batch 1 (1..=8): only 2, 5, 8 are valid regional matches (5 misses).
+    // Batch 2 (9..=16): 10 and 12 are valid matches.
+    // Batch 3 (17..=20): valid matches that must NEVER be fetched once count=4 is met.
+    let valid: HashSet<u64> = [2, 5, 8, 10, 12, 17, 18, 19, 20].into_iter().collect();
+    let mut movies = HashMap::new();
+    for id in 1..=20u64 {
+        let date = if valid.contains(&id) {
+            "2024-03-20"
+        } else {
+            "2024-01-10"
+        };
+        let mut info = meta(id, date);
+        info["relatedVideos"][0]["key"] = json!(format!("bat_{id:07}"));
+        movies.insert(id, info);
+    }
+    // Reverse latency within each batch so later IDs finish first, proving
+    // candidate order is preserved regardless of response completion order.
+    let mock = ConcurrentSeerr::start(movies, HashMap::new(), |id| {
+        let pos = (id - 1) % (META_BATCH_SIZE as u64);
+        Duration::from_millis(((META_BATCH_SIZE as u64) - pos) * 15)
+    });
+    let screen = Screening {
+        verification_required: Arc::default(),
+        region: "AU",
+        opening: day("2024-02-15"),
+        until: day("2024-06-14"),
+        deadline: Deadline::after(Duration::from_secs(20)),
+        cancel: &AtomicBool::new(false),
+    };
+    let mut emitted = Vec::new();
+    let (results, tried) = fill(
+        &mock.seerr,
+        &screen,
+        1..=20,
+        4,
+        false,
+        |_screen, film| clip(film),
+        &mut |clip| emitted.push(clip.tmdb.unwrap()),
+    );
+    assert_eq!(emitted, [2, 5, 8, 10]);
+    assert_eq!(results, emitted);
+    assert_eq!(tried, 4);
+    let peak = mock.peak_movie_inflight();
+    assert!(
+        (2..=META_BATCH_SIZE).contains(&peak),
+        "expected bounded parallel metadata fetches in 2..={META_BATCH_SIZE}, got peak {peak}"
+    );
+    let fetched = mock.movie_calls();
+    assert_eq!(
+        fetched.len(),
+        META_BATCH_SIZE * 2,
+        "third batch must not be fetched after count is reached"
+    );
+    assert!(fetched.iter().all(|&id| id <= 16));
+}
+
+#[test]
+fn discovery_index_skips_unowned_local_trailers_uses_direct_item_id_and_falls_back_on_failure() {
+    use crate::jellyfin::DiscoveryIndex;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn mock_jellyfin(replies: Vec<(u16, Value)>) -> (Server, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/base", listener.local_addr().unwrap());
+        let mut all = vec![
+            (
+                200,
+                json!({"User":{"Id":"me","Name":"Alex"}, "ServerId":"srv", "AccessToken":"tok"}),
+            ),
+            (200, json!({"Id":"srv", "ServerName":"Home"})),
+        ];
+        all.extend(replies);
+        let worker = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (code, body) in all {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut req_body = vec![0; length];
+                if length > 0 {
+                    use std::io::Read;
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+                drop(reader);
+                let first = head.lines().next().unwrap_or_default().to_owned();
+                paths.push(first);
+                let data = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                );
+            }
+            paths
+        });
+        let server = Server::login(&addr, "Alex", "pw").unwrap();
+        (server, worker)
+    }
+
+    // 1. Ready index: unowned film makes 0 HTTP calls; owned film goes straight to /LocalTrailers (1 call, skipping /Items search).
+    let (server, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({
+                "TotalRecordCount": 1,
+                "Items": [{"Id": "owned-id", "Type": "Movie", "ProviderIds": {"Tmdb": "42"}}]
+            }),
+        ),
+        (
+            200,
+            json!([{"Id": "clip-42", "Type": "Trailer", "Name": "Official Trailer"}]),
+        ),
+    ]);
+    let index = Arc::new(DiscoveryIndex::default());
+    server.warm_discovery_index(&index).unwrap();
+
+    // Unowned film (tmdb 999) and tmdb 0 both skip HTTP calls completely.
+    assert!(
+        server
+            .local_trailer_indexed(Some(&index), 999, "Missing")
+            .is_none()
+    );
+    assert!(
+        server
+            .local_trailer_indexed(Some(&index), 0, "Zero")
+            .is_none()
+    );
+
+    // Owned film (tmdb 42) skips /Items search and calls /Users/me/Items/owned-id/LocalTrailers directly.
+    let clip = server
+        .local_trailer_indexed(Some(&index), 42, "Owned Film")
+        .unwrap();
+    assert!(clip.url.ends_with("/Videos/clip-42/stream?Static=true"));
+
+    let paths = worker.join().unwrap();
+    // 2 login calls + 1 discovery_ids call + 1 direct LocalTrailers call (0 search calls).
+    assert_eq!(paths.len(), 4);
+    assert!(paths[3].starts_with("GET /base/Users/me/Items/owned-id/LocalTrailers "));
+
+    // 2. Failed index safely falls back to local_trailer(tmdb, title).
+    let (server, worker) = mock_jellyfin(vec![
+        (500, json!({})),
+        (
+            200,
+            json!({"Items": [{"Id": "fallback-id", "Type": "Movie", "ProviderIds": {"Tmdb": "77"}}]}),
+        ),
+        (
+            200,
+            json!([{"Id": "clip-77", "Type": "Trailer", "Name": "Official Trailer"}]),
+        ),
+    ]);
+    let failed_index = Arc::new(DiscoveryIndex::default());
+    assert!(server.warm_discovery_index(&failed_index).is_err());
+    let clip = server
+        .local_trailer_indexed(Some(&failed_index), 77, "Fallback Film")
+        .unwrap();
+    assert!(clip.url.ends_with("/Videos/clip-77/stream?Static=true"));
+    let paths = worker.join().unwrap();
+    assert_eq!(paths.len(), 5);
+    assert!(paths[4].starts_with("GET /base/Users/me/Items/fallback-id/LocalTrailers "));
+
+    // 3. Pending index in Sources::warm_pending_indexes warms once and eliminates per-film /Items searches.
+    let (server, worker) = mock_jellyfin(vec![
+        (
+            200,
+            json!({
+                "TotalRecordCount": 1,
+                "Items": [{"Id": "m-55", "Type": "Movie", "ProviderIds": {"Tmdb": "55"}}]
+            }),
+        ),
+        (
+            200,
+            json!([{"Id": "clip-55", "Type": "Trailer", "Name": "Official Trailer"}]),
+        ),
+    ]);
+    let pending_index = Arc::new(DiscoveryIndex::default());
+    let sources = Sources::new(
+        vec![(server, Some(pending_index.clone()))],
+        Diagnostics::default(),
+    );
+    let cancel = AtomicBool::new(false);
+    sources.warm_pending_indexes(&cancel);
+    sources.warm_pending_indexes(&cancel); // Once: second call is a no-op.
+    assert_eq!(
+        pending_index.movie_id_if_ready(55),
+        Some(Some("m-55".into()))
+    );
+    assert_eq!(pending_index.movie_id_if_ready(888), Some(None));
+    let screen = Screening {
+        verification_required: Arc::default(),
+        region: "AU",
+        opening: day("2024-02-15"),
+        until: day("2024-06-14"),
+        deadline: Deadline::after(Duration::from_secs(10)),
+        cancel: &cancel,
+    };
+    let film = Film {
+        tmdb: 55,
+        title: "Owned".into(),
+        release: day("2024-03-01"),
+        poster: None,
+        cuts: vec![],
+    };
+    let (_, resolved) = resolver::resolve(&sources, &screen, &film, false).unwrap();
+    assert!(
+        matches!(resolved.media, Media::Jellyfin(ref s) if s.url.ends_with("/Videos/clip-55/stream?Static=true"))
+    );
+    let paths = worker.join().unwrap();
+    assert_eq!(paths.len(), 4);
 }
