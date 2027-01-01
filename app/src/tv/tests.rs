@@ -1130,6 +1130,73 @@ fn episode_art_plan_prioritizes_visible_and_skips_unnecessary_blurs() {
     assert!(no_spoiler_plan.priority_fetch.iter().all(|t| !t.make_blur));
 }
 
+#[gpui::test]
+fn large_viewport_keeps_visible_thumbnails_and_releases_them_after_resize(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut scene = SeriesScene::new(
+        "srv:me".into(),
+        "Home".into(),
+        "s".into(),
+        make_series("srv:me", "s", "Show"),
+        PageId::Library,
+        None,
+        3200.,
+    );
+    let episodes: Vec<_> = (1..=240)
+        .map(|n| {
+            let mut ep = make_episode(
+                "srv:me",
+                "s",
+                &format!("e{n}"),
+                "Episode",
+                Some(1),
+                Some(n),
+                60.,
+                0.,
+                n != 2,
+                "",
+            );
+            ep.has_poster = n != 1;
+            ep
+        })
+        .collect();
+    scene.selected_season = Some("season".to_owned());
+    scene.episodes.insert("season".into(), episodes);
+    // The first watched episode has no image and the second is hidden.
+    assert_eq!(scene.fallback_backdrop_episode(true), Some("e3"));
+    assert_eq!(scene.fallback_backdrop_episode(false), Some("e2"));
+    let episodes = scene.selected_episodes().unwrap();
+    let metrics = viewport::EpisodeGridMetrics::initial(3200., 1600.);
+    let window = viewport::compute_episode_window(episodes.len(), false, metrics);
+    let plan = viewport::plan_episode_art(episodes, &window, true, &scene.revealed, None);
+    assert!(plan.pinned.len() > viewport::MAX_CACHED_EPISODE_THUMBS);
+    assert_eq!(plan.priority_fetch.len(), plan.pinned.len());
+    scene.art_pinned = plan.pinned;
+    cx.update(|app| {
+        for target in plan.priority_fetch {
+            let art = artwork::Artwork {
+                image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(image::RgbaImage::new(1, 1))
+                ])),
+                accent: None,
+                bottom_light: false,
+            };
+            scene.images.insert(ArtKey::EpisodeThumb(target.ep_id), art);
+        }
+        scene.prune_episode_thumb_cap(app);
+        assert_eq!(scene.images.len(), scene.art_pinned.len());
+        scene.art_pinned.retain(|id| id == "e3");
+        scene.prune_episode_thumb_cap(app);
+        assert_eq!(scene.images.len(), viewport::MAX_CACHED_EPISODE_THUMBS);
+        assert!(
+            scene
+                .images
+                .contains_key(&ArtKey::EpisodeThumb("e3".into()))
+        );
+    });
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn large_season_virtualizes_rows_caches_downscaled_blurs_and_preserves_scroll(

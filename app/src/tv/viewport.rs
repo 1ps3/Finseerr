@@ -20,7 +20,7 @@ pub(super) const ROW_OVERSCAN: usize = 2;
 /// so small back-and-forth scrolls do not re-fetch or re-blur artwork.
 pub(super) const ART_KEEP_OVERSCAN: usize = 4;
 
-/// Upper bound on cached episode thumbnails per open series view.
+/// Thumbnail cache budget, expanded only to fit a larger visible viewport.
 pub(super) const MAX_CACHED_EPISODE_THUMBS: usize = 96;
 
 /// Quantize blurred spoiler footer widths into 32px buckets so dragging the
@@ -317,7 +317,7 @@ pub(super) struct EpisodeArtPlan {
     pub(super) priority_fetch: Vec<EpisodeArtTarget>,
     /// Episode IDs allowed to remain in the thumbnail cache near the viewport.
     pub(super) retain: HashSet<String>,
-    /// Actively visible (or hero-fallback) episode IDs evicted only as a last resort.
+    /// Actively visible (or hero-fallback) episode IDs protected from eviction.
     pub(super) pinned: HashSet<String>,
 }
 
@@ -369,6 +369,10 @@ pub(super) fn plan_episode_art(
         enqueue_ep(ep, false);
     }
     drop(enqueue_ep);
+
+    // Avoid fetching overscan images that would immediately evict one another.
+    plan.priority_fetch
+        .truncate(MAX_CACHED_EPISODE_THUMBS.max(plan.pinned.len()));
 
     let keep_range = window.item_range(window.art_keep.clone(), episodes.len());
     for ep in &episodes[keep_range] {

@@ -521,11 +521,8 @@ impl Session {
             .images
             .get(&backdrop_key)
             .or_else(|| {
-                let season_id = scene.selected_season.as_deref()?;
-                let eps = scene.episodes.get(season_id)?;
-                eps.iter()
-                    .find(|ep| !hide_spoilers || ep.played || scene.revealed.contains(&ep.id))
-                    .and_then(|ep| scene.images.get(&ArtKey::EpisodeThumb(ep.id.clone())))
+                let ep = scene.fallback_backdrop_episode(hide_spoilers)?;
+                scene.images.get(&ArtKey::EpisodeThumb(ep.to_owned()))
             })
             .map(|art| art.image.clone());
 

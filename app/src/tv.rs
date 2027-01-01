@@ -283,7 +283,6 @@ impl SeriesScene {
             .count();
         while thumb_count > viewport::MAX_CACHED_EPISODE_THUMBS {
             let mut unpinned: Option<(u64, String)> = None;
-            let mut fallback: Option<(u64, String)> = None;
             for key in self.images.keys() {
                 let ArtKey::EpisodeThumb(id) = key else {
                     continue;
@@ -296,14 +295,10 @@ impl SeriesScene {
                 {
                     unpinned = Some((touched, id.clone()));
                 }
-                if fallback
-                    .as_ref()
-                    .is_none_or(|(t, best_id)| (touched, id.as_str()) < (*t, best_id.as_str()))
-                {
-                    fallback = Some((touched, id.clone()));
-                }
             }
-            let Some((_, evict_id)) = unpinned.or(fallback) else {
+            // At large desktop sizes more than 96 cards can be visible. Keep those
+            // textures until they leave the viewport or the user resizes.
+            let Some((_, evict_id)) = unpinned else {
                 break;
             };
             if let Some(image) = self.images.remove(&ArtKey::EpisodeThumb(evict_id.clone())) {
@@ -327,6 +322,15 @@ impl SeriesScene {
     fn selected_episodes(&self) -> Option<&[Movie]> {
         let id = self.selected_season.as_deref()?;
         self.episodes.get(id).map(Vec::as_slice)
+    }
+
+    fn fallback_backdrop_episode(&self, hide_spoilers: bool) -> Option<&str> {
+        self.selected_episodes()?
+            .iter()
+            .find(|ep| {
+                ep.has_poster && (!hide_spoilers || !model::is_spoiler_hidden(ep, &self.revealed))
+            })
+            .map(|ep| ep.id.as_str())
     }
 }
 
@@ -1526,16 +1530,7 @@ impl Session {
                     scene.latest_metrics.viewport_height,
                 );
                 let fallback_backdrop_ep = need_backdrop_fallback
-                    .then(|| {
-                        eps.iter()
-                            .find(|ep| {
-                                ep.has_poster
-                                    && (!hide_spoilers
-                                        || ep.played
-                                        || scene.revealed.contains(&ep.id))
-                            })
-                            .map(|ep| ep.id.as_str())
-                    })
+                    .then(|| scene.fallback_backdrop_episode(hide_spoilers))
                     .flatten();
                 let plan = viewport::plan_episode_art(
                     eps,
