@@ -827,14 +827,8 @@ fn standard_ticket_barcode_bars_are_straight_uniform_and_separated() {
     for dpr in [1.0_f32, 1.5, 2.0] {
         for scale in [0.27_f32, 0.44, 0.62, 0.75] {
             for serial in [1usize, 2, 7, 42] {
-                let pose = plate::TearPose::for_ticket(serial);
-                let bars = Ticket::barcode_bars(
-                    serial,
-                    gpui::point(px(12.5), px(8.25)),
-                    scale,
-                    Some(pose),
-                    dpr,
-                );
+                let bars =
+                    Ticket::barcode_bars(serial, gpui::point(px(12.5), px(8.25)), scale, dpr);
                 assert!(!bars.is_empty());
                 let first_top = bars[0].origin.y;
                 let first_h = bars[0].size.height;

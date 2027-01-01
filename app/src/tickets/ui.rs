@@ -1,10 +1,11 @@
 use super::*;
-use gpui::{Bounds, Hsla, PathBuilder, Pixels, TextAlign, TextRun, canvas, font, point, rgb};
+use gpui::{Bounds, Hsla, PathBuilder, Pixels, TextRun, canvas, font, point, rgb};
 use hik_gpui::foundation::{
     focus::FocusTrap,
     overlay::{Layer, OverlayKind, Panel},
 };
 use std::collections::HashMap;
+mod gold;
 
 const WHITE: u32 = 0xfff0cc;
 const SILVER: u32 = 0xd6dae4;
@@ -93,6 +94,7 @@ struct TicketPlate {
     path: Option<PathBuf>,
     serial: usize,
     cinema: bool,
+    golden: bool,
     view: PlateView,
     stamps: Vec<StampKind>,
     stamp_seed: u64,
@@ -140,6 +142,9 @@ impl TicketPlate {
         }
         let cache = self.cache;
         let work = cx.background_executor().spawn(async move {
+            if self.golden {
+                gold::prepare();
+            }
             plate::load(
                 self.path.as_deref(),
                 self.serial,
@@ -174,6 +179,163 @@ fn ticket_run(text: &str, serif: bool, color: Hsla) -> TextRun {
         underline: None,
         strikethrough: None,
     }
+}
+
+fn piece_at(x: f32) -> plate::Piece {
+    if x < plate::TEAR_X {
+        plate::Piece::Main
+    } else {
+        plate::Piece::Stub
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Ink {
+    Solid(u32),
+    Foil(gold::Starlight),
+}
+
+impl Ink {
+    fn at(self, x: f32) -> Hsla {
+        match self {
+            Self::Solid(color) => rgb(color).into(),
+            Self::Foil(gold) => gold.foil(x),
+        }
+    }
+}
+
+/// Map print and highlights through the same pivot as the ticket artwork.
+#[derive(Clone, Copy)]
+struct TicketFace {
+    offset: gpui::Point<Pixels>,
+    scale: f32,
+    pose: Option<plate::TearPose>,
+}
+
+impl TicketFace {
+    fn at(self, piece: plate::Piece, x: f32, y: f32) -> gpui::Point<Pixels> {
+        let (x, y) = self.pose.map_or((x, y), |pose| pose.map_point(piece, x, y));
+        self.offset + point(px(x * self.scale), px(y * self.scale))
+    }
+
+    fn place_glyphs(
+        self,
+        line: &gpui::WrappedLine,
+        (x, y): (f32, f32),
+        left: bool,
+        mut place: impl FnMut(gpui::FontId, &gpui::ShapedGlyph, gpui::Point<Pixels>, f32),
+    ) {
+        let piece = piece_at(x);
+        let size = line.font_size();
+        let baseline = (line.ascent() - line.descent()) * 0.5;
+        let mid = (line.row_count() - 1) as f32 * 0.5;
+        for (i, row) in line.rows().enumerate() {
+            let row_y = baseline + size * ((i as f32 - mid) * 1.08);
+            let row_x = row.start_x() + if left { px(0.) } else { row.width() * 0.5 };
+            // Use shaped glyph positions, including kerning, fallback fonts and
+            // wrap offsets. Rotating just the centre leaves each baseline flat.
+            for (font, glyphs) in row.runs() {
+                for glyph in glyphs {
+                    let gx = x + (glyph.position.x - row_x).as_f32() / self.scale;
+                    let gy = y + (glyph.position.y + row_y).as_f32() / self.scale;
+                    place(font, glyph, self.at(piece, gx, gy), gx);
+                }
+            }
+        }
+    }
+
+    fn print(
+        self,
+        line: &gpui::WrappedLine,
+        anchor: (f32, f32),
+        left: bool,
+        ink: Ink,
+        w: &mut Window,
+    ) {
+        let size = line.font_size();
+        let shadow = gpui::black().opacity(0.85);
+        self.place_glyphs(line, anchor, left, |font, glyph, origin, x| {
+            if glyph.is_emoji {
+                let _ = w.paint_emoji(origin, font, glyph.id, size);
+                return;
+            }
+            let shade = origin + point(px(0.), px(1.));
+            let _ = w.paint_glyph(shade, font, glyph.id, size, shadow);
+            let _ = w.paint_glyph(origin, font, glyph.id, size, ink.at(x));
+            if let Ink::Foil(_) = ink {
+                // A narrow glint inside the letterforms gives even the still
+                // foil a light-catching edge. Follow each letter's baseline.
+                let cap = w.text_system().cap_height(font, size);
+                let mask = Bounds::new(
+                    origin - point(size * 0.25, cap * 0.78),
+                    gpui::size(size * 1.5, (cap * 0.17).max(px(1. / w.scale_factor()))),
+                );
+                w.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |w| {
+                    let _ = w.paint_glyph(
+                        origin,
+                        font,
+                        glyph.id,
+                        size,
+                        Hsla::from(rgb(0xfff7bf)).opacity(0.5),
+                    );
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn each_printed_row_follows_its_own_piece(cx: &mut gpui::TestAppContext) {
+    let (_, cx) = crate::tests::setup(cx);
+    cx.update(|w, _| {
+        let pose = plate::TearPose::for_ticket(12);
+        let face = TicketFace {
+            offset: point(px(14.), px(28.)),
+            scale: 0.5,
+            pose: Some(pose),
+        };
+        for (text, anchor, left, wrap) in [
+            (
+                "The Only Living Pickpocket in New York",
+                (31., 78.),
+                true,
+                Some(px(178.)),
+            ),
+            ("CINEMA EDITION", (270., 45.), false, None),
+            ("SEAT A1", (628., 156.), false, None),
+        ] {
+            let runs = [ticket_run(text, false, gpui::white())];
+            let line = w
+                .text_system()
+                .shape_text(text.into(), px(13.), &runs, wrap, Some(2))
+                .unwrap()
+                .pop()
+                .unwrap();
+            let piece = piece_at(anchor.0);
+            let mut origins = Vec::new();
+            face.place_glyphs(&line, anchor, left, |_, _, p, _| origins.push(p));
+            assert_eq!(line.row_count(), if wrap.is_some() { 2 } else { 1 });
+            let mut glyphs = origins.as_slice();
+            for row in line.rows() {
+                let count = row.runs().map(|(_, g)| g.len()).sum::<usize>();
+                let (printed, rest) = glyphs.split_at(count);
+                glyphs = rest;
+                let delta = printed[count - 1] - printed[0];
+                assert!(delta.x > px(10.));
+                assert!((delta.y / delta.x - pose.angle(piece).tan()).abs() < 0.0001);
+                let local = (printed[0] - face.offset) / face.scale;
+                let (first_x, _) = pose.unmap_point(piece, local.x.as_f32(), local.y.as_f32());
+                let start = if left {
+                    anchor.0
+                } else {
+                    anchor.0 - row.width().as_f32() / face.scale / 2.
+                };
+                assert!((first_x - start).abs() < 0.01);
+            }
+            assert!(glyphs.is_empty());
+        }
+    });
 }
 
 // Trace both pieces in the same coordinates as the paper and lettering.
@@ -368,7 +530,6 @@ impl Ticket {
         torn: bool,
         highlight: Option<Hsla>,
         w: &mut Window,
-        cx: &mut App,
     ) {
         let (canvas_w, canvas_h) = if torn {
             (plate::TORN_W, plate::TORN_H)
@@ -388,122 +549,67 @@ impl Ticket {
         if let (Some(pose), Some(color)) = (pose, highlight) {
             paint_ticket_highlight(self.serial, pose, offset, scale, color, w);
         }
-        self.paint_piece(None, offset, scale, pose, shimmer, w, cx);
+        self.paint_piece(
+            None,
+            TicketFace {
+                offset,
+                scale,
+                pose,
+            },
+            shimmer,
+            w,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_piece(
         &self,
         only: Option<plate::Piece>,
-        offset: gpui::Point<Pixels>,
-        scale: f32,
-        pose: Option<plate::TearPose>,
+        face: TicketFace,
         shimmer: f32,
         w: &mut Window,
-        cx: &mut App,
     ) {
+        use Ink::Solid;
+        use plate::Piece;
+        let scale = face.scale;
         if scale <= 0. {
             return;
         }
-        if self.golden {
-            self.paint_sparkles(only, offset, scale, pose, shimmer, w);
+        let gold = self
+            .golden
+            .then(|| gold::Starlight::new(self.serial, shimmer));
+        if let Some(gold) = gold {
+            gold.paint(face, only, w);
         }
-        let shadow = gpui::black().opacity(0.85);
-        let shadow_offset = point(px(0.), px(1.));
-        if only != Some(plate::Piece::Stub)
+        if only != Some(Piece::Stub)
             && let Some(title) = self.title_layout(scale, w)
         {
-            let (x, y, align) = if self.cinema {
-                (270., 118., TextAlign::Center)
+            let anchor = if self.cinema {
+                (270., 118.)
             } else {
-                (31. + 208., 78., TextAlign::Left)
+                (31., 78.)
             };
-            let (x, y) = pose.map_or((x, y), |p| p.map_point(plate::Piece::Main, x, y));
-            let line_height = title.font_size() * 1.08;
-            let origin = offset
-                + point(
-                    px(x * scale) - title.wrap_width.unwrap_or_default() * 0.5,
-                    px(y * scale) - title.size(line_height).height * 0.5,
-                );
-            // Reuse GPUI's shaped layout for a dark ink shadow over bright posters.
-            if let Ok(lines) = w.text_system().shape_text(
-                title.text.clone(),
-                title.font_size(),
-                &[ticket_run(&title.text, true, shadow)],
-                title.wrap_width,
-                Some(2),
-            ) && let Some(ink) = lines.first()
-            {
-                let _ = ink.paint(origin + shadow_offset, line_height, align, None, w, cx);
-            }
-            let _ = title.paint(origin, line_height, align, None, w, cx);
+            let ink = Solid(if self.cinema { WHITE } else { 0xffffff });
+            face.print(&title, anchor, !self.cinema, ink, w);
         }
-
-        if !self.cinema && only != Some(plate::Piece::Main) {
-            self.paint_barcode(offset, scale, pose, w);
+        if !self.cinema && only != Some(Piece::Main) {
+            self.paint_barcode(face, w);
         }
-        let mut label = |text: &str,
-                         x: f32,
-                         y: f32,
-                         size: f32,
-                         max: f32,
-                         serif: bool,
-                         color: u32,
-                         left: bool| {
-            let piece = if x < plate::TEAR_X {
-                plate::Piece::Main
-            } else {
-                plate::Piece::Stub
+        let mut label =
+            |text: &str, x: f32, y: f32, size: f32, max: f32, serif: bool, ink: Ink, left: bool| {
+                if only.is_some_and(|part| part != piece_at(x)) {
+                    return;
+                }
+                let text: gpui::SharedString = text.replace(['\n', '\r'], " ").into();
+                let runs = [ticket_run(&text, serif, ink.at(x))];
+                let system = w.text_system();
+                let width = system.shape_line(text.clone(), px(size), &runs, None).width;
+                let size = px(size * (px(max * scale) / width.max(px(1.))).min(1.));
+                if let Ok(lines) = system.shape_text(text, size, &runs, None, None)
+                    && let Some(line) = lines.first()
+                {
+                    face.print(line, (x, y), left, ink, w);
+                }
             };
-            if let Some(filter) = only
-                && filter != piece
-            {
-                return;
-            }
-            let text: gpui::SharedString = text.replace(['\n', '\r'], " ").into();
-            let runs = [ticket_run(&text, serif, rgb(color).into())];
-            let mut height = size;
-            let mut line = w
-                .text_system()
-                .shape_line(text.clone(), px(height), &runs, None);
-            let limit = max * scale;
-            if line.width.as_f32() > limit {
-                height *= limit / line.width.as_f32();
-                line = w.text_system().shape_line(text, px(height), &runs, None);
-            }
-            let width = line.width.as_f32();
-            let origin = if let Some(pose) = pose {
-                let width_logical = width / scale;
-                let anchor_x = if left { x + width_logical * 0.5 } else { x };
-                let (ax, ay) = pose.map_point(piece, anchor_x, y);
-                offset + point(px(ax * scale - width * 0.5), px(ay * scale - height * 0.65))
-            } else {
-                offset
-                    + point(
-                        px(if left {
-                            x * scale
-                        } else {
-                            x * scale - width * 0.5
-                        }),
-                        px(y * scale - height * 0.65),
-                    )
-            };
-            let ink = w.text_system().shape_line(
-                line.text.clone(),
-                px(height),
-                &[ticket_run(&line.text, serif, shadow)],
-                None,
-            );
-            let _ = ink.paint(
-                origin + shadow_offset,
-                px(height * 1.30),
-                TextAlign::Left,
-                None,
-                w,
-                cx,
-            );
-            let _ = line.paint(origin, px(height * 1.30), TextAlign::Left, None, w, cx);
-        };
         // The engraving scales with the paper, but the small print needs
         // optical sizes of its own. Use shorter legends on the narrow rail.
         let compact = scale < 0.55;
@@ -521,10 +627,10 @@ impl Ticket {
                 },
                 270.,
                 45.,
-                (18. * scale).max(small),
+                (if self.golden { 20. } else { 18. } * scale).max(small),
                 if scale < 0.40 { 310. } else { 204. },
                 false,
-                if self.golden { 0xffdf78 } else { WHITE },
+                gold.map_or(Solid(WHITE), Ink::Foil),
                 false,
             );
             label(
@@ -534,10 +640,10 @@ impl Ticket {
                 body,
                 398.,
                 false,
-                WHITE,
+                Solid(WHITE),
                 false,
             );
-            label("CINEMA", 628., 45., small, 117., false, GOLD, false);
+            label("CINEMA", 628., 45., small, 117., false, Solid(GOLD), false);
             label(
                 &cinema_num,
                 628.,
@@ -545,10 +651,10 @@ impl Ticket {
                 52. * scale,
                 103.,
                 true,
-                WHITE,
+                Solid(WHITE),
                 false,
             );
-            label("✦", 628., 121., 20. * scale, 28., false, GOLD, false);
+            label("✦", 628., 121., 20. * scale, 28., false, Solid(GOLD), false);
             if compact {
                 label(
                     &format!("SEAT {seat}"),
@@ -557,16 +663,34 @@ impl Ticket {
                     body,
                     118.,
                     false,
-                    WHITE,
+                    Solid(WHITE),
                     false,
                 );
             } else {
-                label("SEAT", 628., 142., small, 116., false, GOLD, false);
-                label(&seat, 628., 168., number, 116., false, WHITE, false);
+                label("SEAT", 628., 142., small, 116., false, Solid(GOLD), false);
+                label(&seat, 628., 168., number, 116., false, Solid(WHITE), false);
             }
-            label(&self.quality, 628., 197., small, 116., false, GOLD, false);
+            label(
+                &self.quality,
+                628.,
+                197.,
+                small,
+                116.,
+                false,
+                Solid(GOLD),
+                false,
+            );
         } else {
-            label(&self.quality, 33., 136., body, 229., false, 0xdce4ef, true);
+            label(
+                &self.quality,
+                33.,
+                136.,
+                body,
+                229.,
+                false,
+                Solid(0xdce4ef),
+                true,
+            );
             label(
                 &format!("{}   {}", self.date, self.time),
                 33.,
@@ -574,10 +698,19 @@ impl Ticket {
                 body,
                 405.,
                 false,
-                0xffffff,
+                Solid(0xffffff),
                 true,
             );
-            label("CINEMA", 630., 39., small, 135., false, 0xe4dcd2, false);
+            label(
+                "CINEMA",
+                630.,
+                39.,
+                small,
+                135.,
+                false,
+                Solid(0xe4dcd2),
+                false,
+            );
             label(
                 &cinema_num,
                 630.,
@@ -585,7 +718,7 @@ impl Ticket {
                 74. * scale,
                 130.,
                 false,
-                0xffffff,
+                Solid(0xffffff),
                 false,
             );
             label(
@@ -595,7 +728,7 @@ impl Ticket {
                 body,
                 146.,
                 false,
-                0xffffff,
+                Solid(0xffffff),
                 false,
             );
         }
@@ -605,7 +738,6 @@ impl Ticket {
         serial: usize,
         offset: gpui::Point<Pixels>,
         scale: f32,
-        pose: Option<plate::TearPose>,
         dpr: f32,
     ) -> Vec<Bounds<Pixels>> {
         if scale <= 0. {
@@ -613,9 +745,7 @@ impl Ticket {
         }
         let dpr = dpr.max(1.);
         let snap = |v: f32| (v * dpr).round() / dpr;
-        let (cx, cy) = pose.map_or((630., 162.), |p| {
-            p.map_point(plate::Piece::Stub, 630., 162.)
-        });
+        let (cx, cy) = (630., 162.);
         let top = snap(offset.y.as_f32() + (cy - 18.) * scale);
         let bottom = snap(offset.y.as_f32() + (cy + 18.) * scale);
         let bar_h = (bottom - top).max(1. / dpr);
@@ -648,124 +778,30 @@ impl Ticket {
         bars
     }
 
-    fn paint_barcode(
-        &self,
-        offset: gpui::Point<Pixels>,
-        scale: f32,
-        pose: Option<plate::TearPose>,
-        w: &mut Window,
-    ) {
+    fn paint_barcode(&self, face: TicketFace, w: &mut Window) {
         let ink: Hsla = rgb(0xf6f3ea).into();
-        for bar in Self::barcode_bars(self.serial, offset, scale, pose, w.scale_factor()) {
-            w.paint_quad(gpui::fill(bar, ink));
-        }
-    }
-
-    fn paint_sparkles(
-        &self,
-        only: Option<plate::Piece>,
-        offset: gpui::Point<Pixels>,
-        scale: f32,
-        pose: Option<plate::TearPose>,
-        shimmer: f32,
-        w: &mut Window,
-    ) {
-        if scale <= 0. {
+        let bars = Self::barcode_bars(self.serial, face.offset, face.scale, w.scale_factor());
+        if face.pose.is_none() {
+            for bar in bars {
+                w.paint_quad(gpui::fill(bar, ink));
+            }
             return;
         }
-        let shimmer = if shimmer.is_finite() {
-            shimmer.max(0.)
-        } else {
-            0.
+        // Snap widths and gaps in paper space, then tilt the whole barcode with the stub.
+        let mut path = PathBuilder::fill();
+        let at = |p: gpui::Point<Pixels>| {
+            let local = (p - face.offset) / face.scale;
+            face.at(plate::Piece::Stub, local.x.as_f32(), local.y.as_f32())
         };
-        // Scatter woven 4-point gold sparkles across the ticket body and stub,
-        // matching the golden curtains while keeping clear of the ticket notches and tear.
-        let star_scale = ((plate::TICKET_W * scale) / 420.).clamp(0.42, 1.25);
-        let seed = (self.serial as u32).wrapping_mul(0x9e37_79b9);
-        for idx in 0..18usize {
-            let h1 = ((idx as u32).wrapping_mul(2_654_435_761) ^ seed) as f32 / u32::MAX as f32;
-            let h2 = ((idx as u32).wrapping_mul(2_246_822_519) ^ seed.rotate_left(13)) as f32
-                / u32::MAX as f32;
-            let mut u = 0.055 + 0.89 * ((idx as f32 * 0.618_034 + h1 * 0.27).fract());
-            let v = 0.12 + 0.76 * ((idx as f32 * 0.381_966 + h2 * 0.31).fract());
-            // Keep clear of the perforation tear line around x = 540/720 (0.75).
-            if (u - 0.75).abs() < 0.036 {
-                u = if u < 0.75 { 0.705 } else { 0.795 };
-            }
-            // Keep clear of the left/right side semicircular notches around y = 0.5.
-            if !(0.065..=0.935).contains(&u) && (v - 0.5).abs() < 0.16 {
-                u = if u < 0.5 { 0.085 } else { 0.915 };
-            }
-            let sx = plate::TICKET_W * u;
-            let sy = plate::TICKET_H * v;
-            let piece = if sx < plate::TEAR_X {
-                plate::Piece::Main
-            } else {
-                plate::Piece::Stub
-            };
-            if let Some(filter) = only
-                && filter != piece
-            {
-                continue;
-            }
-            let speed = 1.6 + 1.8 * h1;
-            let phase = self.serial as f32 * 1.37 + idx as f32 * 2.13;
-            let twinkle = if shimmer <= 0. {
-                0.55 + 0.35 * (idx as f32 * 1.9 + self.serial as f32).sin().abs()
-            } else {
-                let wave = (shimmer * speed + phase).sin() * 0.5 + 0.5;
-                wave * wave * wave
-            };
-            // Keep the shine on the artwork without whitening the small print.
-            let near_label = match piece {
-                plate::Piece::Main => {
-                    (sy > 165. && (sx - 270.).abs() < 203.)
-                        || (sy < 68. && (sx - 270.).abs() < 117.)
-                }
-                plate::Piece::Stub => (sx - 628.).abs() < 62.,
-            };
-            let alpha = twinkle * if near_label { 0.16 } else { 0.92 };
-            if alpha < 0.04 {
-                continue;
-            }
-            let (tx, ty, rot) = if let Some(pose) = pose {
-                let (mx, my) = pose.map_point(piece, sx, sy);
-                (mx, my, pose.angle(piece))
-            } else {
-                (sx, sy, 0.)
-            };
-            let center = offset + point(px(tx * scale), px(ty * scale));
-            let arm = (3.4 + 4.8 * twinkle) * star_scale;
-            let waist = arm * 0.22;
-            let (cr, sr) = (rot.cos(), rot.sin());
-            let pt = |dx: f32, dy: f32| {
-                point(
-                    center.x + px(dx * cr - dy * sr),
-                    center.y + px(dx * sr + dy * cr),
-                )
-            };
-            let mut star = PathBuilder::fill();
-            star.move_to(pt(0., -arm));
-            star.line_to(pt(waist, -waist));
-            star.line_to(pt(arm, 0.));
-            star.line_to(pt(waist, waist));
-            star.line_to(pt(0., arm));
-            star.line_to(pt(-waist, waist));
-            star.line_to(pt(-arm, 0.));
-            star.line_to(pt(-waist, -waist));
-            star.close();
-            if let Ok(path) = star.build() {
-                let tint = if idx % 3 == 0 { 0xfffbe0 } else { 0xffdf78 };
-                w.paint_path(path, Hsla::from(rgb(tint)).opacity(alpha));
-            }
-            let core = px((1.0 + 1.1 * twinkle) * star_scale);
-            w.paint_quad(gpui::fill(
-                Bounds::new(
-                    point(center.x - core, center.y - core),
-                    gpui::size(core * 2., core * 2.),
-                ),
-                Hsla::from(rgb(0xffffff)).opacity(alpha * 0.9),
-            ));
+        for bar in bars {
+            path.move_to(at(bar.origin));
+            path.line_to(at(bar.top_right()));
+            path.line_to(at(bar.bottom_right()));
+            path.line_to(at(bar.bottom_left()));
+            path.close();
+        }
+        if let Ok(path) = path.build() {
+            w.paint_path(path, ink);
         }
     }
 
@@ -890,6 +926,7 @@ impl Ticket {
             path,
             serial: ticket.serial,
             cinema: ticket.cinema,
+            golden: ticket.golden,
             view,
             stamps,
             stamp_seed,
@@ -910,7 +947,7 @@ impl Ticket {
                     } else {
                         0.
                     };
-                    ticket.paint(bounds, shimmer, torn, highlight, w, cx);
+                    ticket.paint(bounds, shimmer, torn, highlight, w);
                 },
             )
             .absolute()
@@ -1047,6 +1084,7 @@ impl RenderOnce for RipTicketElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let serial = self.preview.ticket.serial;
         let cinema = self.preview.ticket.cinema;
+        let golden = self.preview.ticket.golden;
         let cinema_number = self.preview.ticket.display_cinema_number();
         let seat = self.preview.ticket.display_seat();
         let quality = self.preview.ticket.quality.clone();
@@ -1074,6 +1112,9 @@ impl RenderOnce for RipTicketElement {
                 let seat_bg = seat.clone();
                 let quality_bg = quality.clone();
                 let work = cx.background_executor().spawn(async move {
+                    if golden {
+                        gold::prepare();
+                    }
                     plate::render_rip_halves(
                         serial,
                         cinema,
@@ -1140,7 +1181,7 @@ impl RenderOnce for RipTicketElement {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, w, cx| {
+                    move |bounds, _, w, _| {
                         if let Some(art) = &main_art {
                             let _ = w.paint_image(
                                 bounds,
@@ -1163,12 +1204,13 @@ impl RenderOnce for RipTicketElement {
                             );
                         main_ticket.paint_piece(
                             Some(plate::Piece::Main),
-                            ticket_origin,
-                            scale,
-                            Some(main_tear_pose),
+                            TicketFace {
+                                offset: ticket_origin,
+                                scale,
+                                pose: Some(main_tear_pose),
+                            },
                             shimmer,
                             w,
-                            cx,
                         );
                     },
                 )
@@ -1210,12 +1252,13 @@ impl RenderOnce for RipTicketElement {
                                     px(plate::RIP_STUB_LEFT * scale),
                                     px(plate::RIP_STUB_TOP * scale),
                                 );
-                            stub_ticket.paint_sparkles(
+                            gold::Starlight::new(stub_ticket.serial, shimmer).paint(
+                                TicketFace {
+                                    offset: ticket_origin,
+                                    scale,
+                                    pose: Some(stub_tear_pose),
+                                },
                                 Some(plate::Piece::Stub),
-                                ticket_origin,
-                                scale,
-                                Some(stub_tear_pose),
-                                shimmer,
                                 w,
                             );
                         }
