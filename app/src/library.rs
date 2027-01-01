@@ -753,6 +753,21 @@ impl Library {
         Some((pos, removed))
     }
 
+    /// A season can be marked watched while one of its episodes is being rewatched.
+    pub(crate) fn resume_season(&self, account: &str, series_id: &str) -> Option<u32> {
+        self.continuing.iter().find_map(|&(index, copy)| {
+            let (_, episode) = self.titles.get(index)?.copies.get(copy)?;
+            if episode.account() == account
+                && episode.series_id.as_deref() == Some(series_id)
+                && episode.resume > 0.
+            {
+                episode.season_number
+            } else {
+                None
+            }
+        })
+    }
+
     fn active(&self) -> Option<&Title> {
         self.titles.get(self.selected)
     }

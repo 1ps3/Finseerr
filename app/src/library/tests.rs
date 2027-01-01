@@ -1399,6 +1399,13 @@ fn series_index_and_series_names_resolve_episode_metadata_in_constant_time(
                 },
             ];
             v.library.remember_series_names();
+            v.library.continuing = vec![(1, 0)];
+            v.library.titles[1].copies[0].1.played = true;
+            assert_eq!(v.library.resume_season("srv:u", "show-42"), Some(1));
+            assert_eq!(v.library.resume_season("srv:guest", "show-42"), None);
+            assert_eq!(v.library.resume_season("srv:u", "other"), None);
+            v.library.titles[1].copies[0].1.resume = 0.;
+            assert_eq!(v.library.resume_season("srv:u", "show-42"), None);
             assert_eq!(v.library.series_index.get(&(0, "show-42".into())), Some(&0));
             assert_eq!(v.library.series_title_for(0, &episode), Some("Severance"));
             assert_eq!(

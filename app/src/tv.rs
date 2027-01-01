@@ -434,7 +434,12 @@ impl Session {
                 self.fail("This series has an invalid item identifier.", cx);
                 return;
             }
-            (movie.id.clone(), None, movie.is_series() || movie.series)
+            let resume_season = self.library.resume_season(&server.id, &movie.id);
+            (
+                movie.id.clone(),
+                resume_season,
+                movie.is_series() || movie.series,
+            )
         };
 
         if self.page == PageId::Sources {
