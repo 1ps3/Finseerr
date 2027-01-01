@@ -2607,7 +2607,7 @@ fn remapping_a_shared_backdrop_respects_the_lru_limit() {
     let mut cache = PosterCache::new(2);
     cache.insert_lru(0, "series", None);
     cache.insert_lru(1, "movie", None);
-    let evicted = cache.remap(2, 40, |i| Some(i), |i| Some(usize::from(i == 39)), |v| *v);
+    let evicted = cache.remap(2, 40, Some, |i| Some(usize::from(i == 39)), |v| *v);
     assert_eq!(cache.len(), 2);
     assert!(evicted.is_empty(), "both textures are still in use");
     assert_eq!(cache.get(0), Some(&"series"));
