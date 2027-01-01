@@ -224,6 +224,79 @@ impl Server {
         }
         Ok(matched)
     }
+
+    /// Batch-fetches Jellyfin `Movie` and `Series` items by ID via `GET /Items?Ids=...`.
+    /// Chunks requests to keep URLs compact, deduplicates/validates IDs, and filters out
+    /// unexpected IDs or non-Movie/Series item types.
+    pub fn items_by_ids(&self, ids: &[String]) -> Result<Vec<Movie>, String> {
+        const BATCH_SIZE: usize = 64;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut requested_ci: HashSet<String> = HashSet::with_capacity(ids.len());
+        let mut requested_uuids: HashSet<Uuid> = HashSet::new();
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !valid_id(trimmed) {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if requested_ci.insert(lower) {
+                if let Ok(uuid) = Uuid::parse_str(trimmed) {
+                    requested_uuids.insert(uuid);
+                }
+                unique.push(trimmed);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut items = Vec::with_capacity(unique.len());
+        let mut seen_ids = HashSet::with_capacity(unique.len());
+        for chunk in unique.chunks(BATCH_SIZE) {
+            let joined = chunk.join(",");
+            let reply = data(self.api.request(Method::GET, "Items").query(&[
+                ("UserId", self.user.as_str()),
+                ("Ids", joined.as_str()),
+                ("IncludeItemTypes", "Movie,Series"),
+                ("Recursive", "true"),
+                ("CollapseBoxSetItems", "false"),
+                ("Fields", MOVIE_FIELDS),
+                ("EnableUserData", "true"),
+                ("EnableTotalRecordCount", "false"),
+                ("EnableImages", "true"),
+                ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+                ("ImageTypeLimit", "1"),
+            ]))?;
+            let raw_items = reply["Items"].as_array().ok_or(INVALID)?;
+            if raw_items.len() > chunk.len().saturating_mul(2).max(BATCH_SIZE) {
+                return Err(INVALID.into());
+            }
+            for item in raw_items {
+                let id = field(item, "Id");
+                if !valid_id(id) {
+                    continue;
+                }
+                let lower = id.to_ascii_lowercase();
+                let matches_requested = requested_ci.contains(&lower)
+                    || Uuid::parse_str(id)
+                        .ok()
+                        .is_some_and(|uuid| requested_uuids.contains(&uuid));
+                if !matches_requested || !matches!(field(item, "Type"), "Movie" | "Series") {
+                    continue;
+                }
+                if !seen_ids.insert(lower) {
+                    continue;
+                }
+                if let Ok(movie) = Movie::parse(item, &self.id) {
+                    items.push(movie);
+                }
+            }
+        }
+        Ok(items)
+    }
 }
 
 #[cfg(test)]
@@ -479,5 +552,72 @@ mod tests {
         assert!(requests[2].0.contains("SearchTerm=Breaking+Bad"));
         assert!(requests[3].0.contains("StartIndex=3"));
         assert_eq!(requests.len(), 4);
+    }
+
+    #[test]
+    fn items_by_ids_batches_movies_and_series_chunks_and_filters_unexpected() {
+        let mut replies = vec![
+            (200, credentials()),
+            (200, json!({"ServerName": "Home"})),
+            // Chunk 1 (64 IDs): returns a movie, a series, an episode (ignored), and an unrequested ID (ignored).
+            (
+                200,
+                json!({
+                    "Items": [
+                        {"Id": "item-0", "Type": "Movie", "Name": "The Matrix", "ProviderIds": {"Tmdb": "603"}},
+                        {"Id": "item-1", "Type": "Series", "Name": "Breaking Bad", "ProviderIds": {"Tmdb": "1396"}},
+                        {"Id": "item-2", "Type": "Episode", "Name": "Pilot", "SeriesId": "item-1"},
+                        {"Id": "unrequested-evil", "Type": "Movie", "Name": "Spoofed"}
+                    ]
+                }),
+            ),
+            // Chunk 2 (2 IDs): returns the tail series item.
+            (
+                200,
+                json!({
+                    "Items": [
+                        {"Id": "item-65", "Type": "Series", "Name": "Severance", "ProviderIds": {"Tmdb": "95396"}}
+                    ]
+                }),
+            ),
+        ];
+        // Also verify server errors never leak internal traces or tokens.
+        replies.push((500, json!({"error": "secret-batch-trace"})));
+
+        let (address, worker) = mock(replies);
+        let server = Server::login(&address, "me", "secret").unwrap();
+
+        // Empty or invalid-only IDs make zero HTTP calls.
+        assert!(server.items_by_ids(&[]).unwrap().is_empty());
+        assert!(
+            server
+                .items_by_ids(&["../escape".into(), "bad id".into(), "".into()])
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut ids: Vec<String> = (0..66).map(|i| format!("item-{i}")).collect();
+        ids.push("ITEM-0".into()); // case-insensitive duplicate
+        ids.push("../bad".into()); // invalid ID skipped
+        let fetched = server.items_by_ids(&ids).unwrap();
+        assert_eq!(fetched.len(), 3);
+        assert_eq!(fetched[0].id, "item-0");
+        assert!(!fetched[0].is_series());
+        assert_eq!(fetched[1].id, "item-1");
+        assert!(fetched[1].is_series());
+        assert_eq!(fetched[2].id, "item-65");
+        assert!(fetched[2].is_series());
+
+        let err = server.items_by_ids(&["item-0".into()]).err().unwrap();
+        assert!(!err.contains("secret-batch-trace"));
+        assert!(!err.contains("fake-token"));
+        assert!(!err.contains(&address));
+
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[2].0.starts_with("GET /base/Items?"));
+        assert!(requests[2].0.contains("Ids=item-0%2Citem-1"));
+        assert!(requests[2].0.contains("IncludeItemTypes=Movie%2CSeries"));
+        assert!(requests[3].0.contains("Ids=item-64%2Citem-65"));
     }
 }

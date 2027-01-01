@@ -36,12 +36,7 @@ impl Session {
             .enumerate()
             .filter(|(_, s)| selected.as_deref().is_none_or(|id| s.id == id))
             .map(|(i, s)| {
-                let cache = self
-                    .discovery
-                    .indexes
-                    .entry(s.id.clone())
-                    .or_default()
-                    .clone();
+                let cache = self.discovery.index_for(&s.id);
                 (i, s, cache)
             })
             .collect()

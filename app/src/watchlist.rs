@@ -3,14 +3,23 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 const MAX_WATCHLIST_BYTES: u64 = 2 * 1024 * 1024;
+static NEXT_WATCHLIST_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_watchlist_instance() -> u64 {
+    NEXT_WATCHLIST_INSTANCE.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WatchlistEntry {
@@ -111,8 +120,47 @@ impl WatchlistEntry {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn matches_movie(&self, movie: &Movie) -> bool {
-        self.matches_entry(&Self::from_movie(movie))
+        let tv = movie.is_series();
+        if self.tv != tv {
+            return false;
+        }
+        let tmdb = movie.tmdb();
+        if let (Some(a), Some(b)) = (self.tmdb, tmdb)
+            && a == b
+        {
+            return true;
+        }
+        let prefix = if tv { "tv:" } else { "m:" };
+        if let Some(rest) = self.id.strip_prefix(prefix) {
+            match tmdb {
+                Some(id) => {
+                    if rest
+                        .strip_prefix("tmdb:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        == Some(id)
+                    {
+                        return true;
+                    }
+                }
+                None => {
+                    if rest.strip_prefix("key:") == Some(movie.key.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !self.movie_key.is_empty() && self.movie_key == movie.key {
+            return true;
+        }
+        let account = movie.account();
+        !account.is_empty()
+            && !movie.id.is_empty()
+            && self
+                .jellyfin_ids
+                .iter()
+                .any(|(server, item)| server == account && item == &movie.id)
     }
 
     fn matches_entry(&self, other: &Self) -> bool {
@@ -193,7 +241,7 @@ impl WatchlistEntry {
 
     /// Item IDs known to belong to this title on one server. Entries saved before
     /// `jellyfin_ids` existed may only carry the ID inside their `item:` key.
-    fn items_on(&self, server_id: &str) -> Vec<&str> {
+    pub(crate) fn items_on(&self, server_id: &str) -> Vec<&str> {
         let mut items: Vec<&str> = self
             .jellyfin_ids
             .iter()
@@ -218,16 +266,241 @@ struct Store {
     entries: Vec<WatchlistEntry>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
+struct PendingWrite {
+    revision: u64,
+    bytes: Arc<[u8]>,
+    queued: bool,
+}
+
+enum WriteRequest {
+    Write,
+    Flush(u64, mpsc::Sender<io::Result<()>>),
+    Stop,
+}
+
+struct WriterThread {
+    requests: mpsc::Sender<WriteRequest>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Coalescing background writer matching `kit::PreferenceStore`: UI-thread saves
+/// encode and validate in memory, then hand off atomic disk writes (`sync_all` +
+/// rename) to one dedicated worker thread. Dropping the last owner drains any
+/// queued snapshot cleanly.
+struct WatchlistWriter {
+    path: PathBuf,
+    pending: Arc<Mutex<PendingWrite>>,
+    thread: Mutex<Option<WriterThread>>,
+}
+
+impl WatchlistWriter {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            pending: Arc::new(Mutex::new(PendingWrite::default())),
+            thread: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(&self, bytes: Vec<u8>) -> Result<(), String> {
+        // Lock ordering: always acquire `thread` before `pending` so `flush()`
+        // can never observe a bumped revision before a worker exists and is signaled.
+        let mut slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let next_rev = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "Could not save your watchlist to disk.".to_owned())?;
+
+        if slot.is_none() {
+            let (requests, rx) = mpsc::channel::<WriteRequest>();
+            let path = self.path.clone();
+            let pending = self.pending.clone();
+            let handle = std::thread::Builder::new()
+                .name("watchlist-writer".into())
+                .spawn(move || watchlist_write_loop(path, pending, rx))
+                .map_err(|_| "Could not save your watchlist to disk.".to_owned())?;
+            *slot = Some(WriterThread {
+                requests,
+                handle: Some(handle),
+            });
+        }
+
+        let need_signal = {
+            let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            state.revision = next_rev;
+            state.bytes = bytes.into();
+            let was_queued = state.queued;
+            state.queued = true;
+            !was_queued
+        };
+
+        if need_signal {
+            let sent = slot
+                .as_ref()
+                .is_some_and(|w| w.requests.send(WriteRequest::Write).is_ok());
+            if !sent {
+                if let Some(mut dead) = slot.take()
+                    && let Some(handle) = dead.handle.take()
+                {
+                    let _ = handle.join();
+                }
+                let (requests, rx) = mpsc::channel::<WriteRequest>();
+                let path = self.path.clone();
+                let pending = self.pending.clone();
+                let handle = match std::thread::Builder::new()
+                    .name("watchlist-writer".into())
+                    .spawn(move || watchlist_write_loop(path, pending, rx))
+                {
+                    Ok(handle) => handle,
+                    Err(_) => {
+                        self.pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .queued = false;
+                        return Err("Could not save your watchlist to disk.".to_owned());
+                    }
+                };
+                if requests.send(WriteRequest::Write).is_err() {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .queued = false;
+                    let _ = handle.join();
+                    return Err("Could not save your watchlist to disk.".to_owned());
+                }
+                *slot = Some(WriterThread {
+                    requests,
+                    handle: Some(handle),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let rx = {
+            let slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+            let target = self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .revision;
+            if target == 0 {
+                return Ok(());
+            }
+            let Some(worker) = slot.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "watchlist writer stopped",
+                ));
+            };
+            let (reply, rx) = mpsc::channel();
+            worker
+                .requests
+                .send(WriteRequest::Flush(target, reply))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "watchlist writer stopped")
+                })?;
+            rx
+        };
+        rx.recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "watchlist writer stopped"))?
+    }
+}
+
+impl Drop for WatchlistWriter {
+    fn drop(&mut self) {
+        if let Some(mut worker) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = worker.requests.send(WriteRequest::Stop);
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn watchlist_write_loop(
+    path: PathBuf,
+    pending: Arc<Mutex<PendingWrite>>,
+    requests: mpsc::Receiver<WriteRequest>,
+) {
+    let mut committed_rev = 0u64;
+    let mut last_outcome: io::Result<()> = Ok(());
+    for request in requests {
+        let reply = match request {
+            WriteRequest::Stop => {
+                let (rev, bytes) = {
+                    let mut state = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.queued = false;
+                    (state.revision, state.bytes.clone())
+                };
+                if rev > committed_rev {
+                    let _ = write_atomic(&path, &bytes);
+                }
+                break;
+            }
+            WriteRequest::Write => None,
+            WriteRequest::Flush(target, reply) if committed_rev >= target => {
+                let _ = reply.send(Ok(()));
+                continue;
+            }
+            WriteRequest::Flush(_, reply) => Some(reply),
+        };
+        let (rev, bytes) = {
+            let mut state = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if reply.is_none() {
+                state.queued = false;
+            }
+            (state.revision, state.bytes.clone())
+        };
+        if rev > committed_rev {
+            last_outcome = write_atomic(&path, &bytes);
+            if last_outcome.is_ok() {
+                committed_rev = rev;
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(std::mem::replace(&mut last_outcome, Ok(())));
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Watchlist {
-    path: Option<PathBuf>,
+    writer: Option<Arc<WatchlistWriter>>,
     entries: Vec<WatchlistEntry>,
     corrupt_on_disk: bool,
+    instance_id: u64,
     /// Counts successful toggles, so a favorites fetch can tell it is out of date.
     generation: u64,
+    /// Counts every mutation of `entries` (toggles and favorites merges) for O(1) UI staleness checks.
+    revision: u64,
     /// Identity keys of titles removed since launch. Jellyfin may still list them
     /// as favorites until its own removal succeeds.
     session_removed: HashSet<String>,
+}
+
+impl Default for Watchlist {
+    fn default() -> Self {
+        Self {
+            writer: None,
+            entries: Vec::new(),
+            corrupt_on_disk: false,
+            instance_id: next_watchlist_instance(),
+            generation: 0,
+            revision: 0,
+            session_removed: HashSet::new(),
+        }
+    }
 }
 
 /// Only the saved titles matter to observers, not session bookkeeping.
@@ -262,12 +535,12 @@ impl Watchlist {
         let path = dir.join("watchlist-v1.json");
         match read_store(&path) {
             Ok(Some(store)) => Self {
-                path: Some(path),
+                writer: Some(Arc::new(WatchlistWriter::new(path))),
                 entries: store.entries,
                 ..Self::default()
             },
             Ok(None) => Self {
-                path: Some(path),
+                writer: Some(Arc::new(WatchlistWriter::new(path))),
                 ..Self::default()
             },
             // Preserve unreadable/corrupt watchlists on disk instead of overwriting them on toggle.
@@ -326,15 +599,81 @@ impl Watchlist {
         self.generation
     }
 
+    pub(crate) fn version(&self) -> (u64, u64) {
+        (self.instance_id, self.revision)
+    }
+
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        match self.writer.as_deref() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+
     /// Merges Jellyfin favorite movies/series into this watchlist without removing
     /// local-only entries (such as trailers or unowned Seerr titles) or restoring
     /// titles removed this session.
-    /// Returns `true` if the watchlist changed and was persisted.
+    /// Returns `true` if the watchlist changed and was queued for persistence.
     pub(crate) fn merge_jellyfin_favorites(&mut self, movies: &[Movie]) -> bool {
         if self.corrupt_on_disk || movies.is_empty() {
             return false;
         }
-        let previous = self.entries.clone();
+        // Build O(W) lookup indices once so merging F favorites runs in O(F + W)
+        // instead of O(F * W) linear scans.
+        let cap = self.entries.len();
+        let mut by_id: [HashMap<String, usize>; 2] = [HashMap::with_capacity(cap), HashMap::new()];
+        let mut by_tmdb: [HashMap<u64, usize>; 2] = [HashMap::with_capacity(cap), HashMap::new()];
+        let mut by_movie_key: [HashMap<String, usize>; 2] =
+            [HashMap::with_capacity(cap), HashMap::new()];
+        let mut by_jf_item: [HashMap<String, Vec<(String, usize)>>; 2] =
+            [HashMap::with_capacity(cap), HashMap::new()];
+
+        let index_entry =
+            |idx: usize,
+             entry: &WatchlistEntry,
+             by_id: &mut [HashMap<String, usize>; 2],
+             by_tmdb: &mut [HashMap<u64, usize>; 2],
+             by_movie_key: &mut [HashMap<String, usize>; 2],
+             by_jf_item: &mut [HashMap<String, Vec<(String, usize)>>; 2]| {
+                let bucket = usize::from(entry.tv);
+                by_id[bucket]
+                    .entry(entry.id.clone())
+                    .and_modify(|cur| *cur = (*cur).min(idx))
+                    .or_insert(idx);
+                if let Some(tmdb) = entry.tmdb {
+                    by_tmdb[bucket]
+                        .entry(tmdb)
+                        .and_modify(|cur| *cur = (*cur).min(idx))
+                        .or_insert(idx);
+                }
+                if !entry.movie_key.is_empty() {
+                    by_movie_key[bucket]
+                        .entry(entry.movie_key.clone())
+                        .and_modify(|cur| *cur = (*cur).min(idx))
+                        .or_insert(idx);
+                }
+                for (server, item) in &entry.jellyfin_ids {
+                    let list = by_jf_item[bucket].entry(item.clone()).or_default();
+                    if let Some((_, cur)) = list.iter_mut().find(|(s, _)| s == server) {
+                        *cur = (*cur).min(idx);
+                    } else {
+                        list.push((server.clone(), idx));
+                    }
+                }
+            };
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            index_entry(
+                idx,
+                entry,
+                &mut by_id,
+                &mut by_tmdb,
+                &mut by_movie_key,
+                &mut by_jf_item,
+            );
+        }
+
+        let mut previous: Option<Vec<WatchlistEntry>> = None;
         let mut changed = false;
 
         for movie in movies {
@@ -342,17 +681,79 @@ impl Watchlist {
                 continue;
             }
             let incoming = WatchlistEntry::from_movie(movie);
-            if let Some(existing) = self.entries.iter_mut().find(|e| e.matches_entry(&incoming)) {
-                changed |= existing.absorb(&incoming);
-            } else if incoming
-                .identity_keys()
-                .iter()
-                .any(|key| self.session_removed.contains(key))
+            let bucket = usize::from(incoming.tv);
+            let mut matched: Option<usize> = None;
+            let mut consider = |candidate: Option<usize>| {
+                if let Some(idx) = candidate {
+                    matched = Some(matched.map_or(idx, |cur| cur.min(idx)));
+                }
+            };
+            consider(by_id[bucket].get(incoming.id.as_str()).copied());
+            if let Some(tmdb) = incoming.tmdb {
+                consider(by_tmdb[bucket].get(&tmdb).copied());
+            }
+            if !incoming.movie_key.is_empty() {
+                consider(
+                    by_movie_key[bucket]
+                        .get(incoming.movie_key.as_str())
+                        .copied(),
+                );
+            }
+            for (server, item) in &incoming.jellyfin_ids {
+                if let Some(list) = by_jf_item[bucket].get(item.as_str()) {
+                    consider(list.iter().find(|(s, _)| s == server).map(|&(_, idx)| idx));
+                }
+            }
+
+            if let Some(idx) = matched {
+                if previous.is_none() {
+                    let mut probe = self.entries[idx].clone();
+                    if probe.absorb(&incoming) {
+                        previous = Some(self.entries.clone());
+                        self.entries[idx] = probe;
+                        changed = true;
+                        index_entry(
+                            idx,
+                            &self.entries[idx],
+                            &mut by_id,
+                            &mut by_tmdb,
+                            &mut by_movie_key,
+                            &mut by_jf_item,
+                        );
+                    }
+                } else if self.entries[idx].absorb(&incoming) {
+                    changed = true;
+                    index_entry(
+                        idx,
+                        &self.entries[idx],
+                        &mut by_id,
+                        &mut by_tmdb,
+                        &mut by_movie_key,
+                        &mut by_jf_item,
+                    );
+                }
+            } else if !self.session_removed.is_empty()
+                && incoming
+                    .identity_keys()
+                    .iter()
+                    .any(|key| self.session_removed.contains(key))
             {
                 continue;
             } else {
+                if previous.is_none() {
+                    previous = Some(self.entries.clone());
+                }
+                let idx = self.entries.len();
                 self.entries.push(incoming);
                 changed = true;
+                index_entry(
+                    idx,
+                    &self.entries[idx],
+                    &mut by_id,
+                    &mut by_tmdb,
+                    &mut by_movie_key,
+                    &mut by_jf_item,
+                );
             }
         }
 
@@ -360,14 +761,17 @@ impl Watchlist {
             return false;
         }
         if self.save().is_err() {
-            self.entries = previous;
+            if let Some(previous) = previous {
+                self.entries = previous;
+            }
             return false;
         }
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
-    /// Toggles an entry and persists immediately. Returns whether it was added,
-    /// or `Err` if persistence failed.
+    /// Toggles an entry and queues a save. Returns whether it was added,
+    /// or `Err` if the save could not be queued.
     #[cfg(test)]
     pub(crate) fn toggle(&mut self, entry: WatchlistEntry) -> Result<bool, String> {
         self.toggle_resolved(entry).map(|(added, _)| added)
@@ -397,6 +801,7 @@ impl Watchlist {
             return Err(err);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         for key in resolved.identity_keys() {
             if added {
                 self.session_removed.remove(&key);
@@ -413,7 +818,7 @@ impl Watchlist {
     }
 
     fn save(&self) -> Result<(), String> {
-        let Some(path) = self.path.as_deref() else {
+        let Some(writer) = self.writer.as_deref() else {
             return Ok(());
         };
         let store = Store {
@@ -426,7 +831,7 @@ impl Watchlist {
                 "Your watchlist has reached its maximum size and couldn’t be saved.".into(),
             );
         }
-        write_atomic(path, &bytes).map_err(|_| "Could not save your watchlist to disk.".into())
+        writer.enqueue(bytes)
     }
 }
 
@@ -658,6 +1063,7 @@ mod tests {
         );
         assert!(wl.contains_movie(&series));
         assert_eq!(wl.len(), 2);
+        wl.flush().unwrap();
 
         let reopened = Watchlist::open(Some(dir.path().to_owned()));
         assert!(reopened.contains_movie(&movie));
@@ -669,6 +1075,34 @@ mod tests {
         );
         assert!(!wl.contains_movie(&movie));
         assert_eq!(wl.len(), 1);
+    }
+
+    #[gpui::test]
+    fn quit_retries_the_latest_watchlist_after_a_disk_error(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watchlist-v1.json");
+        let (session, vcx) = crate::tests::setup(cx);
+        vcx.update(|_, app| {
+            session.update(app, |view, cx| {
+                view.watchlist = Watchlist::open(Some(dir.path().to_owned()));
+                // Block the atomic rename after opening an initially writable store.
+                fs::create_dir(&path).unwrap();
+                view.watchlist
+                    .toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+                    .unwrap();
+                assert!(!view.prepare_quit(cx));
+                assert!(!view.ready_to_quit && !view.quitting);
+                assert_eq!(
+                    view.error.as_deref(),
+                    Some("Could not save your watchlist before quitting.")
+                );
+
+                fs::remove_dir(&path).unwrap();
+                assert!(view.prepare_quit(cx));
+                let saved = Watchlist::open(Some(dir.path().to_owned()));
+                assert_eq!(saved.entries(), view.watchlist.entries());
+            });
+        });
     }
 
     #[test]
@@ -753,6 +1187,7 @@ mod tests {
         assert!(!wl.merge_jellyfin_favorites(&[matrix.clone(), severance.clone()]));
 
         // Persisted cleanly to disk.
+        wl.flush().unwrap();
         let reopened = Watchlist::open(Some(dir.path().to_owned()));
         assert_eq!(reopened.entries(), wl.entries());
 
@@ -900,6 +1335,7 @@ mod tests {
         assert_eq!(legacy.jellyfin_ids, ids);
         legacy.jellyfin_ids.clear();
         wl.toggle(legacy.clone()).unwrap();
+        wl.flush().unwrap();
         assert!(
             !fs::read_to_string(dir.path().join("watchlist-v1.json"))
                 .unwrap()
@@ -907,6 +1343,7 @@ mod tests {
         );
         assert!(wl.merge_jellyfin_favorites(std::slice::from_ref(&movie)));
         assert!(!wl.merge_jellyfin_favorites(std::slice::from_ref(&movie)));
+        wl.flush().unwrap();
 
         let mut wl = Watchlist::open(Some(dir.path().to_owned()));
         assert_eq!(wl.entries()[0].jellyfin_ids, ids);
@@ -1100,5 +1537,144 @@ mod tests {
             assert!(v.watchlist.contains_tmdb(329865, false));
         });
         assert_eq!(worker.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn background_writer_coalesces_bursts_and_flushes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut wl = Watchlist::open(Some(dir.path().to_owned()));
+            for i in 1..=40u64 {
+                assert!(
+                    wl.toggle(WatchlistEntry::from_tmdb(
+                        i,
+                        i % 2 == 0,
+                        format!("Title {i}")
+                    ))
+                    .unwrap()
+                );
+            }
+            // Drop without explicit flush: Drop must drain the latest snapshot to disk.
+        }
+        let reopened = Watchlist::open(Some(dir.path().to_owned()));
+        assert_eq!(reopened.len(), 40);
+        assert!(reopened.contains_tmdb(1, false));
+        assert!(reopened.contains_tmdb(40, true));
+    }
+
+    #[test]
+    fn version_advances_on_favorites_merge_while_generation_tracks_only_toggles() {
+        let mut wl = Watchlist::default();
+        let initial_ver = wl.version();
+        let matrix = sample_movie("jf-matrix", 603, false);
+        assert!(wl.merge_jellyfin_favorites(std::slice::from_ref(&matrix)));
+        assert_eq!(wl.generation(), 0);
+        assert_ne!(wl.version(), initial_ver);
+
+        let after_merge = wl.version();
+        // No-op merge must not bump version.
+        assert!(!wl.merge_jellyfin_favorites(std::slice::from_ref(&matrix)));
+        assert_eq!(wl.version(), after_merge);
+
+        // Toggle bumps both generation and version.
+        assert!(
+            !wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+                .unwrap()
+        );
+        assert_eq!(wl.generation(), 1);
+        assert_ne!(wl.version(), after_merge);
+    }
+
+    #[test]
+    fn zero_alloc_matches_movie_equals_from_movie_matching() {
+        let movie_tmdb = sample_movie("jf-1", 603, false);
+        let series_tmdb = sample_movie("jf-2", 603, true);
+        let movie_imdb = parsed(
+            "srv-a",
+            serde_json::json!({
+                "Id": "imdb-1", "Type": "Movie", "Name": "Obscure",
+                "ProviderIds": {"Imdb": "tt1234567"}
+            }),
+        );
+        let series_local = parsed(
+            "srv-a",
+            serde_json::json!({"Id": "s-local", "Type": "Series", "Name": "Local Show"}),
+        );
+        let movies = [&movie_tmdb, &series_tmdb, &movie_imdb, &series_local];
+        let entries = [
+            WatchlistEntry::from_movie(&movie_tmdb),
+            WatchlistEntry::from_movie(&series_tmdb),
+            WatchlistEntry::from_movie(&movie_imdb),
+            WatchlistEntry::from_movie(&series_local),
+            WatchlistEntry::from_tmdb(603, false, "Matrix".into()),
+            WatchlistEntry::from_tmdb(603, true, "Matrix Show".into()),
+            WatchlistEntry::from_trailer("No Tmdb".into(), None),
+            WatchlistEntry {
+                id: format!("m:key:{}", movie_imdb.key),
+                title: "Legacy key only".into(),
+                tmdb: None,
+                tv: false,
+                movie_key: String::new(),
+                jellyfin_ids: Vec::new(),
+                year: None,
+                poster: None,
+            },
+        ];
+        for entry in &entries {
+            for movie in &movies {
+                assert_eq!(
+                    entry.matches_movie(movie),
+                    entry.matches_entry(&WatchlistEntry::from_movie(movie)),
+                    "mismatch for entry {} vs movie {}",
+                    entry.id,
+                    movie.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_jellyfin_favorites_keeps_first_match_index_after_absorb() {
+        // Entry 0 starts without TMDB (matched only by srv-a/jf-0); Entry 1 already carries TMDB 603.
+        let mut wl = Watchlist::default();
+        let imdb_only = parsed(
+            "srv-a",
+            serde_json::json!({
+                "Id": "jf-0", "Type": "Movie", "Name": "The Matrix",
+                "ProviderIds": {"Imdb": "tt0133093"}
+            }),
+        );
+        wl.toggle(WatchlistEntry::from_movie(&imdb_only)).unwrap();
+        wl.toggle(WatchlistEntry::from_tmdb(603, false, "The Matrix".into()))
+            .unwrap();
+        assert_eq!(wl.entries().len(), 2);
+
+        // Favorite 1 matches Entry 0 by (srv-a, jf-0) and enriches Entry 0 with TMDB 603.
+        // Favorite 2 carries TMDB 603 on srv-b and must match Entry 0 (earliest index), not Entry 1.
+        let enriched_a = parsed(
+            "srv-a",
+            serde_json::json!({
+                "Id": "jf-0", "Type": "Movie", "Name": "The Matrix",
+                "ProviderIds": {"Tmdb": "603"}
+            }),
+        );
+        let copy_b = parsed(
+            "srv-b",
+            serde_json::json!({
+                "Id": "jf-b", "Type": "Movie", "Name": "The Matrix (4K)",
+                "ProviderIds": {"Tmdb": "603"}
+            }),
+        );
+
+        assert!(wl.merge_jellyfin_favorites(&[enriched_a, copy_b]));
+        assert_eq!(wl.entries()[0].tmdb, Some(603));
+        assert!(
+            wl.entries()[0]
+                .jellyfin_ids
+                .contains(&("srv-b".to_owned(), "jf-b".to_owned())),
+            "expected earliest entry 0 to absorb srv-b copy, got {:?}",
+            wl.entries()
+        );
+        assert!(wl.entries()[1].jellyfin_ids.is_empty());
     }
 }

@@ -689,6 +689,7 @@ impl Session {
             };
             let mut stops = std::mem::take(&mut view.pending_stops);
             let tickets = view.tickets.finish_writes();
+            let watchlist = view.watchlist.clone();
             let mutation = view.auth.active_mutation();
             let logouts = view.auth.logout_tracker();
             stops.extend(view.watch.take_session());
@@ -704,6 +705,7 @@ impl Session {
                 if let Some(writer) = tickets {
                     let _ = writer.join();
                 }
+                let _ = watchlist.flush();
                 for finish in stops {
                     finish.finish();
                 }
@@ -1023,13 +1025,17 @@ impl Session {
     }
 
     fn begin_quit_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
-        // Preflight preference persistence before irreversible playback stop and session logouts.
+        // Check pending saves before stopping playback or logging out.
         #[cfg(test)]
         let flush_failed = self.fail_quit_flush_for_test || self.preferences.flush().is_err();
         #[cfg(not(test))]
         let flush_failed = self.preferences.flush().is_err();
         if flush_failed {
             self.fail("Could not save your preferences before quitting.", cx);
+            return false;
+        }
+        if self.watchlist.flush().is_err() {
+            self.fail("Could not save your watchlist before quitting.", cx);
             return false;
         }
         self.cursor.set_hidden(None, false);

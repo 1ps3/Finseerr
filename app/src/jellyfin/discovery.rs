@@ -5,18 +5,71 @@ const DISCOVERY_FIELDS: &str = "ProviderIds,Overview,DateCreated";
 const LAST_WATCHED_LIMIT: usize = 8;
 const DISCOVERY_MOVIES_LIMIT: usize = 20;
 const DISCOVERY_MOVIES_FETCH: usize = 24;
-type ProviderMap = std::collections::HashMap<(u64, bool), String>;
+type ProviderMap = std::collections::HashMap<(u64, bool), Vec<String>>;
 
 #[derive(Default)]
 enum IndexState {
     #[default]
     Pending,
-    Failed,
+    Loading,
+    Failed(String),
     Ready(ProviderMap),
 }
 
 #[derive(Default)]
-pub(crate) struct DiscoveryIndex(std::sync::Mutex<IndexState>);
+pub(crate) struct DiscoveryIndex {
+    state: std::sync::Mutex<IndexState>,
+    ready: std::sync::Condvar,
+}
+
+// Own the single in-flight request without holding the index lock during I/O.
+// Dropping an unfinished load (e.g. cancellation or panic) lets a waiter retry.
+struct IndexLoad<'a> {
+    index: &'a DiscoveryIndex,
+    complete: bool,
+}
+
+impl DiscoveryIndex {
+    fn begin<'a>(&'a self, mut state: std::sync::MutexGuard<'a, IndexState>) -> IndexLoad<'a> {
+        *state = IndexState::Loading;
+        IndexLoad {
+            index: self,
+            complete: false,
+        }
+    }
+}
+
+impl IndexLoad<'_> {
+    fn finish(mut self, result: Result<ProviderMap, String>) -> Result<(), String> {
+        let mut state = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = match result {
+            Ok(items) => {
+                *state = IndexState::Ready(items);
+                Ok(())
+            }
+            Err(err) => {
+                *state = IndexState::Failed(err.clone());
+                Err(err)
+            }
+        };
+        self.index.ready.notify_all();
+        self.complete = true;
+        outcome
+    }
+}
+
+impl Drop for IndexLoad<'_> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        let mut state = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, IndexState::Loading) {
+            *state = IndexState::Pending;
+        }
+        self.index.ready.notify_all();
+    }
+}
 
 impl Server {
     fn discovery_items(&self, params: &[(&str, &str)]) -> Result<Value, String> {
@@ -74,7 +127,7 @@ impl Server {
                 if seen.insert(id.to_string())
                     && let Some(tmdb) = provider_tmdb(item)
                 {
-                    map.entry((tmdb, tv)).or_insert_with(|| id.to_string());
+                    map.entry((tmdb, tv)).or_default().push(id.to_string());
                 }
             }
             offset += items.len() as u64;
@@ -87,33 +140,54 @@ impl Server {
         }
         Err("Jellyfin could not verify the full list of library IDs.".into())
     }
+
     fn ensure_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
-        {
-            let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*guard, IndexState::Ready(_)) {
-                return Ok(());
-            }
+        let mut state = index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        while matches!(*state, IndexState::Loading) {
+            waited = true;
+            state = index.ready.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        match self.discovery_ids() {
-            Ok(fetched) => {
-                let mut guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(*guard, IndexState::Ready(_)) {
-                    *guard = IndexState::Ready(fetched);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let mut guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(*guard, IndexState::Pending) {
-                    *guard = IndexState::Failed;
-                }
-                Err(err)
-            }
+        match &*state {
+            IndexState::Ready(_) => return Ok(()),
+            IndexState::Failed(err) if waited => return Err(err.clone()),
+            _ => {}
         }
+        let load = index.begin(state);
+        load.finish(self.discovery_ids())
     }
 
     pub fn warm_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
         self.ensure_discovery_index(index)
+    }
+
+    /// Resolves `(tmdb, tv)` pairs to all matching Jellyfin item IDs on this server
+    /// in O(1) per lookup using the single-flight `DiscoveryIndex`.
+    pub fn discovery_item_ids(
+        &self,
+        index: &DiscoveryIndex,
+        ids: &[(u64, bool)],
+    ) -> Result<Vec<String>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_discovery_index(index)?;
+        let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let IndexState::Ready(map) = &*guard else {
+            return Err(INVALID.to_owned());
+        };
+        let mut resolved = Vec::new();
+        let mut seen = HashSet::new();
+        for &(tmdb, tv) in ids {
+            if let Some(item_ids) = map.get(&(tmdb, tv)) {
+                for id in item_ids {
+                    if seen.insert(id.as_str()) {
+                        resolved.push(id.clone());
+                    }
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     pub fn discovery_matches_if_ready(
@@ -121,16 +195,16 @@ impl Server {
         index: &DiscoveryIndex,
         ids: &[(u64, bool)],
     ) -> Option<Result<Vec<Movie>, String>> {
-        let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
         let map = match &*guard {
-            IndexState::Pending => return None,
-            IndexState::Failed => return Some(Err("Library index unavailable.".into())),
+            IndexState::Pending | IndexState::Loading => return None,
+            IndexState::Failed(_) => return Some(Err("Library index unavailable.".into())),
             IndexState::Ready(map) => map,
         };
         Some(
             ids.iter()
                 .filter_map(|&(tmdb, tv)| {
-                    let id = map.get(&(tmdb, tv))?;
+                    let id = map.get(&(tmdb, tv))?.first()?;
                     Some(Movie::parse(
                         &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
                         &self.id,
@@ -146,13 +220,13 @@ impl Server {
         ids: &[(u64, bool)],
     ) -> Result<Vec<Movie>, String> {
         self.ensure_discovery_index(index)?;
-        let guard = index.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
         let IndexState::Ready(map) = &*guard else {
             return Err(INVALID.to_owned());
         };
         ids.iter()
             .filter_map(|&(tmdb, tv)| {
-                let id = map.get(&(tmdb, tv))?;
+                let id = map.get(&(tmdb, tv))?.first()?;
                 Some(Movie::parse(
                     &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
                     &self.id,
@@ -502,5 +576,131 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].id, "m99");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn discovery_index_is_single_flight_and_resolves_multi_copy_and_series_ids() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/base", listener.local_addr().unwrap());
+        let index_requests = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let index_seen = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let req_count = index_requests.clone();
+        let release_bg = release.clone();
+        let seen_bg = index_seen.clone();
+        let server_thread = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&conn);
+                let mut length = 0usize;
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                if length > 0 {
+                    let mut body = vec![0u8; length];
+                    let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                }
+                let payload = match step {
+                    0 => crate::jellyfin::tests::credentials(),
+                    1 => json!({"ServerName": "Home"}),
+                    _ => {
+                        req_count.fetch_add(1, Ordering::AcqRel);
+                        {
+                            let (lock, cvar) = &*seen_bg;
+                            *lock.lock().unwrap() = true;
+                            cvar.notify_all();
+                        }
+                        {
+                            let (lock, cvar) = &*release_bg;
+                            let mut open = lock.lock().unwrap();
+                            while !*open {
+                                open = cvar.wait(open).unwrap();
+                            }
+                        }
+                        json!({
+                            "TotalRecordCount": 3,
+                            "Items": [
+                                {"Id": "m-1080", "Type": "Movie", "ProviderIds": {"Tmdb": "603"}},
+                                {"Id": "m-4k", "Type": "Movie", "ProviderIds": {"Tmdb": "603"}},
+                                {"Id": "s-bb", "Type": "Series", "ProviderIds": {"Tmdb": "1396"}}
+                            ]
+                        })
+                    }
+                };
+                let text = payload.to_string();
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let server = Server::login(&address, "me", "secret").unwrap();
+        let index = Arc::new(DiscoveryIndex::default());
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let s = server.clone();
+            let idx = index.clone();
+            handles.push(std::thread::spawn(move || {
+                s.discovery_item_ids(&idx, &[(603, false), (1396, true), (99999, false)])
+            }));
+        }
+
+        // Wait until the single in-flight request reaches the mock server,
+        // give the other 3 threads a moment to park on the condvar, then release.
+        {
+            let (lock, cvar) = &*index_seen;
+            let mut seen = lock.lock().unwrap();
+            while !*seen {
+                seen = cvar.wait(seen).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(index_requests.load(Ordering::Acquire), 1);
+        assert!(
+            server
+                .discovery_matches_if_ready(&index, &[(603, false)])
+                .is_none()
+        );
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        for handle in handles {
+            let ids = handle.join().unwrap().unwrap();
+            assert_eq!(ids, vec!["m-1080", "m-4k", "s-bb"]);
+        }
+        assert_eq!(index_requests.load(Ordering::Acquire), 1);
+        // discovery_matches keeps returning one canonical entry per (tmdb, tv).
+        let matches = server
+            .discovery_matches(&index, &[(603, false), (1396, true)])
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].id, "m-1080");
+        assert_eq!(matches[1].id, "s-bb");
+        assert!(matches[1].is_series());
+        server_thread.join().unwrap();
     }
 }

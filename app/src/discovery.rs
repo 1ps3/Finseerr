@@ -283,6 +283,12 @@ impl Discovery {
         self.indexes.clear();
         self.invalidate(cx);
     }
+    pub(super) fn index_for(&mut self, server_id: &str) -> Arc<jellyfin::DiscoveryIndex> {
+        self.indexes
+            .entry(server_id.to_owned())
+            .or_default()
+            .clone()
+    }
     pub(crate) fn machine_active(&self) -> bool {
         self.machine.active()
     }

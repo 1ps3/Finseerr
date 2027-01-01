@@ -157,6 +157,7 @@ impl Library {
         self.rail_backdrop_in_flight.clear();
         self.card_focus.clear();
         self.last_probe.set(None);
+        self.last_watchlist_probe.set(None);
         self.saved_scroll.set(page.offset);
         self.scroll.set_offset(page.offset);
         evicted
