@@ -98,6 +98,14 @@ impl BackdropScrimCache {
         generation: u64,
         task: Task<()>,
     ) {
+        // Each queued bake holds its full-size source. Rapid navigation between
+        // different titles must not retain an unbounded queue of decoded photos.
+        if self.pending.len() >= MAX_BACKDROP_CACHE_ENTRIES
+            && !self.pending.contains_key(&content_key)
+            && let Some((&oldest, _)) = self.pending.iter().min_by_key(|(_, p)| p.generation)
+        {
+            self.pending.remove(&oldest);
+        }
         self.pending.insert(
             content_key,
             PendingBackdropBake {
@@ -108,14 +116,16 @@ impl BackdropScrimCache {
         );
     }
 
-    fn finish_pending(&mut self, content_key: u64, generation: u64) {
+    fn finish_pending(&mut self, content_key: u64, generation: u64) -> bool {
         if self
             .pending
             .get(&content_key)
-            .is_some_and(|p| p.generation == generation)
+            .is_none_or(|p| p.generation != generation)
         {
-            self.pending.remove(&content_key);
+            return false;
         }
+        self.pending.remove(&content_key);
+        true
     }
 
     fn insert(
@@ -1096,7 +1106,6 @@ fn paint_fallback_scrims(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_baked_backdrop_photo(
     window: &mut Window,
     cx: &mut App,
@@ -1153,7 +1162,9 @@ fn resolve_baked_backdrop_photo(
                 let produced = baked.is_some();
                 let evicted = {
                     let cache = cx.default_global::<BackdropScrimCache>();
-                    cache.finish_pending(content_key, generation);
+                    if !cache.finish_pending(content_key, generation) {
+                        return;
+                    }
                     baked.and_then(|image| cache.insert(exact_key, content_key, image))
                 };
                 if let Some(old) = evicted {
@@ -1672,6 +1683,28 @@ mod tests {
         assert_eq!(evicted_rail.id, rail_ids[1]);
         // Backdrop cache remains completely untouched by rail evictions.
         assert_eq!(backdrop_cache.entries.len(), MAX_BACKDROP_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn pending_backdrop_bakes_are_bounded_and_reject_stale_completions() {
+        let mut cache = BackdropScrimCache::default();
+        for key in 0..MAX_BACKDROP_CACHE_ENTRIES as u64 {
+            let generation = cache.alloc_generation();
+            cache.register_pending(key, key, generation, Task::ready(()));
+        }
+        // Replacing a pending resize must not cancel an unrelated title.
+        let resized = cache.alloc_generation();
+        cache.register_pending(0, 100, resized, Task::ready(()));
+        assert_eq!(cache.pending.len(), MAX_BACKDROP_CACHE_ENTRIES);
+        assert!(!cache.finish_pending(0, 1));
+
+        let next = cache.alloc_generation();
+        cache.register_pending(99, 99, next, Task::ready(()));
+        assert_eq!(cache.pending.len(), MAX_BACKDROP_CACHE_ENTRIES);
+        assert!(!cache.pending.contains_key(&1));
+        assert!(!cache.finish_pending(1, 2));
+        assert!(cache.finish_pending(0, resized));
+        assert!(cache.finish_pending(99, next));
     }
 
     #[gpui::test]
