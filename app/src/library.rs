@@ -16,10 +16,7 @@ use hik_gpui::{
     motion::{MotionFrame, Tween},
     typography::HikTextExt,
 };
-use posters::{
-    MAX_CACHED_POSTERS, MAX_CACHED_RAIL_BACKDROPS, MAX_POSTER_WORKERS, MAX_RAIL_BACKDROP_WORKERS,
-    PosterCache, plan_poster_targets,
-};
+use posters::{MAX_CACHED_POSTERS, MAX_POSTER_WORKERS, PosterCache, plan_poster_targets};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
@@ -280,6 +277,7 @@ pub struct Library {
     pub(crate) kind_filter: Entity<HikSegmentedControl>,
     kind: LibraryKind,
     series_names: HashMap<(usize, String), String>,
+    series_index: HashMap<(usize, String), usize>,
     lookup: search::Lookup,
     // The visible grid always uses its own committed query for subsequent batches.
     query: String,
@@ -398,6 +396,7 @@ impl Library {
             kind_filter,
             kind: LibraryKind::All,
             series_names: HashMap::new(),
+            series_index: HashMap::new(),
             lookup: search::Lookup::default(),
             query: String::new(),
             scroll: ScrollHandle::new(),
@@ -412,7 +411,7 @@ impl Library {
             poster_queue: VecDeque::new(),
             poster_in_flight: HashSet::new(),
             poster_workers: 0,
-            rail_backdrops: PosterCache::new(MAX_CACHED_RAIL_BACKDROPS),
+            rail_backdrops: PosterCache::new(posters::MAX_CACHED_RAIL_BACKDROPS),
             rail_backdrop_queue: VecDeque::new(),
             rail_backdrop_in_flight: HashSet::new(),
             rail_backdrop_workers: 0,
@@ -512,16 +511,27 @@ impl Library {
         LibraryKind::from_id(self.kind_filter.read(cx).selected())
     }
 
-    fn remember_series_names(&mut self) {
-        for title in &self.titles {
-            for (account, movie) in &title.copies {
-                if movie.is_series() && !movie.title.is_empty() {
-                    let key = (*account, movie.id.clone());
-                    if self.series_names.len() < 2048 || self.series_names.contains_key(&key) {
-                        self.series_names.insert(key, movie.title.clone());
-                    }
+    fn index_series_at(&mut self, index: usize) {
+        let Some(title) = self.titles.get(index) else {
+            return;
+        };
+        for (account, movie) in &title.copies {
+            if movie.is_series() && !movie.id.is_empty() {
+                let key = (*account, movie.id.clone());
+                self.series_index.entry(key.clone()).or_insert(index);
+                if !movie.title.is_empty()
+                    && (self.series_names.len() < 2048 || self.series_names.contains_key(&key))
+                {
+                    self.series_names.insert(key, movie.title.clone());
                 }
             }
+        }
+    }
+
+    fn remember_series_names(&mut self) {
+        self.series_index.clear();
+        for index in 0..self.titles.len() {
+            self.index_series_at(index);
         }
         for title in &self.titles {
             for (account, movie) in &title.copies {
@@ -535,6 +545,12 @@ impl Library {
                 }
             }
         }
+    }
+
+    fn series_title_index(&self, account: usize, series_id: &str) -> Option<usize> {
+        self.series_index
+            .get(&(account, series_id.to_owned()))
+            .copied()
     }
 
     fn series_title_for<'a>(&'a self, account: usize, movie: &'a Movie) -> Option<&'a str> {
@@ -688,6 +704,7 @@ impl Library {
         self.titles.clear();
         self.continuing.clear();
         self.series_names.clear();
+        self.series_index.clear();
         self.account_filter = None;
         self.selected = 0;
         self.cancel_hover();
@@ -804,27 +821,7 @@ impl Library {
         if let Some(poster) = self.posters.get(index) {
             return Some(poster);
         }
-        let (account, movie) = self.titles.get(index)?.copies.first()?;
-        if !movie.is_episode() {
-            return None;
-        }
-        let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
-        let series_index = self.titles.iter().position(|title| {
-            title
-                .copies
-                .iter()
-                .any(|(s, m)| *s == *account && m.is_series() && m.id == series_id)
-        })?;
-        self.posters.get(series_index)
-    }
-
-    pub(crate) fn cancel_hover(&mut self) {
-        self.hovered = None;
-        self.hover_job = None;
-    }
-
-    pub(crate) fn clear_rail_backdrop_queue(&mut self) {
-        self.rail_backdrop_queue.clear();
+        self.posters.get(self.episode_series_index(index)?)
     }
 
     fn episode_series_index(&self, index: usize) -> Option<usize> {
@@ -833,12 +830,7 @@ impl Library {
             return None;
         }
         let series_id = movie.series_id.as_deref().filter(|id| !id.is_empty())?;
-        self.titles.iter().position(|title| {
-            title
-                .copies
-                .iter()
-                .any(|(s, m)| *s == *account && m.is_series() && m.id == series_id)
-        })
+        self.series_title_index(*account, series_id)
     }
 
     fn cached_rail_backdrop_index(&self, index: usize) -> Option<usize> {
@@ -849,13 +841,6 @@ impl Library {
         self.rail_backdrops
             .contains(series_index)
             .then_some(series_index)
-    }
-
-    fn needs_rail_backdrop(&self, index: usize) -> bool {
-        self.cached_rail_backdrop_index(index).is_none()
-            && !self.rail_backdrops.is_failed(index)
-            && !self.rail_backdrop_in_flight.contains(&index)
-            && self.rail_backdrop_target(index).is_some()
     }
 
     fn rail_artwork(&self, index: usize) -> Option<&Poster> {
@@ -1054,6 +1039,22 @@ impl Library {
         if self.generation == generation {
             self.poster_workers = self.poster_workers.saturating_sub(1);
         }
+    }
+
+    pub(crate) fn cancel_hover(&mut self) {
+        self.hovered = None;
+        self.hover_job = None;
+    }
+
+    pub(crate) fn clear_rail_backdrop_queue(&mut self) {
+        self.rail_backdrop_queue.clear();
+    }
+
+    fn needs_rail_backdrop(&self, index: usize) -> bool {
+        self.cached_rail_backdrop_index(index).is_none()
+            && !self.rail_backdrops.is_failed(index)
+            && !self.rail_backdrop_in_flight.contains(&index)
+            && self.rail_backdrop_target(index).is_some()
     }
 
     fn pop_rail_backdrop_job(
@@ -1771,7 +1772,7 @@ impl Session {
             if items_changed {
                 if let Some(hovered) = self.library.hovered {
                     let range = self.library.window.item_range(
-                        self.library.window.materialized.clone(),
+                        self.library.window.visible.clone(),
                         self.library.feed.grid.len(),
                     );
                     if !self.library.feed.grid[range].contains(&hovered) {
@@ -2019,7 +2020,7 @@ impl Session {
     }
 
     pub(crate) fn sync_rail_backdrop_if_needed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.library_rail_page(cx) {
+        if !self.library_rail_page(cx) || !self.library_sidebar_visible(w) {
             self.library.rail_backdrop_queue.clear();
             return;
         }
@@ -2051,7 +2052,7 @@ impl Session {
         self.library.rail_backdrop_queue.push_back(index);
 
         let generation = self.library.generation;
-        let to_spawn = MAX_RAIL_BACKDROP_WORKERS
+        let to_spawn = posters::MAX_RAIL_BACKDROP_WORKERS
             .saturating_sub(self.library.rail_backdrop_workers)
             .min(self.library.rail_backdrop_queue.len());
         for _ in 0..to_spawn {
@@ -2450,6 +2451,7 @@ impl Session {
             |copies| Title { copies },
             |title| &mut title.copies,
         );
+        self.library.index_series_at(index);
         cx.notify();
         index
     }
@@ -2494,6 +2496,7 @@ impl Session {
             |copies| Title { copies },
             |title| &mut title.copies,
         );
+        self.library.index_series_at(index);
         if let Some(image) = image
             && !self.library.posters.contains(index)
         {
