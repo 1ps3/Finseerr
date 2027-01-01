@@ -5,40 +5,69 @@ const DISCOVERY_FIELDS: &str = "ProviderIds,Overview,DateCreated";
 const LAST_WATCHED_LIMIT: usize = 8;
 const DISCOVERY_MOVIES_LIMIT: usize = 20;
 const DISCOVERY_MOVIES_FETCH: usize = 24;
-type ProviderMap = std::collections::HashMap<(u64, bool), String>;
+type ProviderMap = std::collections::HashMap<(u64, bool), Vec<String>>;
 
 #[derive(Default)]
 enum IndexState {
     #[default]
     Pending,
-    Failed,
+    Loading,
+    Failed(String),
     Ready(ProviderMap),
 }
 
 #[derive(Default)]
 pub(crate) struct DiscoveryIndex {
     state: std::sync::Mutex<IndexState>,
-    loading: std::sync::Mutex<()>,
+    ready: std::sync::Condvar,
+}
+
+// Own the single in-flight request without holding the index lock during I/O.
+// Dropping an unfinished load (e.g. cancellation or panic) lets a waiter retry.
+struct IndexLoad<'a> {
+    index: &'a DiscoveryIndex,
+    complete: bool,
 }
 
 impl DiscoveryIndex {
-    /// Returns `Some(Some(item_id))` when the index is ready and contains this
-    /// movie, `Some(None)` when the index is ready and the movie is absent, or
-    /// `None` when the index is pending/failed or `tmdb == 0`.
-    pub(crate) fn movie_id_if_ready(&self, tmdb: u64) -> Option<Option<String>> {
-        if tmdb == 0 {
-            return None;
-        }
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
-            IndexState::Ready(map) => Some(map.get(&(tmdb, false)).cloned()),
-            IndexState::Pending | IndexState::Failed => None,
+    fn begin<'a>(&'a self, mut state: std::sync::MutexGuard<'a, IndexState>) -> IndexLoad<'a> {
+        *state = IndexState::Loading;
+        IndexLoad {
+            index: self,
+            complete: false,
         }
     }
+}
 
-    pub(crate) fn is_pending(&self) -> bool {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(*guard, IndexState::Pending)
+impl IndexLoad<'_> {
+    fn finish(mut self, result: Result<ProviderMap, String>) -> Result<(), String> {
+        let mut state = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = match result {
+            Ok(items) => {
+                *state = IndexState::Ready(items);
+                Ok(())
+            }
+            Err(err) => {
+                *state = IndexState::Failed(err.clone());
+                Err(err)
+            }
+        };
+        self.index.ready.notify_all();
+        self.complete = true;
+        outcome
+    }
+}
+
+impl Drop for IndexLoad<'_> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        let mut state = self.index.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, IndexState::Loading) {
+            *state = IndexState::Pending;
+        }
+        self.index.ready.notify_all();
     }
 }
 
@@ -65,6 +94,7 @@ impl Server {
     }
 
     fn discovery_ids_with_timeout(&self, timeout: Option<Duration>) -> Result<ProviderMap, String> {
+        let started = std::time::Instant::now();
         let mut map = ProviderMap::new();
         let mut seen = HashSet::new();
         let mut offset = 0;
@@ -84,7 +114,11 @@ impl Server {
                 ("Limit", "1000"),
             ]);
             if let Some(timeout) = timeout {
-                request = request.timeout(timeout);
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err("Library index prefetch timed out.".into());
+                }
+                request = request.timeout(remaining);
             }
             let raw = data(request)?;
             let items = raw["Items"].as_array().ok_or(INVALID)?;
@@ -106,7 +140,7 @@ impl Server {
                 if seen.insert(id.to_string())
                     && let Some(tmdb) = provider_tmdb(item)
                 {
-                    map.entry((tmdb, tv)).or_insert_with(|| id.to_string());
+                    map.entry((tmdb, tv)).or_default().push(id.to_string());
                 }
             }
             offset += items.len() as u64;
@@ -119,73 +153,25 @@ impl Server {
         }
         Err("Jellyfin could not verify the full list of library IDs.".into())
     }
+
     fn ensure_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
-        {
-            let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*guard, IndexState::Ready(_)) {
-                return Ok(());
-            }
+        let mut state = index.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        while matches!(*state, IndexState::Loading) {
+            waited = true;
+            state = index.ready.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        let _loading = index.loading.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*guard, IndexState::Ready(_)) {
-                return Ok(());
-            }
+        match &*state {
+            IndexState::Ready(_) => return Ok(()),
+            IndexState::Failed(err) if waited => return Err(err.clone()),
+            _ => {}
         }
-        match self.discovery_ids() {
-            Ok(fetched) => {
-                let mut guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(*guard, IndexState::Ready(_)) {
-                    *guard = IndexState::Ready(fetched);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let mut guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(*guard, IndexState::Pending) {
-                    *guard = IndexState::Failed;
-                }
-                Err(err)
-            }
-        }
+        let load = index.begin(state);
+        load.finish(self.discovery_ids())
     }
 
     pub fn warm_discovery_index(&self, index: &DiscoveryIndex) -> Result<(), String> {
         self.ensure_discovery_index(index)
-    }
-
-    /// Best-effort bounded-timeout warm used by trailer prefetch when the index
-    /// has not been loaded yet. Leaves `Pending` intact on failure so Discovery's
-    /// full-timeout warm is not poisoned and trailer lookup falls back safely.
-    pub(crate) fn warm_discovery_index_if_pending(
-        &self,
-        index: &DiscoveryIndex,
-        timeout: Duration,
-    ) -> Result<(), String> {
-        {
-            let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &*guard {
-                IndexState::Ready(_) => return Ok(()),
-                IndexState::Failed => return Err("Library index unavailable.".into()),
-                IndexState::Pending => {}
-            }
-        }
-        let _loading = index.loading.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &*guard {
-                IndexState::Ready(_) => return Ok(()),
-                IndexState::Failed => return Err("Library index unavailable.".into()),
-                IndexState::Pending => {}
-            }
-        }
-        let fetched = self.discovery_ids_with_timeout(Some(timeout))?;
-        let mut guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*guard, IndexState::Ready(_)) {
-            *guard = IndexState::Ready(fetched);
-        }
-        Ok(())
     }
 
     pub fn discovery_matches_if_ready(
@@ -195,14 +181,14 @@ impl Server {
     ) -> Option<Result<Vec<Movie>, String>> {
         let guard = index.state.lock().unwrap_or_else(|e| e.into_inner());
         let map = match &*guard {
-            IndexState::Pending => return None,
-            IndexState::Failed => return Some(Err("Library index unavailable.".into())),
+            IndexState::Pending | IndexState::Loading => return None,
+            IndexState::Failed(_) => return Some(Err("Library index unavailable.".into())),
             IndexState::Ready(map) => map,
         };
         Some(
             ids.iter()
                 .filter_map(|&(tmdb, tv)| {
-                    let id = map.get(&(tmdb, tv))?;
+                    let id = map.get(&(tmdb, tv))?.first()?;
                     Some(Movie::parse(
                         &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
                         &self.id,
@@ -224,7 +210,7 @@ impl Server {
         };
         ids.iter()
             .filter_map(|&(tmdb, tv)| {
-                let id = map.get(&(tmdb, tv))?;
+                let id = map.get(&(tmdb, tv))?.first()?;
                 Some(Movie::parse(
                     &json!({"Id":id,"Type":if tv{"Series"}else{"Movie"},"ProviderIds":{"Tmdb":tmdb.to_string()}}),
                     &self.id,
@@ -299,6 +285,49 @@ impl Server {
     }
 }
 
+impl DiscoveryIndex {
+    /// Returns `Some(Some(item_id))` when the index is ready and contains this
+    /// movie, `Some(None)` when the index is ready and the movie is absent, or
+    /// `None` when the index is pending/failed or `tmdb == 0`.
+    pub(crate) fn movie_id_if_ready(&self, tmdb: u64) -> Option<Option<String>> {
+        if tmdb == 0 {
+            return None;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            IndexState::Ready(map) => {
+                Some(map.get(&(tmdb, false)).and_then(|ids| ids.first()).cloned())
+            }
+            IndexState::Pending | IndexState::Loading | IndexState::Failed(_) => None,
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*guard, IndexState::Pending)
+    }
+}
+
+impl Server {
+    /// Trailer prefetch must not wait behind a foreground library scan or mark
+    /// the shared index as failed when its shorter time budget runs out.
+    pub(crate) fn warm_discovery_index_if_pending(
+        &self,
+        index: &DiscoveryIndex,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let state = index.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            IndexState::Ready(_) | IndexState::Loading => return Ok(()),
+            IndexState::Failed(err) => return Err(err.clone()),
+            IndexState::Pending => {}
+        }
+        let load = index.begin(state);
+        let items = self.discovery_ids_with_timeout(Some(timeout))?;
+        load.finish(Ok(items))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +356,25 @@ mod tests {
 
     fn param<'a>(params: &'a HashMap<String, String>, key: &str) -> &'a str {
         params.get(key).map_or("", String::as_str)
+    }
+
+    #[test]
+    fn trailer_timeout_leaves_index_available_for_discovery() {
+        let (server, worker) = connect(vec![(
+            200,
+            json!({"TotalRecordCount":1,"Items":[{"Id":"m","Type":"Movie","ProviderIds":{"Tmdb":"8"}}]}),
+        )]);
+        let index = DiscoveryIndex::default();
+        assert!(
+            server
+                .warm_discovery_index_if_pending(&index, Duration::ZERO)
+                .is_err()
+        );
+        assert!(index.is_pending());
+        assert_eq!(index.movie_id_if_ready(8), None);
+        server.warm_discovery_index(&index).unwrap();
+        assert_eq!(index.movie_id_if_ready(8), Some(Some("m".into())));
+        assert_eq!(worker.join().unwrap().len(), 3);
     }
 
     #[test]
